@@ -80,7 +80,7 @@ in
       tubearchivist = {
         autoStart = true;
         # renovate: docker-image
-        image = "docker.io/bbilly1/tubearchivist:v0.5.10@sha256:dfe723cf008520e1758ecc3e59e6ea8761dd10d5bb099cd87289e80f5bd66567";
+        image = "docker.io/bbilly1/tubearchivist:v0.6.1@sha256:f316baf5263588f47f63343e9145c59c59c1b37489249c2c303f5ea8c430a9e6";
         ports = [ "127.0.0.1:${toString cfg.port}:8000" ];
         volumes = [
           "${mediaLocalPath}:/youtube"
@@ -109,7 +109,7 @@ in
       tubearchivist-es = {
         autoStart = true;
         # renovate: docker-image
-        image = "docker.io/bbilly1/tubearchivist-es:8.19.0@sha256:9da63fb1973ec3d57daf6916be948eddd0d8a404cc8e447c938480c85fe2c554";
+        image = "docker.io/bbilly1/tubearchivist-es:9.5.5@sha256:9513a22cd332402cb6fd6ef69844f4f78717190ba9e2e08cb72b3288839d84fa";
         environment = {
           ELASTIC_PASSWORD = "tubearchivist";
           ES_JAVA_OPTS = "-Xms1g -Xmx1g";
