@@ -116,6 +116,7 @@ in
     cacheNfsShare = "fast/services/subwave-cache";
     navidromeUrl = "http://${deweyServiceAddress}:${toString home-ops.ports.navidrome}";
     analyzer.url = "http://${quineServiceAddress}:4084";
+    extraSecrets.ANTHROPIC_API_KEY = "op://home-ops-prod/subwave/anthropic-api-key";
   };
   modules.services.paperless.oidc = {
     enable = true;
