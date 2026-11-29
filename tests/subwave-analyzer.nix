@@ -53,6 +53,13 @@ let
 
   local = evaluate baseSettings;
   shared = evaluate (baseSettings // { cacheNfsShare = "fast/services/subwave-cache"; });
+  loopback = evaluate (
+    baseSettings
+    // {
+      listenAddress = "127.0.0.1";
+      port = 18084;
+    }
+  );
 
   container = shared.virtualisation.oci-containers.containers.subwave-analyzer;
   unit = shared.systemd.services.podman-subwave-analyzer;
@@ -60,6 +67,34 @@ let
   localUnit = local.systemd.services.podman-subwave-analyzer;
   cacheMount = "mnt-mali-fast-services-subwave\\x2dcache.mount";
   cdiGenerator = "nvidia-container-toolkit-cdi-generator.service";
+  healthCmdFor =
+    c:
+    lib.removePrefix "--health-cmd=" (
+      lib.findFirst (lib.hasPrefix "--health-cmd=") ""
+        c.virtualisation.oci-containers.containers.subwave-analyzer.extraOptions
+    );
+  healthServer = pkgs.writeText "subwave-analyzer-fake-health.py" ''
+    import http.server
+    import json
+    import sys
+
+    status, body = int(sys.argv[2]), sys.argv[3].encode()
+
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status if self.path == "/health" else 404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+
+    http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+  '';
 in
 assert lib.assertMsg (evaluates local && evaluates shared) "Both cache modes must fully evaluate";
 assert lib.assertMsg (
@@ -73,8 +108,21 @@ assert lib.assertMsg (
   builtins.elem cdiGenerator unit.after && builtins.elem cdiGenerator unit.requires
 ) "Container must start after the CDI spec is generated";
 assert lib.assertMsg (
-  container.ports == [ "192.0.2.10:4084:8080" ]
-) "Port must publish only on the svc address";
+  container.networks == [ "host" ] && container.ports == [ ]
+) "Analyzer must use host networking so the INPUT firewall rule governs its port";
+assert lib.assertMsg (
+  container.cmd == [
+    "/opt/server/venv/bin/uvicorn"
+    "server:app"
+    "--host"
+    "192.0.2.10"
+    "--port"
+    "4084"
+  ]
+) "Uvicorn must listen only on the svc address and configured port";
+assert lib.assertMsg (lib.hasInfix "http://192.0.2.10:4084/health" (
+  healthCmdFor shared
+)) "Healthcheck must probe the listen address";
 assert lib.assertMsg
   (builtins.elem "d /var/lib/subwave-analyzer 0750 10001 10001 -" shared.systemd.tmpfiles.rules)
   "HF cache must be owned by the image user 10001:10001";
@@ -84,7 +132,7 @@ assert lib.assertMsg (builtins.elem "/var/lib/subwave-analyzer" (
 assert lib.assertMsg (
   container.volumes == [
     "/var/lib/subwave-analyzer:/opt/analyzer/hf-cache:rw"
-    "/mnt/mali/fast/services/subwave-cache/stems:/var/sub-wave/stems:rw"
+    "/mnt/mali/fast/services/subwave-cache/stems:/var/sub-wave-stems:rw"
     "/mnt/mali/fast/services/subwave-cache/transitions:/var/sub-wave/transitions:rw"
     "/mnt/mali/fast/services/subwave-cache/analyze-tmp:/var/sub-wave/analyze-tmp:rw"
   ]
@@ -109,7 +157,7 @@ assert lib.assertMsg (
     ANALYZE_CONCURRENCY = "2";
     ANALYZE_IDLE_UNLOAD_S = "300";
     ANALYZE_RECYCLE_IDLE_S = "3600";
-    SUBWAVE_STEMS_DIR = "/var/sub-wave/stems";
+    SUBWAVE_STEMS_DIR = "/var/sub-wave-stems";
   }
 ) "Analyzer must run on CUDA with the shared stems directory";
 assert lib.assertMsg (
@@ -145,4 +193,35 @@ assert lib.assertMsg (
 assert lib.assertMsg (
   !evaluates (evaluate (baseSettings // { dataDir = "var/lib/subwave-analyzer"; }))
 ) "Relative data directories must be rejected";
-pkgs.runCommand "subwave-analyzer-evaluation" { } "touch $out"
+pkgs.runCommand "subwave-analyzer-test" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+  set -euo pipefail
+  health() {
+    python3 ${healthServer} 18084 "$1" "$2" &
+    server=$!
+    for _ in $(seq 50); do
+      python3 -c 'import socket; socket.create_connection(("127.0.0.1", 18084), 1)' 2>/dev/null && break
+      sleep 0.1
+    done
+    status=0
+    sh -c ${
+      lib.escapeShellArg (
+        builtins.replaceStrings [ "/opt/server/venv/bin/python" ] [ "python3" ] (healthCmdFor loopback)
+      )
+    } || status=$?
+    kill "$server"
+    wait "$server" || true
+    return "$status"
+  }
+  unhealthy() {
+    if health "$@"; then
+      echo "healthcheck passed for HTTP $1 $2" >&2
+      exit 1
+    fi
+  }
+  health 200 '{"ok": true, "engines": ["analyze"], "analyze_loaded": true}'
+  unhealthy 200 '{"ok": true, "engines": [], "analyze_loaded": false}'
+  unhealthy 200 '{"ok": true, "engines": ["analyze"], "analyze_loaded": false}'
+  unhealthy 200 '{"ok": true, "engines": null, "analyze_loaded": true}'
+  unhealthy 500 '{"ok": true, "engines": ["analyze"], "analyze_loaded": true}'
+  touch "$out"
+''

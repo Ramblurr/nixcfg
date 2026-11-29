@@ -12,6 +12,8 @@ let
   ];
   cdiGenerator = "nvidia-container-toolkit-cdi-generator.service";
   firewallSources = lib.concatStringsSep ", " cfg.allowedIPv4Ranges;
+  healthUrl = "http://${cfg.listenAddress}:${toString cfg.port}/health";
+  healthCheck = "import json, sys, urllib.request; d = json.load(urllib.request.urlopen('${healthUrl}', timeout=4)); sys.exit(0 if d.get('ok') and d.get('analyze_loaded') and 'analyze' in (d.get('engines') or []) else 1)";
 in
 {
   options.modules.services.subwave-analyzer = {
@@ -37,7 +39,7 @@ in
 
     listenAddress = lib.mkOption {
       type = lib.types.str;
-      description = "Host address on which the analyzer HTTP port is published.";
+      description = "Host address on which the analyzer HTTP API listens.";
     };
 
     listenInterface = lib.mkOption {
@@ -48,7 +50,7 @@ in
     port = lib.mkOption {
       type = lib.types.port;
       default = 4084;
-      description = "Host port on which the analyzer HTTP API is published.";
+      description = "Host port on which the analyzer HTTP API listens.";
     };
 
     allowedIPv4Ranges = lib.mkOption {
@@ -143,12 +145,20 @@ in
         containers.subwave-analyzer = {
           inherit (cfg) autoStart image;
           devices = [ cfg.gpuDevice ];
-          ports = [ "${cfg.listenAddress}:${toString cfg.port}:8080" ];
+          networks = [ "host" ];
+          cmd = [
+            "/opt/server/venv/bin/uvicorn"
+            "server:app"
+            "--host"
+            cfg.listenAddress
+            "--port"
+            (toString cfg.port)
+          ];
           volumes = [
             "${cfg.dataDir}:/opt/analyzer/hf-cache:rw"
           ]
           ++ lib.optionals (cfg.cacheNfsShare != null) [
-            "${cacheMountPath}/stems:/var/sub-wave/stems:rw"
+            "${cacheMountPath}/stems:/var/sub-wave-stems:rw"
             "${cacheMountPath}/transitions:/var/sub-wave/transitions:rw"
             "${cacheMountPath}/analyze-tmp:/var/sub-wave/analyze-tmp:rw"
           ];
@@ -159,14 +169,14 @@ in
             ANALYZE_RECYCLE_IDLE_S = toString cfg.recycleIdleSeconds;
           }
           // lib.optionalAttrs (cfg.cacheNfsShare != null) {
-            SUBWAVE_STEMS_DIR = "/var/sub-wave/stems";
+            SUBWAVE_STEMS_DIR = "/var/sub-wave-stems";
           };
           podman.sdnotify = "healthy";
           extraOptions = [
             "--cpus=${toString cfg.resources.cpus}"
             "--memory=${cfg.resources.memory}"
             "--pids-limit=${toString cfg.resources.pids}"
-            "--health-cmd=curl --fail --silent --show-error http://127.0.0.1:8080/health >/dev/null"
+            "--health-cmd=/opt/server/venv/bin/python -c \"${healthCheck}\""
             "--health-interval=30s"
             "--health-timeout=5s"
             "--health-start-period=2m"
