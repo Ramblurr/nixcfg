@@ -14,6 +14,11 @@ let
   inherit (config.repo.secrets) home-ops;
   cfg = config.home-ops;
   nodeSettings = config.repo.secrets.global.nodes.${config.networking.hostName};
+  privateRemoteIPs = [
+    config.site.net.prim.subnet4
+    config.site.net.mgmt.subnet4
+    "100.64.0.0/10"
+  ];
 in
 {
   options.home-ops = {
@@ -58,6 +63,8 @@ in
       filebrowser-quantum.enable = lib.mkEnableOption "FileBrowser Quantum";
       tubearchivist.enable = lib.mkEnableOption "tubearchivist";
       stirling-pdf.enable = lib.mkEnableOption "Stirling PDF";
+      navidrome.enable = lib.mkEnableOption "Navidrome";
+      subwave.enable = lib.mkEnableOption "SUB/WAVE";
     };
   };
 
@@ -384,6 +391,27 @@ in
       group = home-ops.groups.audiobookshelf;
       nfsShare = "tank2/media";
       ports.http = home-ops.ports.audiobookshelf;
+    };
+
+    modules.services.navidrome = lib.mkIf cfg.apps.navidrome.enable {
+      enable = true;
+      domain = "navidrome.${home-ops.homeDomain}";
+      allowedRemoteIPs = privateRemoteIPs;
+      ports.http = home-ops.ports.navidrome;
+      nfsShare = "tank2/media";
+      user = { inherit (home-ops.users.navidrome) name uid; };
+      group = { inherit (home-ops.groups.navidrome) name gid; };
+    };
+
+    modules.services.subwave = lib.mkIf cfg.apps.subwave.enable {
+      enable = true;
+      domain = "radio.${home-ops.homeDomain}";
+      allowedRemoteIPs = privateRemoteIPs;
+      ports = home-ops.ports.subwave;
+      mediaNfsShare = "tank2/media";
+      navidromeUrl = "http://host.containers.internal:${toString home-ops.ports.navidrome}";
+      user = { inherit (home-ops.users.subwave) name uid; };
+      group = { inherit (home-ops.groups.subwave) name gid; };
     };
 
     modules.services.filebrowser-quantum = lib.mkIf cfg.apps.filebrowser-quantum.enable {

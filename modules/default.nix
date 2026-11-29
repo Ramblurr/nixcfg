@@ -154,6 +154,9 @@
     ./services/zfs-backup-check.nix
     ./services/nomad.nix
     ./services/my-y2r.nix
+    ./services/navidrome.nix
+    ./services/subwave.nix
+    ./services/subwave-analyzer.nix
     ./services/youtube-to-rss.nix
     ./shell/aria2.nix
     ./shell/attic.nix
