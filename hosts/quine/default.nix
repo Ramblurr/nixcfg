@@ -342,6 +342,14 @@ in
           };
         };
       };
+      subwave-analyzer = {
+        enable = true;
+        listenAddress = serviceAddress;
+        listenInterface = "svc";
+        port = 4084;
+        allowedIPv4Ranges = [ "${deweyServiceAddress}/32" ];
+        cacheNfsShare = "fast/services/subwave-cache";
+      };
       nomad.enable = false;
       microsocks.enable = false;
       printing.enable = true;
