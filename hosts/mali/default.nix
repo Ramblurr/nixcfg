@@ -24,6 +24,7 @@ in
     ./zrepl-metrics-tunnel.nix
     ./caddy.nix
     ./moot-cache.nix
+    ./subwave-cache.nix
     ./garage.nix
     ./syncthing.nix
     ./borgbackup-server.nix
