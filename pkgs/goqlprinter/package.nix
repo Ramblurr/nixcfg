@@ -9,12 +9,12 @@
 }:
 let
   pname = "goqlprinter";
-  version = "1.1.1-unstable-2026-11-23";
+  version = "1.1.1-unstable-2026-11-29";
   src = fetchFromGitHub {
     owner = "Ramblurr";
     repo = "goqlprinter";
-    rev = "9d5f4d147ff4ccfff4c73e187731378ab3deebba";
-    hash = "sha256-DU8pdOqu24tjOepiUxJ0wjMhU0DMFwIG9jL4PpINado=";
+    rev = "bde91bc240786c39ce77d5f66dfd0fc160526e72";
+    hash = "sha256-XgRke6jHgcEaVffD3uwFq2GuEp+iytsIz1iwPY8eAzo=";
   };
   frontend = buildNpmPackage {
     pname = "${pname}-frontend";
