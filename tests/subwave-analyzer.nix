@@ -171,6 +171,13 @@ assert lib.assertMsg
   (lib.hasInfix ''iifname "svc" ip saddr { 192.0.2.20/32, 198.51.100.0/24 } tcp dport 4084 accept comment "SUB/WAVE Analyzer"'' shared.networking.firewall.extraInputRules)
   "Firewall must admit only the allowed ranges on svc";
 assert lib.assertMsg (
+  shared.networking.nftables.tables.subwave-analyzer-guard.family == "inet"
+  && lib.hasInfix "priority filter - 1; policy accept;" shared.networking.nftables.tables.subwave-analyzer-guard.content
+  && lib.hasInfix ''iifname "lo" accept'' shared.networking.nftables.tables.subwave-analyzer-guard.content
+  && lib.hasInfix ''iifname "svc" ip saddr { 192.0.2.20/32, 198.51.100.0/24 } ip daddr 192.0.2.10 tcp dport 4084 accept'' shared.networking.nftables.tables.subwave-analyzer-guard.content
+  && lib.hasInfix "ip daddr 192.0.2.10 tcp dport 4084 drop" shared.networking.nftables.tables.subwave-analyzer-guard.content
+) "Pre-filter nftables guard must block non-svc interfaces including tailscale0";
+assert lib.assertMsg (
   !builtins.elem 4084 shared.networking.firewall.allowedTCPPorts
 ) "Port must not open on every interface";
 assert lib.assertMsg (builtins.elem "podman-subwave-analyzer.service" shared.modules.motd.units)

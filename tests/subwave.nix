@@ -155,9 +155,39 @@ let
     http://:18080 {
       log {
         output file {$TMPDIR}/access.log
-        format json
+        format filter {
+          wrap json
+          fields {
+            request>uri query {
+              delete auth
+            }
+          }
+        }
       }
-      ${route.handlerConfig}
+      @subwave_allowed remote_ip 127.0.0.1
+      handle @subwave_allowed {
+        ${route.handlerConfig}
+      }
+      respond 403
+    }
+
+    http://:18081 {
+      log {
+        output file {$TMPDIR}/access.log
+        format filter {
+          wrap json
+          fields {
+            request>uri query {
+              delete auth
+            }
+          }
+        }
+      }
+      @subwave_denied remote_ip 198.51.100.1
+      handle @subwave_denied {
+        ${route.handlerConfig}
+      }
+      respond 403
     }
   '';
   setupScript = pkgs.writeShellScript "subwave-env-setup-under-test" (
@@ -231,6 +261,7 @@ assert
 assert builtins.elem "onepassword-credential-provider.socket" setup.requires;
 assert builtins.elem "user@3025.service" setup.after;
 assert setup.serviceConfig.RuntimeDirectory == "subwave-env";
+assert setup.serviceConfig.RuntimeDirectoryPreserve == "yes";
 assert setup.serviceConfig.UMask == "0077";
 assert lib.hasInfix "chown subwave:subwave ${envFile}.tmp" setup.script;
 assert lib.hasInfix "--machine=subwave@.host --user restart" setup.script;
@@ -322,6 +353,7 @@ pkgs.runCommand "subwave-test"
     caddy adapt --adapter caddyfile --config ${caddy.configFile} > "$TMPDIR/caddy.json"
     jq -e '[.. | objects | select(.handler? == "reverse_proxy" and .upstreams[0].dial == "127.0.0.1:10025")]
       | length == 1 and .[0].flush_interval == -1' "$TMPDIR/caddy.json"
+    jq -e '[.. | objects | select(.format? == "filter") | .fields."request>uri".actions[]? | select(.type == "delete" and .parameter == "auth")] | length >= 1' "$TMPDIR/caddy.json"
 
     trap 'cat "$TMPDIR/caddy.log" >&2' ERR
     python3 ${upstreams} 10023 10024 10025 &
@@ -380,13 +412,17 @@ pkgs.runCommand "subwave-test"
 
     expect 401 "icecast /stream.mp3?auth=secret-token-xyz" "$base/stream.mp3?auth=secret-token-xyz"
     expect 401 "icecast /stream.mp3?bitrate=low" "$base/stream.mp3?bitrate=low"
+    [ "$(request "http://127.0.0.1:18081/stream.mp3?auth=secret-token-denied&bitrate=high")" = 403 ]
     for _ in $(seq 50); do
-      grep -q 'bitrate=low' "$TMPDIR/access.log" 2>/dev/null && break
+      grep -q 'bitrate=high' "$TMPDIR/access.log" 2>/dev/null && break
       sleep 0.1
     done
     grep -q '"uri":"/stream.mp3?bitrate=low"' "$TMPDIR/access.log"
+    grep -q '"uri":"/stream.mp3?bitrate=high"' "$TMPDIR/access.log"
+    grep -q '"status":403' "$TMPDIR/access.log"
     grep -q '"uri":"/api/health"' "$TMPDIR/access.log"
     absent secret-token-xyz "$TMPDIR/access.log"
+    absent secret-token-denied "$TMPDIR/access.log"
     absent auth=token "$TMPDIR/access.log"
 
     kill %1 %2
@@ -396,7 +432,7 @@ pkgs.runCommand "subwave-test"
     for name in ${
       lib.concatStringsSep " " (builtins.attrNames (expectedSecrets // { OPENAI_API_KEY = ""; }))
     }; do
-      printf 'value-of-%s\n' "$name" > "$creds/$name"
+      printf 'value-of-%s' "$name" > "$creds/$name"
     done
     CREDENTIALS_DIRECTORY="$creds" ${setupScript}
     [ "$(stat -c %a "$TMPDIR/subwave.env")" = 400 ]
@@ -409,9 +445,18 @@ pkgs.runCommand "subwave-test"
     absent subwave-broadcast "$TMPDIR/systemctl.log"
 
     cp "$TMPDIR/subwave.env" "$TMPDIR/previous.env"
-    printf 'first\nADMIN_USER=injected\n' > "$creds/ADMIN_PASS"
+    printf 'first\nADMIN_USER=injected' > "$creds/ADMIN_PASS"
     if CREDENTIALS_DIRECTORY="$creds" ${setupScript} 2> "$TMPDIR/setup.err"; then
       echo "multi-line credential was accepted" >&2
+      exit 1
+    fi
+    grep -qx 'ADMIN_PASS must be a single line' "$TMPDIR/setup.err"
+    cmp "$TMPDIR/subwave.env" "$TMPDIR/previous.env"
+    [ ! -e "$TMPDIR/subwave.env.tmp" ]
+
+    printf 'trailing-newline\n' > "$creds/ADMIN_PASS"
+    if CREDENTIALS_DIRECTORY="$creds" ${setupScript} 2> "$TMPDIR/setup.err"; then
+      echo "trailing-newline credential was accepted" >&2
       exit 1
     fi
     grep -qx 'ADMIN_PASS must be a single line' "$TMPDIR/setup.err"

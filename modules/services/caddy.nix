@@ -460,7 +460,14 @@ let
         roll_keep 10
         roll_keep_for 720h
       }
-      format json
+      format filter {
+        wrap json
+        fields {
+          request>uri query {
+            delete auth
+          }
+        }
+      }
     }
   '';
   managedSiteAddresses =

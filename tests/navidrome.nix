@@ -113,6 +113,17 @@ assert directCfg.services.navidrome.settings.Address == "192.0.2.14";
 assert lib.hasInfix
   ''iifname "svc" ip saddr { 192.0.2.5/32, 198.51.100.0/24 } tcp dport 4533 accept comment "Navidrome"''
   directCfg.networking.firewall.extraInputRules;
+assert !(cfg.networking.nftables.tables ? navidrome-guard);
+assert directCfg.networking.nftables.tables.navidrome-guard.family == "inet";
+assert lib.hasInfix "priority filter - 1; policy accept;"
+  directCfg.networking.nftables.tables.navidrome-guard.content;
+assert lib.hasInfix ''iifname "lo" accept''
+  directCfg.networking.nftables.tables.navidrome-guard.content;
+assert lib.hasInfix
+  ''iifname "svc" ip saddr { 192.0.2.5/32, 198.51.100.0/24 } ip daddr 192.0.2.14 tcp dport 4533 accept''
+  directCfg.networking.nftables.tables.navidrome-guard.content;
+assert lib.hasInfix "ip daddr 192.0.2.14 tcp dport 4533 drop"
+  directCfg.networking.nftables.tables.navidrome-guard.content;
 assert !(builtins.elem 4533 directCfg.networking.firewall.allowedTCPPorts);
 assert directCfg.modules.services.caddy.routes.navidrome.upstream == "http://192.0.2.14:4533";
 assert settings.Port == 4533;

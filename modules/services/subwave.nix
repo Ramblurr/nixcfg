@@ -283,22 +283,24 @@ in
         Type = "oneshot";
         RemainAfterExit = true;
         RuntimeDirectory = "subwave-env";
+        RuntimeDirectoryPreserve = "yes";
         UMask = "0077";
         Restart = "on-failure";
         RestartSec = "30s";
       };
       script = ''
         ${lib.concatMapStrings (name: ''
-          case "$(cat "$CREDENTIALS_DIRECTORY/${name}")" in
-            *$'\n'*)
-              printf '%s must be a single line\n' ${name} >&2
-              exit 1
-              ;;
-          esac
+          cred="$CREDENTIALS_DIRECTORY/${name}"
+          if [ "$(wc -c < "$cred")" -ne "$(LC_ALL=C tr -d '\n\r\0' < "$cred" | wc -c)" ]; then
+            printf '%s must be a single line\n' ${name} >&2
+            exit 1
+          fi
         '') (builtins.attrNames allSecrets)}
         : > ${envFile}.tmp
         ${lib.concatMapStrings (name: ''
-          printf '%s=%s\n' ${name} "$(cat "$CREDENTIALS_DIRECTORY/${name}")" >> ${envFile}.tmp
+          printf '%s=' ${name} >> ${envFile}.tmp
+          cat "$CREDENTIALS_DIRECTORY/${name}" >> ${envFile}.tmp
+          printf '\n' >> ${envFile}.tmp
         '') (builtins.attrNames allSecrets)}
         chown ${cfg.user.name}:${cfg.group.name} ${envFile}.tmp
         chmod 0400 ${envFile}.tmp
@@ -431,7 +433,6 @@ in
         @subwave_streams path ${streamPaths}
         handle @subwave_streams {
           @subwave_stream_token query auth=*
-          log_skip @subwave_stream_token
           @subwave_stream_element {
             header Sec-Fetch-Dest audio
             header Sec-Fetch-Dest video

@@ -156,5 +156,19 @@ in
     networking.firewall.extraInputRules = lib.mkIf (cfg.listenInterface != null) ''
       iifname "${cfg.listenInterface}" ip saddr { ${lib.concatStringsSep ", " cfg.allowedClientIPv4Ranges} } tcp dport ${toString cfg.ports.http} accept comment "Navidrome"
     '';
+
+    networking.nftables.tables = lib.mkIf (cfg.listenInterface != null) {
+      navidrome-guard = {
+        family = "inet";
+        content = ''
+          chain input {
+            type filter hook input priority filter - 1; policy accept;
+            iifname "lo" accept
+            iifname "${cfg.listenInterface}" ip saddr { ${lib.concatStringsSep ", " cfg.allowedClientIPv4Ranges} } ip daddr ${cfg.listenAddress} tcp dport ${toString cfg.ports.http} accept
+            ip daddr ${cfg.listenAddress} tcp dport ${toString cfg.ports.http} drop
+          }
+        '';
+      };
+    };
   };
 }

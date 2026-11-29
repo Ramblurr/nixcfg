@@ -217,5 +217,17 @@ in
     networking.firewall.extraInputRules = ''
       iifname "${cfg.listenInterface}" ip saddr { ${firewallSources} } tcp dport ${toString cfg.port} accept comment "SUB/WAVE Analyzer"
     '';
+
+    networking.nftables.tables.subwave-analyzer-guard = {
+      family = "inet";
+      content = ''
+        chain input {
+          type filter hook input priority filter - 1; policy accept;
+          iifname "lo" accept
+          iifname "${cfg.listenInterface}" ip saddr { ${firewallSources} } ip daddr ${cfg.listenAddress} tcp dport ${toString cfg.port} accept
+          ip daddr ${cfg.listenAddress} tcp dport ${toString cfg.port} drop
+        }
+      '';
+    };
   };
 }
