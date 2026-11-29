@@ -25,21 +25,16 @@ let
     cfg.ports.icecast
   ];
   streamPaths = "/stream.mp3 /stream.opus /stream.flac /stream.aac";
-  stemsEnvironment = lib.optional hasCache "SUBWAVE_STEMS_DIR=/var/sub-wave/stems";
+  stemsEnvironment = lib.optional hasCache "SUBWAVE_STEMS_DIR=/var/sub-wave-stems";
   cacheVolumes = lib.optionals hasCache [
-    "${cachePath}/stems:/var/sub-wave/stems:rw"
+    "${cachePath}/stems:/var/sub-wave-stems:rw"
     "${cachePath}/transitions:/var/sub-wave/transitions:rw"
   ];
   restartPolicy = {
-    Restart = "on-failure";
+    Restart = "always";
     RestartSec = "5s";
   };
-  stationServiceConfig = restartPolicy // {
-    ExecStartPre = [
-      "${pkgs.coreutils}/bin/test -r ${envFile}"
-    ]
-    ++ map (path: "${pkgs.util-linux}/bin/mountpoint -q ${path}") nfsPaths;
-  };
+  mountChecks = map (path: "${pkgs.util-linux}/bin/mountpoint -q ${path}") nfsPaths;
   stationUnit = dependencies: {
     Requires = dependencies;
     After = dependencies ++ [ "network-online.target" ];
@@ -142,7 +137,9 @@ in
       description = ''
         Optional Mali NFS share for the stem, transition and analyzer scratch
         cache. It must contain stems, transitions and analyze-tmp directories.
-        When null the cache stays in the station state directory.
+        When null the cache stays in the station state directory. The
+        transitions directory is shared by every station, so multi-station
+        transition rendering is not supported with this share.
       '';
     };
 
@@ -196,7 +193,7 @@ in
         NAVIDROME_PASS = "op://home-ops-prod/subwave/navidrome-pass";
         ELEVENLABS_API_KEY = "op://home-ops-prod/subwave/elevenlabs-api-key";
       };
-      description = "Environment variables for broadcast and controller, mapped to op:// references.";
+      description = "Controller environment variables mapped to op:// references.";
     };
 
     extraSecrets = lib.mkOption {
@@ -233,7 +230,7 @@ in
 
     users.users.${cfg.user.name} = {
       inherit (cfg.user) name;
-      uid = lib.mkForce cfg.user.uid;
+      inherit (cfg.user) uid;
       isNormalUser = true;
       group = cfg.group.name;
       extraGroups = [ "media" ];
@@ -246,7 +243,7 @@ in
 
     users.groups.${cfg.group.name} = {
       inherit (cfg.group) name;
-      gid = lib.mkForce cfg.group.gid;
+      inherit (cfg.group) gid;
     };
 
     modules.zfs.datasets = {
@@ -291,15 +288,24 @@ in
         RestartSec = "30s";
       };
       script = ''
-        : > ${envFile}
         ${lib.concatMapStrings (name: ''
-          printf '%s=%s\n' ${name} "$(cat "$CREDENTIALS_DIRECTORY/${name}")" >> ${envFile}
+          case "$(cat "$CREDENTIALS_DIRECTORY/${name}")" in
+            *$'\n'*)
+              printf '%s must be a single line\n' ${name} >&2
+              exit 1
+              ;;
+          esac
         '') (builtins.attrNames allSecrets)}
-        chown ${cfg.user.name}:${cfg.group.name} ${envFile}
-        chmod 0400 ${envFile}
+        : > ${envFile}.tmp
+        ${lib.concatMapStrings (name: ''
+          printf '%s=%s\n' ${name} "$(cat "$CREDENTIALS_DIRECTORY/${name}")" >> ${envFile}.tmp
+        '') (builtins.attrNames allSecrets)}
+        chown ${cfg.user.name}:${cfg.group.name} ${envFile}.tmp
+        chmod 0400 ${envFile}.tmp
+        mv -f ${envFile}.tmp ${envFile}
         ${config.systemd.package}/bin/systemctl \
           --machine=${cfg.user.name}@.host --user restart \
-          subwave-broadcast.service subwave-controller.service subwave-web.service
+          subwave-controller.service subwave-web.service
       '';
     };
 
@@ -317,14 +323,15 @@ in
           uid = cfg.user.uid;
           autoStart = true;
           unitConfig = stationUnit [ ];
-          serviceConfig = stationServiceConfig;
+          serviceConfig = restartPolicy // {
+            ExecStartPre = mountChecks;
+          };
           containerConfig = {
             Image = cfg.images.broadcast;
             ContainerName = "subwave-broadcast";
             Network = "subwave.network";
             NetworkAlias = [ "broadcast" ];
             PublishPort = [ "127.0.0.1:${toString cfg.ports.icecast}:7702" ];
-            EnvironmentFile = [ envFile ];
             Environment = [ "TZ=Europe/Berlin" ] ++ stemsEnvironment;
             Volume = [
               "${stateDir}:/var/sub-wave:rw"
@@ -345,7 +352,9 @@ in
           uid = cfg.user.uid;
           autoStart = true;
           unitConfig = stationUnit [ "subwave-broadcast.service" ];
-          serviceConfig = stationServiceConfig;
+          serviceConfig = restartPolicy // {
+            ExecStartPre = [ "${pkgs.coreutils}/bin/test -r ${envFile}" ] ++ mountChecks;
+          };
           containerConfig = {
             Image = cfg.images.controller;
             ContainerName = "subwave-controller";
@@ -422,6 +431,7 @@ in
         @subwave_streams path ${streamPaths}
         handle @subwave_streams {
           @subwave_stream_token query auth=*
+          log_skip @subwave_stream_token
           @subwave_stream_element {
             header Sec-Fetch-Dest audio
             header Sec-Fetch-Dest video

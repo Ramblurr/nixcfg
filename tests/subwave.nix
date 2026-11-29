@@ -78,7 +78,9 @@ let
         extraSecrets.OPENAI_API_KEY = "op://home-ops-prod/subwave/openai-api-key";
       };
     }).config;
-  minimalCfg = (evaluate { subwave = { }; }).config;
+  minimal = evaluate { subwave = { }; };
+  minimalCfg = minimal.config;
+  overriding = module: (minimal.extendModules { modules = [ module ]; }).config;
 
   quadlet = cfg.virtualisation.quadlet;
   broadcast = quadlet.containers.subwave-broadcast;
@@ -151,9 +153,27 @@ let
     }
 
     http://:18080 {
+      log {
+        output file {$TMPDIR}/access.log
+        format json
+      }
       ${route.handlerConfig}
     }
   '';
+  setupScript = pkgs.writeShellScript "subwave-env-setup-under-test" (
+    builtins.replaceStrings
+      [
+        envFile
+        "chown subwave:subwave"
+        "${cfg.systemd.package}/bin/systemctl"
+      ]
+      [
+        "$TMPDIR/subwave.env"
+        "true"
+        "printf '%s\\n' >> $TMPDIR/systemctl.log"
+      ]
+      setup.script
+  );
 in
 assert
   failedAssertions cfg == [ ]
@@ -173,6 +193,12 @@ assert cfg.users.users.subwave.autoSubUidGidRange;
 assert cfg.users.users.subwave.extraGroups == [ "media" ];
 assert cfg.users.users.subwave.home == "/var/lib/subwave";
 assert cfg.users.groups.subwave.gid == 3025;
+assert
+  !(builtins.tryEval (overriding { users.users.subwave.uid = 9999; }).users.users.subwave.uid)
+  .success;
+assert
+  !(builtins.tryEval (overriding { users.groups.subwave.gid = 9999; }).users.groups.subwave.gid)
+  .success;
 assert
   cfg.modules.zfs.datasets.properties."rpool/encrypted/safe/svc/subwave" == {
     mountpoint = "/var/lib/subwave";
@@ -206,13 +232,8 @@ assert builtins.elem "onepassword-credential-provider.socket" setup.requires;
 assert builtins.elem "user@3025.service" setup.after;
 assert setup.serviceConfig.RuntimeDirectory == "subwave-env";
 assert setup.serviceConfig.UMask == "0077";
-assert lib.all (name: lib.hasInfix "printf '%s=%s\\n' ${name} " setup.script) (
-  builtins.attrNames expectedSecrets ++ [ "OPENAI_API_KEY" ]
-);
-assert lib.hasInfix "chmod 0400 ${envFile}" setup.script;
-assert lib.hasInfix "chown subwave:subwave ${envFile}" setup.script;
+assert lib.hasInfix "chown subwave:subwave ${envFile}.tmp" setup.script;
 assert lib.hasInfix "--machine=subwave@.host --user restart" setup.script;
-assert lib.hasInfix "subwave-controller.service subwave-web.service" setup.script;
 assert !(lib.hasInfix "echo" setup.script);
 
 assert quadlet.networks.subwave.uid == 3025;
@@ -231,13 +252,14 @@ assert hasLine broadcast.text "NetworkAlias=broadcast";
 assert hasLine controller.text "NetworkAlias=controller";
 assert hasLine broadcast.text "Notify=healthy";
 assert hasLine controller.text "Notify=healthy";
-assert hasLine broadcast.text "EnvironmentFile=${envFile}";
 assert hasLine controller.text "EnvironmentFile=${envFile}";
+assert !(lib.hasInfix "EnvironmentFile" broadcast.text);
 assert !(lib.hasInfix "EnvironmentFile" web.text);
+assert !(lib.hasInfix envFile broadcast.text);
 assert hasLine controller.text "Requires=subwave-broadcast.service";
 assert hasLine web.text "Requires=subwave-controller.service";
 assert hasLine controller.text "StartLimitIntervalSec=0";
-assert lib.all (unit: hasLine unit.text "Restart=on-failure") [
+assert lib.all (unit: hasLine unit.text "Restart=always") [
   broadcast
   controller
   web
@@ -252,16 +274,23 @@ assert hasLine controller.text "Volume=${musicPath}:${musicPath}:ro";
 assert hasLine controller.text "Volume=/var/lib/subwave/state:/var/sub-wave:rw";
 assert hasLine controller.text
   "Volume=/mnt/mali/fast/services/subwave-cache/analyze-tmp:/var/sub-wave/analyze-tmp:rw";
-assert hasLine broadcast.text
-  "Volume=/mnt/mali/fast/services/subwave-cache/stems:/var/sub-wave/stems:rw";
-assert hasLine broadcast.text "Environment=SUBWAVE_STEMS_DIR=/var/sub-wave/stems";
+assert lib.all
+  (
+    unit:
+    hasLine unit.text "Volume=/mnt/mali/fast/services/subwave-cache/stems:/var/sub-wave-stems:rw"
+    && hasLine unit.text "Volume=/mnt/mali/fast/services/subwave-cache/transitions:/var/sub-wave/transitions:rw"
+    && hasLine unit.text "Environment=SUBWAVE_STEMS_DIR=/var/sub-wave-stems"
+  )
+  [
+    broadcast
+    controller
+  ];
 assert lib.all (entry: builtins.elem entry controller.containerConfig.Environment) [
   "NAVIDROME_URL=http://host.containers.internal:4533"
   "MUSIC_LIBRARY_PATH=${musicPath}"
   "ANALYZE_URL=http://192.0.2.10:4084"
   "ANALYZE_CONCURRENCY=2"
   "STATE_DIR=/var/sub-wave"
-  "SUBWAVE_STEMS_DIR=/var/sub-wave/stems"
 ];
 assert lib.all (entry: builtins.elem entry web.containerConfig.Environment) [
   "SITE_URL=https://radio.example.test"
@@ -311,6 +340,9 @@ pkgs.runCommand "subwave-test"
     lacks_header() {
       ! has_header "$1"
     }
+    absent() {
+      ! grep -qF "$1" "$2"
+    }
     base=http://127.0.0.1:18080
     for _ in $(seq 100); do
       curl -fs -o /dev/null "$base/" && break
@@ -346,6 +378,44 @@ pkgs.runCommand "subwave-test"
     request -H 'Accept-Encoding: gzip' "$base/" > /dev/null
     grep -qi '^content-encoding: gzip' "$TMPDIR/headers"
 
+    expect 401 "icecast /stream.mp3?auth=secret-token-xyz" "$base/stream.mp3?auth=secret-token-xyz"
+    expect 401 "icecast /stream.mp3?bitrate=low" "$base/stream.mp3?bitrate=low"
+    for _ in $(seq 50); do
+      grep -q 'bitrate=low' "$TMPDIR/access.log" 2>/dev/null && break
+      sleep 0.1
+    done
+    grep -q '"uri":"/stream.mp3?bitrate=low"' "$TMPDIR/access.log"
+    grep -q '"uri":"/api/health"' "$TMPDIR/access.log"
+    absent secret-token-xyz "$TMPDIR/access.log"
+    absent auth=token "$TMPDIR/access.log"
+
     kill %1 %2
+
+    creds="$TMPDIR/credentials"
+    mkdir "$creds"
+    for name in ${
+      lib.concatStringsSep " " (builtins.attrNames (expectedSecrets // { OPENAI_API_KEY = ""; }))
+    }; do
+      printf 'value-of-%s\n' "$name" > "$creds/$name"
+    done
+    CREDENTIALS_DIRECTORY="$creds" ${setupScript}
+    [ "$(stat -c %a "$TMPDIR/subwave.env")" = 400 ]
+    [ ! -e "$TMPDIR/subwave.env.tmp" ]
+    grep -qx 'ADMIN_PASS=value-of-ADMIN_PASS' "$TMPDIR/subwave.env"
+    grep -qx 'OPENAI_API_KEY=value-of-OPENAI_API_KEY' "$TMPDIR/subwave.env"
+    [ "$(wc -l < "$TMPDIR/subwave.env")" = 6 ]
+    grep -q 'subwave-controller.service' "$TMPDIR/systemctl.log"
+    grep -q 'subwave-web.service' "$TMPDIR/systemctl.log"
+    absent subwave-broadcast "$TMPDIR/systemctl.log"
+
+    cp "$TMPDIR/subwave.env" "$TMPDIR/previous.env"
+    printf 'first\nADMIN_USER=injected\n' > "$creds/ADMIN_PASS"
+    if CREDENTIALS_DIRECTORY="$creds" ${setupScript} 2> "$TMPDIR/setup.err"; then
+      echo "multi-line credential was accepted" >&2
+      exit 1
+    fi
+    grep -qx 'ADMIN_PASS must be a single line' "$TMPDIR/setup.err"
+    cmp "$TMPDIR/subwave.env" "$TMPDIR/previous.env"
+    [ ! -e "$TMPDIR/subwave.env.tmp" ]
     touch "$out"
   ''
