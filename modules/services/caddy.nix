@@ -465,6 +465,10 @@ let
         fields {
           request>uri query {
             delete auth
+            delete p
+            delete t
+            delete s
+            delete apiKey
           }
         }
       }

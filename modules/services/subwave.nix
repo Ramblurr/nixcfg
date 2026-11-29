@@ -333,6 +333,7 @@ in
             ContainerName = "subwave-broadcast";
             Network = "subwave.network";
             NetworkAlias = [ "broadcast" ];
+            GroupAdd = [ "keep-groups" ];
             PublishPort = [ "127.0.0.1:${toString cfg.ports.icecast}:7702" ];
             Environment = [ "TZ=Europe/Berlin" ] ++ stemsEnvironment;
             Volume = [
@@ -362,6 +363,7 @@ in
             ContainerName = "subwave-controller";
             Network = "subwave.network";
             NetworkAlias = [ "controller" ];
+            GroupAdd = [ "keep-groups" ];
             PublishPort = [ "127.0.0.1:${toString cfg.ports.controller}:7701" ];
             RunInit = true;
             EnvironmentFile = [ envFile ];
