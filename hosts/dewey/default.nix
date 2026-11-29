@@ -101,7 +101,13 @@ in
       #tubearchivist.enable = true;
       invoiceninja.enable = true;
       stirling-pdf.enable = true;
+      navidrome.enable = true;
+      subwave.enable = true;
     };
+  };
+  modules.services.subwave = {
+    cacheNfsShare = "fast/services/subwave-cache";
+    analyzer.url = "http://${builtins.head config.site.net.svc.hosts4.quine}:4084";
   };
   modules.services.paperless.oidc = {
     enable = true;
