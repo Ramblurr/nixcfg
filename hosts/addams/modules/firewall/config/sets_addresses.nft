@@ -69,7 +69,10 @@ set shellys {
     10.8.60.51, # lr bookshelf
     10.8.60.55, # shelly-plug-fridge
     10.8.60.62, # shelly-plug-viki-desk
-    10.8.60.63 # shelly-plug-office-workbench
+    10.8.60.63, # shelly-plug-office-workbench
+    10.8.60.65, # shelly-plug-spare-1
+    10.8.60.66, # shelly-plug-spare-3
+    10.8.60.67  # shelly-plug-spare-4
     # beware COMMAS ,
   }
 }
