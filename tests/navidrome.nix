@@ -71,18 +71,50 @@ let
   route = cfg.modules.services.caddy.routes.navidrome;
   failedAssertions = config: builtins.filter (a: !a.assertion) config.assertions;
 
-  openFirewall =
+  extend =
+    module:
     (evaluated.extendModules {
-      modules = [ { networking.firewall.allowedTCPPorts = [ 4533 ]; } ];
+      modules = [ module ];
     }).config;
+  failsWith = message: module: lib.any (a: a.message == message) (failedAssertions (extend module));
+  wildcardMessage = "modules.services.navidrome.listenAddress must not be a wildcard";
+  pairMessage = "modules.services.navidrome.listenInterface and allowedClientIPv4Ranges must be set together";
+  directCfg = extend {
+    modules.services.navidrome = {
+      listenAddress = "192.0.2.14";
+      listenInterface = "svc";
+      allowedClientIPv4Ranges = [
+        "192.0.2.5/32"
+        "198.51.100.0/24"
+      ];
+    };
+  };
 in
 assert failedAssertions cfg == [ ];
-assert lib.any (a: lib.hasInfix "Navidrome port 4533" a.message) (failedAssertions openFirewall);
+assert failedAssertions directCfg == [ ];
+assert failsWith
+  "Navidrome port 4533 must not be in networking.firewall.allowedTCPPorts; use listenInterface and allowedClientIPv4Ranges"
+  {
+    networking.firewall.allowedTCPPorts = [ 4533 ];
+  };
+assert failsWith wildcardMessage { modules.services.navidrome.listenAddress = "0.0.0.0"; };
+assert failsWith wildcardMessage { modules.services.navidrome.listenAddress = "::"; };
+assert failsWith pairMessage { modules.services.navidrome.listenInterface = "svc"; };
+assert failsWith pairMessage {
+  modules.services.navidrome.allowedClientIPv4Ranges = [ "192.0.2.5/32" ];
+};
 
 assert cfg.services.navidrome.enable;
 assert !cfg.services.navidrome.openFirewall;
 assert !(builtins.elem 4533 cfg.networking.firewall.allowedTCPPorts);
-assert settings.Address == "0.0.0.0";
+assert settings.Address == "127.0.0.1";
+assert !(lib.hasInfix "Navidrome" cfg.networking.firewall.extraInputRules);
+assert directCfg.services.navidrome.settings.Address == "192.0.2.14";
+assert lib.hasInfix
+  ''iifname "svc" ip saddr { 192.0.2.5/32, 198.51.100.0/24 } tcp dport 4533 accept comment "Navidrome"''
+  directCfg.networking.firewall.extraInputRules;
+assert !(builtins.elem 4533 directCfg.networking.firewall.allowedTCPPorts);
+assert directCfg.modules.services.caddy.routes.navidrome.upstream == "http://192.0.2.14:4533";
 assert settings.Port == 4533;
 assert settings.MusicFolder == musicFolder;
 assert settings.DataFolder == "/var/lib/navidrome";
@@ -94,6 +126,15 @@ assert cfg.users.users.navidrome.isSystemUser;
 assert cfg.users.users.navidrome.group == "navidrome";
 assert builtins.elem "media" cfg.users.users.navidrome.extraGroups;
 assert cfg.users.groups.navidrome.gid == 3100;
+assert
+  !(builtins.tryEval (extend { users.users.navidrome.uid = 9999; }).users.users.navidrome.uid)
+  .success;
+assert
+  !(builtins.tryEval (extend { users.users.navidrome.group = "other"; }).users.users.navidrome.group)
+  .success;
+assert
+  !(builtins.tryEval (extend { users.groups.navidrome.gid = 9999; }).users.groups.navidrome.gid)
+  .success;
 assert unit.serviceConfig.User == "navidrome";
 
 assert cfg.fileSystems."/mnt/mali/tank2/media".fsType == "nfs";

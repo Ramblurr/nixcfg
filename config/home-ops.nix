@@ -409,7 +409,7 @@ in
       allowedRemoteIPs = privateRemoteIPs;
       ports = home-ops.ports.subwave;
       mediaNfsShare = "tank2/media";
-      navidromeUrl = "http://host.containers.internal:${toString home-ops.ports.navidrome}";
+      navidromeUrl = lib.mkDefault "http://127.0.0.1:${toString home-ops.ports.navidrome}";
       user = { inherit (home-ops.users.subwave) name uid; };
       group = { inherit (home-ops.groups.subwave) name gid; };
     };

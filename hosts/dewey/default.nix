@@ -7,6 +7,8 @@ let
   inherit (config.networking) hostName;
   inherit (config.modules.users.primaryUser) username;
   inherit (config.repo.secrets) home-ops;
+  deweyServiceAddress = builtins.head config.site.net.svc.hosts4.${hostName};
+  quineServiceAddress = builtins.head config.site.net.svc.hosts4.quine;
 in
 {
   imports = [
@@ -105,9 +107,15 @@ in
       subwave.enable = true;
     };
   };
+  modules.services.navidrome = {
+    listenAddress = deweyServiceAddress;
+    listenInterface = "svc";
+    allowedClientIPv4Ranges = [ "${quineServiceAddress}/32" ];
+  };
   modules.services.subwave = {
     cacheNfsShare = "fast/services/subwave-cache";
-    analyzer.url = "http://${builtins.head config.site.net.svc.hosts4.quine}:4084";
+    navidromeUrl = "http://${deweyServiceAddress}:${toString home-ops.ports.navidrome}";
+    analyzer.url = "http://${quineServiceAddress}:4084";
   };
   modules.services.paperless.oidc = {
     enable = true;
