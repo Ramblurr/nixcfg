@@ -247,12 +247,16 @@ func startNode(t *testing.T, ctx context.Context, controlURL, name string, tags 
 // The upstream sees the caller's identity as the plug node's WhoIs reports
 // it, never as the caller sent it. A tagged caller has no user, so its user
 // headers are blank and its tags are set. Only a caller with the
-// -node-user-tag tag gets a Tailscale-Node-User.
+// -node-user-tag tag and a name in -node-users gets a Tailscale-Node-User.
 func TestIdentityHeaders(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	*flagNodeUserTag = "tag:egress"
-	t.Cleanup(func() { *flagNodeUserTag = "" })
+	var err error
+	nodeUsers, err = parseNodeUsers("tag:egress", "egress,relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { nodeUsers = nodeUserPolicy{} })
 	controlURL := startControl(t, nil).HTTPTestServer.URL
 
 	plug, plugIP := startNode(t, ctx, controlURL, "plug")
@@ -292,6 +296,7 @@ func TestIdentityHeaders(t *testing.T) {
 		{"laptop", nil, true, "", ""},
 		{"egress", []string{"tag:egress", "tag:ts-broker"}, false, "tag:egress,tag:ts-broker", "egress"},
 		{"broker", []string{"tag:ts-broker"}, false, "tag:ts-broker", ""},
+		{"intruder", []string{"tag:egress"}, false, "tag:egress", ""},
 	} {
 		t.Run(tt.host, func(t *testing.T) {
 			caller, callerIP := startNode(t, ctx, controlURL, tt.host, tt.tags...)
