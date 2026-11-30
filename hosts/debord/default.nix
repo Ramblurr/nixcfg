@@ -88,6 +88,7 @@ in
     hypervisor.enable = true;
     apps = {
       hindsight.enable = true;
+      musicbrainz.enable = true;
     };
   };
   # Preserve the existing routes; normal DNS ingress is through dewey.
@@ -97,6 +98,7 @@ in
     certificateHosts = map (host: "${host}.${config.repo.secrets.global.domain.home}") [
       "hindsight"
       "home"
+      "musicbrainz"
       "nad"
       "octoprint"
       "status"
@@ -122,6 +124,7 @@ in
       conditions = [ "[STATUS] == 200" ];
     }
   ];
+  modules.services.musicbrainz.zfsDataset = "tank/encrypted/musicbrainz";
   modules.services.hindsight = {
     llm = {
       retain.profile = "openai-codex-gpt-5.4-mini";

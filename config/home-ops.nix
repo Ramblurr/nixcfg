@@ -45,6 +45,7 @@ in
       tautulli.enable = lib.mkEnableOption "Tautulli";
       home-dl.enable = lib.mkEnableOption "Home *arr";
       hindsight.enable = lib.mkEnableOption "Hindsight agent memory";
+      musicbrainz.enable = lib.mkEnableOption "MusicBrainz mirror";
       calibre.enable = lib.mkEnableOption "Calibre";
       koreader-sync.enable = lib.mkEnableOption "Koreader-Sync";
       calibre-web.enable = lib.mkEnableOption "Calibre Web";
@@ -472,6 +473,13 @@ in
       enable = true;
       domain = "hindsight.${home-ops.homeDomain}";
       acmeHost = home-ops.homeDomain;
+    };
+
+    modules.services.musicbrainz = lib.mkIf cfg.apps.musicbrainz.enable {
+      enable = true;
+      domain = "musicbrainz.${home-ops.homeDomain}";
+      allowedRemoteIPs = privateRemoteIPs;
+      replicationToken = "op://home-ops-prod/musicbrainz/credential";
     };
 
     modules.services.calibre = lib.mkIf cfg.apps.calibre.enable {
