@@ -15,7 +15,7 @@
   (pkg: {
     passthru = pkg.passthru // {
       updateScript = pkgs-lib.writeUpdateScript {
-        packageToUpdate = "nvidia";
+        packageToUpdate = "nvidia-driver";
         utils = [
           ast-grep
           nix-prefetch-github

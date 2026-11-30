@@ -104,13 +104,13 @@ in
 
     hardware.nvidia =
       let
-        inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) nvidia;
+        inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) nvidia-driver;
       in
       {
         package = config.boot.kernelPackages.nvidiaPackages.mkDriver {
-          inherit (nvidia) version;
-          sha256_64bit = nvidia.src.outputHash;
-          openSha256 = nvidia.open.src.outputHash;
+          inherit (nvidia-driver) version;
+          sha256_64bit = nvidia-driver.src.outputHash;
+          openSha256 = nvidia-driver.open.src.outputHash;
           useSettings = false;
           usePersistenced = false;
         };
@@ -142,7 +142,7 @@ in
 
     environment.systemPackages = [
       pkgs.nvitop
-      pkgs.nvtopPackages.nvidia
+      pkgs.nvtop
       pkgs.libva-utils
       pkgs.cudaPackages.cudatoolkit
     ];

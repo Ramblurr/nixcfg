@@ -31,7 +31,7 @@ inputs: [
       # immich-blob-retention check to pass with the unoverridden Immich package.
       immich-nodejs = inputs.nixpkgs-mine.legacyPackages.${prev.stdenv.hostPlatform.system}.nodejs_24;
       immich = prev.immich.override { nodejs = _final.immich-nodejs; };
-      nvidia = prev.lib.callPackageWith (prev // { inherit pkgs-lib; }) ./nvidia/package.nix {
+      nvidia-driver = prev.lib.callPackageWith (prev // { inherit pkgs-lib; }) ./nvidia/package.nix {
         kernelPackages = prev.linuxPackages;
       };
       # TODO: remove when nixpkgs Jet works with GraalVM 25.2.4.
