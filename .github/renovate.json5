@@ -32,6 +32,20 @@
     'prIgnoreNotification',
   ],
   customManagers: [
+    // {
+    //   customType: 'regex',
+    //   description: [
+    //     'Clojure gitdeps',
+    //   ],
+    //   managerFilePatterns: [
+    //     '/.*deps.edn$/',
+    //   ],
+    //   matchStrings: [
+    //     '(?<depName>[\\w.-]+\\/[\\w.-]+)\\s+\\{[\\s\\S]*?:git\\/url\\s+"https:\\/\\/github\\.com\\/(?<packageName>[^"]+)\\.git"[\\s\\S]*?:git\\/tag\\s+"(?<currentValue>[^"]+)"[\\s\\S]*?:git\\/sha\\s+"(?<currentDigest>[^"]+)"[\\s\\S]*?\\}'
+    //   ],
+    //   datasourceTemplate: 'github-tags',
+    //   versioningTemplate: "semver-coerced"
+    // },
     {
       customType: 'regex',
       description: [
