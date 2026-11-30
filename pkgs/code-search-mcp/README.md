@@ -41,7 +41,8 @@ SQLite uses experimental native FFI, not a separate pod process.
 - `/mcp/all`: every tool, adding `glob`, `list_refs`, `compare_revisions`,
   `find_symbol_definitions` and `find_symbol_references`.
 - `/mcp/read`: every tool except `upsert_repos` and `sync_repos`, for clients
-  that may read the mirrors but not change them.
+  that may read the mirrors but not change them. It holds at most 16 of the
+  64 sessions, so its clients cannot lock out `/mcp` and `/mcp/all`.
 
 A session belongs to the endpoint that created it. The server sends a short
 `instructions` string at initialization describing the workflow.

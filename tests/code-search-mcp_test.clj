@@ -939,6 +939,20 @@
                 (is (= 404 (:status (call-http origin :post {:jsonrpc "2.0" :id 3 :method "tools/list"} core-headers))))))
             (finally (stop)))))))))
 
+(deftest read-endpoint-session-cap
+  (fixture
+   (fn [{:keys [backend]}]
+     (let [port (free-port)
+           origin (str "http://127.0.0.1:" port)
+           stop (sut/start! {:port port :origin origin :neogrok-url (str backend "/search")})]
+       (try
+         (with-redefs [sut/endpoint-max-sessions {"/mcp/read" 1}]
+           (binding [*endpoint* "/mcp/read"]
+             (is (= 200 (:status (initialize origin))))
+             (is (= 503 (:status (initialize origin)))))
+           (is (= 200 (:status (initialize origin)))))
+         (finally (stop)))))))
+
 (when (= *file* (System/getProperty "babashka.file"))
   (let [{:keys [fail error]} (run-tests 'code-search.mcp-test)]
     (System/exit (if (zero? (+ fail error)) 0 1))))

@@ -29,6 +29,9 @@
 
 (def protocol-versions ["2025-06-18" "2025-11-25"])
 (def max-sessions 64)
+(def endpoint-max-sessions
+  "Session caps below max-sessions, so clients of one endpoint cannot take every session."
+  {"/mcp/read" 16})
 (def session-idle-ms (* 30 60 1000))
 (def max-request-bytes 65536)
 (def max-response-bytes (* 2 1024 1024))
@@ -1605,7 +1608,10 @@
                 (cond
                   session-id {:error (response 400 "Initialize without a session ID")}
                   (not (contains? message :id)) {:error (response 400 "initialize requires an ID")}
-                  (>= (count @sessions) max-sessions) {:error (response 503 "Session capacity reached")}
+                  (or (>= (count @sessions) max-sessions)
+                      (when-let [cap (get endpoint-max-sessions (:uri request))]
+                        (>= (count (filter #(= (:uri request) (:endpoint %)) (vals @sessions))) cap)))
+                  {:error (response 503 "Session capacity reached")}
                   :else
                   (let [id (str (random-uuid))
                         session (atom (assoc (mcp/create-session
