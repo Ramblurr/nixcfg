@@ -119,7 +119,6 @@ let
     "tank2/media<" = false;
     "tank2/media/music/mine" = true;
     "tank2/replication<" = false;
-    "tank2/proxmox<" = false;
     "tank2/backups/gamsjaegers<" = false;
   };
   expectedOffsiteFilesystems = {
@@ -138,7 +137,6 @@ let
     "tank2/replication/dewey/rpool/encrypted/safe/persist<" = true;
     "tank2/replication/dewey/rpool/encrypted/safe/svc<" = true;
     "tank2/replication/dewey/rpool/encrypted/safe/vms<" = true;
-    "tank2/proxmox<" = false;
     "tank2/backups/gamsjaegers<" = false;
   };
 in
