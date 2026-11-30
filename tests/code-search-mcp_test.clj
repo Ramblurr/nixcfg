@@ -920,9 +920,18 @@
                                                             [:message :result :tools])))])))]
           (try
             (let [[core-headers core] (listed "/mcp")
-                  [_ all] (listed "/mcp/all")]
+                  [_ all] (listed "/mcp/all")
+                  [read-headers read] (listed "/mcp/read")]
               (is (= (disj sut/core-tools "commit_search") core))
               (is (= (disj (set (map :name sut/tool-specs)) "glob" "commit_search") all))
+              (is (= (disj all "upsert_repos" "sync_repos") read))
+              (binding [*endpoint* "/mcp/read"]
+                (doseq [[tool args] [["upsert_repos" {:repos [{:url "https://github.com/a/b"}]}]
+                                     ["sync_repos" {:all true}]]]
+                  (is (= -32602 (get-in (call-http origin :post {:jsonrpc "2.0" :id tool :method "tools/call"
+                                                                  :params {:name tool :arguments args}} read-headers)
+                                        [:message :error :code]))
+                      tool)))
               (binding [*endpoint* "/mcp/all"]
                 (is (= 404 (:status (call-http origin :post {:jsonrpc "2.0" :id 3 :method "tools/list"} core-headers))))
                 (is (= 404 (:status (call-http origin :delete nil core-headers)))))

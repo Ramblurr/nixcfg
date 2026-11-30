@@ -21,7 +21,7 @@ bb pkgs/code-search-mcp/code-search-mcp.clj
 ```
 
 Replace the backend hostname and mirror path. The endpoints are
-`http://127.0.0.1:18765/mcp` and `/mcp/all`; the server always binds loopback.
+`http://127.0.0.1:18765/mcp`, `/mcp/all` and `/mcp/read`; the server always binds loopback.
 The state directory must be dedicated to this service. Mirrors are read but
 never modified or fetched by this process. Omit `MIRROR_ROOT` and
 `STATE_DIRECTORY` for search-only mode, which exposes only `grep` and
@@ -40,6 +40,8 @@ SQLite uses experimental native FFI, not a separate pod process.
   `commit_search`, `upsert_repos`, `sync_repos`.
 - `/mcp/all`: every tool, adding `glob`, `list_refs`, `compare_revisions`,
   `find_symbol_definitions` and `find_symbol_references`.
+- `/mcp/read`: every tool except `upsert_repos` and `sync_repos`, for clients
+  that may read the mirrors but not change them.
 
 A session belongs to the endpoint that created it. The server sends a short
 `instructions` string at initialization describing the workflow.

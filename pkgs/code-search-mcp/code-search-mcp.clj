@@ -1170,6 +1170,7 @@
      :hint "The sync runs in the background; new mirrors appear in list_repos after the next catalog refresh and indexing."}))
 
 ;; Tool definitions. :core marks tools served on /mcp; every tool is on /mcp/all.
+;; :mutates marks tools left off /mcp/read.
 (def instructions
   (str "Code search over mirrored dependency repositories. Workflow: list_repos(query) to find "
        "repository IDs, then grep (Zoekt syntax) or list_files, then read_file. "
@@ -1331,12 +1332,17 @@
   "Tool names served on /mcp; /mcp/all serves every implemented tool."
   (set (map :name (filter :core tool-specs))))
 
+(def mutating-tools
+  "Tool names that change the mirror inventory; /mcp/read serves every other tool."
+  (set (map :name (filter :mutates tool-specs))))
+
 (defn endpoint-tools
   "Map endpoint paths to SDK tool definitions, omitting `disabled` tool names."
   [tools disabled]
   (let [tools (filterv #(not (contains? disabled (:name %))) tools)]
     {"/mcp" (filterv #(contains? core-tools (:name %)) tools)
-     "/mcp/all" tools}))
+     "/mcp/all" tools
+     "/mcp/read" (filterv #(not (contains? mutating-tools (:name %))) tools)}))
 
 (defn- valid-value? [{:keys [type minimum maximum minLength maxLength enum items minItems maxItems properties required]} value]
   (case type
