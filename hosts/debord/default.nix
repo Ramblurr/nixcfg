@@ -46,6 +46,7 @@ in
       "/nix"
       "/persist"
       "/boot"
+      config.modules.services.musicbrainz.dataDir
     ];
     units = [
       config.systemd.services.nad-api.name
