@@ -103,6 +103,7 @@
     ./services/filebrowser-quantum.nix
     ./services/flatpak.nix
     ./services/forgejo.nix
+    ./services/moot-lan-fronts.nix
     ./site/gatus.nix
     ./site/gatus-heartbeats.nix
     ./site/gatus-heartbeats-onepassword.nix

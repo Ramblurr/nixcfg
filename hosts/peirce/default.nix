@@ -8,6 +8,7 @@
   imports = [
     ./hardware.nix
     ./immich.nix
+    ./moot-lan.nix
     ./disk-config.nix
     ../../config
     ../../config/home-ops.nix

@@ -36,6 +36,7 @@
         microvm-zvol-overlay = import ../tests/microvm-zvol-overlay.nix { inherit inputs pkgs; };
         moot-wright = import ../tests/moot-wright.nix { inherit inputs pkgs; };
         moot-builder = import ../tests/moot-builder.nix { inherit inputs pkgs; };
+        moot-lan-fronts = import ../tests/moot-lan-fronts.nix { inherit inputs pkgs; };
         immich-machine-learning = import ../tests/immich-machine-learning.nix { inherit inputs pkgs; };
         immich-ml-proxy = import ../tests/immich-ml-proxy.nix { inherit pkgs; };
         immich-blob-retention = import ../tests/immich-blob-retention.nix { inherit pkgs; };

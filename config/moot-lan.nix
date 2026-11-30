@@ -1,0 +1,8 @@
+{
+  tag = "tag:moot-lan";
+  nodes = {
+    git = "moot-git";
+    src = "moot-src";
+    ci = "moot-ci";
+  };
+}
