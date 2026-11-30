@@ -118,6 +118,7 @@
     ./services/hindsight.nix
     ./services/influxdb.nix
     ./services/jellyfin.nix
+    ./services/kagi-search.nix
     ./services/ingress-home-assistant.nix
     ./services/ingress-octoprint.nix
     ./services/ingress-nixbot.nix

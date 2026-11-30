@@ -17,10 +17,11 @@
         bb-isolation = import ../tests/bb-isolation.nix { inherit inputs pkgs; };
         git-credential-cache = import ../tests/git-credential-cache.nix { inherit inputs pkgs; };
         neogrok = import ../tests/neogrok.nix { inherit pkgs; };
-        inherit (pkgs) code-search-mcp harness-plugins-sync;
+        inherit (pkgs) code-search-mcp harness-plugins-sync kagi-search;
         motd-pkg = pkgs.motd;
         motd = import ../tests/motd.nix { inherit inputs pkgs; };
         code-search-mcp-vm = import ../tests/code-search-mcp-vm.nix { inherit pkgs; };
+        kagi-search-vm = import ../tests/kagi-search-vm.nix { inherit pkgs; };
         ha-mqtt = import ../tests/ha-mqtt.nix { inherit inputs pkgs; };
         thunderbird-cli = import ../tests/thunderbird-cli.nix { inherit inputs pkgs; };
         pi = import ../tests/pi.nix { inherit inputs pkgs; };
