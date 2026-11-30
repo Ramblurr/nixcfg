@@ -15,7 +15,9 @@ let
   dbDumpDir = "${dumpsDir}/db";
   solrDumpDir = "${dumpsDir}/solr";
   secretsDir = "/run/musicbrainz";
-  convergedMarker = "${cfg.dataDir}/bootstrap-converged";
+  pgdataMarker = "${pgdataDir}/.musicbrainz-imported";
+  solrLoaded = "${solrDir}/musicbrainz-loaded-backup";
+  solrLoadedInContainer = "/var/solr/musicbrainz-loaded-backup";
   datasets = {
     ${cfg.zfsDataset} = {
       mountpoint = cfg.dataDir;
@@ -66,7 +68,7 @@ let
         "${solrDir}:/var/solr"
         "${solrDumpDir}:/var/cache/musicbrainz/solr-backups"
       ];
-      HealthCmd = "curl -fsS -o /dev/null http://localhost:8983/solr/admin/info/system";
+      HealthCmd = "test ! -e /var/solr/data/musicbrainz-solrcloud-first-run && curl -fsS -o /dev/null http://localhost:8983/solr/admin/info/system";
       HealthInterval = "30s";
       HealthStartPeriod = "120s";
       Notify = "healthy";
@@ -100,57 +102,89 @@ let
     };
   };
 
-  importedComment = "musicbrainz-bootstrap: import complete";
-
-  importDatabase = ''
-    set -euo pipefail
-    export PGPASSWORD="$POSTGRES_PASSWORD"
-    admin() {
-      psql -h "$MUSICBRAINZ_POSTGRES_SERVER" -U "$POSTGRES_USER" -d postgres \
-        -v ON_ERROR_STOP=1 -tAc "$1"
-    }
-    state=$(admin "SELECT coalesce(shobj_description(oid, 'pg_database'), 'partial')
-      FROM pg_database WHERE datname = 'musicbrainz_db'")
-    case "$state" in
-      ${lib.escapeShellArg importedComment}) exit 0 ;;
-      partial) admin "DROP DATABASE musicbrainz_db WITH (FORCE)" ;;
-    esac
-    createdb.sh -fetch
-    admin "COMMENT ON DATABASE musicbrainz_db IS '${importedComment}'"
-  '';
+  queryMirror = "podman exec musicbrainz-db psql -U musicbrainz -d musicbrainz_db -v ON_ERROR_STOP=1 -tAc";
+  clearDumps = dir: "find ${dir} -mindepth 1 ! -name '.for-*-use' -delete";
+  replicationMaxAge = "4 hours";
 
   loadSearchIndexes = ''
     set -euo pipefail
+    solr=http://localhost:8983/solr
+    dumps=/var/cache/musicbrainz/solr-backups
+    backups=/var/solr/data/backups
     base=''${MUSICBRAINZ_BASE_DOWNLOAD_URL:-https://data.metabrainz.org/pub/musicbrainz}
-    loaded=/var/solr/musicbrainz-loaded-backup
+    collections() { curl -fsS "$solr/admin/collections?$1"; }
     latest=$(wget -qO- "$base/data/solr-backups/LATEST")
-    if [ "$(cat "$loaded" 2>/dev/null)" != "$latest" ]; then
+    if [ "$(cat ${solrLoadedInContainer} 2>/dev/null)" != "$latest" ]; then
+      rm -f ${solrLoadedInContainer}
+      ${clearDumps "\"$dumps\""}
       fetch-backup-archives
-      load-backup-archives
-      cp /var/cache/musicbrainz/solr-backups/LATEST "$loaded"
+      rm -rf "$backups"
+      mkdir -p "$backups"
+      collections "action=DELETESTATUS&flush=true" >/dev/null
+      for archive in "$dumps"/*.tar.zst; do
+        c=$(basename "$archive" .tar.zst)
+        tar -x --zstd -f "$archive" -C "$backups" "$c/$c"
+        if collections action=LIST | jq -e --arg c "$c" 'any(.collections[]; . == $c)' >/dev/null; then
+          collections "action=DELETE&name=$c" >/dev/null
+        fi
+        collections "action=RESTORE&collection=$c&name=$c&location=$backups&async=restore-$c" >/dev/null
+        state=submitted
+        while [ "$state" = submitted ] || [ "$state" = running ]; do
+          sleep 5
+          state=$(collections "action=REQUESTSTATUS&requestid=restore-$c" | jq -r .status.state)
+        done
+        if [ "$state" != completed ]; then
+          echo "Solr restore of $c ended as $state" >&2
+          exit 1
+        fi
+        if ! curl -fsS "$solr/$c/select?q.alt=*:*&rows=0" | jq -e '.response.numFound > 0' >/dev/null; then
+          echo "Solr collection $c is empty after its restore" >&2
+          exit 1
+        fi
+        rm -rf "''${backups:?}/$c"
+      done
+      cp "$dumps/LATEST" ${solrLoadedInContainer}
     fi
     remove-backup-archives
   '';
 
   reconcile = pkgs.writeShellScript "musicbrainz-reconcile" ''
     set -euo pipefail
-    podman wait --condition=healthy musicbrainz-db
-    podman wait --condition=running musicbrainz
-    podman exec musicbrainz flock /tmp/musicbrainz-db.lock \
-      bash -c ${lib.escapeShellArg importDatabase}
-    podman wait --condition=healthy musicbrainz-search
-    podman exec musicbrainz-search flock /tmp/musicbrainz-search.lock \
+    if [ ! -e ${pgdataMarker} ]; then
+      systemctl --user stop musicbrainz-db.service
+      podman unshare find ${pgdataDir} -mindepth 1 -delete
+      systemctl --user start musicbrainz.service
+      podman exec musicbrainz ${clearDumps "/media/dbdump"}
+      podman exec musicbrainz createdb.sh -fetch
+      imported=$(${queryMirror} "SELECT current_replication_sequence IS NOT NULL
+        AND EXISTS (SELECT 1 FROM musicbrainz.recording) FROM musicbrainz.replication_control")
+      if [ "$imported" != t ]; then
+        echo "MusicBrainz import finished without data or a replication sequence" >&2
+        exit 1
+      fi
+      podman exec musicbrainz ${clearDumps "/media/dbdump"}
+      touch ${pgdataMarker}
+    fi
+    systemctl --user start musicbrainz-search.service
+    podman exec musicbrainz-search flock /tmp/musicbrainz-search-load.lock \
       bash -c ${lib.escapeShellArg loadSearchIndexes}
-    touch ${convergedMarker}
   '';
+
+  reconcileExclusively = "${pkgs.util-linux}/bin/flock --close /run/user/${uid}/musicbrainz-reconcile.lock ${reconcile}";
 
   replicate = pkgs.writeShellScript "musicbrainz-replicate" ''
     set -euo pipefail
     install -m 0400 "$CREDENTIALS_DIRECTORY/metabrainz-access-token" \
       ${secretsDir}/metabrainz_access_token.new
     mv -f ${secretsDir}/metabrainz_access_token.new ${secretsDir}/metabrainz_access_token
-    podman exec musicbrainz flock /tmp/musicbrainz-db.lock \
-      bash -c 'cd /musicbrainz-server && exec carton exec -- ./admin/replication/LoadReplicationChanges'
+    podman exec musicbrainz bash -c 'cd /musicbrainz-server && exec carton exec -- ./admin/replication/LoadReplicationChanges'
+    state=$(${queryMirror} "SELECT current_replication_sequence, last_replication_date,
+      now() - last_replication_date < interval '${replicationMaxAge}' FROM musicbrainz.replication_control")
+    echo "replication_control: $state"
+    if [ "''${state##*|}" != t ]; then
+      echo "MusicBrainz replication is older than ${replicationMaxAge}" >&2
+      exit 1
+    fi
   '';
 
   jobService = {
@@ -387,10 +421,13 @@ in
       description = "Import the MusicBrainz database and search indexes";
       wantedBy = [ "multi-user.target" ];
       startLimitIntervalSec = 0;
-      unitConfig.ConditionPathExists = "!${convergedMarker}";
+      unitConfig.ConditionPathExists = [
+        "|!${pgdataMarker}"
+        "|!${solrLoaded}"
+      ];
       serviceConfig = {
         Type = "exec";
-        ExecStart = reconcile;
+        ExecStart = reconcileExclusively;
         Restart = "on-failure";
         RestartSec = "5min";
       };
@@ -400,7 +437,7 @@ in
       description = "Reload MusicBrainz search indexes from the latest published backups";
       serviceConfig = {
         Type = "oneshot";
-        ExecStart = reconcile;
+        ExecStart = reconcileExclusively;
       };
     };
 
@@ -415,6 +452,7 @@ in
 
     systemd.services.musicbrainz-replication = lib.recursiveUpdate jobService {
       description = "Apply MusicBrainz replication packets";
+      unitConfig.ConditionPathExists = pgdataMarker;
       serviceConfig = {
         Type = "oneshot";
         ExecStart = replicate;
