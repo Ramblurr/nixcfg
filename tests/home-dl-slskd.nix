@@ -142,6 +142,7 @@ assert slskd.serviceConfig.User == "media" && slskd.serviceConfig.Group == "medi
 assert slskd.serviceConfig.UMask == "0007";
 assert slskd.serviceConfig.BindPaths == [ "/var/lib/private/home-dl/slskd:/var/lib/slskd" ];
 assert lib.elem "d /var/lib/private/home-dl/slskd 0770 media media" config.systemd.tmpfiles.rules;
+assert lib.elem "d /mnt/downloads/soulseek 0770 media media" config.systemd.tmpfiles.rules;
 assert lib.elem "d /mnt/downloads/soulseek/incomplete 0770 media media"
   config.systemd.tmpfiles.rules;
 assert slskd.serviceConfig.EnvironmentFile == "/run/slskd-env/slskd.env";

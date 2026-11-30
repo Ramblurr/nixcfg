@@ -107,6 +107,7 @@ in
 
     systemd.tmpfiles.rules = [
       "d ${stateDir} 0770 ${mediaUser} ${mediaGroup}"
+      "d ${dirOf incompleteDir} 0770 ${mediaUser} ${mediaGroup}"
       "d ${incompleteDir} 0770 ${mediaUser} ${mediaGroup}"
     ];
 
