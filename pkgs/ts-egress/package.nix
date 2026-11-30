@@ -26,7 +26,7 @@ buildGoModule {
       patch -p1 -d vendor/gvisor.dev/gvisor <"$p"
     done
   '';
-  vendorHash = "sha256-gvJ79t9jwVLbaWgllw/Ud011XctvMcUZJK1XfJ7kkgE=";
+  vendorHash = "sha256-aK1fKtSjtbR5gRmADtahAZhZD8StX/qBnmGNH9xvwJg=";
 
   meta = {
     description = "Tailscale exit-node egress that decides every flow from grant capabilities";
