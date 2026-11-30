@@ -315,7 +315,7 @@ pkgs.runCommand "home-ops-caddy-test"
     HOME="$TMPDIR" XDG_DATA_HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR" \
       caddy run --config "$TMPDIR/no-dns.Caddyfile" --adapter caddyfile >"$TMPDIR/no-dns.log" 2>&1 &
     caddy_pid=$!
-    if ! [ "$(curl -s -o /dev/null -w '%{http_code}' --retry 30 --retry-connrefused --retry-delay 1 http://127.0.0.1:3402/)" = 200 ]; then
+    if ! [ "$(curl -s -o /dev/null -w '%{http_code}' -m 5 --retry 30 --retry-connrefused --retry-delay 1 http://127.0.0.1:3402/)" = 200 ]; then
       cat "$TMPDIR/no-dns.log"
       exit 1
     fi

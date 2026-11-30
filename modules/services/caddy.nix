@@ -245,7 +245,7 @@ let
       scopes openid email profile groups
       extract preferred_username groups from userinfo
       # Discover the provider in the background so caddy starts without DNS
-      # or the IdP; keep retrying for a day.
+      # or the IdP. Metadata and keys each retry every 10s, 8640 times.
       delay_start 1
       retry_attempts 8640
       retry_interval 10
