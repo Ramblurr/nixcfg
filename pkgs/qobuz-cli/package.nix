@@ -15,8 +15,8 @@ buildNpmPackage {
   src = fetchFromGitHub {
     owner = "Ramblurr";
     repo = "qobuz-cli";
-    rev = "20838611dd55a2d3f2ea027dae8724d11f1a3e3e";
-    hash = "sha256-Baf3tWVf/qQmQwUfVq5XQosy9hKyo4on1DuHHKQOZvI=";
+    rev = "da3572a77a938b58ca71cf87e789fcf12d0a5de6";
+    hash = "sha256-P5R9SkWJzMfCxvaAxWDIHg4r4cVzHBHfnoIaCux0BrQ=";
   };
 
   npmDepsHash = "sha256-cYzTN25A+CpI81fXU1ffsn8AFOfoSRZe/jSUA0tBJPM=";
