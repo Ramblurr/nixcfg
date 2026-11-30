@@ -19,6 +19,7 @@ inputs: [
         pkgs = prev;
       };
       goqlprinter = prev.callPackage ./goqlprinter/package.nix { };
+      kagi-search = prev.callPackage ./kagi-search/package.nix { };
       konveyor = prev.callPackage ./konveyor.nix { };
       keybr-standalone = prev.callPackage ./keybr-standalone/package.nix { };
       label-fonts = prev.callPackage ./label-fonts/package.nix { };
