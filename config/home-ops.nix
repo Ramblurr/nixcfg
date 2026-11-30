@@ -33,7 +33,7 @@ in
     containers = {
       enable = lib.mkEnableOption "OCI containers";
     };
-    dns.resolveTailnet = lib.mkEnableOption "forwarding tailnet names from dnsdist to Tailscale's 100.100.100.100 resolver";
+    dns.resolveTailnet = lib.mkEnableOption "forwarding the host's own tailnet-name queries (loopback clients only) from dnsdist to Tailscale's 100.100.100.100 resolver";
 
     apps = {
       davis.enable = lib.mkEnableOption "Davis, carddav and caldav server";
@@ -336,7 +336,7 @@ in
 
           addAction(RegexRule('${transformDomainToRegex home-ops.homeDomain}'), PoolAction('local'))
           addAction(RegexRule('${transformDomainToRegex home-ops.workDomain}'), PoolAction('local'))
-          ${lib.optionalString cfg.dns.resolveTailnet "addAction(RegexRule('${transformDomainToRegex config.repo.secrets.global.domain.tailnet}'), PoolAction('tailnet'))"}
+          ${lib.optionalString cfg.dns.resolveTailnet "addAction(AndRule({RegexRule('${transformDomainToRegex config.repo.secrets.global.domain.tailnet}'), NetmaskGroupRule('127.0.0.0/8')}), PoolAction('tailnet'))"}
           addAction('1.10.in-addr.arpa', PoolAction('local'))
           addAction(AllRule(), PoolAction("cloudflare"))
         '';
