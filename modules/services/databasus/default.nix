@@ -79,7 +79,6 @@ in
 
     virtualisation.oci-containers.containers.databasus = {
       autoStart = true;
-      # renovate: docker-image
       inherit (cfg) image;
       ports = [ "127.0.0.1:${toString cfg.port}:4005" ];
       volumes = [ "${cfg.dataDir}:/databasus-data:rw" ];
