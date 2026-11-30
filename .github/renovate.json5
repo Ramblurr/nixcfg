@@ -28,6 +28,7 @@
     '**/archive/**',
   ],
   rebaseWhen: 'conflicted',
+  internalChecksAsSuccess: true,
   suppressNotifications: [
     'prIgnoreNotification',
   ],
