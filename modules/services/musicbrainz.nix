@@ -106,45 +106,103 @@ let
   clearDumps = dir: "find ${dir} -mindepth 1 ! -name '.for-*-use' -delete";
   replicationMaxAge = "4 hours";
 
-  loadSearchIndexes = ''
+  searchCollections = [
+    "annotation"
+    "area"
+    "artist"
+    "cdstub"
+    "event"
+    "instrument"
+    "label"
+    "place"
+    "recording"
+    "release"
+    "release-group"
+    "series"
+    "tag"
+    "url"
+    "work"
+  ];
+
+  loadSearchIndexes = pkgs.writeText "musicbrainz-load-search-indexes.sh" ''
     set -euo pipefail
     solr=http://localhost:8983/solr
     dumps=/var/cache/musicbrainz/solr-backups
     backups=/var/solr/data/backups
     base=''${MUSICBRAINZ_BASE_DOWNLOAD_URL:-https://data.metabrainz.org/pub/musicbrainz}
+    expected=(${lib.escapeShellArgs searchCollections})
+
     collections() { curl -fsS "$solr/admin/collections?$1"; }
-    latest=$(wget -qO- "$base/data/solr-backups/LATEST")
-    if [ "$(cat ${solrLoadedInContainer} 2>/dev/null)" != "$latest" ]; then
+    exists() { collections action=LIST | jq -e --arg c "$1" 'any(.collections[]; . == $c)' >/dev/null; }
+    alias_target() { collections action=LISTALIASES | jq -r --arg c "$1" '.aliases[$c] // ""'; }
+    has_documents() { curl -fsS "$solr/$1/select?q.alt=*:*&rows=0" | jq -e '.response.numFound > 0' >/dev/null; }
+
+    aliased_replicas_active() {
+      collections action=CLUSTERSTATUS | jq -e '.cluster as $k
+        | [($k.aliases // {})[] | split(",")[] | $k.collections[.]?.shards[]?.replicas[]?
+          | select(.state != "active" or (.node_name | IN($k.live_nodes[]) | not))]
+        | length == 0' >/dev/null
+    }
+
+    serving() {
+      local c
+      for c in "''${expected[@]}"; do
+        [ "$(alias_target "$c")" = "''${c}_$1" ] && has_documents "$c" || return 1
+      done
+    }
+
+    restore() {
+      local c=$1 target=$2 state=submitted
+      if [ "$(alias_target "$c")" = "$target" ]; then
+        collections "action=DELETEALIAS&name=$c" >/dev/null
+      fi
+      if exists "$target"; then
+        collections "action=DELETE&name=$target" >/dev/null
+      fi
+      tar -x --zstd -f "$dumps/$c.tar.zst" -C "$backups" "$c/$c"
+      collections "action=RESTORE&collection=$target&name=$c&location=$backups&replicationFactor=1&async=restore-$target" >/dev/null
+      while [ "$state" = submitted ] || [ "$state" = running ]; do
+        sleep 5
+        state=$(collections "action=REQUESTSTATUS&requestid=restore-$target" | jq -r .status.state)
+      done
+      rm -rf "''${backups:?}/$c"
+      if [ "$state" != completed ] || ! has_documents "$target"; then
+        echo "Solr restore of $c into $target ended as $state without documents" >&2
+        return 1
+      fi
+      if exists "$c"; then
+        collections "action=DELETE&name=$c" >/dev/null
+      fi
+      collections "action=CREATEALIAS&name=$c&collections=$target" >/dev/null
+    }
+
+    for _ in $(seq 60); do
+      aliased_replicas_active && break
+      sleep 5
+    done
+
+    generation=$(wget -qO- "$base/data/solr-backups/LATEST")
+    if ! serving "$generation"; then
       rm -f ${solrLoadedInContainer}
       ${clearDumps "\"$dumps\""}
       fetch-backup-archives
+      generation=$(cat "$dumps/LATEST")
       rm -rf "$backups"
       mkdir -p "$backups"
       collections "action=DELETESTATUS&flush=true" >/dev/null
-      for archive in "$dumps"/*.tar.zst; do
-        c=$(basename "$archive" .tar.zst)
-        tar -x --zstd -f "$archive" -C "$backups" "$c/$c"
-        if collections action=LIST | jq -e --arg c "$c" 'any(.collections[]; . == $c)' >/dev/null; then
-          collections "action=DELETE&name=$c" >/dev/null
+      for c in "''${expected[@]}"; do
+        target=''${c}_$generation
+        if [ "$(alias_target "$c")" != "$target" ] || ! has_documents "$c"; then
+          restore "$c" "$target"
         fi
-        collections "action=RESTORE&collection=$c&name=$c&location=$backups&async=restore-$c" >/dev/null
-        state=submitted
-        while [ "$state" = submitted ] || [ "$state" = running ]; do
-          sleep 5
-          state=$(collections "action=REQUESTSTATUS&requestid=restore-$c" | jq -r .status.state)
-        done
-        if [ "$state" != completed ]; then
-          echo "Solr restore of $c ended as $state" >&2
-          exit 1
-        fi
-        if ! curl -fsS "$solr/$c/select?q.alt=*:*&rows=0" | jq -e '.response.numFound > 0' >/dev/null; then
-          echo "Solr collection $c is empty after its restore" >&2
-          exit 1
-        fi
-        rm -rf "''${backups:?}/$c"
+        collections action=LIST | jq -r --arg prefix "''${c}_" --arg target "$target" \
+          '.collections[] | select(startswith($prefix) and . != $target)' |
+          while read -r retired; do
+            collections "action=DELETE&name=$retired" >/dev/null
+          done
       done
-      cp "$dumps/LATEST" ${solrLoadedInContainer}
     fi
+    echo "$generation" > ${solrLoadedInContainer}
     remove-backup-archives
   '';
 
@@ -167,7 +225,7 @@ let
     fi
     systemctl --user start musicbrainz-search.service
     podman exec musicbrainz-search flock /tmp/musicbrainz-search-load.lock \
-      bash -c ${lib.escapeShellArg loadSearchIndexes}
+      bash -c "$(<${loadSearchIndexes})"
   '';
 
   reconcileExclusively = "${pkgs.util-linux}/bin/flock --close /run/user/${uid}/musicbrainz-reconcile.lock ${reconcile}";
