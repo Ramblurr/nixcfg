@@ -151,6 +151,7 @@
         paperless-gpt = pkgs.paperless-gpt.tests.unix-socket;
         roon-server = import ../tests/roon-server.nix { inherit inputs pkgs; };
         navidrome = import ../tests/navidrome.nix { inherit inputs pkgs; };
+        musicbrainz = import ../tests/musicbrainz.nix { inherit inputs pkgs; };
         subwave = import ../tests/subwave.nix { inherit inputs pkgs; };
         subwave-analyzer = import ../tests/subwave-analyzer.nix { inherit inputs pkgs; };
         linux-voice-assistant = import ../tests/linux-voice-assistant.nix {
