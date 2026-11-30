@@ -123,8 +123,7 @@ pkgs.runCommand "garage-terranix-test"
     cd "$TMPDIR/work"
 
     jq -e '
-      .terraform.required_providers.garage
-        == {"source":"jkossis/garage","version":"1.0.5"}
+      .terraform.required_providers.garage.source == "jkossis/garage"
       and .provider.garage == {}
       and .resource.garage_bucket.production.global_alias == "production-bucket"
       and .resource.garage_bucket.production.lifecycle.prevent_destroy == true

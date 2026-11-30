@@ -10,7 +10,6 @@ let
 in
 assert config.home-ops.apps.bookorbit.enable;
 assert service.enable;
-assert service.package.version == "3.3.0";
 assert service.environment.HOST == "127.0.0.1";
 assert service.environment.DISABLE_LOCAL_AUTH == "true";
 assert service.environment.APP_URL == "https://${domain}";

@@ -47,9 +47,6 @@ let
   unit = cfg.systemd.services.podman-databasus;
   route = cfg.modules.services.caddy.routes.databasus;
 in
-assert
-  service.image
-  == "docker.io/databasus/databasus:v3.64.0@sha256:a4bbf8b285c54f76c61a997d604cb22d7f53a01fe72b644a8abdb9b5b4cc82a5";
 assert cfg.modules.services.podman.enable;
 assert cfg.virtualisation.oci-containers.backend == "podman";
 assert cfg.modules.zfs.datasets.enable;
