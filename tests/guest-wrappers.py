@@ -56,6 +56,15 @@ elif command == "ssh":
         sys.exit(44)
     if remote.startswith("nix-store --check-validity") and os.environ.get("FAIL_VALID"):
         sys.exit(1)
+    # deploy runs host activation in a detached systemd unit and polls it.
+    stopped = Path(os.environ["ROOT"]) / "units-stopped"
+    if remote.startswith("systemctl stop "):
+        stopped.touch()
+    if remote.startswith("systemctl show "):
+        if stopped.exists():
+            print("LoadState=not-found\nActiveState=inactive\nResult=success\nExecMainStatus=0\nInactiveExitTimestampMonotonic=0")
+        else:
+            print("LoadState=loaded\nActiveState=active\nResult=success\nExecMainStatus=0\nInactiveExitTimestampMonotonic=1")
     if "readlink -e /run/current-system" in remote:
         print(os.environ.get("RUNNING", "/nix/store/" + "a" * 32 + "-nixos-system-guest-1"))
     if "readlink" in args:
@@ -80,6 +89,17 @@ def guest_steps(commands):
             elif remote[0] == "nvd" and "-nixos-system-guest" in remote[-1]:
                 steps.append("diff")
     return steps
+
+
+def host_activations(commands):
+    "The commands deploy ran on hosts through systemd-run."
+    activations = []
+    for c in commands:
+        if c[0] == "ssh" and "--" in c:
+            remote = shlex.split(" ".join(c[c.index("--") + 1:]))
+            if remote and remote[0] == "systemd-run":
+                activations.append(remote[remote.index("--") + 1:])
+    return activations
 
 
 class Wrappers(unittest.TestCase):
@@ -229,7 +249,8 @@ class Wrappers(unittest.TestCase):
         self.assertEqual(len(copies), 3)
         self.assertFalse(any("installOnHost" in str(c) for c in copies))
         self.assertTrue(all("ssh://root@host" in c for c in copies))
-        self.assertTrue(any(c[0] == "ssh" and c[-1] == "switch" and "switch-to-configuration" in c[-2] for c in commands))
+        self.assertTrue(any(a[-1] == "switch" and a[-2].endswith("/bin/switch-to-configuration")
+                            for a in host_activations(commands)))
         self.assertEqual(guest_steps(commands), ["activate:switch", "install", "install", "restart"])
 
     def test_unsupported_actions_fail_before_build_or_activation(self):
@@ -265,7 +286,7 @@ class Wrappers(unittest.TestCase):
 
     def test_host_boot(self):
         commands = self.run_wrapper(DEPLOY, "boot", "host")
-        self.assertTrue(any(c[0] == "ssh" and "boot" in c for c in commands))
+        self.assertTrue(any(a[-1] == "boot" for a in host_activations(commands)))
 
 
 unittest.main()
