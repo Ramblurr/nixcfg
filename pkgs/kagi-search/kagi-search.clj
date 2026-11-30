@@ -7,7 +7,8 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [org.httpkit.server :as server])
-  (:import [java.net URLDecoder]
+  (:import [java.io InputStream]
+           [java.net URLDecoder]
            [java.nio.charset StandardCharsets]
            [java.security MessageDigest]
            [java.time LocalDate]
@@ -26,6 +27,8 @@
 (def extract-count 3)
 (def page-text-limit 4000)
 (def answer-limit 1200)
+(def markup-allowance 4)
+(def max-body-bytes (* 4 1024 1024))
 
 (def system-prompt
   (str "You summarize web search results for a query. Write at most three short sentences of plain text. "
@@ -99,6 +102,15 @@
   [s n]
   (if (<= (count s) n) s (str/trimr (subs s 0 n))))
 
+(defn excerpt
+  "Return at most `n` characters of the plain text of `s`, normalizing only the first
+  `markup-allowance` times `n` characters of it, less any tag that prefix cuts."
+  [s n]
+  (-> (clipped (str s) (* markup-allowance n))
+      (str/replace #"<[^>]*$" "")
+      plain-text
+      (clipped n)))
+
 (defn kagi-query
   "Return the Kagi search request body for a parsed request and its engine."
   [{:keys [query recency]} {:keys [summary]}]
@@ -111,8 +123,8 @@
   [kagi-body]
   (->> (get-in kagi-body [:data :search])
        (keep (fn [{:keys [title snippet url]}]
-               (let [title (plain-text title)
-                     content (clipped (plain-text snippet) content-limit)]
+               (let [title (excerpt title content-limit)
+                     content (excerpt snippet content-limit)]
                  (when (and (seq title) (seq content))
                    {:title title :content content :url (str url)}))))
        (take result-limit)
@@ -124,8 +136,8 @@
   (let [[n limit] (if (= :pages summary) [extract-count page-text-limit] [snippet-source-count content-limit])]
     (->> (get-in kagi-body [:data :search])
          (keep (fn [{:keys [title snippet url]}]
-                 (let [text (clipped (plain-text snippet) limit)]
-                   (when (seq text) {:title (plain-text title) :url (str url) :text text}))))
+                 (let [text (excerpt snippet limit)]
+                   (when (seq text) {:title (excerpt title content-limit) :url (str url) :text text}))))
          (take n)
          vec)))
 
@@ -142,9 +154,9 @@
 (defn summary-answer
   "Return the answer text from a chat completion body, or nil when it has none."
   [completion]
-  (let [text (plain-text (get-in completion [:choices 0 :message :content]))]
+  (let [text (excerpt (get-in completion [:choices 0 :message :content]) answer-limit)]
     (when-not (or (str/blank? text) (= "NONE" text))
-      (clipped text answer-limit))))
+      text)))
 
 (defn searxng-response
   "Return the SearXNG JSON body for a request, its results and an optional answer."
@@ -243,24 +255,28 @@
         (throw (ex-cause e))))))
 
 (defn post-json!
-  "POST `body` as JSON and return the parsed 200 response, all before `deadline`."
-  [deadline service url headers body]
-  (before-deadline! deadline
-                    #(let [response (http/post url {:headers (assoc headers "content-type" "application/json")
-                                                    :body (json/generate-string body)
-                                                    :throw false})]
-                       (when-not (= 200 (:status response))
-                         (throw (failure (str service " answered HTTP " (:status response)))))
-                       (json/parse-string (:body response) true))))
+  "POST `body` as JSON and return the parsed 200 response, which must fit in `max-body-bytes`."
+  [service url headers body]
+  (let [response (http/post url {:headers (assoc headers "content-type" "application/json")
+                                 :body (json/generate-string body)
+                                 :as :stream
+                                 :throw false})]
+    (with-open [^InputStream in (:body response)]
+      (when-not (= 200 (:status response))
+        (throw (failure (str service " answered HTTP " (:status response)))))
+      (let [bytes (.readNBytes in (inc max-body-bytes))]
+        (when (< max-body-bytes (alength bytes))
+          (throw (failure (str service " answered more than " max-body-bytes " bytes"))))
+        (json/parse-string (String. bytes StandardCharsets/UTF_8) true)))))
 
 (defn search-kagi!
-  [{:keys [kagi-url kagi-key]} deadline body]
-  (post-json! deadline "Kagi" kagi-url {"authorization" (str "Bearer " kagi-key)} body))
+  [{:keys [kagi-url kagi-key]} body]
+  (post-json! "Kagi" kagi-url {"authorization" (str "Bearer " kagi-key)} body))
 
 (defn summarize!
-  [{:keys [llm-url llm-model]} deadline query sources]
+  [{:keys [llm-url llm-model]} query sources]
   (summary-answer
-   (post-json! deadline "LLM" (str (str/replace llm-url #"/+$" "") "/chat/completions") {}
+   (post-json! "LLM" (str (str/replace llm-url #"/+$" "") "/chat/completions") {}
                {:model llm-model :messages (summary-messages query sources) :max_tokens 300})))
 
 (defn log [& parts]
@@ -274,14 +290,20 @@
     (if-not (:allowed (swap! counter spent (LocalDate/now) (:daily-cap config)))
       (do (log "daily Kagi cap reached; returning no results")
           (searxng-response request [] nil []))
-      (let [kagi (search-kagi! config deadline (kagi-query request engine))
-            results (search-results kagi)
-            sources (when (and summary (:llm-url config) (seq results)) (summary-sources summary kagi))
-            answer (when (seq sources)
-                     (try (summarize! config deadline (:query request) sources)
-                          (catch Exception e
-                            (log "summary unavailable:" (failure-description e))
-                            nil)))]
+      (let [[results sources] (before-deadline!
+                               deadline
+                               #(let [kagi (search-kagi! config (kagi-query request engine))
+                                      results (search-results kagi)]
+                                  [results (when (and summary (:llm-url config) (seq results))
+                                             (summary-sources summary kagi))]))
+            time-for-summary? (< (* 1000000 (:summary-min-ms config)) (- deadline (System/nanoTime)))
+            answer (cond
+                     (empty? sources) nil
+                     (not time-for-summary?) (do (log "summary skipped: too little of the deadline left") nil)
+                     :else (try (before-deadline! deadline #(summarize! config (:query request) sources))
+                                (catch Exception e
+                                  (log "summary unavailable:" (failure-description e))
+                                  nil)))]
         (searxng-response request results answer sources)))))
 
 (defn json-response [status body]
@@ -332,7 +354,8 @@
      :default-engine (keyword (get env "DEFAULT_ENGINE" "kagi-summary"))
      :daily-cap (parse-long (get env "DAILY_CAP" "500"))
      :exempt-addresses (set (remove str/blank? (map str/trim (str/split (get env "EXEMPT_ADDRESSES" "") #","))))
-     :deadline-ms (parse-long (get env "DEADLINE_MS" "20000"))}))
+     :deadline-ms (parse-long (get env "DEADLINE_MS" "20000"))
+     :summary-min-ms (parse-long (get env "SUMMARY_MIN_MS" "3000"))}))
 
 (defn credential-problems
   "Return a startup message, without the value, for each credential in `config`

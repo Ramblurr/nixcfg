@@ -86,7 +86,7 @@
                                  :kagi-key "kagi-fixture-key" :token "service-fixture-token"
                                  :llm-url (str (:url llm-stub) "/v1") :llm-model "claude-haiku-5-5"
                                  :default-engine :kagi-summary :daily-cap 100 :exempt-addresses #{}
-                                 :deadline-ms 2000}
+                                 :deadline-ms 2000 :summary-min-ms 100}
                                 config))]
     (try
       (f {:kagi kagi-stub :llm llm-stub :origin (str "http://127.0.0.1:" port)})
@@ -234,6 +234,20 @@
             {:keys [status json]} (search origin "q=x" bearer)]
         (is (= [200 "" 10] [status (:answer (subwave-parse json)) (count (get json "results"))]))
         (is (< (elapsed-ms started) 800))))))
+
+(deftest no-summary-starts-when-too-little-of-the-deadline-is-left
+  (with-service {:kagi (fn [_] (Thread/sleep 300) (json-ok (kagi-body (map kagi-hit (range 1 13)))))
+                 :config {:deadline-ms 1000 :summary-min-ms 800}}
+    (fn [{:keys [llm origin]}]
+      (let [{:keys [status json]} (search origin "q=x" bearer)]
+        (is (= [200 "" 10 0]
+               [status (:answer (subwave-parse json)) (count (get json "results")) (count @(:requests llm))]))))))
+
+(deftest an-oversized-kagi-body-is-a-bad-gateway
+  (with-service {:kagi (fn [_] (json-ok (kagi-body [{:url "u" :title "t"
+                                                     :snippet (apply str (repeat (inc sut/max-body-bytes) "a"))}])))}
+    (fn [{:keys [origin]}]
+      (is (= [502 {"error" "search backend failed"}] ((juxt :status :json) (search origin "q=x" bearer)))))))
 
 (defn stalling-server
   "Start a server that answers one request with headers and one body byte, then
