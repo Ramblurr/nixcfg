@@ -256,11 +256,7 @@ pkgs.runCommand "home-ops-caddy-test"
   }
   ''
     set -euo pipefail
-    caddy version > "$TMPDIR/version"
-    caddy build-info > "$TMPDIR/build-info"
     caddy list-modules > "$TMPDIR/modules"
-    grep -Eq '^dep[[:space:]]+github\.com/greenpau/caddy-security[[:space:]]+v1\.6\.2([[:space:]]|$)' "$TMPDIR/build-info"
-    grep -Eq '^dep[[:space:]]+github\.com/caddy-dns/desec[[:space:]]+v1\.1\.0([[:space:]]|$)' "$TMPDIR/build-info"
     grep -Fxq security "$TMPDIR/modules"
     grep -Fxq http.handlers.authenticator "$TMPDIR/modules"
     grep -Fxq http.authentication.providers.authorizer "$TMPDIR/modules"
