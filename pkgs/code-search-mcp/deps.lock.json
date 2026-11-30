@@ -62,11 +62,11 @@
     "mvxcvi/arrangement/2.1.0/arrangement-2.1.0.pom": {
       "sha256": "7d688c866618140a3bf009b4d0570aeda70903487b7651fb54d0477f94d3d88b"
     },
-    "org/clojure/clojure/1.12.6/clojure-1.12.6.jar": {
-      "sha256": "21b578db389a8e74b286ce79c4a7f86ec641e26d88b12f18d69030916b0e18ca"
+    "org/clojure/clojure/1.12.7/clojure-1.12.7.jar": {
+      "sha256": "97dd1a679d96c426133b4e4b7d39ee1ad8c49ad7ef5c5d7aaf691b56e6af8f0a"
     },
-    "org/clojure/clojure/1.12.6/clojure-1.12.6.pom": {
-      "sha256": "6b85dea75a09f1eb08c8cc18a1b3120a3fd048a6343757a1b6be979ab6f910cf"
+    "org/clojure/clojure/1.12.7/clojure-1.12.7.pom": {
+      "sha256": "8c03f6c3ad2788015aa82ec182b33deaacaf43370791e6b50e5ba384c31ab72b"
     },
     "org/clojure/core.rrb-vector/0.1.2/core.rrb-vector-0.1.2.jar": {
       "sha256": "51f98eba7b2cd42ee30f3826925dcde8791167f76f712329ae51b88244e8138e"
