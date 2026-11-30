@@ -101,17 +101,28 @@
                          (zero? (:exit (shell {:continue true} "bb" "pkgs/pi/update.bb" dir))))}))
        (sort-by :name)))
 
+(defn changed-paths
+  "Tracked files with unstaged changes. The tree is clean before each update,
+  so these are what the update changed, wherever the package keeps its source."
+  []
+  (->> (sh "git" "diff" "--name-only")
+       :out
+       str/split-lines
+       (remove str/blank?)))
+
 (defn update-package
   "Update, then commit or restore one package. Returns its name when it failed."
   [{:keys [name paths update]} {:keys [no-commit keep-going]}]
   (let [old-version (fetch-package-version name)]
     (cond
       (update)
-      (do (commit-changes paths (commit-message name old-version (fetch-package-version name)) no-commit)
+      (do (commit-changes (distinct (concat paths (changed-paths)))
+                          (commit-message name old-version (fetch-package-version name))
+                          no-commit)
           nil)
 
       keep-going
-      (do (restore-changes paths)
+      (do (restore-changes (distinct (concat paths (changed-paths))))
           name)
 
       :else
