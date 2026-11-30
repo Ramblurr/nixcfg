@@ -25,6 +25,7 @@ in
     ./caddy.nix
     ./moot-cache.nix
     ./subwave-cache.nix
+    ./music-inbox.nix
     ./garage.nix
     ./syncthing.nix
     ./borgbackup-server.nix
