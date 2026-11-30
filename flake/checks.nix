@@ -22,6 +22,7 @@
         motd = import ../tests/motd.nix { inherit inputs pkgs; };
         code-search-mcp-vm = import ../tests/code-search-mcp-vm.nix { inherit pkgs; };
         kagi-search-vm = import ../tests/kagi-search-vm.nix { inherit pkgs; };
+        dnsdist-switch-reload = import ../tests/dnsdist-switch-reload.nix { inherit pkgs; };
         ha-mqtt = import ../tests/ha-mqtt.nix { inherit inputs pkgs; };
         thunderbird-cli = import ../tests/thunderbird-cli.nix { inherit inputs pkgs; };
         pi = import ../tests/pi.nix { inherit inputs pkgs; };
