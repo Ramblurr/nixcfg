@@ -1,14 +1,28 @@
 {
+  git,
   lib,
+  nix,
+  pkgs-lib,
   symlinkJoin,
   t3code,
 }:
 
 symlinkJoin {
   name = "t3code-desktop";
+  inherit (t3code) version;
   paths = [ t3code.desktop ];
 
-  passthru.category = "AI Coding Agents";
+  passthru = {
+    category = "AI Coding Agents";
+    updateScript = pkgs-lib.writeUpdateScript {
+      packageToUpdate = "t3code-desktop";
+      utils = [
+        git
+        nix
+      ];
+      script = ./update.bb;
+    };
+  };
 
   meta = {
     description = "Desktop control surface for coding agents";

@@ -109,7 +109,10 @@ inputs: [
             inherit (llmAgents) formatelf versionCheckHomeHook;
           };
         };
-      t3code-desktop = prev.callPackage ./t3code-desktop/package.nix { inherit (_final) t3code; };
+      t3code-desktop = prev.callPackage ./t3code-desktop/package.nix {
+        inherit pkgs-lib;
+        inherit (_final) t3code;
+      };
       pi-web = prev.callPackage ./pi-web/package.nix { };
       pi-nrepl = prev.callPackage ./pi/pi-nrepl/package.nix { };
       pi-hashline-edit-pro = prev.callPackage ./pi/pi-hashline-edit-pro/package.nix { };
