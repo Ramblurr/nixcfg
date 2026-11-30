@@ -428,6 +428,7 @@ in
       domain = "search.${home-ops.homeDomain}";
       allowedRemoteIPs = privateRemoteIPs;
       llm.url = "https://moot-llm.${config.repo.secrets.global.domain.tailnet}/v1";
+      llm.model = "gpt-6-luna";
       secrets = {
         kagiApiKey = "op://home-ops-prod/kagi-search/api-key";
         serviceToken = "op://home-ops-prod/kagi-search/service-token";
