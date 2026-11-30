@@ -149,9 +149,9 @@
                                                 sources)))}])
 
 (defn without-emphasis
-  "Return `s` without Markdown emphasis delimiters around words."
+  "Return `s` without Markdown asterisk emphasis around words."
   [s]
-  (str/replace s #"(?<![\w*])(\*{1,3}|_{1,3})(?=\S)(.+?)(?<=\S)\1(?![\w*])" "$2"))
+  (str/replace s #"(?<![\w*])(\*{1,3})(?=[^\s*])([^*\n]*?)(?<=[^\s*])\1(?![\w*])" "$2"))
 
 (defn summary-answer
   "Return the plain answer text from a chat completion body, or nil when it has none."

@@ -226,10 +226,13 @@
             (is (< (elapsed-ms started) 1500))))))))
 
 (deftest summaries-are-plain-text-and-none-means-no-answer
-  (doseq [[reply answer] [["*Hounds of Love* came out in 1985, per **Wikipedia** and __Discogs__."
+  (doseq [[reply answer] [["*Hounds of Love* came out in 1985, per **Wikipedia** and Discogs."
                            "Hounds of Love came out in 1985, per Wikipedia and Discogs."]
-                          ["The _Roygbiv_ sample is listed on ***WhoSampled***."
+                          ["The Roygbiv sample is listed on ***WhoSampled***."
                            "The Roygbiv sample is listed on WhoSampled."]
+                          ["*NSYNC and *Hounds of Love*." "*NSYNC and Hounds of Love."]
+                          ["Keep `__init__`, _Roygbiv_ and __Discogs__ as written."
+                           "Keep `__init__`, _Roygbiv_ and __Discogs__ as written."]
                           ["Keep snake_case_names, 5 * 3 * 2 and *NSYNC as written."
                            "Keep snake_case_names, 5 * 3 * 2 and *NSYNC as written."]
                           ["NONE" ""]
