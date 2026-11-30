@@ -59,7 +59,10 @@ let
       Image = cfg.images.search;
       NetworkAlias = [ "search" ];
       UserNS = "keep-id:uid=8983,gid=8983";
+      Exec = "start-musicbrainz-solrcloud";
+      StopTimeout = 120;
       Environment = [
+        "SOLR_HOST=search"
         "SOLR_HEAP=${cfg.memory.solrHeap}"
         "LOG4J_FORMAT_MSG_NO_LOOKUPS=true"
       ];
@@ -87,6 +90,7 @@ let
       ];
       containerConfig = {
         Image = cfg.images.musicbrainz;
+        RunInit = true;
         PublishPort = [ "127.0.0.1:${toString cfg.ports.http}:5000" ];
         Environment = postgresCredentials ++ [
           "MUSICBRAINZ_USE_PROXY=1"
