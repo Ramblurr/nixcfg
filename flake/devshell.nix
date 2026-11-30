@@ -2,7 +2,6 @@
 {
   imports = [
     inputs.devshell.flakeModule
-    inputs.pre-commit-hooks.flakeModule
     inputs.treefmt-nix.flakeModule
   ];
 
@@ -159,7 +158,6 @@
       };
     in
     {
-      #pre-commit.settings.hooks.treefmt.enable = true;
       treefmt = {
         projectRootFile = "flake.nix";
         settings.global.excludes = [ "pkgs/ts-egress/vendor/**" ];
@@ -266,8 +264,6 @@
             help = "Scaffold a new host config";
           }
         ];
-
-        #devshell.startup.pre-commit.text = config.pre-commit.installationScript;
       };
     };
 }
