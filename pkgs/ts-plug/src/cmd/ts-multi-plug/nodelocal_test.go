@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -176,6 +177,10 @@ func transparentGET(t *testing.T, dial netstackDial, dst netip.AddrPort) string 
 		proxyTransparentTCP(conn, dst, dial)
 	}()
 	client, err := net.Dial("tcp", ln.Addr().String())
+	if errors.Is(err, syscall.ECONNRESET) {
+		// The proxy refused dst and reset the connection before Dial returned.
+		return ""
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
