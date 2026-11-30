@@ -90,6 +90,11 @@ let
         default = { };
         description = "Response headers added for the route";
       };
+      stripRequestHeaders = lib.mkOption {
+        type = lib.types.listOf lib.types.nonEmptyStr;
+        default = [ ];
+        description = "Request headers removed before any handler of the route, so clients cannot set them";
+      };
       dialTimeout = lib.mkOption {
         type = lib.types.nullOr lib.types.nonEmptyStr;
         default = null;
@@ -426,7 +431,9 @@ let
     ''
       @plain_${appId name} host ${lib.concatStringsSep " " (routeHosts route)}
       handle @plain_${appId name} {
-        ${accessControlledHandlers}
+        ${
+          lib.concatMapStrings (header: "request_header -${header}\n") route.stripRequestHeaders
+        }${accessControlledHandlers}
       }
     '';
 
