@@ -288,6 +288,18 @@
                          :content "Album Released 1994 Ingrata Las Flores Line break \u2014 more\u2026 &bogus; &#0; &#xD800; &#57343; &#x110000;"}]}
              (subwave-parse (:json (search origin "q=x" bearer))))))))
 
+(deftest plain-text-keeps-literal-angles-link-text-and-whole-characters
+  (with-service {:kagi (fn [_] (json-ok (kagi-body [{:url "https://example.test/1"
+                                                     :title (str (apply str (repeat 299 "a")) "\uD83C\uDFB5")
+                                                     :snippet "Albums released < 2000: A, B and C."}
+                                                    {:url "https://example.test/2"
+                                                     :title "Cover"
+                                                     :snippet (str "![cover](https://img.example.test/" (apply str (repeat 1500 "x")) ") Released in 1994 on Elektra.")}])))}
+    (fn [{:keys [origin]}]
+      (is (= [{:title (apply str (repeat 299 "a")) :content "Albums released < 2000: A, B and C."}
+              {:title "Cover" :content "cover Released in 1994 on Elektra."}]
+             (:results (subwave-parse (:json (search origin "q=x&engines=kagi" bearer)))))))))
+
 (deftest malformed-credentials-stop-startup-without-printing-them
   (let [credentials (fs/create-temp-dir)]
     (try

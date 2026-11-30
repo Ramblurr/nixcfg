@@ -27,7 +27,6 @@
 (def extract-count 3)
 (def page-text-limit 4000)
 (def answer-limit 1200)
-(def markup-allowance 4)
 (def max-body-bytes (* 4 1024 1024))
 
 (def system-prompt
@@ -90,7 +89,7 @@
   [s]
   (-> (str s)
       (str/replace #"(?i)</?(?:address|article|aside|blockquote|br|dd|div|dl|dt|figcaption|figure|footer|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|td|th|tr|ul)\b[^>]*>" " ")
-      (str/replace #"<[^>]*>" "")
+      (str/replace #"</?[A-Za-z!][^>]*>" "")
       (str/replace #"&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z][A-Za-z0-9]{1,31}));" decoded-entity)
       (str/replace #"!?\[([^\]]*)\]\([^)]*\)" "$1")
       (str/replace #"(?m)^\s*#+\s*" "")
@@ -98,18 +97,16 @@
       str/trim))
 
 (defn clipped
-  "Return `s` cut to at most `n` characters."
+  "Return `s` cut to at most `n` characters, never between the halves of a surrogate pair."
   [s n]
-  (if (<= (count s) n) s (str/trimr (subs s 0 n))))
+  (if (<= (count s) n)
+    s
+    (str/trimr (subs s 0 (if (Character/isHighSurrogate (.charAt ^String s (dec n))) (dec n) n)))))
 
 (defn excerpt
-  "Return at most `n` characters of the plain text of `s`, normalizing only the first
-  `markup-allowance` times `n` characters of it, less any tag that prefix cuts."
+  "Return at most `n` characters of the plain text of `s`."
   [s n]
-  (-> (clipped (str s) (* markup-allowance n))
-      (str/replace #"<[^>]*$" "")
-      plain-text
-      (clipped n)))
+  (clipped (plain-text s) n))
 
 (defn kagi-query
   "Return the Kagi search request body for a parsed request and its engine."
@@ -290,12 +287,10 @@
     (if-not (:allowed (swap! counter spent (LocalDate/now) (:daily-cap config)))
       (do (log "daily Kagi cap reached; returning no results")
           (searxng-response request [] nil []))
-      (let [[results sources] (before-deadline!
-                               deadline
-                               #(let [kagi (search-kagi! config (kagi-query request engine))
-                                      results (search-results kagi)]
-                                  [results (when (and summary (:llm-url config) (seq results))
-                                             (summary-sources summary kagi))]))
+      (let [kagi (before-deadline! deadline #(search-kagi! config (kagi-query request engine)))
+            results (search-results kagi)
+            sources (when (and summary (:llm-url config) (seq results))
+                      (summary-sources summary kagi))
             time-for-summary? (< (* 1000000 (:summary-min-ms config)) (- deadline (System/nanoTime)))
             answer (cond
                      (empty? sources) nil
