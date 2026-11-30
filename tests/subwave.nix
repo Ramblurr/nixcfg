@@ -355,7 +355,7 @@ pkgs.runCommand "subwave-test"
     caddy adapt --adapter caddyfile --config ${caddy.configFile} > "$TMPDIR/caddy.json"
     jq -e '[.. | objects | select(.handler? == "reverse_proxy" and .upstreams[0].dial == "127.0.0.1:10025")]
       | length == 1 and .[0].flush_interval == -1' "$TMPDIR/caddy.json"
-    jq -e '([.. | objects | select(.format? == "filter") | .fields."request>uri".actions[]? | select(.type == "delete") | .parameter] | unique | sort) == ["apiKey", "auth", "p", "s", "t"]' "$TMPDIR/caddy.json"
+    jq -e '([.. | objects | select(.format? == "filter") | .fields."request>uri".actions[]? | select(.type == "delete") | .parameter] | unique | sort) == ["apiKey", "auth", "p", "s", "t", "token"]' "$TMPDIR/caddy.json"
 
     trap 'cat "$TMPDIR/caddy.log" >&2' ERR
     python3 ${upstreams} 10023 10024 10025 &

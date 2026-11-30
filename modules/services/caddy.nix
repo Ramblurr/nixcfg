@@ -469,6 +469,7 @@ let
             delete t
             delete s
             delete apiKey
+            delete token
           }
         }
       }
