@@ -2,11 +2,7 @@
 let
   ward = lib.head config.site.net.svc.hosts4.ward;
   mootforge = lib.head config.site.net.data.hosts4.mootforge;
-  steads = [
-    "workstead"
-    "homestead"
-    "outstead"
-  ];
+  steads = import ../../config/moot-wrights.nix;
 in
 {
   modules.microvm-host = {

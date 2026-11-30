@@ -68,12 +68,10 @@
         immich-home = "dewey";
         opencloud-home = "dewey";
         ward = "debord";
-        workstead = "thingstead";
-        homestead = "thingstead";
-        outstead = "thingstead";
         anvil = "mootforge";
         cinder = "mootforge";
-      };
+      }
+      // lib.genAttrs (import ../config/moot-wrights.nix) (_: "thingstead");
     in
     {
       lib.nixcfg = {
