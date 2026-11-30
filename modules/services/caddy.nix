@@ -591,6 +591,7 @@ let
       );
   allPublicHosts = publicHosts;
   caddyEnvironmentFile = "/run/caddy-env/caddy.env";
+  adminSocketPath = "/run/caddy/admin.sock";
   environmentCredentials = {
     DESEC_API_TOKEN = "op://home-ops-prod/desec/api-token";
   }
@@ -606,6 +607,15 @@ let
 in
 {
   options.modules.services.caddy = {
+    adminSocket = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Serve Caddy's admin API on a unix socket only the caddy user can open,
+        instead of on 127.0.0.1:2019 where any local process can reconfigure
+        Caddy.
+      '';
+    };
     defaultRequestBodyMaxSize = lib.mkOption {
       type = lib.types.nullOr lib.types.nonEmptyStr;
       default = null;
@@ -876,7 +886,7 @@ in
         auto_https disable_redirects
         email ${acmeEmail}
         cert_issuer ${lib.trim certificateIssuer}
-        admin 127.0.0.1:2019
+        admin ${if cfg.adminSocket then "unix/${adminSocketPath}|0600" else "127.0.0.1:2019"}
         servers :${toString cfg.edge.httpsPort} {
           protocols ${lib.concatStringsSep " " cfg.edge.protocols}
           strict_sni_host on
@@ -930,6 +940,7 @@ in
         RestrictNamespaces = true;
         RestrictRealtime = true;
         RestrictSUIDSGID = true;
+        RuntimeDirectory = lib.mkIf cfg.adminSocket [ "caddy" ];
       };
     };
     boot.kernel.sysctl."net.core.rmem_max" = lib.mkDefault 7500000;
