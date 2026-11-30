@@ -29,14 +29,14 @@
 
 let
   pname = "t3code";
-  version = "0.1.12-nightly.20261123.5138";
+  version = "0.1.14-nightly.20261130.5479";
   pnpm = pnpm_11;
 
   src = fetchFromGitHub {
     owner = "pingdotgg";
     repo = "t3code";
     tag = "v${version}";
-    hash = "sha256-bV+P9T6Ry7Qg4k0rpEKGDqWU6Q5u6BNB0AfbC4JhPGE=";
+    hash = "sha256-Ojm4WSNep4Xx3HIeG/mVGzCHd5gy8yjsuD5G/cZ+fqk=";
   };
 
   # The web build's third-party-licenses vite plugin downloads SPDX license
@@ -57,7 +57,7 @@ let
     sourceRoot = "${src.name}/native/resource-monitor";
     # inspects the test process's own RSS via procfs, 0 on some builders
     checkFlags = [ "--skip=tests::loads_details_when_an_existing_process_becomes_selected" ];
-    cargoHash = "sha256-5cmG2daM1bVOA23gjjoalbx0fEL1hmqV6WZov0sUZp8=";
+    cargoHash = "sha256-QartZALjE2BxgfKcV3CJjtG6oSNE/Vcbz2ESx1UrRbk=";
   };
 
   platformKey =
@@ -129,7 +129,7 @@ stdenv.mkDerivation {
       pnpmWorkspaces
       ;
     fetcherVersion = 4;
-    hash = "sha256-/oMaJ6mxUjZUQCAfOQw8dtogS99P3r65+1H25NaO+iI=";
+    hash = "sha256-mtciYCaN3/pBRUFTUogvgbOqs32yxSote2WEUn0ZyO8=";
   };
 
   nativeBuildInputs = [
