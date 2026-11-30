@@ -19,11 +19,9 @@ pkgs.testers.runNixOSTest {
     };
     systemd.services.idp-client = {
       wantedBy = [ "multi-user.target" ];
-      after = [ "dnsdist.service" ];
       reloadIfChanged = true;
       environment.GENERATION = "base";
       serviceConfig = {
-        ExecStartPre = "${getent} ahostsv4 id.example.test";
         ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
         ExecReload = "${getent} ahostsv4 id.example.test";
       };
