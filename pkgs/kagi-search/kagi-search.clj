@@ -11,7 +11,7 @@
            [java.nio.charset StandardCharsets]
            [java.security MessageDigest]
            [java.time LocalDate]
-           [java.util.concurrent TimeUnit TimeoutException]))
+           [java.util.concurrent ExecutionException Future TimeUnit TimeoutException]))
 
 (def engines
   {:kagi {:summary nil}
@@ -195,53 +195,68 @@
       {:day today :calls (inc calls) :allowed true}
       {:day today :calls calls :allowed false})))
 
-(defn search-kagi!
-  [{:keys [kagi-url kagi-key kagi-timeout-ms]} body]
-  (let [response (http/post kagi-url {:headers {"authorization" (str "Bearer " kagi-key)
-                                                "content-type" "application/json"}
-                                      :body (json/generate-string body)
-                                      :timeout kagi-timeout-ms
-                                      :throw false})]
-    (when-not (= 200 (:status response))
-      (throw (ex-info (str "Kagi answered HTTP " (:status response)) {})))
-    (json/parse-string (:body response) true)))
+(defn failure
+  "Return an exception carrying `description`, the only text of it the service logs."
+  [description]
+  (ex-info description {:failure description}))
 
-(defn summarize!
-  [{:keys [llm-url llm-model summary-timeout-ms]} query sources]
-  (let [call (future
-               (let [response (http/post (str (str/replace llm-url #"/+$" "") "/chat/completions")
-                                         {:headers {"content-type" "application/json"}
-                                          :body (json/generate-string {:model llm-model
-                                                                       :messages (summary-messages query sources)
-                                                                       :max_tokens 300})
-                                          :timeout summary-timeout-ms
-                                          :throw false})]
-                 (if (= 200 (:status response))
-                   (summary-answer (json/parse-string (:body response) true))
-                   (throw (ex-info (str "LLM answered HTTP " (:status response)) {})))))]
+(defn failure-description
+  "Return a log description of `e` that carries no request data or credentials."
+  [e]
+  (or (:failure (ex-data e)) (.getName (class e))))
+
+(defn before-deadline!
+  "Return the result of `f` run on another thread, or interrupt it and throw when
+  it is still running at `deadline`, a `System/nanoTime` value."
+  [deadline f]
+  (let [call (future (f))]
     (try
-      (.get ^java.util.concurrent.Future call summary-timeout-ms TimeUnit/MILLISECONDS)
+      (.get ^Future call (- deadline (System/nanoTime)) TimeUnit/NANOSECONDS)
       (catch TimeoutException _
         (future-cancel call)
-        (throw (ex-info "summary timed out" {}))))))
+        (throw (failure "deadline passed")))
+      (catch ExecutionException e
+        (throw (ex-cause e))))))
+
+(defn post-json!
+  "POST `body` as JSON and return the parsed 200 response, all before `deadline`."
+  [deadline service url headers body]
+  (before-deadline! deadline
+                    #(let [response (http/post url {:headers (assoc headers "content-type" "application/json")
+                                                    :body (json/generate-string body)
+                                                    :throw false})]
+                       (when-not (= 200 (:status response))
+                         (throw (failure (str service " answered HTTP " (:status response)))))
+                       (json/parse-string (:body response) true))))
+
+(defn search-kagi!
+  [{:keys [kagi-url kagi-key]} deadline body]
+  (post-json! deadline "Kagi" kagi-url {"authorization" (str "Bearer " kagi-key)} body))
+
+(defn summarize!
+  [{:keys [llm-url llm-model]} deadline query sources]
+  (summary-answer
+   (post-json! deadline "LLM" (str (str/replace llm-url #"/+$" "") "/chat/completions") {}
+               {:model llm-model :messages (summary-messages query sources) :max_tokens 300})))
 
 (defn log [& parts]
   (binding [*out* *err*] (println (str/join " " parts))))
 
 (defn search!
   [config counter request]
-  (let [engine (engines (:engine request))
+  (let [deadline (+ (System/nanoTime) (* 1000000 (:deadline-ms config)))
+        engine (engines (:engine request))
         summary (:summary engine)]
     (if-not (:allowed (swap! counter spent (LocalDate/now) (:daily-cap config)))
       (do (log "daily Kagi cap reached; returning no results")
           (searxng-response request [] nil []))
-      (let [kagi (search-kagi! config (kagi-query request engine))
+      (let [kagi (search-kagi! config deadline (kagi-query request engine))
             results (search-results kagi)
             sources (when (and summary (:llm-url config) (seq results)) (summary-sources summary kagi))
             answer (when (seq sources)
-                     (try (summarize! config (:query request) sources)
+                     (try (summarize! config deadline (:query request) sources)
                           (catch Exception e
-                            (log "summary unavailable:" (ex-message (or (ex-cause e) e)))
+                            (log "summary unavailable:" (failure-description e))
                             nil)))]
         (searxng-response request results answer sources)))))
 
@@ -267,7 +282,7 @@
           :else (try
                   (json-response 200 (search! config counter request))
                   (catch Exception e
-                    (log "search failed:" (ex-message e))
+                    (log "search failed:" (failure-description e))
                     (json-response 502 {:error "search backend failed"}))))))))
 
 (defn start!
@@ -293,8 +308,7 @@
      :default-engine (keyword (get env "DEFAULT_ENGINE" "kagi-summary"))
      :daily-cap (parse-long (get env "DAILY_CAP" "500"))
      :exempt-addresses (set (remove str/blank? (map str/trim (str/split (get env "EXEMPT_ADDRESSES" "") #","))))
-     :kagi-timeout-ms (parse-long (get env "KAGI_TIMEOUT_MS" "10000"))
-     :summary-timeout-ms (parse-long (get env "SUMMARY_TIMEOUT_MS" "12000"))}))
+     :deadline-ms (parse-long (get env "DEADLINE_MS" "20000"))}))
 
 (defn -main
   "Start the service from the environment and wait until shutdown."

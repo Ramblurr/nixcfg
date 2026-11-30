@@ -8,10 +8,23 @@
             [clojure.test :refer [deftest is run-tests testing]]
             [kagi-search.server :as sut]
             [org.httpkit.server :as server])
-  (:import [java.net ServerSocket]))
+  (:import [java.net InetAddress ServerSocket]))
 
 (defn free-port []
   (with-open [socket (ServerSocket. 0)] (.getLocalPort socket)))
+
+(defn elapsed-ms [started]
+  (/ (- (System/nanoTime) started) 1e6))
+
+(defn logged
+  "Return `f`'s result and what the service wrote to the root `*err*`, which its threads use."
+  [f]
+  (let [sink (java.io.StringWriter.)
+        original (atom nil)]
+    (alter-var-root #'*err* (fn [err] (reset! original err) (java.io.PrintWriter. sink true)))
+    (try
+      [(f) (str sink)]
+      (finally (alter-var-root #'*err* (constantly @original))))))
 
 (defn subwave-parse
   "Port of SUB/WAVE's parseSearxngResponse (controller/src/skills/web-search.ts at d03728c5)."
@@ -69,7 +82,7 @@
                                  :kagi-key "kagi-fixture-key" :token "service-fixture-token"
                                  :llm-url (str (:url llm-stub) "/v1") :llm-model "claude-haiku-5-5"
                                  :default-engine :kagi-summary :daily-cap 100 :exempt-addresses #{}
-                                 :kagi-timeout-ms 2000 :summary-timeout-ms 500}
+                                 :deadline-ms 2000}
                                 config))]
     (try
       (f {:kagi kagi-stub :llm llm-stub :origin (str "http://127.0.0.1:" port)})
@@ -196,7 +209,7 @@
         (is (= 2 (count @(:requests kagi))))))))
 
 (deftest a-failed-or-late-summary-keeps-the-results
-  (doseq [[label llm config] [["late" (fn [_] (try (Thread/sleep 1000) (catch InterruptedException _)) (completion "too late")) {}]
+  (doseq [[label llm config] [["late" (fn [_] (try (Thread/sleep 1000) (catch InterruptedException _)) (completion "too late")) {:deadline-ms 500}]
                               ["error" (fn [_] {:status 500 :body "boom"}) {}]
                               ["declined" (fn [_] (completion "NONE")) {}]
                               ["unconfigured" nil {:llm-url nil}]]]
@@ -204,10 +217,49 @@
       (with-service {:llm llm :config config}
         (fn [{:keys [origin]}]
           (let [started (System/nanoTime)
-                {:keys [status json]} (search origin "q=x" bearer)
-                elapsed-ms (/ (- (System/nanoTime) started) 1e6)]
+                {:keys [status json]} (search origin "q=x" bearer)]
             (is (= [200 "" 10 []] [status (:answer (subwave-parse json)) (count (get json "results")) (get json "infoboxes")]))
-            (is (< elapsed-ms 1500))))))))
+            (is (< (elapsed-ms started) 1500))))))))
+
+(deftest the-summary-gets-only-what-is-left-of-the-deadline
+  (with-service {:kagi (fn [_] (Thread/sleep 300) (json-ok (kagi-body (map kagi-hit (range 1 13)))))
+                 :llm (fn [_] (try (Thread/sleep 1000) (catch InterruptedException _)) (completion "too late"))
+                 :config {:deadline-ms 500}}
+    (fn [{:keys [origin]}]
+      (let [started (System/nanoTime)
+            {:keys [status json]} (search origin "q=x" bearer)]
+        (is (= [200 "" 10] [status (:answer (subwave-parse json)) (count (get json "results"))]))
+        (is (< (elapsed-ms started) 800))))))
+
+(defn stalling-server
+  "Start a server that answers one request with headers and one body byte, then
+  stalls; :hung-up delivers when the client closes the connection."
+  []
+  (let [socket (ServerSocket. 0 1 (InetAddress/getLoopbackAddress))
+        hung-up (promise)]
+    (future
+      (with-open [connection (.accept socket)]
+        (doto (.getOutputStream connection)
+          (.write (.getBytes "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{"))
+          .flush)
+        (.setSoTimeout connection 5000)
+        (let [in (.getInputStream connection)]
+          (try (while (not= -1 (.read in))) (catch java.io.IOException _)))
+        (deliver hung-up (System/nanoTime))))
+    {:url (str "http://127.0.0.1:" (.getLocalPort socket)) :hung-up hung-up :stop #(.close socket)}))
+
+(deftest a-stalled-kagi-body-ends-at-the-deadline
+  (let [{:keys [url hung-up stop]} (stalling-server)]
+    (try
+      (with-service {:config {:kagi-url url :deadline-ms 400}}
+        (fn [{:keys [origin]}]
+          (let [started (System/nanoTime)
+                {:keys [status json]} (search origin "q=x" bearer)]
+            (is (= [502 {"error" "search backend failed"}] [status json]))
+            (is (< (elapsed-ms started) 800))
+            (is (< (/ (- (deref hung-up 2000 Long/MAX_VALUE) started) 1e6) 1000)))))
+      (finally (stop)))))
+
 (deftest entities-and-block-tags-become-plain-text
   (with-service {:kagi (fn [_] (json-ok (kagi-body [{:url "https://example.test/1"
                                                      :title "Caf&#233; Tacvba&rsquo;s &ldquo;Re&rdquo; &amp;lt;b&amp;gt;"
@@ -218,6 +270,18 @@
                          :content "Album Released 1994 Ingrata Las Flores Line break \u2014 more\u2026 &bogus; &#0;"}]}
              (subwave-parse (:json (search origin "q=x" bearer))))))))
 
+(deftest failures-are-logged-without-their-messages
+  (doseq [[label options line] [["unparsable Kagi body"
+                                 {:kagi (fn [_] {:status 200 :headers {"content-type" "application/json"}
+                                                 :body "Kagi echoed the-private-query"})}
+                                 "search failed: com.fasterxml.jackson.core.JsonParseException"]
+                                ["header the client rejects"
+                                 {:config {:kagi-key "kagi-private\nkey"}}
+                                 "search failed: java.lang.IllegalArgumentException"]]]
+    (testing label
+      (let [[status log] (logged #(with-service options
+                                    (fn [{:keys [origin]}] (:status (search origin "q=the-private-query" bearer)))))]
+        (is (= [502 [line]] [status (str/split-lines log)]))))))
 
 (deftest kagi-failure-is-a-bad-gateway
   (with-service {:kagi (fn [_] {:status 401 :headers {"content-type" "application/json"}
