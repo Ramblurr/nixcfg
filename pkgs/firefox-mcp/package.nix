@@ -12,16 +12,16 @@
 
 buildNpmPackage (finalAttrs: {
   pname = "firefox-mcp";
-  version = "0.11.0";
+  version = "0.11.1";
 
   src = fetchFromGitHub {
     owner = "mozilla";
     repo = "firefox-mcp";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-ELxWz0N7IfRGeE6WlxwH68bqP2ZRmuPVV0z2W10gQGQ=";
+    hash = "sha256-l+PPTG80Gk85Eoul6EXP5PjKXiinM9TUNXy1BmRoV84=";
   };
 
-  npmDepsHash = "sha256-DWVdaLsJINQ0EloydHX2KjvY1AfpyEeO5saYiF1Pdvw=";
+  npmDepsHash = "sha256-wgvE5p1wSrPhZ5BL+Ez2T1zAn2vb55yHcWozqgNtTEw=";
 
   env.npm_config_ignore_scripts = "true";
 
