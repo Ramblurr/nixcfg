@@ -130,6 +130,7 @@ let
 
   loadSearchIndexes = pkgs.writeText "musicbrainz-load-search-indexes.sh" ''
     set -euo pipefail
+    shopt -s inherit_errexit
     solr=http://localhost:8983/solr
     dumps=/var/cache/musicbrainz/solr-backups
     backups=/var/solr/data/backups
@@ -137,9 +138,6 @@ let
     expected=(${lib.escapeShellArgs searchCollections})
 
     collections() { curl -fsS "$solr/admin/collections?$1"; }
-    exists() { collections action=LIST | jq -e --arg c "$1" 'any(.collections[]; . == $c)' >/dev/null; }
-    alias_target() { collections action=LISTALIASES | jq -r --arg c "$1" '.aliases[$c] // ""'; }
-    has_documents() { curl -fsS "$solr/$1/select?q.alt=*:*&rows=0" | jq -e '.response.numFound > 0' >/dev/null; }
 
     aliased_replicas_active() {
       collections action=CLUSTERSTATUS | jq -e '.cluster as $k
@@ -148,64 +146,105 @@ let
         | length == 0' >/dev/null
     }
 
-    serving() {
-      local c
-      for c in "''${expected[@]}"; do
-        [ "$(alias_target "$c")" = "''${c}_$1" ] && has_documents "$c" || return 1
+    await_restore() {
+      local state
+      while :; do
+        state=$(collections "action=REQUESTSTATUS&requestid=restore-$1" | jq -er .status.state)
+        case $state in
+          submitted | running) sleep 5 ;;
+          *)
+            echo "$state"
+            return
+            ;;
+        esac
       done
     }
 
+    serving_documents() {
+      local c=$1 target=$2 aliases names
+      aliases=$(collections action=LISTALIASES)
+      names=$(collections action=LIST)
+      if jq -e --arg c "$c" --arg t "$target" '.aliases[$c] == $t' <<<"$aliases" >/dev/null &&
+        jq -e --arg t "$target" 'any(.collections[]; . == $t)' <<<"$names" >/dev/null; then
+        curl -fsS "$solr/$target/select?q.alt=*:*&rows=0" | jq -er .response.numFound
+      else
+        echo 0
+      fi
+    }
+
     restore() {
-      local c=$1 target=$2 state=submitted
-      if [ "$(alias_target "$c")" = "$target" ]; then
+      local c=$1 target=$2 aliases names state documents
+      aliases=$(collections action=LISTALIASES)
+      if jq -e --arg c "$c" --arg t "$target" '.aliases[$c] == $t' <<<"$aliases" >/dev/null; then
         collections "action=DELETEALIAS&name=$c" >/dev/null
       fi
-      if exists "$target"; then
+      names=$(collections action=LIST)
+      if jq -e --arg t "$target" 'any(.collections[]; . == $t)' <<<"$names" >/dev/null; then
         collections "action=DELETE&name=$target" >/dev/null
       fi
       tar -x --zstd -f "$dumps/$c.tar.zst" -C "$backups" "$c/$c"
-      collections "action=RESTORE&collection=$target&name=$c&location=$backups&replicationFactor=1&async=restore-$target" >/dev/null
-      while [ "$state" = submitted ] || [ "$state" = running ]; do
-        sleep 5
-        state=$(collections "action=REQUESTSTATUS&requestid=restore-$target" | jq -r .status.state)
-      done
+      collections "action=RESTORE&collection=$target&name=$c&location=$backups&replicationFactor=1&async=restore-$c" >/dev/null
+      state=$(await_restore "$c")
       rm -rf "''${backups:?}/$c"
-      if [ "$state" != completed ] || ! has_documents "$target"; then
-        echo "Solr restore of $c into $target ended as $state without documents" >&2
+      documents=$(curl -fsS "$solr/$target/select?q.alt=*:*&rows=0" | jq -er .response.numFound)
+      if [ "$state" != completed ] || [ "$documents" -eq 0 ]; then
+        echo "Solr restore of $c into $target ended as $state with $documents documents" >&2
         return 1
       fi
-      if exists "$c"; then
+      names=$(collections action=LIST)
+      if jq -e --arg c "$c" 'any(.collections[]; . == $c)' <<<"$names" >/dev/null; then
         collections "action=DELETE&name=$c" >/dev/null
       fi
       collections "action=CREATEALIAS&name=$c&collections=$target" >/dev/null
     }
 
-    for _ in $(seq 60); do
+    for attempt in $(seq 60); do
       aliased_replicas_active && break
+      if [ "$attempt" -eq 60 ]; then
+        echo "Solr replicas behind the aliases did not become active" >&2
+        exit 1
+      fi
       sleep 5
     done
 
+    for c in "''${expected[@]}"; do
+      await_restore "$c" >/dev/null
+    done
+    collections "action=DELETESTATUS&flush=true" >/dev/null
+
     generation=$(wget -qO- "$base/data/solr-backups/LATEST")
-    if ! serving "$generation"; then
+    missing=()
+    for c in "''${expected[@]}"; do
+      documents=$(serving_documents "$c" "''${c}_$generation")
+      if [ "$documents" -eq 0 ]; then
+        missing+=("$c")
+      fi
+    done
+
+    if [ "''${#missing[@]}" -gt 0 ]; then
       rm -f ${solrLoadedInContainer}
       ${clearDumps "\"$dumps\""}
       fetch-backup-archives
-      generation=$(cat "$dumps/LATEST")
+      fetched=$(cat "$dumps/LATEST")
+      if [ "$fetched" != "$generation" ]; then
+        generation=$fetched
+        missing=("''${expected[@]}")
+      fi
       rm -rf "$backups"
       mkdir -p "$backups"
-      collections "action=DELETESTATUS&flush=true" >/dev/null
-      for c in "''${expected[@]}"; do
-        target=''${c}_$generation
-        if [ "$(alias_target "$c")" != "$target" ] || ! has_documents "$c"; then
-          restore "$c" "$target"
-        fi
-        collections action=LIST | jq -r --arg prefix "''${c}_" --arg target "$target" \
-          '.collections[] | select(startswith($prefix) and . != $target)' |
-          while read -r retired; do
-            collections "action=DELETE&name=$retired" >/dev/null
-          done
+      for c in "''${missing[@]}"; do
+        restore "$c" "''${c}_$generation"
       done
     fi
+
+    names=$(collections action=LIST)
+    for c in "''${expected[@]}"; do
+      jq -r --arg prefix "''${c}_" --arg target "''${c}_$generation" \
+        '.collections[] | select(startswith($prefix) and . != $target)' <<<"$names" |
+        while read -r retired; do
+          collections "action=DELETE&name=$retired" >/dev/null
+        done
+    done
     echo "$generation" > ${solrLoadedInContainer}
     remove-backup-archives
   '';
