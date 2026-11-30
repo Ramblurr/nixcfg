@@ -112,6 +112,7 @@ in
         DynamicUser = true;
         Restart = "on-failure";
         RestartSec = 5;
+        SuccessExitStatus = 143;
         MemoryMax = "512M";
         TasksMax = 128;
         NoNewPrivileges = true;
