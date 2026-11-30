@@ -231,6 +231,8 @@ pkgs.testers.runNixOSTest {
               "'http://x/api/v1/repos/casey/pub/contents/..%2F..%2Fuser'",
               "-I 'http://x/workstead/ghost.git/info/refs?service=git-receive-pack'",
               "'http://x/casey/pub.git/info/refs'",
+              "'http://x/workstead/ghost.git/info/refs?service=x&service=git-receive-pack'",
+              "'http://x/workstead/ghost.git/info/refs?service=git-receive-pack&service=x'",
               "-X POST 'http://x/casey/pub.git/git-upload-pack'",
               "-X POST -H 'Content-Type: application/x-www-form-urlencoded' -d 'token=x' 'http://x/workstead/made.git/git-receive-pack'",
           ]:

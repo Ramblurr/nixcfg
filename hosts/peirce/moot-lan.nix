@@ -72,7 +72,7 @@ in
       @git_refs {
         method GET
         path_regexp ^/[^/]+/[^/]+/info/refs$
-        query service=git-upload-pack service=git-receive-pack
+        expression `{http.request.uri.query}.matches('^service=git-(upload|receive)-pack$')`
       }
       @git_rpc {
         method POST
