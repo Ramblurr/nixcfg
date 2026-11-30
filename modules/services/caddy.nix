@@ -453,6 +453,21 @@ let
       ''}
     '';
 
+  redactedJsonFormat = ''
+    format filter {
+      wrap json
+      fields {
+        request>uri query {
+          delete auth
+          delete p
+          delete t
+          delete s
+          delete apiKey
+          delete token
+        }
+      }
+    }
+  '';
   mkAccessLog = ''
     log {
       output file ${cfg.edge.accessLog} {
@@ -460,19 +475,7 @@ let
         roll_keep 10
         roll_keep_for 720h
       }
-      format filter {
-        wrap json
-        fields {
-          request>uri query {
-            delete auth
-            delete p
-            delete t
-            delete s
-            delete apiKey
-            delete token
-          }
-        }
-      }
+      ${redactedJsonFormat}
     }
   '';
   managedSiteAddresses =
@@ -833,6 +836,10 @@ in
       package = pkgs.caddy-with-security;
       environmentFile = caddyEnvironmentFile;
       openFirewall = false;
+      logFormat = ''
+        level ERROR
+        ${redactedJsonFormat}
+      '';
       globalConfig = ''
         auto_https disable_redirects
         email ${acmeEmail}

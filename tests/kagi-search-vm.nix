@@ -10,31 +10,30 @@ pkgs.testers.runNixOSTest {
   nodes = {
     server =
       { config, ... }:
-      let
-        route = config.modules.services.caddy.routes.kagi-search;
-      in
       {
         imports = [
           ../modules/motd.nix
+          ../modules/services/caddy.nix
           ../modules/services/kagi-search.nix
         ];
-        options.modules.services = {
-          onepassword-systemd-credentials = {
-            enable = lib.mkEnableOption "fixture provider";
-            consumers = lib.mkOption {
-              type = lib.types.attrsOf (lib.types.attrsOf lib.types.str);
-              default = { };
-            };
-          };
-          caddy.routes = lib.mkOption {
-            type = lib.types.attrsOf lib.types.attrs;
+        options.environment.persistence = lib.mkOption {
+          type = lib.types.attrsOf lib.types.anything;
+          default = { };
+        };
+        options.modules.services.onepassword-systemd-credentials = {
+          enable = lib.mkEnableOption "fixture provider";
+          consumers = lib.mkOption {
+            type = lib.types.attrsOf (lib.types.attrsOf lib.types.str);
             default = { };
           };
         };
         config = {
           networking.extraHosts = "${config.networking.primaryIPAddress} search.example.test";
-          networking.firewall.allowedTCPPorts = [ 80 ];
           modules.services.onepassword-systemd-credentials.enable = true;
+          modules.services.caddy.edge = {
+            certificateDomains = [ "example.test" ];
+            acmeEmail = "admin@example.test";
+          };
           modules.services.kagi-search = {
             enable = true;
             domain = "search.example.test";
@@ -49,6 +48,10 @@ pkgs.testers.runNixOSTest {
           };
           environment.etc."kagi-search-test/kagi-api-key".text = kagiKey;
           environment.etc."kagi-search-test/service-token".text = token;
+          environment.etc."kagi-search-test/desec-api-token".text = "desec-fixture";
+          systemd.services.caddy-env-setup.serviceConfig.LoadCredential = [
+            "DESEC_API_TOKEN:/etc/kagi-search-test/desec-api-token"
+          ];
           systemd.services.kagi-search = {
             after = [ "kagi-stub.service" ];
             environment.KAGI_URL = "http://127.0.0.1:9100/api/v1/search";
@@ -61,22 +64,14 @@ pkgs.testers.runNixOSTest {
             wantedBy = [ "multi-user.target" ];
             serviceConfig.ExecStart = "${lib.getExe pkgs.python3} ${./kagi-search-stub.py} 9100 /tmp/stub.log";
           };
-          services.caddy = {
-            enable = true;
-            extraConfig = ''
-              http://${route.publicHost} {
-                @allowed remote_ip ${lib.concatStringsSep " " route.allowedRemoteIPs}
-                handle @allowed {
-                  reverse_proxy ${route.upstream} {
-                    ${lib.concatStrings (
-                      lib.mapAttrsToList (header: value: "header_up ${header} \"${value}\"\n") route.requestHeaders
-                    )}
-                  }
-                }
-                respond 403
-              }
-            '';
-          };
+          services.caddy.globalConfig = lib.mkForce ''
+            log {
+              ${config.services.caddy.logFormat}
+            }
+            auto_https disable_redirects
+            skip_install_trust
+            cert_issuer internal
+          '';
           environment.systemPackages = [ pkgs.curl ];
         };
       };
@@ -101,7 +96,7 @@ pkgs.testers.runNixOSTest {
       import json
 
       def search(machine, query, headers=""):
-          out = machine.succeed(f"curl -sS {headers} -w '\\n%{{http_code}}' 'http://search.example.test/search?{query}'")
+          out = machine.succeed(f"curl -sSk {headers} -w '\\n%{{http_code}}' 'https://search.example.test/search?{query}'")
           body, status = out.rsplit("\n", 1)
           return int(status), (json.loads(body) if body.startswith("{") else None)
 
@@ -110,7 +105,8 @@ pkgs.testers.runNixOSTest {
       server.wait_for_unit("kagi-search.service")
       server.wait_for_open_port(10026)
       server.wait_for_unit("caddy.service")
-      server.wait_for_open_port(80)
+      server.wait_for_open_port(443)
+      server.wait_until_succeeds("curl -sSfk -o /dev/null https://search.example.test/healthz")
       client.wait_for_unit("multi-user.target")
 
       with subtest("the server's own address needs no token"):
@@ -147,5 +143,16 @@ pkgs.testers.runNixOSTest {
           pid = server.succeed("systemctl show kagi-search -p MainPID --value").strip()
           server.succeed(f"grep -q 'NoNewPrivs:.*1' /proc/{pid}/status")
           server.fail("grep -F ${token} $(readlink -f /etc/systemd/system/kagi-search.service)")
+
+      with subtest("with the backend down, Caddy's logs drop query credentials"):
+          server.succeed("systemctl stop kagi-search")
+          status, _ = search(client, "q=backend-down&token=${token}&apiKey=api-key-fixture&t=subsonic-t-fixture&s=subsonic-s-fixture")
+          assert status == 502, status
+          server.wait_until_succeeds("journalctl -u caddy --no-pager | grep -F backend-down", timeout=30)
+          server.wait_until_succeeds("grep -F backend-down /var/log/caddy/access.log", timeout=30)
+          for secret in ["${token}", "api-key-fixture", "subsonic-t-fixture", "subsonic-s-fixture"]:
+              server.fail(f"journalctl -u caddy --no-pager | grep -F {secret}")
+              server.fail(f"grep -F {secret} /var/log/caddy/access.log")
+          server.succeed("journalctl -u caddy --no-pager | grep -F '\"uri\":\"/search?q=backend-down\"'")
     '';
 }
