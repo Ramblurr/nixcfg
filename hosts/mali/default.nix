@@ -167,7 +167,6 @@ in
     ])
     // {
       k8s-nfs.gid = 2000;
-      proxmox.gid = 1004;
       zigbee2mqtt.gid = 1006;
       roon.gid = 1017;
       hassos.gid = 1018;
@@ -193,11 +192,6 @@ in
         openssh.authorizedKeys.keys = [
           ''command="${pkgs.rrsync}/bin/rrsync /mnt/tank2/backups/zigbee2mqtt/",restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIILApoRF9K7265hxTEI9Frq4VEqpfeili/LdVfnt1zz4''
         ];
-      };
-      proxmox = {
-        group = "proxmox";
-        uid = 1004;
-        isSystemUser = true;
       };
       roon = {
         group = "roon";

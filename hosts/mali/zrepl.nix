@@ -147,7 +147,6 @@ in
               "tank2/media<" = false;
               "tank2/media/music/mine" = true;
               "tank2/replication<" = false;
-              "tank2/proxmox<" = false;
               "tank2/backups/gamsjaegers<" = false;
             };
             # "send.compressed" = true;
@@ -197,7 +196,6 @@ in
               "tank2/replication/dewey/rpool/encrypted/safe/vms<" = true;
               "tank2/replication/peirce<" = false;
               "tank2/replication/peirce/rpool/encrypted/safe<" = true;
-              "tank2/proxmox<" = false;
               "tank2/backups/gamsjaegers<" = false;
             };
             # "send.compressed" = true;
@@ -236,7 +234,6 @@ in
               # The receive root has no snapshots; export its backed-up descendants only.
               "tank2/replication/peirce<" = false;
               "tank2/replication/peirce/rpool/encrypted/safe<" = true;
-              "tank2/proxmox<" = false;
               "tank2/backups/gamsjaegers<" = false;
             };
             # "send.compressed" = true;

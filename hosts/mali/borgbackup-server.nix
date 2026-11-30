@@ -42,12 +42,6 @@ in
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDu4mlO4RTeRKGY0Whb2r0u9iM2I6+Rr2hKlQhhlLv25"
       ];
     };
-    proxmox = {
-      path = "/mnt/tank2/backups/borg_repos/proxmox";
-      authorizedKeys = [
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDVhO6fCS/WBKebnGaNLxUDg5jWyMTv7nXvirPONXY3a"
-      ];
-    };
   };
   systemd.services = lib.mapAttrs' (repo: repoCfg: {
     name = "borgbackup-compact-${repo}";
