@@ -9,6 +9,8 @@
 
       home.packages = [ pkgs.qobuz-dl ];
 
+      xdg.configFile."beets/plugins/brainzmashua.py".source = ./beets-brainzmash-ua.py;
+
       programs.beets = {
         enable = true;
 
@@ -41,6 +43,13 @@
           embedart.auto = true;
           per_disc_numbering = true;
           ui.color = true;
+          musicbrainz = {
+            host = "api.brainzmash.cc";
+            https = true;
+            ratelimit = 2;
+            ratelimit_interval = 1;
+          };
+          pluginpath = [ "~/.config/beets/plugins" ];
           plugins = [
             "musicbrainz"
             "badfiles"
@@ -65,6 +74,7 @@
             "rewrite"
             "scrub"
             "types"
+            "brainzmashua"
           ];
           replaygain = {
             backend = "ffmpeg";
