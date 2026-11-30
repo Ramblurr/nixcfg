@@ -28,7 +28,8 @@ in
     };
     links = {
       "10-eno1" = {
-        matchConfig.PermanentMACAddress = local.eno1.hwaddr;
+        matchConfig.PermanentMACAddress =
+          config.repo.secrets.site.site.hosts.thingstead.interfaces.eno1.hwaddr;
         linkConfig.Name = "eno1";
       };
       "10-enp6s0" = {

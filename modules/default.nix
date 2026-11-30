@@ -151,6 +151,7 @@
     ./services/ts-egress.nix
     ./services/ts-broker.nix
     ./services/tubearchivist.nix
+    ./services/ups-network.nix
     ./services/udpbroadcastrelay.nix
     ./services/zfs-backup-check.nix
     ./services/nomad.nix

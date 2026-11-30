@@ -14,6 +14,7 @@ in
   imports = [
     ./gatus.nix
     ./gatus-heartbeats.nix
+    ./ups.nix
   ];
 
   options.site = {

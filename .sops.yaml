@@ -152,3 +152,14 @@ creation_rules:
           - *peirce
         merge:
           - *admin-group
+  - path_regex: configs/ups/.*\.sops\.ya?ml$
+    key_groups:
+      - age:
+          - *mali
+          - *debord
+          - *dewey
+          - *mootforge
+          - *thingstead
+          - *addams
+        merge:
+          - *admin-group

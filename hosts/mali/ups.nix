@@ -3,11 +3,14 @@
   lib,
   ...
 }:
+let
+  inherit (config.site.ups) name;
+in
 {
   powerManagement.cpuFreqGovernor = lib.mkDefault "powersave";
   power.ups = {
     enable = true;
-    ups."apc" = {
+    ups.${name} = {
       driver = "usbhid-ups";
       port = "auto";
       description = "APC UPS";
@@ -24,8 +27,8 @@
       };
     };
     upsmon = {
-      monitor."apc" = {
-        system = "apc@localhost:3493";
+      monitor.${name} = {
+        system = "${name}@127.0.0.1";
         user = "upsmon";
         passwordFile = config.sops.secrets.upsAdminPassword.path;
         powerValue = 1;

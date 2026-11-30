@@ -123,6 +123,17 @@ in
       router = "addams";
     };
   };
+  site.ups = {
+    name = "apc";
+    server = "mali";
+    clients = {
+      dewey = 10;
+      mootforge = 10;
+      thingstead = 10;
+      debord = 30;
+      addams = null;
+    };
+  };
   site.net.iot = {
     vlan = 50;
     domainName = "iot.${domain}";
