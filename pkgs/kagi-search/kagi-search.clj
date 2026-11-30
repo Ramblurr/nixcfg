@@ -207,11 +207,12 @@
 
 (defn search!
   [config counter request]
-  (let [{:keys [summary]} (engines (:engine request))]
+  (let [engine (engines (:engine request))
+        summary (:summary engine)]
     (if-not (:allowed (swap! counter spent (LocalDate/now) (:daily-cap config)))
       (do (log "daily Kagi cap reached; returning no results")
           (searxng-response request [] nil []))
-      (let [kagi (search-kagi! config (kagi-query request {:summary summary}))
+      (let [kagi (search-kagi! config (kagi-query request engine))
             results (search-results kagi)
             sources (when (and summary (:llm-url config) (seq results)) (summary-sources summary kagi))
             answer (when (seq sources)
