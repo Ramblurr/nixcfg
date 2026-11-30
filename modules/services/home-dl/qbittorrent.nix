@@ -252,6 +252,21 @@ in
       ];
     };
 
+    networking.nftables.enable = true;
+    networking.nftables.tables."${namespace}-auth" = {
+      family = "inet";
+      content = ''
+        chain forward {
+          type filter hook forward priority -10; policy accept;
+          oifname "${namespace}-br" tcp dport { ${
+            lib.concatMapStringsSep ", " (
+              mapping: toString mapping.to
+            ) config.vpnNamespaces.${namespace}.portMappings
+          } } counter drop
+        }
+      '';
+    };
+
     # VPN-Confinement uses the integer sysctl form while Tailscale uses a
     # boolean. Normalize the equivalent values so NixOS can merge them.
     boot.kernel.sysctl."net.ipv6.conf.all.forwarding" = lib.mkForce 1;
@@ -326,6 +341,8 @@ in
     };
 
     systemd.services.qbittorrent = {
+      after = [ "nftables.service" ];
+      requires = [ "nftables.service" ];
       vpnConfinement = {
         enable = true;
         vpnNamespace = namespace;

@@ -284,6 +284,12 @@ assert
     };
   };
 assert config.modules.services.caddy.routes.qbittorrent.upstream == "http://127.0.0.1:10019";
+assert config.networking.nftables.enable;
+assert config.networking.nftables.tables.qbtvpn-auth.family == "inet";
+assert lib.hasInfix ''oifname "qbtvpn-br" tcp dport { 8085 } counter drop''
+  config.networking.nftables.tables.qbtvpn-auth.content;
+assert lib.elem "nftables.service" config.systemd.services.qbittorrent.requires;
+assert lib.elem "nftables.service" config.systemd.services.qbittorrent.after;
 assert !(lib.hasInfix "gluetun" (lib.toLower parentWithoutImport));
 pkgs.runCommand "home-dl-qbittorrent" { } ''
   ${pkgs.jq}/bin/jq -e '
