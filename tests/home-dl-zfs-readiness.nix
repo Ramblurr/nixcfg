@@ -17,7 +17,10 @@ let
       ../modules/motd.nix
       ../modules/services/home-dl.nix
       {
-        disabledModules = [ ../modules/services/home-dl/qbittorrent.nix ];
+        disabledModules = [
+          ../modules/services/home-dl/qbittorrent.nix
+          ../modules/services/home-dl/slskd.nix
+        ];
         options = {
           modules.networking.systemd-netns-private = lib.mkOption {
             type = lib.types.attrs;
@@ -73,6 +76,7 @@ let
     "qbittorrent"
     "radarr"
     "sabnzbd"
+    "slskd"
     "sonarr"
   ];
   quiUnit = services.qui;

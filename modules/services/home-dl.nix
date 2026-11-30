@@ -48,6 +48,7 @@ let
     "qbittorrent"
     "radarr"
     "sabnzbd"
+    "slskd"
     "sonarr"
   ];
   stateServices = downloadServices ++ [
@@ -97,7 +98,10 @@ let
   };
 in
 {
-  imports = [ ./home-dl/qbittorrent.nix ];
+  imports = [
+    ./home-dl/qbittorrent.nix
+    ./home-dl/slskd.nix
+  ];
   options.modules.services.home-dl = {
     enable = lib.mkEnableOption "home-dl";
     baseDomain = lib.mkOption {
