@@ -13,6 +13,11 @@ let
   maliPrefix = "zrepl_";
   secret = name: config.sops.secrets."zrepl/${name}".path;
   snapshotAge = pkgs.callPackage ../../pkgs/zfs-snapshot-age.nix { zfs = config.boot.zfs.package; };
+  attemptErrors = ''
+    .Jobs.pull_mali.pull.Replication.Attempts[-1] // {State: "no-attempt"}
+    | (select(.State | test("error|no-attempt")) | "attempt: \(.State)"),
+      (.Filesystems[]? | select(.State | test("error")) | "\(.Info.Name): \(.State)")
+  '';
   keepNonPrefixed = prefix: {
     type = "regex";
     negate = true;
@@ -119,9 +124,17 @@ in
     wants = [ "network-online.target" ];
     serviceConfig.Type = "oneshot";
     script = ''
+      set -o pipefail
       url=${lib.escapeShellArg ludwig.zreplHealthcheckUrl}
       if ! ${lib.getExe snapshotAge} ${receiveRoot}/tank2 "1 day ago"; then
         url="$url/fail"
+      fi
+      if ! errors=$(${lib.getExe' config.services.zrepl.package "zrepl"} status --mode raw | ${lib.getExe pkgs.jq} -r ${lib.escapeShellArg attemptErrors}); then
+        errors="zrepl status unavailable"
+      fi
+      if [[ -n "$errors" ]]; then
+        echo "$errors" >&2
+        url="''${url%/fail}/fail"
       fi
       ${lib.getExe pkgs.curl} -fsS -m 10 --retry 5 -o /dev/null "$url"
     '';
