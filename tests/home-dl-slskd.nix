@@ -97,6 +97,13 @@ let
   };
   inherit (evaluated) config;
   slskd = config.systemd.services.slskd;
+  envSetup = config.systemd.services.slskd-env-setup;
+  envSetupScript = pkgs.writeShellScript "slskd-env-setup" (
+    lib.replaceStrings [ "/run/slskd-env/slskd.env" ] [ "$OUT_ENV" ] envSetup.script
+  );
+  guardLine = lib.findFirst (lib.hasInfix ''oifname "qbtvpn-br"'') "" (
+    lib.splitString "\n" config.networking.nftables.tables.qbtvpn-auth.content
+  );
   inbox = config.fileSystems."/mnt/mali/fast/downloads/music/inbox";
   credentialProvider = config.modules.services.onepassword-systemd-credentials;
   nfsMounts = [
@@ -138,8 +145,18 @@ assert lib.elem "d /var/lib/private/home-dl/slskd 0770 media media" config.syste
 assert lib.elem "d /mnt/downloads/soulseek/incomplete 0770 media media"
   config.systemd.tmpfiles.rules;
 assert slskd.serviceConfig.EnvironmentFile == "/run/slskd-env/slskd.env";
-assert lib.elem "slskd-env-setup.service" slskd.requires;
-assert lib.elem "slskd-env-setup.service" slskd.after;
+assert
+  slskd.vpnConfinement.vpnNamespace
+  == config.systemd.services.qbittorrent.vpnConfinement.vpnNamespace;
+assert lib.elem "slskd.service" envSetup.before && lib.elem "slskd.service" envSetup.wantedBy;
+assert lib.elem "slskd-env-setup.service" slskd.partOf;
+assert !(lib.elem "slskd-env-setup.service" slskd.requires);
+assert slskd.serviceConfig.RestartSec == "30s";
+assert lib.elem "nftables.service" slskd.requires && lib.elem "nftables.service" slskd.after;
+assert
+  lib.hasInfix "5030" guardLine
+  && lib.hasInfix "8085" guardLine
+  && lib.hasSuffix "counter drop" guardLine;
 assert
   credentialProvider.consumers.slskd-env-setup == {
     SLSKD_SLSK_USERNAME = "op://home-ops-prod/slskd/soulseek-username";
@@ -156,6 +173,24 @@ pkgs.runCommand "home-dl-slskd" { inherit (slskd.serviceConfig) ExecStart; } ''
     and (.soulseek | has("username") | not)
     and (.soulseek | has("password") | not)
   ' slskd.json >/dev/null
-  ! grep -qiE 'op://|password' "$slskd_yaml"
+  if grep -qiE 'op://|password' "$slskd_yaml"; then
+    echo "slskd YAML contains a credential reference" >&2
+    exit 1
+  fi
+
+  export CREDENTIALS_DIRECTORY=$PWD/creds OUT_ENV=$PWD/slskd.env
+  mkdir creds
+  printf %s 'user-1' > creds/SLSKD_SLSK_USERNAME
+  printf %s 'p@ss word!$x' > creds/SLSKD_SLSK_PASSWORD
+  ${envSetupScript}
+  printf '%s\n' 'SLSKD_SLSK_PASSWORD=p@ss word!$x' 'SLSKD_SLSK_USERNAME=user-1' | diff - slskd.env
+
+  printf %s 'back\slash' > creds/SLSKD_SLSK_PASSWORD
+  rm slskd.env
+  if ${envSetupScript} 2>/dev/null; then
+    echo "env setup accepted a backslash" >&2
+    exit 1
+  fi
+  test ! -e slskd.env
   touch $out
 ''

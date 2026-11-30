@@ -20,6 +20,10 @@ let
   inboxLocalPath = "/mnt/mali/fast/downloads/music/inbox";
   incompleteDir = "/mnt/downloads/soulseek/incomplete";
   environmentFile = "/run/slskd-env/slskd.env";
+  credentials = {
+    SLSKD_SLSK_USERNAME = "op://home-ops-prod/slskd/soulseek-username";
+    SLSKD_SLSK_PASSWORD = "op://home-ops-prod/slskd/soulseek-password";
+  };
   nfsMountDeps = map (path: "${utils.escapeSystemdPath path}.mount") [
     mediaLocalPath
     inboxLocalPath
@@ -34,25 +38,31 @@ in
       fsType = "nfs";
     };
 
-    modules.services.onepassword-systemd-credentials.consumers.slskd-env-setup = {
-      SLSKD_SLSK_USERNAME = "op://home-ops-prod/slskd/soulseek-username";
-      SLSKD_SLSK_PASSWORD = "op://home-ops-prod/slskd/soulseek-password";
-    };
+    modules.services.onepassword-systemd-credentials.consumers.slskd-env-setup = credentials;
 
     systemd.services.slskd-env-setup = {
       description = "Prepare slskd environment from 1Password credentials";
+      before = [ "slskd.service" ];
+      wantedBy = [ "slskd.service" ];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
         RuntimeDirectory = "slskd-env";
         UMask = "0077";
-        Restart = "on-failure";
-        RestartSec = "30s";
       };
       script = ''
-        : > ${environmentFile}
-        printf '%s=%s\n' SLSKD_SLSK_USERNAME "$(cat "$CREDENTIALS_DIRECTORY/SLSKD_SLSK_USERNAME")" >> ${environmentFile}
-        printf '%s=%s\n' SLSKD_SLSK_PASSWORD "$(cat "$CREDENTIALS_DIRECTORY/SLSKD_SLSK_PASSWORD")" >> ${environmentFile}
+        ${lib.concatMapStrings (name: ''
+          cred="$CREDENTIALS_DIRECTORY/${name}"
+          if [ "$(wc -c < "$cred")" -ne "$(LC_ALL=C tr -d '\n\r\0\042\047\134' < "$cred" | wc -c)" ]; then
+            printf '%s must be one line without quotes or backslashes\n' ${name} >&2
+            exit 1
+          fi
+        '') (builtins.attrNames credentials)}
+        {
+          ${lib.concatMapStrings (name: ''
+            printf '%s=%s\n' ${name} "$(cat "$CREDENTIALS_DIRECTORY/${name}")"
+          '') (builtins.attrNames credentials)}
+        } > ${environmentFile}
       '';
     };
 
@@ -80,8 +90,9 @@ in
     };
 
     systemd.services.slskd = {
-      requires = [ "slskd-env-setup.service" ];
-      after = [ "slskd-env-setup.service" ] ++ nfsMountDeps;
+      partOf = [ "slskd-env-setup.service" ];
+      after = [ "nftables.service" ] ++ nfsMountDeps;
+      requires = [ "nftables.service" ];
       bindsTo = nfsMountDeps;
       vpnConfinement = {
         enable = true;
@@ -89,7 +100,7 @@ in
       };
       serviceConfig = {
         BindPaths = [ "${stateDir}:${appDir}" ];
-        ReadWritePaths = [ appDir ];
+        RestartSec = "30s";
         UMask = "0007";
       };
     };
