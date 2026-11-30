@@ -15,7 +15,7 @@
              "rule:"
              "  kind: comment"
              "  not:"
-             "    regex: '^# renovate: docker-image'"]))
+             "    regex: '^# renovate: docker-image( versioning=\\S+)?$'"]))
 
 (def ^:private cli-spec
   {:base {:ref "<ref>"
