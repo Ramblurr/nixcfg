@@ -310,6 +310,14 @@
      :exempt-addresses (set (remove str/blank? (map str/trim (str/split (get env "EXEMPT_ADDRESSES" "") #","))))
      :deadline-ms (parse-long (get env "DEADLINE_MS" "20000"))}))
 
+(defn credential-problems
+  "Return a startup message, without the value, for each credential in `config`
+  that is not one line of visible ASCII characters."
+  [config]
+  (for [[k file] {:kagi-key "kagi-api-key" :token "service-token"}
+        :when (not (re-matches #"[\x21-\x7e]+" (get config k)))]
+    (str file " credential must be one line of visible ASCII characters")))
+
 (defn -main
   "Start the service from the environment and wait until shutdown."
   [& _]
@@ -317,8 +325,8 @@
     (when-not (contains? engines (:default-engine config))
       (log "DEFAULT_ENGINE must be one of" (str/join ", " (map name (keys engines))))
       (System/exit 2))
-    (when (some str/blank? [(:kagi-key config) (:token config)])
-      (log "kagi-api-key and service-token credentials must not be empty")
+    (when-let [problems (seq (credential-problems config))]
+      (run! log problems)
       (System/exit 2))
     (let [stop (start! config)]
       (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable stop))

@@ -2,13 +2,17 @@
 
 #_{:clj-kondo/ignore [:namespace-name-mismatch]}
 (ns kagi-search.server-test
-  (:require [babashka.http-client :as http]
+  (:require [babashka.fs :as fs]
+            [babashka.http-client :as http]
+            [babashka.process :as process]
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests testing]]
             [kagi-search.server :as sut]
             [org.httpkit.server :as server])
   (:import [java.net InetAddress ServerSocket]))
+
+(def service-script (str (.getParent (java.io.File. *file*)) "/../pkgs/kagi-search/kagi-search.clj"))
 
 (defn free-port []
   (with-open [socket (ServerSocket. 0)] (.getLocalPort socket)))
@@ -269,6 +273,22 @@
               :results [{:title "Caf\u00e9 Tacvba\u2019s \u201cRe\u201d &lt;b&gt;"
                          :content "Album Released 1994 Ingrata Las Flores Line break \u2014 more\u2026 &bogus; &#0;"}]}
              (subwave-parse (:json (search origin "q=x" bearer))))))))
+
+(deftest malformed-credentials-stop-startup-without-printing-them
+  (let [credentials (fs/create-temp-dir)]
+    (try
+      (spit (str (fs/path credentials "kagi-api-key")) "kagi-first-line\nkagi-second-line\n")
+      (spit (str (fs/path credentials "service-token")) "token with spaces")
+      (let [running (process/process {:out :string :err :string
+                                      :extra-env {"CREDENTIALS_DIRECTORY" (str credentials)
+                                                  "PORT" (str (free-port))}}
+                                     "bb" service-script)
+            {:keys [exit err]} (deref running 10000 nil)]
+        (when-not exit (process/destroy-tree running))
+        (is (= [2 ["kagi-api-key credential must be one line of visible ASCII characters"
+                   "service-token credential must be one line of visible ASCII characters"]]
+               [exit (str/split-lines (str err))])))
+      (finally (fs/delete-tree credentials)))))
 
 (deftest failures-are-logged-without-their-messages
   (doseq [[label options line] [["unparsable Kagi body"

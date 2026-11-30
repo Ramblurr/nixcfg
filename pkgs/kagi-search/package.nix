@@ -27,10 +27,11 @@ stdenvNoCC.mkDerivation {
   '';
 
   doInstallCheck = true;
+  nativeInstallCheckInputs = [ babashka ];
   installCheckPhase = ''
     runHook preInstallCheck
     export HOME="$TMPDIR"
-    ${lib.getExe babashka} tests/kagi-search_test.clj
+    bb tests/kagi-search_test.clj
     runHook postInstallCheck
   '';
 
