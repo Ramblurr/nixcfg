@@ -85,7 +85,7 @@ in
   };
   home-ops = {
     enable = true;
-    containers.enable = false;
+    containers.enable = true;
     hypervisor.enable = true;
     apps = {
       hindsight.enable = true;
