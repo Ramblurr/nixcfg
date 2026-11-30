@@ -22,20 +22,28 @@ let
           example = "unix:/run/app/http.sock";
           description = "Where ts-plug sends each request: ip:port, or unix:<absolute path>.";
         };
-        nodeUserTag = lib.mkOption {
-          type = lib.types.nullOr lib.types.str;
+        nodeUsers = lib.mkOption {
           default = null;
-          example = "tag:moot-wright";
           description = ''
-            Callers carrying this tag reach the upstream with
-            Tailscale-Node-User set to the first label of their node name;
-            every other caller has it empty.
+            Callers that reach the upstream with Tailscale-Node-User set to
+            the first label of their node name: those carrying tag whose
+            label is in names. Every other caller has it empty.
           '';
-        };
-        supplementaryGroups = lib.mkOption {
-          type = lib.types.listOf lib.types.str;
-          default = [ ];
-          description = "Groups the front needs to open a unix socket upstream.";
+          type = lib.types.nullOr (
+            lib.types.submodule {
+              options = {
+                tag = lib.mkOption {
+                  type = lib.types.str;
+                  example = "tag:moot-wright";
+                  description = "ACL tag the caller's node must carry.";
+                };
+                names = lib.mkOption {
+                  type = lib.types.nonEmptyListOf (lib.types.strMatching "[a-z0-9][a-z0-9-]*");
+                  description = "Node name labels that may become a Tailscale-Node-User.";
+                };
+              };
+            }
+          );
         };
         unit = lib.mkOption {
           type = lib.types.str;
@@ -69,9 +77,11 @@ let
               "-response-header-timeout"
               "0"
             ]
-            ++ lib.optionals (front.nodeUserTag != null) [
+            ++ lib.optionals (front.nodeUsers != null) [
               "-node-user-tag"
-              front.nodeUserTag
+              front.nodeUsers.tag
+              "-node-users"
+              (lib.concatStringsSep "," front.nodeUsers.names)
             ]
           )
         }
@@ -90,7 +100,6 @@ let
 
         User = "moot-lan";
         Group = "moot-lan";
-        SupplementaryGroups = front.supplementaryGroups;
         StateDirectory = front.unit;
         StateDirectoryMode = "0700";
         UMask = "0077";
