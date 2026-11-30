@@ -8,7 +8,14 @@
 let
   cfg = config.modules.microvm-guest.mootWright;
   inherit (cfg) name;
-  inherit (config.repo.secrets.global.domain) tailnet;
+  inherit (config.repo.secrets.global.domain) tailnet work;
+  fronts =
+    lib.mapAttrs (_: node: "https://${node}.${tailnet}")
+      (import ../../config/moot-lan.nix).nodes;
+  codeSearch = {
+    url = "${fronts.src}/mcp/read";
+    description = "Search code across the mirrored dependency repositories.";
+  };
   vm = config.modules.microvm-guest.mootVm;
   agents = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system};
   models = import ../dev/llms/models.nix;
@@ -69,6 +76,14 @@ let
   };
   codex = withPlaceholder "codex" agents.codex "CLIPROXY_API_KEY" { };
   pi = agents.pi.override { useBun = false; };
+  nixbotCli = pkgs.writeShellScriptBin "nixbot-cli" ''
+    export PATH=${lib.makeBinPath [ pkgs.git ]}:$PATH
+    export NIXBOT_URL=${fronts.ci}
+    export NIXBOT_CLI_DEFAULT_FORGE=gitea
+    exec ${lib.getExe pkgs.babashka} \
+      -Dhttps.proxyHost=${vm.network.hostAddress} -Dhttps.proxyPort=${toString vm.network.proxyPort} \
+      ${pkgs.nixbot-cli.src}/nixbot-cli "$@"
+  '';
   antigravity = agents.antigravity-cli;
   t3 = pkgs.t3code.override {
     providerPackages = [
@@ -91,6 +106,10 @@ let
     promptCacheTtl = "1h";
     env.ANTHROPIC_BASE_URL = cfg.cliproxy.url;
   };
+  claudeState.mcpServers.code-search = {
+    type = "http";
+    inherit (codeSearch) url;
+  };
   codexSettings = {
     model = models.defaults.codex;
     model_provider = "cliproxy";
@@ -101,13 +120,20 @@ let
       requires_openai_auth = false;
       env_key = "CLIPROXY_API_KEY";
     };
+    mcp_servers.code-search = { inherit (codeSearch) url; };
   };
   piDefaults = {
     defaultProvider = "cliproxy";
     defaultModel = models.defaults.pi;
     defaultThinkingLevel = "high";
   };
-  piPackages = profile: { packages = [ "${pluginsStateDir}/profiles/${profile}" ]; };
+  piPackages = profile: {
+    packages = [
+      "${pluginsStateDir}/profiles/${profile}"
+      "${pkgs.pi-mcp-adapter}"
+    ];
+  };
+  piMcp.mcpServers.code-search = codeSearch;
   piModels.providers.cliproxy = import ../dev/llms/cliproxy-pi-provider.nix {
     inherit (cfg.cliproxy) url;
   };
@@ -161,7 +187,7 @@ let
      :codex-bin ${builtins.toJSON (lib.getExe agents.codex)}
      :retain-revs 2
      :peers []
-     :packs {"harness-plugins" {:url "https://git.outskirtslabs.com/casey/skills.git" :branch "main"}}
+     :packs {"harness-plugins" {:url ${builtins.toJSON "${fronts.git}/casey/skills.git"} :branch "main"}}
      :defaults {:plugins ["my@harness-plugins" "pstack@harness-plugins" "tstack@harness-plugins"]}
      :profiles {"pi-cli" {:harness :pi :dir ${builtins.toJSON dirs.pi}}}}
   '';
@@ -216,6 +242,7 @@ let
       managed = claudeSettings;
       filter = "del(.env.ANTHROPIC_AUTH_TOKEN, .env.ANTHROPIC_API_KEY)";
     }}
+    ${mergeJson "${dirs.claude}/.claude.json" { managed = claudeState; }}
     ${mergeToml "${dirs.codex}/config.toml" codexSettings}
     ${mergeJson "${t3Home}/userdata/settings.json" {
       managed = t3Settings;
@@ -233,6 +260,7 @@ let
           managed = piModels;
           filter = ".providers.cliproxy = $managed[0].providers.cliproxy";
         }
+        + mergeJson "${dir}/mcp.json" { managed = piMcp; }
       )
       [
         {
@@ -334,15 +362,15 @@ in
     identity = {
       gitName = lib.mkOption {
         type = lib.types.str;
-        default = name;
-        defaultText = lib.literalExpression "config.modules.microvm-guest.mootWright.name";
-        description = "Git author name.";
+        default = config.modules.users.primaryUser.name;
+        defaultText = lib.literalExpression "config.modules.users.primaryUser.name";
+        description = "Git author and committer name. Forgejo records which wright pushed.";
       };
       gitEmail = lib.mkOption {
         type = lib.types.str;
-        default = "${name}@moot.land";
-        defaultText = lib.literalExpression ''"''${name}@moot.land"'';
-        description = "Git author email.";
+        default = config.modules.users.primaryUser.email;
+        defaultText = lib.literalExpression "config.modules.users.primaryUser.email";
+        description = "Git author and committer email.";
       };
       matrixId = lib.mkOption {
         type = lib.types.str;
@@ -388,6 +416,10 @@ in
         user.name = cfg.identity.gitName;
         user.email = cfg.identity.gitEmail;
         init.defaultBranch = "main";
+        url = {
+          "${fronts.git}/".insteadOf = "https://git.${work}/";
+          "${fronts.src}/".insteadOf = "https://src.${work}/";
+        };
       };
     };
 
@@ -396,6 +428,7 @@ in
       ++ [
         t3
         pkgs.harness-plugins-sync
+        nixbotCli
       ]
       ++ cfg.extraPackages;
     environment.extraInit = ''

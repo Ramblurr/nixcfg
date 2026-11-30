@@ -23,6 +23,7 @@ let
   netns = "moot-${name}";
   service = n: cfg.systemd.services.${n};
   gitConfig = lib.foldl' lib.recursiveUpdate { } cfg.programs.git.config;
+  owner = cfg.modules.users.primaryUser;
   record = {
     tap = {
       id = network.tapId;
@@ -160,10 +161,10 @@ assert lib.assertMsg (
   && builderCfg.nix.distributedBuilds
 ) "with a remote builder, builds go only to it over ssh-ng";
 assert lib.assertMsg (
-  gitConfig.user.email == "${name}@moot.land"
-  && gitConfig.user.name == name
+  gitConfig.user.email == owner.email
+  && gitConfig.user.name == owner.name
   && wright.identity.matrixId == "@${name}:moot.land"
-) "the wright's identity defaults to its name";
+) "the wright commits as its owner and keeps its own Matrix ID";
 assert lib.assertMsg (lib.any (lib.hasInfix "distinct host addresses") (
   failures "mootVm"
     (mkGuest {
@@ -696,7 +697,9 @@ pkgs.testers.runNixOSTest {
         for d, profile in [("pi", "pi-cli"), ("pi-t3", "pi")]:
             pi_settings = json.loads(guest(f"cat {home}/.config/{d}/agent/settings.json"))
             assert pi_settings["theme"] == "dark" and pi_settings["defaultModel"] == "mine/model", pi_settings
-            assert pi_settings["packages"] == [f"{home}/.local/share/ol-plugins-sync/profiles/{profile}"], pi_settings
+            profile_pkg, adapter = pi_settings["packages"]
+            assert profile_pkg == f"{home}/.local/share/ol-plugins-sync/profiles/{profile}", pi_settings
+            assert adapter.startswith("/nix/store/") and "-pi-mcp-adapter-" in adapter, pi_settings
             assert pi_settings["defaultProvider"] == "cliproxy", pi_settings
             providers = json.loads(guest(f"cat {home}/.config/{d}/agent/models.json"))["providers"]
             assert "local" in providers, providers
@@ -705,10 +708,23 @@ pkgs.testers.runNixOSTest {
         assert "trust_level" in codex and 'model_provider = "cliproxy"' in codex, codex
 
     with subtest("the wright's identity"):
-        assert wright("git config user.name").strip() == name
-        assert wright("git config user.email").strip() == f"{name}@moot.land"
+        assert wright("git config user.name").strip() == "${owner.name}"
+        assert wright("git config user.email").strip() == "${owner.email}"
         assert wright("git config init.defaultBranch").strip() == "main"
         assert wright("echo $MOOT_MATRIX_ID").strip() == f"@{name}:moot.land"
+
+    with subtest("LAN services resolve to their tailnet fronts"):
+        for service, front in [("git", "moot-git"), ("src", "moot-src")]:
+            url = wright(f"git ls-remote --get-url https://{service}.work.test/o/r.git").strip()
+            assert url == f"https://{front}.example.ts.net/o/r.git", url
+        read = "https://moot-src.example.ts.net/mcp/read"
+        claude_mcp = json.loads(guest(f"cat {home}/.config/claude/.claude.json"))["mcpServers"]
+        assert claude_mcp["code-search"] == {"type": "http", "url": read}, claude_mcp
+        assert f'url = "{read}"' in guest(f"cat {home}/.config/codex/config.toml")
+        for d in ["pi", "pi-t3"]:
+            pi_mcp = json.loads(guest(f"cat {home}/.config/{d}/agent/mcp.json"))["mcpServers"]
+            assert pi_mcp["code-search"]["url"] == read, pi_mcp
+        assert "https://moot-git.example.ts.net/casey/skills.git" in guest(f"cat {home}/.config/ol-plugins-sync/config.edn")
 
     with subtest("deploy still hot-switches the guest over VSOCK"):
         host.succeed(f"timeout 600 ${cfg.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")
