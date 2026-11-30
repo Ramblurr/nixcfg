@@ -91,7 +91,7 @@
       (str/replace #"(?i)</?(?:address|article|aside|blockquote|br|dd|div|dl|dt|figcaption|figure|footer|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|td|th|tr|ul)\b[^<>]*>" " ")
       (str/replace #"</?[A-Za-z!][^<>]*>" "")
       (str/replace #"&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z][A-Za-z0-9]{1,31}));" decoded-entity)
-      (str/replace #"!?\[([^\[\]]*+)\]\((?:[^()\s]++|\([^()\s]*+\))*+(?:\s++\"[^\"]*+\")?\)" "$1")
+      (str/replace #"!?\[([^\[\]]*+)\]\((?:[^()\s]++|\([^()\s]*+\))*+(?:[ \t]++\"[^\"\n]*+\")?\)" "$1")
       (str/replace #"(?m)^[ \t]*#+[ \t]*" "")
       (str/replace #"(?U)\s+" " ")
       str/trim))

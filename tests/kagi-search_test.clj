@@ -317,6 +317,14 @@
           (is (= 200 (:status response)))
           (is (< elapsed-ms 2000) (str "took " elapsed-ms " ms")))))))
 
+(deftest a-link-title-does-not-run-across-lines
+  (with-service {:kagi (fn [_] (json-ok (kagi-body [{:url "https://example.test/1"
+                                                     :title "Code spans"
+                                                     :snippet "A malformed title starts with `[x](u \"`\n\nKeep this paragraph.\n\nThe closing delimiters are `\")`."}])))}
+    (fn [{:keys [origin]}]
+      (is (= "A malformed title starts with `[x](u \"` Keep this paragraph. The closing delimiters are `\")`."
+             (-> (search origin "q=x&engines=kagi" bearer) :json subwave-parse :results first :content))))))
+
 (deftest malformed-credentials-stop-startup-without-printing-them
   (let [credentials (fs/create-temp-dir)]
     (try
