@@ -11,14 +11,14 @@ buildNpmPackage (_finalAttrs: {
   src = fetchFromGitHub {
     owner = "YuGiMob";
     repo = "pi-hashline-edit-pro";
-    rev = "e4811ccc565ff79551910d6fd3c0200ea44eacac";
-    hash = "sha256-gftfMApuFQypevdObDq+qX4LVIV/e9Q4L5EBqIaof0Q=";
+    rev = "aae35f5e7f834ce74af04dd8d432ff4cbc69a674";
+    hash = "sha256-mRp6C3HyQZjFJQ9Spm7w5hL4JmMQl1OX/cX/vnTDgPs=";
   };
 
   postPatch = ''
     cp ${./package-lock.json} package-lock.json
   '';
-  npmDepsHash = "sha256-ZvTxc6wnHlZzTRHkUe/8ZjFxqNSmiDtE0sEXBHF7iIg=";
+  npmDepsHash = "sha256-aSatVAyfbTuBsyrDDXRpSmuZpxgUWaMaj/wuBfJ8Qyo=";
   npmDepsFetcherVersion = 2;
   npmFlags = [ "--legacy-peer-deps" ];
   npmInstallFlags = [ "--omit=dev" ];
