@@ -393,6 +393,10 @@ When requests come through ts-plug, these headers are added:
   `laptop.tailnet-name.ts.net`
 - `Tailscale-Node-Tags` - The calling node's tags, comma-separated, such as
   `tag:ci,tag:prod`
+- `Tailscale-Node-User` - With `-node-user-tag tag:x`, the first label of the
+  calling node's name, such as `laptop`, when that node carries `tag:x`. An
+  upstream can take it as a username, as Forgejo's reverse-proxy
+  authentication does. Every other caller gets it empty.
 
 ts-plug sets every one of these on every request, replacing any value the
 client sent, and leaves a header empty when it does not apply or the WhoIs

@@ -246,10 +246,13 @@ func startNode(t *testing.T, ctx context.Context, controlURL, name string, tags 
 
 // The upstream sees the caller's identity as the plug node's WhoIs reports
 // it, never as the caller sent it. A tagged caller has no user, so its user
-// headers are blank and its tags are set.
+// headers are blank and its tags are set. Only a caller with the
+// -node-user-tag tag gets a Tailscale-Node-User.
 func TestIdentityHeaders(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	*flagNodeUserTag = "tag:egress"
+	t.Cleanup(func() { *flagNodeUserTag = "" })
 	controlURL := startControl(t, nil).HTTPTestServer.URL
 
 	plug, plugIP := startNode(t, ctx, controlURL, "plug")
@@ -273,19 +276,22 @@ func TestIdentityHeaders(t *testing.T) {
 		"Tailscale-User-Profile-Pic": "https://example.com/mallory.png",
 		"Tailscale-Node-Name":        "root-laptop.tail-scale.ts.net",
 		"Tailscale-Node-Tags":        "tag:admin",
+		"Tailscale-Node-User":        "casey",
 		"X-Forwarded-For":            "203.0.113.7",
 		"X-Forwarded-Host":           "broker.example.com",
 		"X-Forwarded-Proto":          "https",
 	}
 
 	for _, tt := range []struct {
-		host     string
-		tags     []string
-		wantUser bool
-		wantTags string
+		host         string
+		tags         []string
+		wantUser     bool
+		wantTags     string
+		wantNodeUser string
 	}{
-		{"laptop", nil, true, ""},
-		{"egress", []string{"tag:egress", "tag:ts-broker"}, false, "tag:egress,tag:ts-broker"},
+		{"laptop", nil, true, "", ""},
+		{"egress", []string{"tag:egress", "tag:ts-broker"}, false, "tag:egress,tag:ts-broker", "egress"},
+		{"broker", []string{"tag:ts-broker"}, false, "tag:ts-broker", ""},
 	} {
 		t.Run(tt.host, func(t *testing.T) {
 			caller, callerIP := startNode(t, ctx, controlURL, tt.host, tt.tags...)
@@ -312,6 +318,7 @@ func TestIdentityHeaders(t *testing.T) {
 			for k, want := range map[string]string{
 				"Tailscale-Node-Tags": tt.wantTags,
 				"Tailscale-Node-Name": tt.host + ".tail-scale.ts.net",
+				"Tailscale-Node-User": tt.wantNodeUser,
 				"X-Forwarded-For":     callerIP.String(),
 				"X-Forwarded-Host":    plugIP.String(),
 				"X-Forwarded-Proto":   "http",

@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -69,6 +70,8 @@ var (
 	flagPort           uint16
 	flagStaticEndpoint netip.AddrPort
 	flagLocalAPISocket = flag.String("localapi-socket", "", "Absolute path of a unix socket that serves this node's LocalAPI, for the tailscale CLI's --socket")
+
+	flagNodeUserTag = flag.String("node-user-tag", "", "Send callers carrying this ACL tag to the upstream as Tailscale-Node-User, the first label of their node name; every other caller gets it empty")
 
 	flagSSHStdio     = flag.String("ssh-stdio", "", "Serve SSH on tailnet port 22 and connect each session's stdio to this TCP ip:port, such as a socket-activated nix-daemon --stdio; needs -ssh-allow-tags")
 	flagSSHAllowTags tagsFlag
@@ -124,6 +127,13 @@ func main() {
 	} {
 		if d < 0 {
 			slog.Error("negative duration not allowed", "flag", name, "value", d)
+			os.Exit(1)
+		}
+	}
+
+	if *flagNodeUserTag != "" {
+		if err := tailcfg.CheckTag(*flagNodeUserTag); err != nil {
+			slog.Error("invalid flags", "error", fmt.Errorf("-node-user-tag %q: %w", *flagNodeUserTag, err))
 			os.Exit(1)
 		}
 	}
@@ -570,7 +580,7 @@ func createReverseProxy(portMap *PortMapFlag, whois whoisFunc) *httputil.Reverse
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Host = pr.In.Host
 			pr.SetXForwarded()
-			setIdentity(pr.Out.Header, pr.In, whois)
+			setIdentity(pr.Out.Header, pr.In, whois, *flagNodeUserTag)
 		},
 		Transport: &http.Transport{
 			DialContext:           dial,
@@ -582,8 +592,11 @@ func createReverseProxy(portMap *PortMapFlag, whois whoisFunc) *httputil.Reverse
 
 type whoisFunc func(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error)
 
-func setIdentity(h http.Header, r *http.Request, whois whoisFunc) {
-	var ul, dn, pp, nn, nt string
+// setIdentity overwrites the Tailscale-* headers with the caller's identity
+// from WhoIs. Tailscale-Node-User names the caller only when its node carries
+// userTag: the first label of its node name, which is unique in the tailnet.
+func setIdentity(h http.Header, r *http.Request, whois whoisFunc, userTag string) {
+	var ul, dn, pp, nn, nt, nu string
 
 	who, err := whois(r.Context(), r.RemoteAddr)
 	if err != nil {
@@ -596,6 +609,9 @@ func setIdentity(h http.Header, r *http.Request, whois whoisFunc) {
 
 		nn = strings.TrimSuffix(who.Node.Name, ".")
 		nt = strings.Join(who.Node.Tags, ",")
+		if userTag != "" && slices.Contains(who.Node.Tags, userTag) {
+			nu, _, _ = strings.Cut(nn, ".")
+		}
 		if !who.Node.IsTagged() {
 			ul = who.UserProfile.LoginName
 			dn = who.UserProfile.DisplayName
@@ -608,6 +624,7 @@ func setIdentity(h http.Header, r *http.Request, whois whoisFunc) {
 	h.Set("Tailscale-User-Profile-Pic", pp)
 	h.Set("Tailscale-Node-Name", nn)
 	h.Set("Tailscale-Node-Tags", nt)
+	h.Set("Tailscale-Node-User", nu)
 }
 
 // commandOutput sends cmd's output to stdout and stderr unchanged when
