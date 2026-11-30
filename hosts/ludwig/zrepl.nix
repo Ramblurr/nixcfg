@@ -14,8 +14,8 @@ let
   secret = name: config.sops.secrets."zrepl/${name}".path;
   snapshotAge = pkgs.callPackage ../../pkgs/zfs-snapshot-age.nix { zfs = config.boot.zfs.package; };
   attemptErrors = ''
-    .Jobs.pull_mali.pull.Replication.Attempts[-1] // {State: "no-attempt"}
-    | (select(.State | test("error|no-attempt")) | "attempt: \(.State)"),
+    .Jobs.pull_mali.pull.Replication.Attempts[-1]? // empty
+    | (select(.State | test("error")) | "attempt: \(.State)"),
       (.Filesystems[]? | select(.State | test("error")) | "\(.Info.Name): \(.State)")
   '';
   keepNonPrefixed = prefix: {
