@@ -1,4 +1,9 @@
-{ config, lib, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   inherit (import ../../config/moot-lan.nix) nodes;
   inherit (config.repo.secrets.home-ops) workDomain;
@@ -8,7 +13,11 @@ let
   codeSearch = config.modules.services.code-search-mcp;
   nixbot = "http://${lib.head config.site.net.mgmt.hosts4.mootforge}:${toString config.repo.secrets.home-ops.ports.nixbot}";
   gitSocketDir = "/run/moot-lan-git";
-  forgejoUpstream = "unix/${config.services.forgejo.settings.server.HTTP_ADDR}";
+  proxyForgejo = ''
+    uri query -token
+    uri query -access_token
+    ${proxyAs forgejo.domain "unix/${config.services.forgejo.settings.server.HTTP_ADDR}"}
+  '';
   ports = {
     git = 3410;
     src = 3411;
@@ -48,37 +57,48 @@ in
     };
   };
 
-  systemd.tmpfiles.rules = [ "d ${gitSocketDir} 0750 ${config.services.caddy.user} moot-lan -" ];
+  modules.services.caddy.adminSocket = true;
+  systemd.services.caddy.serviceConfig = {
+    ExecStartPre = [
+      "+${lib.getExe' pkgs.coreutils "install"} -d -o ${config.services.caddy.user} -g moot-lan -m 0750 ${gitSocketDir}"
+    ];
+    ReadWritePaths = [ "-${gitSocketDir}" ];
+  };
 
   services.caddy.virtualHosts.${loopback ports.git} = {
-    listenAddresses = [ "unix/${gitSocketDir}/http.sock|0220" ];
+    listenAddresses = [ "unix/${gitSocketDir}/http.sock|0222" ];
     logFormat = null;
     extraConfig = ''
-      @closed path /api/v1/user /api/v1/user/* /api/v1/users/*/tokens /api/v1/users/*/tokens/* /user/settings /user/settings/* /user/oauth2/* /login/oauth/*
-      @other_api {
-        path /api/*
-        not path /api/v1/*
+      @git_refs {
+        method GET
+        path_regexp ^/[^/]+/[^/]+/info/refs$
+        query service=git-upload-pack service=git-receive-pack
       }
       @git_rpc {
         method POST
         path_regexp ^/[^/]+/[^/]+/git-(upload|receive)-pack$
+        header_regexp Content-Type ^application/x-git-(upload|receive)-pack-request$
       }
-      @read method GET HEAD
+      @encoded expression `{http.request.uri}.matches('(?i)%2f|%5c|\\.\\.')`
+      @api_read {
+        method GET
+        path_regexp ^/api/v1/repos/[^/]+/[^/]+(/(branches(/[^/]+)?|commits(/[^/]+(/(status|statuses))?)?|statuses/[^/]+|contents(/.*)?|raw/.+|issues(/[0-9]+(/comments)?)?|pulls(/[0-9]+(/(files|commits|reviews))?)?))?$
+      }
 
-      request_body {
-        max_size 1GB
-      }
-      handle @closed {
+      handle @encoded {
         respond 403
       }
-      handle @other_api {
-        respond 403
+      handle @git_refs {
+        ${proxyForgejo}
       }
       handle @git_rpc {
-        ${proxyAs forgejo.domain forgejoUpstream}
+        request_body {
+          max_size 1GB
+        }
+        ${proxyForgejo}
       }
-      handle @read {
-        ${proxyAs forgejo.domain forgejoUpstream}
+      handle @api_read {
+        ${proxyForgejo}
       }
       handle {
         respond 403

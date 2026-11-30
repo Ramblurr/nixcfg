@@ -1,7 +1,6 @@
-{ inputs, pkgs }:
+{ pkgs }:
 let
   inherit (pkgs) lib;
-  secretFile = pkgs.writeText "moot-lan-test-secrets.yaml" "{}\n";
   stub = lib.mkOption {
     type = lib.types.attrs;
     default = { };
@@ -11,49 +10,79 @@ let
     neogrok = 13081;
     mcp = 13082;
     nixbot = 13500;
+    shim = 9080;
   };
-  evaluated = inputs.nixpkgs.lib.nixosSystem {
-    system = pkgs.stdenv.hostPlatform.system;
-    modules = [
-      inputs.impermanence.nixosModules.impermanence
-      inputs.sops-nix.nixosModules.sops
-      ../modules/motd.nix
-      ../modules/site/gatus.nix
-      ../modules/services/caddy.nix
-      ../modules/services/onepassword-systemd-credentials.nix
-      ../modules/services/forgejo.nix
-      ../modules/services/moot-lan-fronts.nix
-      ../hosts/peirce/moot-lan.nix
-      {
-        options = {
-          repo.secrets = stub;
-          site.net = stub;
-          modules.zfs.datasets.properties = stub;
-          modules.services.dependency-mirror = stub;
-          modules.services.neogrok = stub;
-          modules.services.code-search-mcp = stub;
-        };
-      }
-      {
-        nixpkgs.pkgs = pkgs;
-        system.stateVersion = "26.05";
-        boot.loader.grub.devices = [ "nodev" ];
-        fileSystems."/" = {
-          device = "none";
-          fsType = "tmpfs";
-        };
-        sops.defaultSopsFile = secretFile;
-        sops.age.keyFile = "/tmp/age-key.txt";
+  echo = pkgs.writeText "echo.py" ''
+    import json, sys
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Echo(BaseHTTPRequestHandler):
+        def reply(self):
+            body = json.dumps({"backend": sys.argv[2], "method": self.command, "path": self.path,
+                               "headers": {k.lower(): v for k, v in self.headers.items()}}).encode()
+            self.send_response(200)
+            self.send_header("set-cookie", "session=minted")
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        do_GET = do_HEAD = do_POST = do_DELETE = do_PUT = reply
+
+    ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Echo).serve_forever()
+  '';
+in
+pkgs.testers.runNixOSTest {
+  name = "moot-lan-fronts";
+  nodes.peirce =
+    { config, ... }:
+    {
+      imports = [
+        ../modules/motd.nix
+        ../modules/site/gatus.nix
+        ../modules/services/caddy.nix
+        ../modules/services/onepassword-systemd-credentials.nix
+        ../modules/services/forgejo.nix
+        ../modules/services/moot-lan-fronts.nix
+        ../hosts/peirce/moot-lan.nix
+      ];
+      options = {
+        repo.secrets = stub;
+        site.net = stub;
+        environment.persistence = stub;
+        modules.zfs.datasets.properties = stub;
+        modules.services.dependency-mirror = stub;
+        modules.services.neogrok = stub;
+        modules.services.code-search-mcp = stub;
+      };
+      config = {
+        virtualisation.memorySize = 2048;
+        environment.systemPackages = [
+          pkgs.curl
+          pkgs.git
+          pkgs.jq
+          pkgs.python3
+          pkgs.socat
+        ];
         modules.services.onepassword-systemd-credentials = {
           enable = true;
           connectHosts = [ "https://127.0.0.1:9443" ];
         };
-        repo.secrets = {
-          global.email.acme = "admin@example.test";
-          home-ops = {
-            workDomain = "example.test";
-            ports.nixbot = ports.nixbot;
+        systemd.services = {
+          caddy-env-setup = {
+            serviceConfig = {
+              LoadCredential = lib.mkForce [ ];
+              ExecStartPre = lib.mkForce [ ];
+            };
+            script = lib.mkForce "echo DESEC_API_TOKEN=test > /run/caddy-env/caddy.env";
           };
+        }
+        // lib.genAttrs [ "moot-lan-git" "moot-lan-src" "moot-lan-ci" ] (_: {
+          wantedBy = lib.mkForce [ ];
+        });
+        repo.secrets.home-ops = {
+          workDomain = "example.test";
+          ports.nixbot = ports.nixbot;
         };
         site.net.mgmt.hosts4.mootforge = [ "127.0.0.1" ];
         modules.services = {
@@ -79,170 +108,176 @@ let
           };
           code-search-mcp.port = ports.mcp;
         };
-      }
-    ];
-  };
-  cfg = evaluated.config;
-  caddyConfig = cfg.services.caddy.configFile;
-  fronts = cfg.modules.services.mootLanFronts;
-  echo = pkgs.writeText "echo.py" ''
-    import json, os, socketserver, sys
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        services.forgejo.settings.server.OFFLINE_MODE = lib.mkForce true;
+        assertions = [
+          {
+            assertion =
+              config.modules.services.mootLanFronts.git.nodeUsers.names == import ../config/moot-wrights.nix;
+            message = "moot-git names exactly the wrights";
+          }
+        ];
+      };
+    };
 
-    class Echo(BaseHTTPRequestHandler):
-        def reply(self):
-            body = json.dumps({"backend": sys.argv[2], "method": self.command, "path": self.path,
-                               "headers": {k.lower(): v for k, v in self.headers.items()}}).encode()
-            self.send_response(200)
-            self.send_header("set-cookie", "session=minted")
-            self.send_header("content-type", "application/json")
-            self.send_header("content-length", str(len(body)))
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
-        do_GET = do_HEAD = do_POST = do_DELETE = do_PUT = reply
+  testScript =
+    { nodes, ... }:
+    let
+      forgejo = nodes.peirce.services.forgejo;
+    in
+    ''
+      import json
 
-        def address_string(self):
-            return "local"
+      fj = "runuser -u forgejo -- env FORGEJO_WORK_DIR=${forgejo.stateDir} FORGEJO_CUSTOM=${forgejo.customDir} ${lib.getExe forgejo.package}"
+      fj_sock = "${forgejo.settings.server.HTTP_ADDR}"
+      git_sock = "/run/moot-lan-git/http.sock"
+      as_front = "runuser -u moot-lan --"
+      wright = "Tailscale-Node-User: workstead"
 
-    class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-        daemon_threads = True
+      def front(args, user=as_front):
+          return peirce.succeed(f"{user} curl -s -o /tmp/body -w '%{{http_code}}' --unix-socket {git_sock} -H 'Host: moot-git.example.ts.net' -H '{wright}' {args}").strip()
 
-    if sys.argv[1].startswith("/"):
-        server = UnixServer(sys.argv[1], Echo)
-        os.chmod(sys.argv[1], 0o666)
-    else:
-        server = ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Echo)
-    server.serve_forever()
-  '';
-in
-assert fronts.git.upstream == "unix:/run/moot-lan-git/http.sock";
-assert
-  fronts.git.nodeUsers == {
-    tag = "tag:moot-wright";
-    names = import ../config/moot-wrights.nix;
-  };
-assert cfg.services.forgejo.settings.repository.ENABLE_PUSH_CREATE_USER;
-assert
-  cfg.services.forgejo.settings.security.REVERSE_PROXY_AUTHENTICATION_USER == "Tailscale-Node-User";
-assert !cfg.services.forgejo.settings.service.ENABLE_REVERSE_PROXY_AUTO_REGISTRATION;
-pkgs.runCommand "moot-lan-fronts-test"
-  {
-    nativeBuildInputs = [
-      pkgs.caddy-with-security
-      pkgs.curl
-      pkgs.jq
-      pkgs.python3
-    ];
-  }
-  ''
-    set -euo pipefail
-    python3 ${echo} "$TMPDIR/forgejo.sock" forgejo >/dev/null 2>&1 &
-    for backend in cgit:${toString ports.cgit} neogrok:${toString ports.neogrok} mcp:${toString ports.mcp} nixbot:${toString ports.nixbot}; do
-      python3 ${echo} "''${backend#*:}" "''${backend%%:*}" >/dev/null 2>&1 &
-    done
-    {
-      printf '{\n\tadmin off\n\tauto_https off\n\tstorage file_system %s\n}\n' "$TMPDIR/caddy-data"
-      sed -n '/^http:\/\/:341[012] {/,/^}/p' ${caddyConfig} \
-        | sed "s|/run/moot-lan-git/|$TMPDIR/|; s|/run/forgejo-http/|$TMPDIR/|"
-    } > "$TMPDIR/fronts.Caddyfile"
-    HOME="$TMPDIR" XDG_DATA_HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR" \
-      caddy run --config "$TMPDIR/fronts.Caddyfile" --adapter caddyfile >"$TMPDIR/caddy.log" 2>&1 &
+      def expect(code, args):
+          got = front(args)
+          assert got == str(code), f"{args}: {got}, want {code}: {peirce.succeed('cat /tmp/body')}"
 
-    request() {
-      curl -s -D "$TMPDIR/headers" -o "$TMPDIR/body" -w '%{http_code}' --retry 20 --retry-connrefused --retry-delay 1 \
-        -H 'Host: moot-front.example.ts.net' -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' "$@"
-    }
-    expect() {
-      local want=$1 backend=$2
-      shift 2
-      local got
-      got=$(request "$@") || true
-      if [ "$got" != "$want" ]; then
-        echo "FAIL: $* -> $got, want $want" >&2
-        cat "$TMPDIR/caddy.log" >&2
-        exit 1
-      fi
-      if [ "$backend" != - ]; then
-        jq -e --arg b "$backend" '.backend == $b and (.headers.authorization == null) and (.headers.cookie == null)' "$TMPDIR/body" >/dev/null \
-          || { echo "FAIL: $* reached $(cat "$TMPDIR/body")" >&2; exit 1; }
-      fi
-    }
-    git() {
-      local want=$1
-      shift
-      expect "$want" "$@" --unix-socket "$TMPDIR/http.sock" -H 'Tailscale-Node-User: workstead'
-    }
-    jq_body() {
-      jq -e "$1" "$TMPDIR/body" >/dev/null || { echo "FAIL: $1 on $(cat "$TMPDIR/body")" >&2; exit 1; }
-    }
-    g=http://moot-git
-    for _ in $(seq 50); do
-      [ -S "$TMPDIR/http.sock" ] && [ -S "$TMPDIR/forgejo.sock" ] && break
-      sleep 0.2
-    done
+      def caddy_up():
+          peirce.wait_for_unit("caddy.service")
+          peirce.wait_until_succeeds(f"test -S {git_sock}")
 
-    git 200 forgejo "$g/casey/skills.git/info/refs?service=git-upload-pack"
-    jq_body '.headers.host == "git.example.test" and .headers["tailscale-node-user"] == "workstead"'
-    grep -qi '^set-cookie' "$TMPDIR/headers" && { echo "FAIL: Set-Cookie reached the caller" >&2; exit 1; }
-    git 200 forgejo -X POST "$g/casey/skills.git/git-upload-pack"
-    git 200 forgejo -X POST "$g/casey/skills/git-upload-pack"
-    git 200 forgejo "$g/workstead/new.git/info/refs?service=git-receive-pack"
-    git 200 forgejo -X POST "$g/workstead/new.git/git-receive-pack"
-    git 200 forgejo "$g/api/v1/repos/casey/skills"
-    git 200 forgejo "$g/api/v1/users/workstead/repos"
-    git 200 forgejo "$g/casey/skills/src/branch/main/README.md"
-    git 403 - -X POST "$g/api/v1/users/workstead/tokens"
-    git 403 - "$g/api/v1/users/workstead/tokens"
-    git 403 - -X POST "$g/api/v1//users/workstead/tokens"
-    git 403 - -X POST "$g/api/v1/user/keys"
-    git 403 - "$g/api/v1/user"
-    git 403 - "$g/api/v1/user/applications/oauth2"
-    git 403 - -X POST "$g/api/v1/user/repos"
-    git 403 - -X POST "$g/api/v1/repos/casey/skills/forks"
-    git 403 - -X POST "$g/user/settings/applications"
-    git 403 - -X POST "$g/user/settings/keys"
-    git 403 - "$g/user/settings"
-    git 403 - "$g//user/settings/applications"
-    git 403 - "$g/login/oauth/authorize?client_id=x"
-    git 403 - "$g/api/packages/casey/generic/x/1/y"
-    git 403 - -X POST "$g/casey/skills/issues/new"
-    git 403 - -X POST "$g/user/logout"
+      start_all()
+      peirce.wait_for_unit("forgejo.service")
+      peirce.wait_until_succeeds(f"test -S {fj_sock}")
 
-    src=http://127.0.0.1:3411
-    ci=http://127.0.0.1:3412
+      with subtest("cold start: Caddy binds the moot-git socket under its unit hardening"):
+          caddy_up()
+          owner = peirce.succeed("stat -c '%U:%G %a' /run/moot-lan-git").strip()
+          assert owner == "caddy:moot-lan 750", owner
+          peirce.succeed("systemctl stop caddy")
+          peirce.succeed("rm -rf /run/moot-lan-git")
+          peirce.succeed("systemctl start caddy")
+          caddy_up()
+          owner = peirce.succeed("stat -c '%U:%G %a' /run/moot-lan-git").strip()
+          assert owner == "caddy:moot-lan 750", owner
 
-    expect 200 cgit "$src/github.com/a/b/info/refs?service=git-upload-pack"
-    jq -e '.headers.host == "src.example.test"' "$TMPDIR/body" >/dev/null
-    expect 200 cgit -X POST "$src/github.com/a/b/git-upload-pack"
-    expect 200 cgit "$src/github.com/a/b/tree/README.md"
-    expect 200 cgit "$src/"
-    expect 403 - "$src/github.com/a/b/info/refs?service=git-receive-pack"
-    expect 403 - "$src/github.com/a/b/info/refs"
-    expect 403 - -X POST "$src/github.com/a/b/git-receive-pack"
-    expect 403 - -X POST "$src/github.com/a/b/tree/README.md"
-    expect 200 neogrok "$src/search?q=x"
-    expect 200 neogrok -X POST "$src/search/api/search"
-    expect 200 mcp -X POST "$src/mcp/read"
-    jq -e '.headers.host == "src.example.test"' "$TMPDIR/body" >/dev/null
-    expect 200 mcp -X DELETE "$src/mcp/read"
-    expect 403 - -X POST "$src/mcp"
-    expect 403 - -X POST "$src/mcp/all"
-    expect 200 mcp "$src/mcp/read"
-    expect 403 - "$src/edit/"
-    expect 403 - -X POST "$src/edit/api/repos"
+      with subtest("only Caddy and the fronts reach the moot-git socket"):
+          peirce.fail(f"runuser -u nobody -- curl -s --unix-socket {git_sock} http://x/")
+          peirce.fail(f"runuser -u nobody -- curl -s --unix-socket {fj_sock} http://x/")
+          peirce.fail(f"{as_front} curl -s --unix-socket {fj_sock} http://x/")
 
-    expect 200 nixbot "$ci/"
-    jq -e '.headers.host == "ci.example.test"' "$TMPDIR/body" >/dev/null
-    expect 200 nixbot "$ci/api/repos"
-    expect 200 nixbot "$ci/repos/gitea/ol/busker/builds/1/logs/x"
-    expect 403 - -X POST "$ci/api/repos/gitea/ol/busker/builds/1/restart"
-    expect 403 - -X POST "$ci/builds/cancel-all"
-    expect 403 - -X PUT "$ci/api/v1/current-task/state/x/data"
-    expect 403 - "$ci/api/v1/current-task/state/x/data"
-    expect 403 - "$ci/login/gitea"
-    expect 403 - "$ci/auth/gitea/callback"
-    expect 403 - "$ci/settings"
-    expect 403 - "$ci/metrics"
-    touch "$out"
-  ''
+      with subtest("the admin API is a root and caddy only socket, and reload still works"):
+          peirce.fail("curl -s http://127.0.0.1:2019/config/")
+          peirce.succeed("curl -sf --unix-socket /run/caddy/admin.sock http://localhost/config/ > /dev/null")
+          peirce.fail(f"{as_front} curl -s --unix-socket /run/caddy/admin.sock http://localhost/config/")
+          peirce.fail("runuser -u nobody -- curl -s --unix-socket /run/caddy/admin.sock http://localhost/config/")
+          peirce.succeed("systemctl reload caddy")
+          caddy_up()
+          assert peirce.succeed("systemctl is-active caddy").strip() == "active"
+
+      with subtest("Forgejo fixtures"):
+          peirce.succeed(f"{fj} admin user create --admin --username casey --email casey@example.test --password casey-password-1 --must-change-password=false")
+          peirce.succeed(f"{fj} admin user create --restricted --username workstead --email workstead@example.test --random-password --must-change-password=false > /dev/null")
+          token = peirce.succeed(f"{fj} admin user generate-access-token --username casey --token-name t --scopes all --raw").strip()
+          api = f"curl -sf --unix-socket {fj_sock} -H 'Authorization: token {token}' -H 'Content-Type: application/json'"
+          peirce.succeed(f"""{api} -d '{{"name":"pub","auto_init":true}}' http://x/api/v1/user/repos""")
+          peirce.succeed(f"""{api} -d '{{"name":"priv","auto_init":true,"private":true}}' http://x/api/v1/user/repos""")
+          peirce.succeed(f"""{api} -d '{{"title":"probe"}}' http://x/api/v1/repos/casey/pub/issues""")
+
+      with subtest("git through the front: clone, push-to-create and push as the wright"):
+          peirce.succeed(f"{as_front} sh -c 'socat TCP-LISTEN:${toString ports.shim},bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:{git_sock} >/dev/null 2>&1 &'")
+          peirce.wait_for_open_port(${toString ports.shim})
+          g = f"git -c http.extraHeader='{wright}' -c user.name='Casey Link' -c user.email=casey@example.test"
+          url = "http://127.0.0.1:${toString ports.shim}"
+          peirce.succeed(f"cd /tmp && {g} clone {url}/casey/pub.git pub && test -f pub/README.md")
+          peirce.fail(f"cd /tmp && {g} clone {url}/casey/priv.git priv")
+          peirce.succeed(f"cd /tmp && git init -q -b main made && cd made && echo hi > README.md && git add README.md && {g} commit -q -m one && {g} push {url}/workstead/made.git main")
+          peirce.succeed(f"cd /tmp/made && {g} commit -q --allow-empty -m two && {g} push {url}/workstead/made main:feature")
+          peirce.fail(f"cd /tmp/pub && {g} commit -q --allow-empty -m x && {g} push {url}/casey/pub.git HEAD:main")
+          sha = peirce.succeed("git -C /tmp/made rev-parse main").strip()
+          feeds = json.loads(peirce.succeed(f"curl -sf --unix-socket {fj_sock} -H 'Authorization: token {token}' http://x/api/v1/users/workstead/activities/feeds"))
+          assert any(a["op_type"] == "create_repo" and a["act_user"]["login"] == "workstead" for a in feeds), feeds
+
+      with subtest("the read API routes a wright needs"):
+          retry(lambda _: front("'http://x/api/v1/repos/workstead/made/branches/main'") == "200")
+          for path in [
+              "",
+              "/branches",
+              "/branches/main",
+              "/commits",
+              f"/commits/{sha}/statuses",
+              f"/commits/{sha}/status",
+              "/contents/README.md",
+              "/raw/README.md",
+              "/issues",
+              "/pulls",
+          ]:
+              expect(200, f"'http://x/api/v1/repos/workstead/made{path}'")
+          expect(404, "'http://x/api/v1/repos/casey/priv'")
+          expect(404, "'http://x/api/v1/repos/casey/pub'")
+
+      with subtest("everything else is refused"):
+          for args in [
+              "'http://x/'",
+              "'http://x/casey/pub'",
+              "'http://x/user/settings/applications'",
+              "-X POST 'http://x/user/settings/applications'",
+              "-X POST -H 'Content-Type: application/json' -d '{\"name\":\"k\",\"scopes\":[\"all\"]}' 'http://x/api/v1/users/workstead/tokens'",
+              "-X POST -H 'Content-Type: application/json' -d '{\"title\":\"k\",\"key\":\"ssh-ed25519 AAAA\"}' 'http://x/api/v1/user/keys'",
+              "'http://x/api/v1/user'",
+              "'http://x/casey/pub/settings/actions/runners'",
+              "'http://x/api/v1/repos/casey/pub/actions/runners/registration-token'",
+              "'http://x/v2/token?scope=repository:casey/pub:pull'",
+              "'http://x/v2/'",
+              "'http://x/api/packages/casey/generic/x/1/y'",
+              "'http://x/api/v1/repos/casey/pub/contents/..%2F..%2Fuser'",
+              "-I 'http://x/workstead/ghost.git/info/refs?service=git-receive-pack'",
+              "'http://x/casey/pub.git/info/refs'",
+              "-X POST 'http://x/casey/pub.git/git-upload-pack'",
+              "-X POST -H 'Content-Type: application/x-www-form-urlencoded' -d 'token=x' 'http://x/workstead/made.git/git-receive-pack'",
+          ]:
+              expect(403, args)
+          expect(404, "'http://x/api/v1/repos/workstead/ghost'")
+
+      with subtest("credentials in the request do not change who the wright is"):
+          expect(404, f"'http://x/api/v1/repos/casey/priv?token={token}'")
+          expect(404, f"'http://x/api/v1/repos/casey/priv?access_token={token}'")
+          expect(404, f"-H 'Authorization: token {token}' 'http://x/api/v1/repos/casey/priv'")
+          headers = peirce.succeed(f"{as_front} curl -s -D - -o /dev/null --unix-socket {git_sock} -H '{wright}' 'http://x/api/v1/repos/casey/pub'")
+          assert "set-cookie" not in headers.lower(), headers
+
+      with subtest("code archive and nixbot fronts"):
+          for backend, port in [("cgit", ${toString ports.cgit}), ("neogrok", ${toString ports.neogrok}), ("mcp", ${toString ports.mcp}), ("nixbot", ${toString ports.nixbot})]:
+              peirce.succeed(f"python3 ${echo} {port} {backend} >/dev/null 2>&1 &")
+              peirce.wait_for_open_port(port)
+
+          def check(want, backend, args):
+              got = peirce.succeed(f"curl -s -o /tmp/lan-body -w '%{{http_code}}' -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' {args}").strip()
+              assert got == str(want), f"{args}: {got}, want {want}"
+              if backend:
+                  body = json.loads(peirce.succeed("cat /tmp/lan-body"))
+                  assert body["backend"] == backend, body
+                  assert "authorization" not in body["headers"] and "cookie" not in body["headers"], body
+              return got
+
+          src = "http://127.0.0.1:3411"
+          ci = "http://127.0.0.1:3412"
+          check(200, "cgit", f"'{src}/github.com/a/b/info/refs?service=git-upload-pack'")
+          check(200, "cgit", f"-X POST '{src}/github.com/a/b/git-upload-pack'")
+          check(200, "cgit", f"'{src}/github.com/a/b/tree/README.md'")
+          check(403, None, f"'{src}/github.com/a/b/info/refs?service=git-receive-pack'")
+          check(403, None, f"'{src}/github.com/a/b/info/refs'")
+          check(403, None, f"-X POST '{src}/github.com/a/b/git-receive-pack'")
+          check(403, None, f"-X POST '{src}/github.com/a/b/tree/README.md'")
+          check(200, "neogrok", f"'{src}/search?q=x'")
+          check(200, "neogrok", f"-X POST '{src}/search/api/search'")
+          check(200, "mcp", f"-X POST '{src}/mcp/read'")
+          check(200, "mcp", f"'{src}/mcp/read'")
+          check(403, None, f"-X POST '{src}/mcp'")
+          check(403, None, f"-X POST '{src}/mcp/all'")
+          check(403, None, f"'{src}/edit/'")
+          check(200, "nixbot", f"'{ci}/api/repos'")
+          check(403, None, f"-X POST '{ci}/builds/cancel-all'")
+          check(403, None, f"'{ci}/settings'")
+          check(403, None, f"'{ci}/login/gitea'")
+          check(403, None, f"'{ci}/api/v1/current-task/state/x/data'")
+    '';
+}

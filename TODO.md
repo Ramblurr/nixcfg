@@ -10,7 +10,6 @@
 - [ ] moot: how every wright reaches Forgejo (https://git.outskirtslabs.com/)
   and the code archive with its search and MCP (https://src.outskirtslabs.com/).
 - [ ] moot: how wrights in homestead reach Home Assistant and its MCP server.
-- [ ] peirce: Caddy's admin API on 127.0.0.1:2019 lets any local process rewrite routes, and so send Forgejo's socket a proxy-auth header naming any user; move it to a restricted unix socket or turn it off.
 - [ ] moot: deploy bb workers to the wrights instead of T3.
 - [ ] debord: zfs replication to mali verify if it is working or fix
 
