@@ -208,6 +208,16 @@
                 elapsed-ms (/ (- (System/nanoTime) started) 1e6)]
             (is (= [200 "" 10 []] [status (:answer (subwave-parse json)) (count (get json "results")) (get json "infoboxes")]))
             (is (< elapsed-ms 1500))))))))
+(deftest entities-and-block-tags-become-plain-text
+  (with-service {:kagi (fn [_] (json-ok (kagi-body [{:url "https://example.test/1"
+                                                     :title "Caf&#233; Tacvba&rsquo;s &ldquo;Re&rdquo; &amp;lt;b&amp;gt;"
+                                                     :snippet "<h2>Album</h2><p>Released 1994</p><ul><li>Ingrata</li><li>Las&#x20;Flores</li></ul>Line<br>break &mdash; more&hellip; &bogus; &#0;"}])))}
+    (fn [{:keys [origin]}]
+      (is (= {:answer "The band formed in 1990, per example.test."
+              :results [{:title "Caf\u00e9 Tacvba\u2019s \u201cRe\u201d &lt;b&gt;"
+                         :content "Album Released 1994 Ingrata Las Flores Line break \u2014 more\u2026 &bogus; &#0;"}]}
+             (subwave-parse (:json (search origin "q=x" bearer))))))))
+
 
 (deftest kagi-failure-is-a-bad-gateway
   (with-service {:kagi (fn [_] {:status 401 :headers {"content-type" "application/json"}

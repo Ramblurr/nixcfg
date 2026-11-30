@@ -33,15 +33,38 @@
        "Do not use Markdown, lists or links. "
        "If the sources do not answer the query, reply with exactly NONE."))
 
-(def entities
-  {"&amp;" "&" "&lt;" "<" "&gt;" ">" "&quot;" "\"" "&#39;" "'" "&#x27;" "'" "&nbsp;" " "})
+(def named-entities
+  {"amp" "&" "lt" "<" "gt" ">" "quot" "\"" "apos" "'" "nbsp" " "
+   "ndash" "\u2013" "mdash" "\u2014" "lsquo" "\u2018" "rsquo" "\u2019" "sbquo" "\u201a"
+   "ldquo" "\u201c" "rdquo" "\u201d" "bdquo" "\u201e" "laquo" "\u00ab" "raquo" "\u00bb"
+   "hellip" "\u2026" "middot" "\u00b7" "bull" "\u2022" "deg" "\u00b0" "times" "\u00d7"
+   "copy" "\u00a9" "reg" "\u00ae" "trade" "\u2122"
+   "aacute" "\u00e1" "agrave" "\u00e0" "acirc" "\u00e2" "auml" "\u00e4" "aring" "\u00e5"
+   "eacute" "\u00e9" "egrave" "\u00e8" "ecirc" "\u00ea" "euml" "\u00eb"
+   "iacute" "\u00ed" "igrave" "\u00ec" "icirc" "\u00ee" "iuml" "\u00ef"
+   "oacute" "\u00f3" "ograve" "\u00f2" "ocirc" "\u00f4" "ouml" "\u00f6" "oslash" "\u00f8"
+   "uacute" "\u00fa" "ugrave" "\u00f9" "ucirc" "\u00fb" "uuml" "\u00fc"
+   "Auml" "\u00c4" "Ouml" "\u00d6" "Uuml" "\u00dc" "Eacute" "\u00c9"
+   "ntilde" "\u00f1" "ccedil" "\u00e7" "szlig" "\u00df"})
+
+(defn decoded-entity
+  "Return the text of an entity match from `plain-text`, or the match itself when it names nothing."
+  [[entity decimal hex named]]
+  (let [code-point (cond decimal (parse-long decimal) hex (Long/parseLong hex 16))]
+    (cond
+      named (get named-entities named entity)
+      (and (pos? code-point) (Character/isValidCodePoint (int code-point)))
+      (String/valueOf (Character/toChars (int code-point)))
+      :else entity)))
 
 (defn plain-text
-  "Return `s` without HTML tags, entities, Markdown links or headings, and with collapsed whitespace."
+  "Return `s` without HTML tags, entities, Markdown links or headings, and with collapsed whitespace.
+  Block-level tags become spaces so adjacent blocks keep a word boundary."
   [s]
   (-> (str s)
+      (str/replace #"(?i)</?(?:address|article|aside|blockquote|br|dd|div|dl|dt|figcaption|figure|footer|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|td|th|tr|ul)\b[^>]*>" " ")
       (str/replace #"<[^>]*>" "")
-      (str/replace #"&(?:amp|lt|gt|quot|nbsp|#39|#x27);" entities)
+      (str/replace #"&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z][A-Za-z0-9]{1,31}));" decoded-entity)
       (str/replace #"!?\[([^\]]*)\]\([^)]*\)" "$1")
       (str/replace #"(?m)^\s*#+\s*" "")
       (str/replace #"\s+" " ")
