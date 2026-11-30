@@ -7,11 +7,11 @@
     "borkdude/dynaload/0.3.5/dynaload-0.3.5.pom": {
       "sha256": "5c1c228f1a29b06d0a7d03490f5e64faf713a3c6167298ba171cffc33cf9ed18"
     },
-    "borkdude/edamame/1.5.37/edamame-1.5.37.jar": {
-      "sha256": "4ee6060d5252d0b94a70839dbd0cbaf7d7cc4e81d9c277d2b3552f280b97c5a8"
+    "borkdude/edamame/1.6.44/edamame-1.6.44.jar": {
+      "sha256": "0a7e5d8d91146b7bed6ef5aefcf3010376de4721aeb45c86439a8767bf892810"
     },
-    "borkdude/edamame/1.5.37/edamame-1.5.37.pom": {
-      "sha256": "00b6c6a5941f676088456e5551ecf938b06127e9520cf63ba316f55303e1c86e"
+    "borkdude/edamame/1.6.44/edamame-1.6.44.pom": {
+      "sha256": "96d3a865c949396b2693f8866c9beb0d959f1eafac055f3f0198d791a2170e69"
     },
     "fipp/fipp/0.6.29/fipp-0.6.29.jar": {
       "sha256": "db6789a035c013ce11a991eb3818882d68d47fa6a9eee4627b2e0d9e1bef05f2"
@@ -37,11 +37,11 @@
     "io/github/paintparty/supports-color/0.1.1/supports-color-0.1.1.pom": {
       "sha256": "1e7c50ade8e6d3eb6fae30f0e77035594158e79b54e62246a9f48fb57bd6b0eb"
     },
-    "metosin/malli/0.20.1/malli-0.20.1.jar": {
-      "sha256": "45a68c238b6c5d197629750f1a63cc5aa6d045456b0a945c8c9d5ac8067d81de"
+    "metosin/malli/0.20.3/malli-0.20.3.jar": {
+      "sha256": "87aa0651dc514a70866c22d156a4968c2b764015bd336f41eb270b38ab8f5b81"
     },
-    "metosin/malli/0.20.1/malli-0.20.1.pom": {
-      "sha256": "07e7c43ad54c32e25af0c663375d1c762c2e644ff82db6fd9c29fa2d821a6bc8"
+    "metosin/malli/0.20.3/malli-0.20.3.pom": {
+      "sha256": "a82953a90792258cbec31e82abe1fec2d3d7ccc36f76b818ccb32d93b1706eca"
     },
     "mvxcvi/arrangement/2.1.0/arrangement-2.1.0.jar": {
       "sha256": "f37251385d220df8951e68d5255abb5197adbcbd8fc6b3d3fca872a2339f39c8"
