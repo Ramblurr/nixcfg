@@ -214,6 +214,22 @@ let
     app: if app.requiredGroups == [ ] then cfg.auth.requiredGroups else app.requiredGroups;
   issuerURL = lib.removeSuffix "/" (if cfg.auth.issuerURL == null then "" else cfg.auth.issuerURL);
   acmeEmail = if cfg.edge.acmeEmail == null then "invalid@example.invalid" else cfg.edge.acmeEmail;
+  certificateIssuer =
+    if cfg.edge.certificateIssuer != null then
+      cfg.edge.certificateIssuer
+    else
+      ''
+        acme {
+          dir https://acme-v02.api.letsencrypt.org/directory
+          email ${acmeEmail}
+          dns desec {
+            token {env.DESEC_API_TOKEN}
+          }
+          propagation_delay 5m
+          propagation_timeout 12m
+          resolvers ns.desec.ch:53 ns.desec.cz:53 ns.desec.li:53 ns1.desec.io:53 ns2.desec.org:53
+        }
+      '';
   portalPath = app: lib.removeSuffix "/" app.portalPath;
   directWanListenAddress =
     if cfg.edge.directWan.listenAddress == null then "127.0.0.1" else cfg.edge.directWan.listenAddress;
@@ -641,6 +657,12 @@ in
         default = null;
         description = "Contact email for Caddy's ACME account";
       };
+      certificateIssuer = lib.mkOption {
+        type = lib.types.nullOr lib.types.lines;
+        default = null;
+        example = "internal";
+        description = "Caddy cert_issuer directive arguments; null issues from Let's Encrypt with deSEC DNS challenges";
+      };
       redirectStatus = lib.mkOption {
         type = lib.types.enum [
           301
@@ -843,16 +865,7 @@ in
       globalConfig = ''
         auto_https disable_redirects
         email ${acmeEmail}
-        cert_issuer acme {
-          dir https://acme-v02.api.letsencrypt.org/directory
-          email ${acmeEmail}
-          dns desec {
-            token {env.DESEC_API_TOKEN}
-          }
-          propagation_delay 5m
-          propagation_timeout 12m
-          resolvers ns.desec.ch:53 ns.desec.cz:53 ns.desec.li:53 ns1.desec.io:53 ns2.desec.org:53
-        }
+        cert_issuer ${lib.trim certificateIssuer}
         admin 127.0.0.1:2019
         servers :${toString cfg.edge.httpsPort} {
           protocols ${lib.concatStringsSep " " cfg.edge.protocols}

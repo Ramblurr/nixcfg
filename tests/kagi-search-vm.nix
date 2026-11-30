@@ -33,6 +33,7 @@ pkgs.testers.runNixOSTest {
           modules.services.caddy.edge = {
             certificateDomains = [ "example.test" ];
             acmeEmail = "admin@example.test";
+            certificateIssuer = "internal";
           };
           modules.services.kagi-search = {
             enable = true;
@@ -64,14 +65,7 @@ pkgs.testers.runNixOSTest {
             wantedBy = [ "multi-user.target" ];
             serviceConfig.ExecStart = "${lib.getExe pkgs.python3} ${./kagi-search-stub.py} 9100 /tmp/stub.log";
           };
-          services.caddy.globalConfig = lib.mkForce ''
-            log {
-              ${config.services.caddy.logFormat}
-            }
-            auto_https disable_redirects
-            skip_install_trust
-            cert_issuer internal
-          '';
+          services.caddy.globalConfig = "skip_install_trust";
           environment.systemPackages = [ pkgs.curl ];
         };
       };
