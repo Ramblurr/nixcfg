@@ -244,8 +244,11 @@ let
       client_secret {env.${clientSecretEnv name}}
       scopes openid email profile groups
       extract preferred_username groups from userinfo
-      retry_attempts 5
-      retry_interval 2
+      # Discover the provider in the background so caddy starts without DNS
+      # or the IdP; keep retrying for a day.
+      delay_start 1
+      retry_attempts 8640
+      retry_interval 10
     }
   '';
 

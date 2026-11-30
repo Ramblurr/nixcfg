@@ -207,6 +207,7 @@ assert builtins.elem 443 cfg.networking.firewall.allowedUDPPorts;
 assert lib.hasInfix "servers :443" caddy.globalConfig;
 assert lib.hasInfix "servers 192.0.2.1:8443" caddy.globalConfig;
 assert lib.hasInfix "security {" caddy.globalConfig;
+assert lib.hasInfix "delay_start 1" caddy.globalConfig;
 assert lib.hasInfix "@plain_home_assistant host home.example.test" caddy.extraConfig;
 assert lib.hasInfix "@plain_octoprint host octoprint.example.test" caddy.extraConfig;
 assert lib.hasInfix "@plain_jellyfin host jelly.example.test media.example.test" caddy.extraConfig;
@@ -298,6 +299,27 @@ pkgs.runCommand "home-ops-caddy-test"
     [ "$(status -X DELETE http://127.0.0.1:3401/a.narinfo)" = 403 ]
     [ "$(status http://127.0.0.1:3401/pins)" = 403 ]
     kill %1 %2
+
+    # caddy starts and serves plain routes while the OIDC provider cannot be
+    # resolved (the sandbox has no DNS), as on a boot before the router is up.
+    for name in $(grep -oE '\{env\.[A-Z0-9_]+\}' ${generatedConfig} | sed -E 's/^\{env\.(.*)\}$/\1/' | sort -u); do
+      export "$name=test-value-0123456789abcdef0123456789abcdef"
+    done
+    {
+      printf '{\n\tadmin off\n\tauto_https off\n\tstorage file_system %s\n' "$TMPDIR/caddy-data"
+      awk '/^[[:space:]]*security \{/ { depth = 1; print; next }
+        depth > 0 { print; depth += gsub(/\{/, "{") - gsub(/\}/, "}") }' ${generatedConfig}
+      printf '}\nhttp://:3402 {\n\trespond "ok" 200\n}\n'
+    } > "$TMPDIR/no-dns.Caddyfile"
+    grep -Fq 'delay_start 1' "$TMPDIR/no-dns.Caddyfile"
+    HOME="$TMPDIR" XDG_DATA_HOME="$TMPDIR" XDG_CONFIG_HOME="$TMPDIR" \
+      caddy run --config "$TMPDIR/no-dns.Caddyfile" --adapter caddyfile >"$TMPDIR/no-dns.log" 2>&1 &
+    caddy_pid=$!
+    if ! [ "$(curl -s -o /dev/null -w '%{http_code}' --retry 30 --retry-connrefused --retry-delay 1 http://127.0.0.1:3402/)" = 200 ]; then
+      cat "$TMPDIR/no-dns.log"
+      exit 1
+    fi
+    kill "$caddy_pid"
     jq -e '[.. | objects | select(.handler? == "request_body") | .max_size] | index(100000000) != null and index(1000000000) != null and index(10000000) != null' "$TMPDIR/caddy.json"
     jq -e '[.. | objects | select(.handle? != null) | select(any(.handle[]; .handler? == "request_body" and .max_size == 100000000)) | .match[0].not[0].host] | any(.[]; index("git.example.test") != null)' "$TMPDIR/caddy.json"
     grep -Fq '"jelly.example.test"' "$TMPDIR/caddy.json"
