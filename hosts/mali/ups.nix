@@ -21,7 +21,7 @@
     };
     upsmon = {
       monitor."apc" = {
-        system = "ups@localhost:3493";
+        system = "apc@localhost:3493";
         user = "upsmon";
         passwordFile = config.sops.secrets.upsAdminPassword.path;
         powerValue = 1;
