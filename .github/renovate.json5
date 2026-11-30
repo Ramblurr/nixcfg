@@ -29,6 +29,14 @@
   ],
   rebaseWhen: 'conflicted',
   internalChecksAsSuccess: true,
+  // .github/workflows/renovate-fix-hashes.yml commits refreshed Nix hashes onto
+  // Renovate branches; ignoring its commits keeps those branches managed.
+  gitIgnoredAuthors: [
+    '41898282+github-actions[bot]@users.noreply.github.com',
+  ],
+  postUpdateOptions: [
+    'gomodTidy',
+  ],
   suppressNotifications: [
     'prIgnoreNotification',
   ],
@@ -73,6 +81,36 @@
     ],
   },
   packageRules: [
+    {
+      description: 'One PR per Go package, so updates do not conflict in go.sum',
+      matchManagers: [
+        'gomod',
+      ],
+      matchFileNames: [
+        'pkgs/caddy/**',
+      ],
+      groupName: 'caddy Go modules',
+    },
+    {
+      description: 'One PR per Go package, so updates do not conflict in go.sum',
+      matchManagers: [
+        'gomod',
+      ],
+      matchFileNames: [
+        'pkgs/ts-egress/**',
+      ],
+      groupName: 'ts-egress Go modules',
+    },
+    {
+      description: 'One PR per Go package, so updates do not conflict in go.sum',
+      matchManagers: [
+        'gomod',
+      ],
+      matchFileNames: [
+        'pkgs/ts-plug/**',
+      ],
+      groupName: 'ts-plug Go modules',
+    },
     {
       matchDatasources: [
         'docker',

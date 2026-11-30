@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Refresh the Nix dependency hashes and Clojure lockfiles that Renovate cannot
+# update itself. Run from the repository root; it edits files in place.
+set -euo pipefail
+
+fake=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+
+# attr:package.nix for each buildGoModule package whose go.mod Renovate updates.
+go_packages=(
+  caddy-with-security:pkgs/caddy/package.nix
+  ts-egress:pkgs/ts-egress/package.nix
+  ts-plug:pkgs/ts-plug/package.nix
+)
+
+# Packages whose deps.edn or bb.edn is locked through passthru.locker.
+clojure_packages=(
+  code-search-mcp
+  harness-plugins-sync
+  ts-broker
+)
+
+for entry in "${go_packages[@]}"; do
+  attr=${entry%%:*}
+  file=${entry#*:}
+  old=$(grep -oP 'vendorHash = "\K[^"]+' "$file")
+  sed -i "s|$old|$fake|" "$file"
+  got=$(nix build --no-link ".#$attr.goModules" 2>&1 | grep -oP 'got: +\Ksha256-\S+' || true)
+  sed -i "s|$fake|${got:-$old}|" "$file"
+  echo "$attr vendorHash ${got:-$old}"
+done
+
+for attr in "${clojure_packages[@]}"; do
+  (cd "pkgs/$attr" && nix run "../..#$attr.locker")
+done

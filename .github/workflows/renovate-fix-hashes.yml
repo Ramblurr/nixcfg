@@ -1,0 +1,33 @@
+name: Renovate fix hashes
+
+# Renovate's hosted app cannot run Nix, so its Go and Clojure updates leave
+# vendorHash values and deps.lock.json files stale. This pushes the refreshed
+# hashes onto the Renovate branch; renovate.json5 lists this bot in
+# gitIgnoredAuthors so Renovate keeps managing the branch.
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: renovate-fix-hashes-${{ github.head_ref }}
+  cancel-in-progress: true
+
+jobs:
+  fix:
+    if: github.event.pull_request.user.login == 'renovate[bot]' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.head_ref }}
+      - uses: DeterminateSystems/determinate-nix-action@v3
+      - run: scripts/renovate-fix-hashes
+      - name: Push refreshed hashes
+        run: |
+          git diff --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore(deps): refresh Nix hashes and Clojure lockfiles"
+          git push
