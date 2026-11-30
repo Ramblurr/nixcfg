@@ -254,6 +254,7 @@ in
     images = {
       musicbrainz = lib.mkOption {
         type = lib.types.str;
+        # renovate: docker-image
         default = "docker.io/metabrainz/musicbrainz-docker-musicbrainz:v-2026-09-21.0-build0@sha256:791a31e4a7933aa6c55ae5f59054daf2ecc870dd329eb85fbb87f87a8b60e716";
         description = ''
           MusicBrainz Server image. A release that raises the schema sequence
@@ -263,18 +264,21 @@ in
 
       db = lib.mkOption {
         type = lib.types.str;
+        # renovate: docker-image
         default = "docker.io/metabrainz/musicbrainz-docker-db:18-build0@sha256:15809586e1a1ebd89c328bb680ea164b0e6a1d0a2c3ef6db7934d88062e34fc8";
         description = "PostgreSQL image prepared for MusicBrainz.";
       };
 
       search = lib.mkOption {
         type = lib.types.str;
+        # renovate: docker-image
         default = "docker.io/metabrainz/mb-solr:4.1.0@sha256:d1ddb06f3b3b5e113a8aa8780c4f899b7e1233d1c3c475643b4fbeb907fbd381";
         description = "MusicBrainz Solr image.";
       };
 
       valkey = lib.mkOption {
         type = lib.types.str;
+        # renovate: docker-image
         default = "docker.io/valkey/valkey:9.2.1-alpine@sha256:3ad5a213cb1bc2fd4a113c89b6248a88655a6bf1dda69519d04e03cd3e3d2742";
         description = "Valkey image for the MusicBrainz cache and sessions.";
       };

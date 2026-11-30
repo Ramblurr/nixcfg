@@ -99,6 +99,7 @@ in
 assert lib.assertMsg (evaluates local && evaluates shared) "Both cache modes must fully evaluate";
 assert lib.assertMsg (
   container.image
+  # renovate: docker-image
   == "ghcr.io/perminder-klair/subwave-analyzer-cuda:1.34.0@sha256:a0874a8800574d2291371773360632242548f38893171856441b086145e1c8e1"
 ) "Default image must be the digest-pinned 1.34.0 CUDA build";
 assert lib.assertMsg (

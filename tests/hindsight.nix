@@ -520,12 +520,14 @@ pkgs.testers.runNixOSTest {
         {
           assertion =
             options.modules.services.hindsight.image.default
+            # renovate: docker-image
             == "ghcr.io/vectorize-io/hindsight:1.1.0@sha256:50311d02b4d5d2b7c5242bd336edf8735df8374eaad496a92f49c83b37d2aa06";
           message = "The production Hindsight image must remain pinned.";
         }
         {
           assertion =
             options.modules.services.hindsight.postgresImage.default
+            # renovate: docker-image
             == "docker.io/pgvector/pgvector:0.8.7-pg18@sha256:2358fcba361ed2233a5ed81b5fe4ca779ccb304120ce531a3bf51c0ed7e2bc11";
           message = "The production pgvector image must remain pinned.";
         }

@@ -13,7 +13,9 @@
             ["id: no-nix-comments"
              "language: nix"
              "rule:"
-             "  kind: comment"]))
+             "  kind: comment"
+             "  not:"
+             "    regex: '^# renovate: docker-image'"]))
 
 (def ^:private cli-spec
   {:base {:ref "<ref>"
@@ -28,7 +30,7 @@
 
 (defn- usage []
   (str "Usage: nix-comment-lint [OPTIONS] [PATH...]\n\n"
-       "Report Nix comments (# and /* ... */) using ast-grep.\n\n"
+       "Report Nix comments (# and /* ... */) using ast-grep,\nexcept the '# renovate: docker-image' markers Renovate matches.\n\n"
        "Options:\n"
        (cli/format-opts {:spec cli-spec :order [:base :staged :all :help]}) "\n\n"
        "Examples:\n"

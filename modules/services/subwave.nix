@@ -177,18 +177,21 @@ in
     images = {
       broadcast = lib.mkOption {
         type = lib.types.str;
+        # renovate: docker-image
         default = "ghcr.io/perminder-klair/subwave-broadcast:1.34.0@sha256:d55e4114b7b5a390607b8758a8478a5299563e94f128be40702d8148e6a99552";
         description = "Icecast and Liquidsoap broadcast image.";
       };
 
       controller = lib.mkOption {
         type = lib.types.str;
+        # renovate: docker-image
         default = "ghcr.io/perminder-klair/subwave-controller:1.34.0@sha256:2713f38da587ae744c0a7baf9c93ba7a61648899cf926c6c5d64c7d4ffcc81c0";
         description = "Controller image.";
       };
 
       web = lib.mkOption {
         type = lib.types.str;
+        # renovate: docker-image
         default = "ghcr.io/perminder-klair/subwave-web:1.34.0@sha256:c4f049e01d12c263fa4121acbbb7d60fc6eb2f6216be2f16ab193bb77756368c";
         description = "Next.js web UI image.";
       };

@@ -21,6 +21,7 @@ in
 
     image = lib.mkOption {
       type = lib.types.str;
+      # renovate: docker-image
       default = "ghcr.io/perminder-klair/subwave-analyzer-cuda:1.34.0@sha256:a0874a8800574d2291371773360632242548f38893171856441b086145e1c8e1";
       description = "Digest-pinned SUB/WAVE CUDA analyzer OCI image.";
     };
