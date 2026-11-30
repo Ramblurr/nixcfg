@@ -11,7 +11,11 @@
       driver = "usbhid-ups";
       port = "auto";
       description = "APC UPS";
-      directives = [ "default.battery.charge.low = 50" ];
+      directives = [
+        "ignorelb"
+        "override.battery.charge.low = 50"
+        "override.battery.runtime.low = 300"
+      ];
     };
     users = {
       upsmon = {
