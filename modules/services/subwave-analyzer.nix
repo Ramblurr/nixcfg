@@ -70,6 +70,15 @@ in
       description = "Number of analysis jobs the worker runs at once.";
     };
 
+    maxDownloadBytes = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 1024 * 1024 * 1024;
+      description = ''
+        Bytes of each track the worker fetches itself (ANALYZE_MAX_BYTES).
+        Keep equal to modules.services.subwave.analyzer.maxDownloadBytes.
+      '';
+    };
+
     idleUnloadSeconds = lib.mkOption {
       type = lib.types.ints.unsigned;
       default = 300;
@@ -165,6 +174,7 @@ in
           environment = {
             ANALYZE_DEVICE = "cuda";
             ANALYZE_CONCURRENCY = toString cfg.concurrency;
+            ANALYZE_MAX_BYTES = toString cfg.maxDownloadBytes;
             ANALYZE_IDLE_UNLOAD_S = toString cfg.idleUnloadSeconds;
             ANALYZE_RECYCLE_IDLE_S = toString cfg.recycleIdleSeconds;
           }

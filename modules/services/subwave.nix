@@ -162,6 +162,16 @@ in
         default = 2;
         description = "Concurrent analysis requests sent to the remote analyzer.";
       };
+
+      maxDownloadBytes = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 1024 * 1024 * 1024;
+        description = ''
+          Bytes of each track fetched for analysis (ANALYZE_MAX_BYTES). Upstream
+          defaults to 12 MiB, which leaves the outro of most FLACs unmeasured.
+          Keep equal to modules.services.subwave-analyzer.maxDownloadBytes.
+        '';
+      };
     };
 
     images = {
@@ -378,6 +388,7 @@ in
             ++ lib.optionals (cfg.analyzer.url != null) [
               "ANALYZE_URL=${cfg.analyzer.url}"
               "ANALYZE_CONCURRENCY=${toString cfg.analyzer.concurrency}"
+              "ANALYZE_MAX_BYTES=${toString cfg.analyzer.maxDownloadBytes}"
             ]
             ++ stemsEnvironment;
             Volume = [
