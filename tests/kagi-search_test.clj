@@ -300,6 +300,21 @@
               {:title "Cover" :content "cover Released in 1994 on Elektra."}]
              (:results (subwave-parse (:json (search origin "q=x&engines=kagi" bearer)))))))))
 
+(deftest pathological-markup-is-normalized-in-linear-time
+  (let [blank-lines (apply str (repeat 65536 "\n"))
+        open-tags (apply str (repeat 20000 "<a"))
+        open-brackets (apply str (repeat 20000 "["))]
+    (with-service {:kagi (fn [_] (json-ok (kagi-body [{:url "https://example.test/1"
+                                                       :title "Edge cases"
+                                                       :snippet (str "Start" blank-lines "# Heading " open-tags " " open-brackets " end")}])))
+                   :llm (fn [_] (completion "Edge cases are covered, per example.test."))}
+      (fn [{:keys [origin]}]
+        (let [started (System/nanoTime)
+              response (search origin "q=x&engines=kagi-extract" bearer)
+              elapsed-ms (quot (- (System/nanoTime) started) 1000000)]
+          (is (= 200 (:status response)))
+          (is (< elapsed-ms 2000) (str "took " elapsed-ms " ms")))))))
+
 (deftest malformed-credentials-stop-startup-without-printing-them
   (let [credentials (fs/create-temp-dir)]
     (try

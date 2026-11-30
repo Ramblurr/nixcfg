@@ -88,11 +88,11 @@
   Block-level tags become spaces so adjacent blocks keep a word boundary."
   [s]
   (-> (str s)
-      (str/replace #"(?i)</?(?:address|article|aside|blockquote|br|dd|div|dl|dt|figcaption|figure|footer|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|td|th|tr|ul)\b[^>]*>" " ")
-      (str/replace #"</?[A-Za-z!][^>]*>" "")
+      (str/replace #"(?i)</?(?:address|article|aside|blockquote|br|dd|div|dl|dt|figcaption|figure|footer|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|td|th|tr|ul)\b[^<>]*>" " ")
+      (str/replace #"</?[A-Za-z!][^<>]*>" "")
       (str/replace #"&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z][A-Za-z0-9]{1,31}));" decoded-entity)
-      (str/replace #"!?\[([^\]]*)\]\([^)]*\)" "$1")
-      (str/replace #"(?m)^\s*#+\s*" "")
+      (str/replace #"!?\[([^\[\]]*)\]\([^()\s]*\)" "$1")
+      (str/replace #"(?m)^[ \t]*#+[ \t]*" "")
       (str/replace #"(?U)\s+" " ")
       str/trim))
 
@@ -289,12 +289,13 @@
           (searxng-response request [] nil []))
       (let [kagi (before-deadline! deadline #(search-kagi! config (kagi-query request engine)))
             results (search-results kagi)
-            sources (when (and summary (:llm-url config) (seq results))
-                      (summary-sources summary kagi))
+            wanted? (and summary (:llm-url config) (seq results))
             time-for-summary? (< (* 1000000 (:summary-min-ms config)) (- deadline (System/nanoTime)))
+            sources (when (and wanted? time-for-summary?) (summary-sources summary kagi))
             answer (cond
-                     (empty? sources) nil
+                     (not wanted?) nil
                      (not time-for-summary?) (do (log "summary skipped: too little of the deadline left") nil)
+                     (empty? sources) nil
                      :else (try (before-deadline! deadline #(summarize! config (:query request) sources))
                                 (catch Exception e
                                   (log "summary unavailable:" (failure-description e))
