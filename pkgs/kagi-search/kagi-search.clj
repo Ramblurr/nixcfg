@@ -91,7 +91,7 @@
       (str/replace #"(?i)</?(?:address|article|aside|blockquote|br|dd|div|dl|dt|figcaption|figure|footer|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|table|td|th|tr|ul)\b[^<>]*>" " ")
       (str/replace #"</?[A-Za-z!][^<>]*>" "")
       (str/replace #"&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z][A-Za-z0-9]{1,31}));" decoded-entity)
-      (str/replace #"!?\[([^\[\]]*)\]\([^()\s]*\)" "$1")
+      (str/replace #"!?\[([^\[\]]*+)\]\((?:[^()\s]++|\([^()\s]*+\))*+(?:\s++\"[^\"]*+\")?\)" "$1")
       (str/replace #"(?m)^[ \t]*#+[ \t]*" "")
       (str/replace #"(?U)\s+" " ")
       str/trim))
@@ -273,7 +273,7 @@
 (defn summarize!
   [{:keys [llm-url llm-model]} query sources]
   (summary-answer
-   (post-json! "LLM" (str (str/replace llm-url #"/+$" "") "/chat/completions") {}
+   (post-json! "LLM" (str llm-url "/chat/completions") {}
                {:model llm-model :messages (summary-messages query sources) :max_tokens 300})))
 
 (defn log [& parts]
@@ -336,6 +336,12 @@
                                      :legacy-return-value? false})]
     (fn [] @(server/server-stop! instance {:timeout 1000}))))
 
+(defn without-trailing-slashes
+  "Return `s` without the slashes it ends with."
+  [s]
+  (let [end (loop [i (count s)] (if (and (pos? i) (= \/ (.charAt ^String s (dec i)))) (recur (dec i)) i))]
+    (subs s 0 end)))
+
 (defn env-config
   "Return the service configuration from environment variables and credential files."
   [env]
@@ -345,7 +351,7 @@
      :kagi-url (get env "KAGI_URL" "https://kagi.com/api/v1/search")
      :kagi-key (credential "kagi-api-key")
      :token (credential "service-token")
-     :llm-url (not-empty (get env "LLM_URL" ""))
+     :llm-url (not-empty (without-trailing-slashes (get env "LLM_URL" "")))
      :llm-model (get env "LLM_MODEL" "claude-haiku-5-5")
      :default-engine (keyword (get env "DEFAULT_ENGINE" "kagi-summary"))
      :daily-cap (parse-long (get env "DAILY_CAP" "500"))

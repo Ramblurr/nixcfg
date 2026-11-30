@@ -291,22 +291,24 @@
 (deftest plain-text-keeps-literal-angles-link-text-and-whole-characters
   (with-service {:kagi (fn [_] (json-ok (kagi-body [{:url "https://example.test/1"
                                                      :title (str (apply str (repeat 299 "a")) "\uD83C\uDFB5")
-                                                     :snippet "Albums released < 2000: A, B and C."}
+                                                     :snippet "Albums released < 2000: A, B and C. [Listen](https://example.test/listen \"Official recording\") from 1994, [Album](https://en.wikipedia.org/wiki/Album_(band)) info."}
                                                     {:url "https://example.test/2"
                                                      :title "Cover"
                                                      :snippet (str "![cover](https://img.example.test/" (apply str (repeat 1500 "x")) ") Released in 1994 on Elektra.")}])))}
     (fn [{:keys [origin]}]
-      (is (= [{:title (apply str (repeat 299 "a")) :content "Albums released < 2000: A, B and C."}
+      (is (= [{:title (apply str (repeat 299 "a")) :content "Albums released < 2000: A, B and C. Listen from 1994, Album info."}
               {:title "Cover" :content "cover Released in 1994 on Elektra."}]
              (:results (subwave-parse (:json (search origin "q=x&engines=kagi" bearer)))))))))
 
 (deftest pathological-markup-is-normalized-in-linear-time
   (let [blank-lines (apply str (repeat 65536 "\n"))
         open-tags (apply str (repeat 20000 "<a"))
-        open-brackets (apply str (repeat 20000 "["))]
+        open-brackets (apply str (repeat 20000 "["))
+        open-links (apply str (repeat 20000 "[x]("))
+        open-titles (apply str (repeat 20000 "[x](u \""))]
     (with-service {:kagi (fn [_] (json-ok (kagi-body [{:url "https://example.test/1"
                                                        :title "Edge cases"
-                                                       :snippet (str "Start" blank-lines "# Heading " open-tags " " open-brackets " end")}])))
+                                                       :snippet (str "Start" blank-lines "# Heading " open-tags " " open-brackets " " open-links " " open-titles " end")}])))
                    :llm (fn [_] (completion "Edge cases are covered, per example.test."))}
       (fn [{:keys [origin]}]
         (let [started (System/nanoTime)
