@@ -132,6 +132,8 @@ inputs: [
       glimpseui = prev.callPackage ./glimpseui/package.nix { };
       ucp-cli = prev.callPackage ./ucp-cli/package.nix { };
       link-cli = prev.callPackage ./link-cli/package.nix { };
+      mcp-qobuz = prev.callPackage ./mcp-qobuz/package.nix { };
+      qobuz-cli = prev.callPackage ./qobuz-cli/package.nix { };
       udpbroadcastrelay = prev.callPackage ./udpbroadcastrelay.nix { };
       brepl = prev.lib.callPackageWith (prev // { inherit pkgs-lib; }) ./brepl/package.nix { };
       spel = prev.callPackage ./spel/package.nix {

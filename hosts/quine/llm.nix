@@ -1,7 +1,13 @@
-_: {
+{ pkgs, ... }:
+{
   # imports = [ ./bb.nix ];
   # TODO disable smolvm due to failed upstream pkg build
   #environment.systemPackages = [ inputs.smolvm.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+
+  myhm.home.packages = [
+    pkgs.mcp-qobuz
+    pkgs.qobuz-cli
+  ];
 
   myhm.home.sessionVariables = {
     VIBE_HOME = "$XDG_CONFIG_HOME/vibe";
