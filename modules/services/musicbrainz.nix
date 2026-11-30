@@ -397,6 +397,13 @@ in
       }
     ];
 
+    modules.services.podman.enable = true;
+
+    modules.motd.units = [
+      config.systemd.timers.musicbrainz-replication.name
+      config.systemd.timers.musicbrainz-search-refresh.name
+    ];
+
     users.users.${cfg.user.name} = {
       inherit (cfg.user) name uid;
       isNormalUser = true;
@@ -554,6 +561,15 @@ in
         name = "MusicBrainz";
         group = config.site.gatus.groups.media;
         url = "https://${cfg.domain}/";
+      }
+      {
+        name = "MusicBrainz Search";
+        group = config.site.gatus.groups.media;
+        url = "https://${cfg.domain}/ws/2/artist?query=arid:b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d&fmt=json";
+        conditions = [
+          "[STATUS] == 200"
+          "[BODY].count == 1"
+        ];
       }
     ];
 
