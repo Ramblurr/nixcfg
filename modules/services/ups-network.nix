@@ -6,7 +6,11 @@
 }:
 let
   inherit (config.networking) hostName;
-  cfg = config.site.ups;
+  cfg =
+    config.site.ups or {
+      server = null;
+      clients = { };
+    };
   net = "mgmt";
   serverAddress = lib.head config.site.net.${net}.hosts4.${cfg.server};
   clientUser = "upsclient";
