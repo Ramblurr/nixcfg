@@ -33,6 +33,7 @@ in
     containers = {
       enable = lib.mkEnableOption "OCI containers";
     };
+    dns.resolveTailnet = lib.mkEnableOption "forwarding tailnet names from dnsdist to Tailscale's 100.100.100.100 resolver";
 
     apps = {
       davis.enable = lib.mkEnableOption "Davis, carddav and caldav server";
@@ -74,6 +75,10 @@ in
       {
         assertion = !(cfg.apps.ocis-work.enable && cfg.apps.ocis-home.enable);
         message = "OCIS Work and OCIS Home cannot be enabled at the same time on the same host";
+      }
+      {
+        assertion = !cfg.dns.resolveTailnet || config.modules.vpn.tailscale.enable;
+        message = "home-ops.dns.resolveTailnet requires modules.vpn.tailscale.enable.";
       }
     ];
 
@@ -283,6 +288,14 @@ in
             useClientSubnet = true
           })
 
+          ${lib.optionalString cfg.dns.resolveTailnet ''
+            -- Tailscale MagicDNS
+            newServer({
+              address = "100.100.100.100",
+              pool = "tailnet",
+              healthCheckMode = "up"
+            })
+          ''}
           -- CloudFlare DNS over TLS
           newServer({
             address = "1.1.1.1:853",
@@ -322,6 +335,7 @@ in
 
           addAction(RegexRule('${transformDomainToRegex home-ops.homeDomain}'), PoolAction('local'))
           addAction(RegexRule('${transformDomainToRegex home-ops.workDomain}'), PoolAction('local'))
+          ${lib.optionalString cfg.dns.resolveTailnet "addAction(RegexRule('${transformDomainToRegex config.repo.secrets.global.domain.tailnet}'), PoolAction('tailnet'))"}
           addAction('1.10.in-addr.arpa', PoolAction('local'))
           addAction(AllRule(), PoolAction("cloudflare"))
         '';
