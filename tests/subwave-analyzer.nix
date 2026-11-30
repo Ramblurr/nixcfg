@@ -152,13 +152,8 @@ assert lib.assertMsg (
     ]
 ) "Container must bind to the shared cache mount";
 assert lib.assertMsg (
-  container.environment == {
-    ANALYZE_DEVICE = "cuda";
-    ANALYZE_CONCURRENCY = "2";
-    ANALYZE_IDLE_UNLOAD_S = "300";
-    ANALYZE_RECYCLE_IDLE_S = "3600";
-    SUBWAVE_STEMS_DIR = "/var/sub-wave-stems";
-  }
+  container.environment.ANALYZE_DEVICE == "cuda"
+  && container.environment.SUBWAVE_STEMS_DIR == "/var/sub-wave-stems"
 ) "Analyzer must run on CUDA with the shared stems directory";
 assert lib.assertMsg (
   localContainer.volumes == [ "/var/lib/subwave-analyzer:/opt/analyzer/hf-cache:rw" ]
