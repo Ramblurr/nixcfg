@@ -269,12 +269,15 @@ assert !(lib.hasInfix "echo" setup.script);
 
 assert quadlet.networks.subwave.uid == 3025;
 assert broadcast.uid == 3025 && controller.uid == 3025 && web.uid == 3025;
-assert lib.hasInfix "@sha256:d55e4114b7b5a390607b8758a8478a5299563e94f128be40702d8148e6a99552"
-  broadcast.text;
-assert lib.hasInfix "@sha256:2713f38da587ae744c0a7baf9c93ba7a61648899cf926c6c5d64c7d4ffcc81c0"
-  controller.text;
-assert lib.hasInfix "@sha256:c4f049e01d12c263fa4121acbbb7d60fc6eb2f6216be2f16ab193bb77756368c"
-  web.text;
+assert hasLine broadcast.text
+  # renovate: docker-image
+  "Image=ghcr.io/perminder-klair/subwave-broadcast:1.34.0@sha256:d55e4114b7b5a390607b8758a8478a5299563e94f128be40702d8148e6a99552";
+assert hasLine controller.text
+  # renovate: docker-image
+  "Image=ghcr.io/perminder-klair/subwave-controller:1.34.0@sha256:2713f38da587ae744c0a7baf9c93ba7a61648899cf926c6c5d64c7d4ffcc81c0";
+assert hasLine web.text
+  # renovate: docker-image
+  "Image=ghcr.io/perminder-klair/subwave-web:1.34.0@sha256:c4f049e01d12c263fa4121acbbb7d60fc6eb2f6216be2f16ab193bb77756368c";
 assert hasLine broadcast.text "PublishPort=127.0.0.1:10025:7702";
 assert hasLine controller.text "PublishPort=127.0.0.1:10024:7701";
 assert hasLine web.text "PublishPort=127.0.0.1:10023:7700";
