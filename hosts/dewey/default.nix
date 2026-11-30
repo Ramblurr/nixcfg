@@ -105,7 +105,9 @@ in
       stirling-pdf.enable = true;
       navidrome.enable = true;
       subwave.enable = true;
+      kagi-search.enable = true;
     };
+    dns.resolveTailnet = true;
   };
   modules.services.navidrome = {
     listenAddress = deweyServiceAddress;
@@ -118,6 +120,9 @@ in
     analyzer.url = "http://${quineServiceAddress}:4084";
     extraSecrets.ANTHROPIC_API_KEY = "op://home-ops-prod/subwave/anthropic-api-key";
   };
+  modules.services.kagi-search.exemptAddresses = [
+    (builtins.head config.site.net.prim.hosts4.${hostName})
+  ];
   modules.services.paperless.oidc = {
     enable = true;
     mode = "enforced";

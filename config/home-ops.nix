@@ -66,6 +66,7 @@ in
       stirling-pdf.enable = lib.mkEnableOption "Stirling PDF";
       navidrome.enable = lib.mkEnableOption "Navidrome";
       subwave.enable = lib.mkEnableOption "SUB/WAVE";
+      kagi-search.enable = lib.mkEnableOption "kagi-search";
     };
   };
 
@@ -426,6 +427,17 @@ in
       navidromeUrl = lib.mkDefault "http://host.containers.internal:${toString home-ops.ports.navidrome}";
       user = { inherit (home-ops.users.subwave) name uid; };
       group = { inherit (home-ops.groups.subwave) name gid; };
+    };
+
+    modules.services.kagi-search = lib.mkIf cfg.apps.kagi-search.enable {
+      enable = true;
+      domain = "search.${home-ops.homeDomain}";
+      allowedRemoteIPs = privateRemoteIPs;
+      llm.url = "https://moot-llm.${config.repo.secrets.global.domain.tailnet}/v1";
+      secrets = {
+        kagiApiKey = "op://home-ops-prod/kagi-search/api-key";
+        serviceToken = "op://home-ops-prod/kagi-search/service-token";
+      };
     };
 
     modules.services.filebrowser-quantum = lib.mkIf cfg.apps.filebrowser-quantum.enable {
