@@ -130,6 +130,7 @@
     ./services/matrix-irc.nix
     ./services/matrix-synapse.nix
     ./services/matrix-synapse-postgres.nix
+    ./services/musicbrainz.nix
     ./services/ocis.nix
     ./services/opencloud.nix
     ./services/powerdns.nix
