@@ -168,7 +168,7 @@
         (is (= {:body {:query "the band" :limit 10 :lens {:time_relative "month"}}
                 :authorization "Bearer kagi-fixture-key"}
                {:body (:body kagi-request) :authorization (get-in kagi-request [:headers "authorization"])}))
-        (is (= "claude-haiku-5-5" (get-in llm-request [:body :model])))
+        (is (= ["claude-haiku-5-5" "none"] ((juxt :model :reasoning_effort) (:body llm-request))))
         (is (str/includes? (get-in llm-request [:body :messages 1 :content]) "[5] Result & 5 (https://example.test/5)"))
         (is (not (str/includes? (str llm-request) "kagi-fixture-key")))))))
 
@@ -224,6 +224,21 @@
                 {:keys [status json]} (search origin "q=x" bearer)]
             (is (= [200 "" 10 []] [status (:answer (subwave-parse json)) (count (get json "results")) (get json "infoboxes")]))
             (is (< (elapsed-ms started) 1500))))))))
+
+(deftest summaries-are-plain-text-and-none-means-no-answer
+  (doseq [[reply answer] [["*Hounds of Love* came out in 1985, per **Wikipedia** and __Discogs__."
+                           "Hounds of Love came out in 1985, per Wikipedia and Discogs."]
+                          ["The _Roygbiv_ sample is listed on ***WhoSampled***."
+                           "The Roygbiv sample is listed on WhoSampled."]
+                          ["Keep snake_case_names, 5 * 3 * 2 and *NSYNC as written."
+                           "Keep snake_case_names, 5 * 3 * 2 and *NSYNC as written."]
+                          ["NONE" ""]
+                          ["**NONE**" ""]
+                          ["" ""]]]
+    (testing reply
+      (with-service {:llm (fn [_] (completion reply))}
+        (fn [{:keys [origin]}]
+          (is (= answer (:answer (subwave-parse (:json (search origin "q=x" bearer)))))))))))
 
 (deftest the-summary-gets-only-what-is-left-of-the-deadline
   (with-service {:kagi (fn [_] (Thread/sleep 300) (json-ok (kagi-body (map kagi-hit (range 1 13)))))

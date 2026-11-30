@@ -148,10 +148,15 @@
                                                   (str "[" (inc i) "] " title " (" url ")\n" text))
                                                 sources)))}])
 
+(defn without-emphasis
+  "Return `s` without Markdown emphasis delimiters around words."
+  [s]
+  (str/replace s #"(?<![\w*])(\*{1,3}|_{1,3})(?=\S)(.+?)(?<=\S)\1(?![\w*])" "$2"))
+
 (defn summary-answer
-  "Return the answer text from a chat completion body, or nil when it has none."
+  "Return the plain answer text from a chat completion body, or nil when it has none."
   [completion]
-  (let [text (excerpt (get-in completion [:choices 0 :message :content]) answer-limit)]
+  (let [text (without-emphasis (excerpt (get-in completion [:choices 0 :message :content]) answer-limit))]
     (when-not (or (str/blank? text) (= "NONE" text))
       text)))
 
@@ -274,7 +279,7 @@
   [{:keys [llm-url llm-model]} query sources]
   (summary-answer
    (post-json! "LLM" (str llm-url "/chat/completions") {}
-               {:model llm-model :messages (summary-messages query sources) :max_tokens 300})))
+               {:model llm-model :messages (summary-messages query sources) :max_tokens 300 :reasoning_effort "none"})))
 
 (defn log [& parts]
   (binding [*out* *err*] (println (str/join " " parts))))
