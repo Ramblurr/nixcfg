@@ -25,6 +25,7 @@ let
       specialArgs = { inherit inputs; };
       modules = [
         inputs.sops-nix.nixosModules.sops
+        ../modules/fleet.nix
         ../modules/services/onepassword-systemd-credentials.nix
         ../modules/services/matrix-synapse-postgres.nix
         testOptions

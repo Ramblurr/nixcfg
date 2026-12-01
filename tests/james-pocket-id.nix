@@ -39,6 +39,7 @@ let
     };
   evaluated = lib.nixosSystem {
     modules = [
+      ../modules/fleet.nix
       ../modules/site/gatus.nix
       ../modules/services/pocket-id.nix
       ../hosts/james/pocket-id.nix
