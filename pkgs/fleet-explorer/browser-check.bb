@@ -1,0 +1,206 @@
+;; Drives an explorer page in headless Chromium, checks every kind of click,
+;; and saves screenshots. Targets come from the page, so it runs on any fleet.
+;; Usage: bb browser-check.bb <page.html> <screenshot-dir> [<prefix>]
+;; Needs chromedriver and chromium on PATH.
+(require '[babashka.deps :as deps])
+(deps/add-deps '{:deps {etaoin/etaoin {:mvn/version "1.1.43"}}})
+(require '[babashka.fs :as fs]
+         '[clojure.string :as str]
+         '[etaoin.api :as e]
+         '[taoensso.timbre :as timbre])
+
+(timbre/set-level! :info)
+
+(let [[page out prefix] *command-line-args*]
+  (when-not (and page out)
+    (binding [*out* *err*] (println "Usage: bb browser-check.bb <page.html> <screenshot-dir> [<prefix>]"))
+    (System/exit 2))
+  (def url (str "file://" (fs/absolutize page)))
+  (def out out)
+  (def prefix (or prefix "")))
+
+(fs/create-dirs out)
+
+(def failures (atom 0))
+
+(defn js [d s] (e/js-execute d s))
+
+(defn check [label ok]
+  (println (if ok "ok  " "FAIL") label)
+  (when-not ok (swap! failures inc)))
+
+(defn texts [d css]
+  (js d (str "return [...document.querySelectorAll(" (pr-str css) ")].filter(x => x.checkVisibility()).map(x => x.textContent.trim())")))
+
+(defn n-visible [d css] (count (texts d css)))
+
+(defn panel [d]
+  (js d "return [...document.querySelectorAll('.detail')].filter(x => x.checkVisibility()).map(x => x.getAttribute('aria-labelledby'))"))
+
+(defn focused [d] (js d "return document.querySelector('.detail h2:focus')?.id ?? null"))
+
+(defn press [d k]
+  (js d (str "(document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown', {key: '" k "', bubbles: true}))"))
+  (e/wait d 0.2))
+
+(defn click [d q] (e/scroll-query d q) (e/click d q) (e/wait d 0.25))
+
+(defn shot [d label & [top?]]
+  (when top? (js d "window.scrollTo(0, 0)") (e/wait d 0.2))
+  (e/screenshot d (str out "/" prefix label ".png"))
+  (println "shot" (str out "/" prefix label ".png")))
+
+(defn panel-is [d id]
+  (check (str "panel shows " id) (= [id] (panel d))))
+
+(defn open-panel [d] (str "//section[@aria-labelledby='" (first (panel d)) "']"))
+
+(defn slug [s] (-> (str/lower-case s) (str/replace #"[^a-z0-9]+" "-") (str/replace #"^-|-$" "")))
+
+(defn panel-id [kind id] (str "d-" (slug (str kind ":" id))))
+
+(defn in-panel [d text]
+  {:xpath (str (open-panel d) "//button[normalize-space(.)='" text "']")})
+
+(e/with-chrome-headless {:size [1600 1000]} d
+  (e/go d url)
+  (e/wait-predicate #(js d "return document.querySelector('.cabling')?.style.display === 'none'"))
+  (e/wait 1)
+  (let [hosts (js d "return [...document.querySelectorAll('.hosts .unit .label')].map(x => x.textContent)")]
+    (println "  hosts" hosts)
+    (check "hosts tab lists every host" (= (count hosts) (n-visible d ".hosts .unit")))
+    (check "panel hidden on load" (zero? (n-visible d ".panel"))))
+  (check "font is embedded and loaded" (js d "return document.fonts.check('12px \"JetBrains Mono\"') && [...document.fonts].some(f => f.status === 'loaded')"))
+
+  ;; host: a host with guests and a folded service list if there is one
+  (let [host (js d "const us = [...document.querySelectorAll('.hosts .unit')]; const u = us.find(u => u.querySelector('.host-svcs .more') && u.querySelector('.slot')) ?? us.find(u => u.querySelector('.slot')); return u.querySelector('.label').textContent")
+        unit (str "//article[.//span[@class='label' and text()='" host "']]")]
+    (click d {:xpath (str unit "//button[contains(@class,'plate')]")})
+    (panel-is d (panel-id "host" host))
+    (check "focus moves to the panel heading" (= (panel-id "host" host) (focused d)))
+    (check "selected host opens its guests" (pos? (n-visible d ".hosts .unit.selected .slot")))
+    (when (pos? (js d (str "return document.evaluate(\"" unit "//li[@class='more']\", document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null).snapshotLength")))
+      (let [toggle {:xpath (str unit "//div[@class='host-svcs']//li[@class='more']/button")}
+            shown  #(js d (str "const r = document.evaluate(\"" unit "//div[@class='host-svcs']//li[contains(@class,'chip')]\", document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); let n = 0; for (let i = 0; i < r.snapshotLength; i++) if (r.snapshotItem(i).checkVisibility()) n++; return n"))
+            total  (parse-long (re-find #"\d+" (e/get-element-text d toggle)))]
+        (check "long service list folds to 12" (= 12 (shown)))
+        (click d toggle)
+        (check (str "show all reveals " total) (= total (shown)))
+        (check "toggle says show fewer" (str/includes? (e/get-element-text d toggle) "show fewer"))
+        (click d toggle)
+        (check "show fewer folds back to 12" (= 12 (shown)))))
+    (shot d "hosts" :top)
+    (shot d "panel-host")
+
+    ;; host panel -> service -> machine
+    (let [svc (js d (str "return document.querySelector('section[aria-labelledby=\"" (panel-id "host" host) "\"] .svcs button')?.textContent ?? null"))]
+      (when svc
+        (click d (in-panel d svc))
+        (panel-is d (panel-id "service" svc))
+        (check (str svc " lists " host) (some #{host} (texts d (str "section[aria-labelledby='" (panel-id "service" svc) "'] tbody th"))))
+        (shot d "panel-service")
+        (click d (in-panel d host))
+        (panel-is d (panel-id "host" host))))
+
+    ;; guest slot -> guest panel -> parent
+    (let [guest (js d (str "return document.evaluate(\"" unit "//div[contains(@class,'slot')]//span[@class='name']\", document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue.textContent"))]
+      (click d {:xpath (str unit "//div[contains(@class,'slot')]//button[.//span[@class='name' and text()='" guest "']]")})
+      (panel-is d (panel-id "guest" guest))
+      (check "guest slot marked selected" (= 1 (n-visible d ".slot.selected")))
+      (click d (in-panel d host))
+      (panel-is d (panel-id "host" host))))
+
+  ;; port light -> network panel and highlight on the hosts tab
+  (press d "Escape")
+  (check "Escape closes the panel" (zero? (n-visible d ".panel")))
+  (let [net (js d "return document.querySelector('.hosts .strip .port').getAttribute('aria-label').split(' ')[0]")]
+    (click d {:css (str ".hosts .strip .port[aria-label='" net " network']")})
+    (panel-is d (panel-id "net" net))
+    (let [rows (js d (str "return [...document.querySelectorAll('.hosts .unit')].map(u => [u.classList.contains('off'), !!u.querySelector('.port[aria-label=\"" net " network\"]')])"))]
+      (check (str "cards off " net " dim, cards on it stay") (every? (fn [[off on]] (not= off on)) rows))
+      (check (str net " ports lit") (= (count (js d (str "return [...document.querySelectorAll('.port[aria-label=\"" net " network\"]')].filter(p => p.checkVisibility())")))
+                                       (n-visible d ".port.on"))))
+    (shot d "net-highlight")
+    (let [member (first (texts d (str "section[aria-labelledby='" (panel-id "net" net) "'] tbody th button")))]
+      (click d (in-panel d member))
+      (check "network member opens its machine" (re-find #"^d-(host|guest)-" (first (panel d))))
+      (check "highlight off after leaving the network" (zero? (js d "return document.querySelectorAll('#app.netfocus').length")))))
+
+  ;; networks tab
+  (press d "Escape")
+  (press d "n")
+  (check "networks tab shows lanes" (pos? (n-visible d ".networks .lane")))
+  (shot d "networks" :top)
+  (let [lane (first (texts d ".networks .lane-btn .lane-name"))]
+    (click d {:xpath (str "(//section[contains(@class,'lane')]//button[contains(@class,'lane-btn')][.//span[@class='lane-name' and text()='" lane "']])[1]")})
+    (panel-is d (panel-id "net" lane))
+    (check "lane marked selected" (= 1 (n-visible d ".lane.selected, .stub.selected"))))
+  (when (pos? (n-visible d ".devices .more button"))
+    (let [q {:css ".devices .more button"}
+          lane-devices #(js d "const t = document.querySelector('.devices .more button').closest('.devices'); return [...t.querySelectorAll('.jack.device')].filter(x => x.checkVisibility()).length")
+          total (parse-long (re-find #"\d+" (e/get-element-text d q)))]
+      (check "long device list folds to 12" (= 12 (lane-devices)))
+      (click d q)
+      (check (str "show all reveals " total " devices") (= total (lane-devices)))
+      (click d q)))
+  (click d {:xpath "(//section[contains(@class,'lane')]//li[contains(@class,'jack') and not(contains(@class,'device'))]//button)[1]"})
+  (check "lane jack opens a machine" (re-find #"^d-(host|guest)-" (first (panel d))))
+
+  ;; cabling tab
+  (press d "Escape")
+  (press d "c")
+  (let [switches (texts d ".cabling .unit .label")]
+    (println "  switches" switches)
+    (check "cabling tab shows switches" (pos? (count switches)))
+    (shot d "cabling" :top)
+    (let [sw (js d "return [...document.querySelectorAll('.cabling .unit')].find(u => u.querySelector('.uplink'))?.querySelector('.label').textContent ?? document.querySelector('.cabling .unit .label').textContent")]
+      (click d {:xpath (str "//div[contains(@class,'cabling')]//button[contains(@class,'plate')][.//span[text()='" sw "']]")})
+      (panel-is d (panel-id "switch" sw))
+      (shot d "panel-switch")
+      (when-let [up (first (texts d (str "section[aria-labelledby='" (panel-id "switch" sw) "'] .facts button")))]
+        (click d (in-panel d up))
+        (check "plugged-into port opens the upstream switch" (= [(panel-id "switch" (first (str/split up #"/")))] (panel d))))))
+
+  ;; a port with a known machine opens that machine and marks the port
+  (let [[machine] (js d "const s = [...document.querySelectorAll('.cabling .socket')].find(s => s.querySelector('.plug button')); return [s.querySelector('.plug button').textContent]")]
+    (click d {:xpath (str "(//div[contains(@class,'cabling')]//li[contains(@class,'socket')][.//span[@class='plug']/button[text()='" machine "']]//button[contains(@class,'jack-btn')])[1]")})
+    (check (str "port opens " machine) (re-find (re-pattern (str "^d-(host|guest|switch)-" (slug machine) "$")) (first (panel d))))
+    (check "the port is marked" (pos? (n-visible d ".cabling .socket.on"))))
+
+  ;; network tag on a port lights every port native to it
+  (let [net (js d "return document.querySelector('.cabling .socket .mode button').textContent")]
+    (click d {:xpath (str "(//div[contains(@class,'cabling')]//span[@class='mode']/button[text()='" net "'])[1]")})
+    (panel-is d (panel-id "net" net))
+    (let [native (js d (str "return [...document.querySelectorAll('.cabling .socket')].filter(s => s.querySelector('.mode button').textContent === '" net "').length"))]
+      (check (str "every port native to " net " lit") (= native (n-visible d ".cabling .socket.on"))))
+    (shot d "cabling-net"))
+
+  ;; search on every tab
+  (press d "Escape")
+  (press d "h")
+  (let [guest (js d "return document.querySelector('.slot .name').textContent")
+        host  (js d "return document.querySelector('.slot').closest('.unit').querySelector('.label').textContent")]
+    (press d "/")
+    (e/fill-human d {:css "input[type=search]"} guest {:mistake-prob 0})
+    (e/wait 0.3)
+    (check (str "search " guest " leaves its host " host) (some #{host} (texts d ".hosts .unit .label")))
+    (check "search opens the host to the guest" (pos? (n-visible d ".hosts .slot.hit")))
+    (press d "Escape")
+    (press d "n")
+    (check "search filters lanes" (every? #(str/includes? % guest) (texts d ".networks .cable:not(.devices) .jack")))
+    (press d "c")
+    (check "search filters switches" (< (n-visible d ".cabling .unit") (js d "return document.querySelectorAll('.cabling .unit').length")))
+    (js d "const i = document.querySelector('input[type=search]'); i.value = ''; i.dispatchEvent(new Event('input', {bubbles: true}))")
+    (e/wait 0.3)
+    (check "clearing the search shows every switch again" (= (n-visible d ".cabling .unit") (js d "return document.querySelectorAll('.cabling .unit').length"))))
+
+  ;; close button
+  (press d "Escape")
+  (press d "h")
+  (click d {:css ".hosts .unit .plate"})
+  (check "a host opens" (= 1 (count (panel d))))
+  (click d {:css ".panel .close"})
+  (check "close button closes" (zero? (n-visible d ".panel"))))
+
+(println (if (zero? @failures) "all checks passed" (str @failures " checks failed")))
+(System/exit (if (zero? @failures) 0 1))
