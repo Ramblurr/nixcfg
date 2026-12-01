@@ -38,6 +38,8 @@ let
     environment.MACHINE_LEARNING_REQUEST_THREADS = "2";
   } { };
   ml = gpu.systemd.services.immich-machine-learning;
+  failedAssertions =
+    cfg: map (entry: entry.message) (lib.filter (entry: !entry.assertion) cfg.assertions);
 in
 assert lib.assertMsg (
   !(disabled.systemd.services ? immich-machine-learning)
@@ -61,7 +63,9 @@ assert lib.assertMsg (
   == (postgresOnly.systemd.services.postgresql-setup.serviceConfig.ExecStartPost or [ ])
 ) "ML must not alter another PostgreSQL cluster's setup";
 assert lib.assertMsg (
-  !(builtins.tryEval conflict.system.build.toplevel.drvPath).success
+  failedAssertions conflict == [
+    "Standalone Immich ML cannot share its unit with the built-in Immich ML service."
+  ]
 ) "Reject overlapping ownership by built-in Immich ML";
 assert lib.assertMsg (
   ml.environment.IMMICH_HOST == "127.0.0.1" && ml.environment.IMMICH_PORT == "3003"

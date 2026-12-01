@@ -39,11 +39,15 @@ let
   disabled = evaluate false false;
   colocated = evaluate true true;
   server = cfg.systemd.services.immich-server;
+  failedAssertions =
+    cfg: map (entry: entry.message) (lib.filter (entry: !entry.assertion) cfg.assertions);
 in
 assert lib.assertMsg (!disabled.services.immich.enable) "Disabled worker must not enable Immich";
 assert lib.assertMsg (cfg.system.build.toplevel.drvPath != "") "Enabled worker must fully evaluate";
 assert lib.assertMsg (
-  !(builtins.tryEval colocated.system.build.toplevel.drvPath).success
+  failedAssertions colocated == [
+    "The pinned Immich worker role requires no local PostgreSQL: its upstream setup-unit workaround must not suppress another cluster."
+  ]
 ) "Worker must reject a local PostgreSQL cluster rather than suppressing its setup hooks";
 assert lib.assertMsg (
   cfg.services.immich.settings == null && !(server.environment ? IMMICH_CONFIG_FILE)

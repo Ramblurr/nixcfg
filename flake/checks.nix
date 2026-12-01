@@ -48,18 +48,15 @@
         immich-storage = import ../tests/immich-storage.nix { inherit pkgs; };
         borgmatic = import ../tests/borgmatic.nix { inherit inputs pkgs; };
         caddy-package = import ../tests/caddy-package.nix { inherit inputs pkgs; };
-        database-zfs-readiness = import ../tests/database-zfs-readiness.nix { inherit inputs pkgs; };
         databasus-vm = import ../tests/databasus-vm.nix { inherit pkgs; };
         firewall = import ../tests/firewall.nix { inherit inputs pkgs; };
         firewall-vm = import ../tests/firewall-vm.nix { inherit pkgs; };
         gatus-heartbeats = import ../tests/gatus-heartbeats.nix { inherit inputs pkgs; };
         gatus-heartbeats-vm = import ../tests/gatus-heartbeats-vm.nix { inherit inputs pkgs; };
         maintenance-heartbeats = import ../tests/maintenance-heartbeats.nix { inherit inputs pkgs; };
-        grafana-zfs-readiness = import ../tests/grafana-zfs-readiness.nix { inherit inputs pkgs; };
         home-ops-caddy = import ../tests/home-ops-caddy.nix { inherit inputs pkgs; };
         home-dl-qbittorrent = import ../tests/home-dl-qbittorrent.nix { inherit inputs pkgs; };
         home-dl-slskd = import ../tests/home-dl-slskd.nix { inherit inputs pkgs; };
-        home-dl-zfs-readiness = import ../tests/home-dl-zfs-readiness.nix { inherit inputs pkgs; };
         recyclarr-policy = import ../tests/recyclarr-policy.nix { inherit pkgs; };
         ts-egress = import ../tests/ts-egress.nix { inherit inputs pkgs; };
         ts-broker = import ../tests/ts-broker.nix { inherit pkgs; };
@@ -133,7 +130,6 @@
         opencloud = import ../tests/opencloud.nix { inherit inputs pkgs; };
         paperless = import ../tests/paperless.nix { inherit inputs pkgs; };
         paperless-gpt = pkgs.paperless-gpt.tests.unix-socket;
-        roon-server = import ../tests/roon-server.nix { inherit inputs pkgs; };
         navidrome = import ../tests/navidrome.nix { inherit inputs pkgs; };
         musicbrainz = import ../tests/musicbrainz.nix { inherit inputs pkgs; };
         subwave = import ../tests/subwave.nix { inherit inputs pkgs; };

@@ -1,5 +1,6 @@
 { inputs, pkgs }:
 let
+  inherit (pkgs) lib;
   mkEvaluated =
     datasetConfig:
     inputs.nixpkgs.lib.nixosSystem {
@@ -33,47 +34,49 @@ let
     };
   };
   evaluated = mkEvaluated validConfig;
-  invalidDataset =
-    builtins.tryEval
-      (mkEvaluated (
-        validConfig
-        // {
-          services."tank/services/missing" = [ "broken" ];
-        }
-      )).config.system.build.toplevel.drvPath;
-  invalidMountpoint =
-    builtins.tryEval
-      (mkEvaluated (
-        validConfig
-        // {
-          properties."tank/services/alpha".mountpoint = "legacy";
-        }
-      )).config.system.build.toplevel.drvPath;
-  invalidService =
-    builtins.tryEval
-      (mkEvaluated (
-        validConfig
-        // {
-          services."tank/services/alpha" = [ "broken.service" ];
-        }
-      )).config.system.build.toplevel.drvPath;
-  reservedService =
-    builtins.tryEval
-      (mkEvaluated (
-        validConfig
-        // {
-          services."tank/services/alpha" = [ "zfs-datasets-reactivation" ];
-        }
-      )).config.system.build.toplevel.drvPath;
+  failedAssertions =
+    cfg: map (entry: entry.message) (lib.filter (entry: !entry.assertion) cfg.assertions);
+  rejectedFor = datasetConfig: failedAssertions (mkEvaluated datasetConfig).config;
+  invalidServiceMessage = "ZFS dataset service names must omit .service and cannot name dataset readiness services.";
+  invalidDataset = rejectedFor (
+    validConfig
+    // {
+      services."tank/services/missing" = [ "broken" ];
+    }
+  );
+  invalidMountpoint = rejectedFor (
+    lib.recursiveUpdate validConfig {
+      properties."tank/services/alpha".mountpoint = "legacy";
+    }
+  );
+  invalidService = rejectedFor (
+    validConfig
+    // {
+      services."tank/services/alpha" = [ "broken.service" ];
+    }
+  );
+  reservedService = rejectedFor (
+    validConfig
+    // {
+      services."tank/services/alpha" = [ "zfs-datasets-reactivation" ];
+    }
+  );
   service = evaluated.config.systemd.services.zfs-datasets;
   reactivation = evaluated.config.systemd.services.zfs-datasets-reactivation;
   alpha = evaluated.config.systemd.services.alpha;
   shared = evaluated.config.systemd.services.shared;
 in
-assert !invalidDataset.success;
-assert !invalidMountpoint.success;
-assert !invalidService.success;
-assert !reservedService.success;
+assert failedAssertions evaluated.config == [ ];
+assert
+  invalidDataset == [
+    "ZFS dataset services reference undeclared datasets: tank/services/missing"
+  ];
+assert
+  invalidMountpoint == [
+    "ZFS dataset services require absolute native mountpoints: tank/services/alpha"
+  ];
+assert invalidService == [ invalidServiceMessage ];
+assert reservedService == [ invalidServiceMessage ];
 assert builtins.elem "zfs-mount.service" service.wants;
 assert !(builtins.elem "zfs-mount.service" service.requires);
 assert builtins.elem "zfs-mount.service" service.after;

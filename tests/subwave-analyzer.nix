@@ -50,6 +50,12 @@ let
       ];
     }).config;
   evaluates = cfg: (builtins.tryEval cfg.system.build.toplevel.drvPath).success;
+  wildcardMessage = "modules.services.subwave-analyzer.listenAddress must not be a wildcard";
+  rejectedFor =
+    overrides:
+    map (entry: entry.message) (
+      lib.filter (entry: !entry.assertion) (evaluate (baseSettings // overrides)).assertions
+    );
 
   local = evaluate baseSettings;
   shared = evaluate (baseSettings // { cacheNfsShare = "fast/services/subwave-cache"; });
@@ -179,22 +185,28 @@ assert lib.assertMsg (
 assert lib.assertMsg (builtins.elem "podman-subwave-analyzer.service" shared.modules.motd.units)
   "MOTD must list the analyzer unit";
 assert lib.assertMsg (
-  !evaluates (evaluate (baseSettings // { listenAddress = "0.0.0.0"; }))
-  && !evaluates (evaluate (baseSettings // { listenAddress = "::"; }))
+  rejectedFor { listenAddress = "0.0.0.0"; } == [ wildcardMessage ]
+  && rejectedFor { listenAddress = "::"; } == [ wildcardMessage ]
 ) "Wildcard listen addresses must be rejected";
 assert lib.assertMsg (
-  !evaluates (
-    evaluate (baseSettings // { image = "ghcr.io/perminder-klair/subwave-analyzer-cuda:1.34.0"; })
-  )
+  rejectedFor { image = "ghcr.io/perminder-klair/subwave-analyzer-cuda:1.34.0"; } == [
+    "modules.services.subwave-analyzer.image must be pinned by digest"
+  ]
 ) "Tag-only images must be rejected";
 assert lib.assertMsg (
-  !evaluates (evaluate (baseSettings // { allowedIPv4Ranges = [ ]; }))
+  rejectedFor { allowedIPv4Ranges = [ ]; } == [
+    "modules.services.subwave-analyzer.allowedIPv4Ranges must not be empty"
+  ]
 ) "Empty source ranges must be rejected";
 assert lib.assertMsg (
-  !evaluates (evaluate (baseSettings // { gpuDevice = "/dev/nvidia0"; }))
+  rejectedFor { gpuDevice = "/dev/nvidia0"; } == [
+    "modules.services.subwave-analyzer.gpuDevice must be an NVIDIA CDI identifier"
+  ]
 ) "Non-CDI GPU devices must be rejected";
 assert lib.assertMsg (
-  !evaluates (evaluate (baseSettings // { dataDir = "var/lib/subwave-analyzer"; }))
+  rejectedFor { dataDir = "var/lib/subwave-analyzer"; } == [
+    "modules.services.subwave-analyzer.dataDir must be an absolute path"
+  ]
 ) "Relative data directories must be rejected";
 pkgs.runCommand "subwave-analyzer-test" { nativeBuildInputs = [ pkgs.python3 ]; } ''
   set -euo pipefail
