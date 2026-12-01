@@ -154,5 +154,6 @@ in
     (mkLocalScrape "thanos-store" config.services.thanos.store.http-address)
     (mkLocalScrape "thanos-query" config.services.thanos.query.http-address)
     (mkLocalScrape "thanos-compact" config.services.thanos.compact.http-address)
+    (mkLocalScrape "hindsight" "127.0.0.1:${toString config.modules.services.hindsight.ports.api}")
   ];
 }

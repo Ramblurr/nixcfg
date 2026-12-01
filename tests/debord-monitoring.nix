@@ -27,6 +27,10 @@ let
             default = { };
           };
         };
+        options.modules.services.hindsight.ports.api = lib.mkOption {
+          type = lib.types.port;
+          default = 8888;
+        };
       }
       {
         nixpkgs.pkgs = pkgs;
@@ -144,6 +148,7 @@ assert
     "thanos-store"
     "thanos-query"
     "thanos-compact"
+    "hindsight"
   ];
 assert
   scrapeTargets == {
@@ -177,6 +182,7 @@ assert
     thanos-store = [ "127.0.0.1:10904" ];
     thanos-query = [ "127.0.0.1:10906" ];
     thanos-compact = [ "127.0.0.1:10907" ];
+    hindsight = [ "127.0.0.1:8888" ];
   };
 assert
   cfg.services.thanos.compact.retention == {
