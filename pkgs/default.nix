@@ -154,6 +154,11 @@ inputs: [
         prev // { inherit pkgs-lib; }
       ) ./hindsight-cli/package.nix { };
       hindsight-coding-agents = prev.callPackage ./hindsight-coding-agents/package.nix { };
+      hs-decide-1-flash = prev.callPackage ./hindsight-decision/model.nix { };
+      hindsight-decision = prev.pkgsCuda.python3Packages.callPackage ./hindsight-decision/package.nix {
+        vllm = prev.callPackage ./hindsight-decision/vllm.nix { };
+        inherit (_final) hs-decide-1-flash;
+      };
       #linux-voice-assistant = (import ./linux-voice-assistant.nix) prev;
       linux-voice-assistant-unstable = prev.lib.callPackageWith (
         prev // { inherit pkgs-lib; }
