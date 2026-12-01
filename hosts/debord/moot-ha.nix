@@ -14,6 +14,9 @@ let
     reverse_proxy ${homeAssistant}:8123 {
       header_up ${authorization}
       header_up -Cookie
+      header_up -X-Forwarded-For
+      header_up -X-Forwarded-Proto
+      header_up -X-Forwarded-Host
       header_down -Set-Cookie
       flush_interval -1
     }

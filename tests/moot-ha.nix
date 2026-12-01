@@ -142,6 +142,7 @@ pkgs.testers.runNixOSTest {
         assert got["method"] == "POST" and got["path"] == f"/api/webhook/{webhook}?x=1", got
         assert got["body"] == '{"jsonrpc":"2.0"}', got
         assert "authorization" not in got["headers"] and "cookie" not in got["headers"], got
+        assert not any(h.startswith("x-forwarded-") for h in got["headers"]), got
         call(200, f"-X POST '{front}/api/webhook/mcp_dummy/catalog/search'")
         assert last()["path"] == f"/api/webhook/{webhook}/catalog/search", last()
         call(200, f"'{front}/api/webhook/mcp_dummy'")
@@ -153,6 +154,7 @@ pkgs.testers.runNixOSTest {
         assert got["path"] == "/api/states", got
         assert got["headers"]["authorization"] == f"Bearer {token}", got
         assert "cookie" not in got["headers"], got
+        assert not any(h.startswith("x-forwarded-") for h in got["headers"]), got
         call(200, f"-X POST -d '{{}}' '{front}/api/services/light/turn_on'")
         assert last()["headers"]["authorization"] == f"Bearer {token}", last()
         call(200, f"'{front}/api/webhook/other'")
