@@ -196,6 +196,11 @@ let
   postgresInit = pkgs.writeText "hindsight-postgres-init.sql" ''
     CREATE EXTENSION IF NOT EXISTS vector;
   '';
+  jsonFormat = pkgs.formats.json { };
+  bankProvisioner = pkgs.callPackage ./hindsight-banks.nix { };
+  banksJson = jsonFormat.generate "hindsight-banks.json" (
+    lib.mapAttrs (_: bank: bank.config) cfg.banks
+  );
 in
 {
   options.modules.services.hindsight = {
@@ -306,6 +311,27 @@ in
       description = ''
         Extra non-secret environment variables for the Hindsight container.
         Keep credentials in the SOPS-backed environment file instead.
+      '';
+    };
+
+    banks = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options.config = lib.mkOption {
+            inherit (jsonFormat) type;
+            description = ''
+              Bank configuration overrides, keyed by bank-config API field name.
+              Applied with PATCH /v1/default/banks/<id>/config, which creates a
+              missing bank.
+            '';
+          };
+        }
+      );
+      default = { };
+      description = ''
+        Memory banks provisioned by hindsight-banks.service. When any bank is
+        declared, the service also sets every mental model of every bank on
+        the server to a manual refresh trigger.
       '';
     };
 
@@ -513,6 +539,29 @@ in
             HealthOnFailure = "kill";
           };
         };
+      };
+    };
+
+    system.build = {
+      hindsight-banks = bankProvisioner;
+      hindsight-banks-json = banksJson;
+    };
+
+    systemd.services.hindsight-banks = lib.mkIf (cfg.banks != { }) {
+      description = "Provision Hindsight memory banks";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "sops-install-secrets.service"
+        "user@${toString cfg.user.uid}.service"
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        DynamicUser = true;
+        LoadCredential = "api-key:${config.sops.secrets."hindsight/api-key".path}";
+        ExecStartPre = "${lib.getExe pkgs.curl} --silent --show-error --fail --output /dev/null --max-time 10 --retry 180 --retry-delay 5 --retry-all-errors http://127.0.0.1:${toString cfg.ports.api}/health";
+        ExecStart = "${lib.getExe bankProvisioner} http://127.0.0.1:${toString cfg.ports.api} %d/api-key ${banksJson}";
+        TimeoutStartSec = "20min";
       };
     };
 

@@ -134,6 +134,7 @@
         hindsight = import ../tests/hindsight.nix {
           inherit inputs pkgs;
         };
+        hindsight-banks = import ../tests/hindsight-banks.nix { inherit pkgs; };
         james-haproxy-caddy-proxy-protocol = import ../tests/james-haproxy-caddy-proxy-protocol.nix {
           inherit pkgs;
         };
