@@ -197,7 +197,7 @@ in
           XCURSOR_SIZE = "${toString cursorTheme.size}";
         };
         pointerCursor = cursorTheme // {
-          gtk.enable = true;
+          gtk.enable = !config.modules.desktop.kde.enable;
         };
         file = {
           ".local/share/themes/${theme.name}" = {
@@ -208,7 +208,7 @@ in
 
       # https://danklinux.com/docs/dankmaterialshell/application-themes#gtk-applications
       gtk = {
-        enable = true;
+        enable = !config.modules.desktop.kde.enable;
         colorScheme = "dark";
         gtk3.extraConfig = {
           gtk-application-prefer-dark-theme = 1;
