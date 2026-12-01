@@ -27,6 +27,7 @@
     '';
   };
   containers.maddy = {
+    fleet.purpose = "SMTP relay for site mail, home and work domains through Mailgun";
     autoStart = true;
     ephemeral = true;
     privateNetwork = true;

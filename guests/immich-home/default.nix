@@ -14,6 +14,7 @@ in
   imports = [ ./immich.nix ];
 
   system.stateVersion = "26.05";
+  fleet.purpose = "Immich API and database for the home photo library";
 
   modules.motd.units = [
     config.systemd.services.immich-server.name

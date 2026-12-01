@@ -25,6 +25,7 @@ in
 
   networking.hostName = "opencloud-home";
   system.stateVersion = "26.05";
+  fleet.purpose = "OpenCloud file sync for home, data on mali";
   modules = {
     microvm-guest = {
       host = "dewey";

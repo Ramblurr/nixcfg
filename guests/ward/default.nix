@@ -20,6 +20,7 @@ in
   ];
 
   system.stateVersion = "26.05";
+  fleet.purpose = "Moot egress, tailnet broker and LLM proxy (ts-egress, ts-broker, CLIProxyAPI)";
 
   modules.microvm-guest = {
     host = "debord";

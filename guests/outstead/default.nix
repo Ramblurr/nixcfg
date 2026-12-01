@@ -7,4 +7,5 @@
       builder = "cinder";
     })
   ];
+  fleet.purpose = "Moot stead for running untrusted code";
 }

@@ -136,6 +136,7 @@ in
       };
     };
     containers.pg-matrix = {
+      fleet.purpose = "PostgreSQL for Matrix Synapse";
       autoStart = true;
       privateNetwork = true;
       hostAddress = config.repo.secrets.home-ops.subnets.pg-matrix-synapse.hostAddr;

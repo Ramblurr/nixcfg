@@ -8,7 +8,8 @@ let
   cfg = config.modules.services.pocket-id;
   dataDir = "/var/lib/pocket-id";
 
-  mkContainer = instance: {
+  mkContainer = name: instance: {
+    fleet.purpose = "Pocket ID OIDC provider for ${name}";
     autoStart = true;
     privateNetwork = false;
     bindMounts = {
@@ -118,7 +119,7 @@ in
     ) cfg.instances;
 
     containers = lib.mapAttrs' (
-      _: instance: lib.nameValuePair instance.containerName (mkContainer instance)
+      name: instance: lib.nameValuePair instance.containerName (mkContainer name instance)
     ) cfg.instances;
 
     systemd.services = lib.mapAttrs' (

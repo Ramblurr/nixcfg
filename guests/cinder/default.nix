@@ -6,4 +6,5 @@
       zvolSize = 24576;
     })
   ];
+  fleet.purpose = "Moot Nix builder for outstead";
 }

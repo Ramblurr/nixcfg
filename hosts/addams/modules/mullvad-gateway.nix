@@ -66,6 +66,7 @@ in
   };
 
   containers.mullvad = {
+    fleet.purpose = "Mullvad VPN gateway, offered to the LAN as SOCKS5 proxies";
     autoStart = true;
     ephemeral = true;
     privateNetwork = true;

@@ -6,4 +6,5 @@
       zvolSize = 49152;
     })
   ];
+  fleet.purpose = "Moot Nix builder for workstead";
 }

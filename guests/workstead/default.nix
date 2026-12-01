@@ -7,4 +7,5 @@
       builder = "anvil";
     })
   ];
+  fleet.purpose = "Moot stead for software work";
 }

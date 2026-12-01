@@ -180,6 +180,24 @@ in
     type = types.listOf (types.attrsOf types.str);
   };
 
+  options.fleet.purpose = lib.mkOption {
+    type = types.nullOr types.str;
+    default = null;
+    description = "One-line purpose of this MicroVM guest for the fleet map. Hosts take theirs from hosts/inventory.nix.";
+  };
+
+  options.containers = lib.mkOption {
+    type = types.attrsOf (
+      types.submodule {
+        options.fleet.purpose = lib.mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "One-line purpose of this nspawn container for the fleet map.";
+        };
+      }
+    );
+  };
+
   options.fleet.facts = lib.mkOption {
     readOnly = true;
     description = "Facts about this machine for the generated fleet map.";
@@ -196,6 +214,7 @@ in
                   "nspawn"
                 ];
               };
+              options.purpose = lib.mkOption { type = types.nullOr types.str; };
             }
           );
         };
@@ -211,11 +230,13 @@ in
       map (name: {
         inherit name;
         type = "microvm";
+        purpose = null;
       }) (lib.attrNames (config.microvm.vms or { }))
-      ++ map (name: {
+      ++ lib.mapAttrsToList (name: container: {
         inherit name;
         type = "nspawn";
-      }) (lib.attrNames config.containers);
+        inherit (container.fleet) purpose;
+      }) config.containers;
     services = { inherit modules stock; };
   };
 }

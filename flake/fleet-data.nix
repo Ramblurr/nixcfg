@@ -44,6 +44,18 @@ let
       ) netOrder
     );
 
+  guestPurpose =
+    host: guest:
+    let
+      microvm = guest.type == "microvm";
+      purpose = if microvm then configurations.${guest.name}.config.fleet.purpose else guest.purpose;
+      option = if microvm then "fleet.purpose" else "containers.${guest.name}.fleet.purpose";
+    in
+    if purpose != null then
+      purpose
+    else
+      throw "fleet: guest ${guest.name} on ${host} has no purpose; set ${option}";
+
   nixGuests = lib.concatMap (
     host:
     map (guest: {
@@ -51,7 +63,7 @@ let
       inherit host;
       os = "nixos";
       managed = true;
-      purpose = null;
+      purpose = guestPurpose host guest;
     }) (facts host).guests
   ) (lib.attrNames inventory);
 
