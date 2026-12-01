@@ -87,6 +87,7 @@
           mkDnsTerranix
           mkGarageTerranix
           ;
+        renderFleetMap = import ./fleet-map.nix { inherit lib; };
       };
 
       # Do not export public nixosConfigurations from this flake.
