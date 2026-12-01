@@ -90,10 +90,6 @@
           ;
         fleetData = import ./fleet-data.nix { inherit lib; };
         renderFleetMap = import ./fleet-map.nix { inherit lib; };
-        fleetTopology = import ./topology.nix {
-          inherit lib;
-          inherit (inputs) nix-topology;
-        };
       };
 
       # Do not export public nixosConfigurations from this flake.

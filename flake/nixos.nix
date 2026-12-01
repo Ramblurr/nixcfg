@@ -9,7 +9,6 @@ let
 
   defaultModules = [
     (import ../modules/default.nix)
-    ../modules/topology
     (import ../modules/quadlet-nix.nix inputs)
     inputs.impermanence.nixosModules.impermanence
     inputs.sops-nix.nixosModules.sops
@@ -137,7 +136,6 @@ let
         inputs.sops-nix.nixosModules.sops
         ../config/guests.nix
         ../modules/fleet.nix
-        ../modules/topology
         ../modules/shell/zsh
         ../modules/shell/atuin.nix
         {
