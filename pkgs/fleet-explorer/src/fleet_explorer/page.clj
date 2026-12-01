@@ -52,8 +52,6 @@
 (defn- vlan [n]
   (if (:vlan n) (str "VLAN " (:vlan n)) "untagged"))
 
-;; ------------------------------------------------------------------ links
-
 (defn- go
   "A button that opens the panel of `sel`, marked while that panel is open."
   ([sel inner] (go sel inner {}))
@@ -97,8 +95,6 @@
     [:a {:href (str "file://" docs-root "/" path)} (str "docs/" path)]
     [:span.muted "no docs page"]))
 
-;; ----------------------------------------------------------------- search
-
 (defn- hay
   "Lower-case search text of a machine, with its guests when `deep?`."
   ([id] (hay id true))
@@ -122,8 +118,6 @@
   [ids]
   (let [sels (sort (distinct (for [id ids n (:nets (machine id))] (str "net:" (:net n)))))]
     (str "$sel.startsWith('net:') && !" (js sels) ".includes($sel)")))
-
-;; -------------------------------------------------------------- hosts tab
 
 (defn- port-bay [m]
   (if (empty? (:nets m))
@@ -246,8 +240,6 @@
        (sort-by :id)
        (map (comp host-card :id))))
 
-;; ----------------------------------------------------------- networks tab
-
 (defn- jack [member]
   (let [m (machine (:machine member))]
     [:li {:class     (str "jack " (name (:kind m)))
@@ -320,8 +312,6 @@
               [:span.muted (str (count single) " networks")]]
              [:ul.stub-row {:role "list"} (map stub single)]]))))
 
-;; ------------------------------------------------------------ cabling tab
-
 (defn- port-light
   "The highlight expression of switch port `p`: lit for its native network,
   carrying for a tagged trunk, and for the machine plugged into it."
@@ -371,8 +361,6 @@
 
 (defn- cabling-tab []
   (map switch-unit (sort-by :id (vals (:switches *model*)))))
-
-;; ----------------------------------------------------------------- panels
 
 (defn- panel [sel title kind body]
   (let [id (str "d-" (model/slug sel))]
@@ -502,8 +490,6 @@
                     [:td (or (:interface p) "")]
                     [:td (net-go (:native p)) (when (:tagged p) [:span.muted " +tagged"])]
                     [:td (speed (:speed p))]])))))
-
-;; ------------------------------------------------------------------- page
 
 (def ^:private keys-expr
   (str "evt.key === 'Escape' ? ($sel = '', document.activeElement.blur())"

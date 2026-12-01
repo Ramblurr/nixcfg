@@ -1,7 +1,3 @@
-;; Drives an explorer page in headless Chromium, checks every kind of click,
-;; and saves screenshots. Targets come from the page, so it runs on any fleet.
-;; Usage: bb browser-check.bb <page.html> <screenshot-dir> [<prefix>]
-;; Needs chromedriver and chromium on PATH.
 (require '[babashka.deps :as deps])
 (deps/add-deps '{:deps {etaoin/etaoin {:mvn/version "1.1.43"}}})
 (require '[babashka.fs :as fs]
@@ -71,8 +67,6 @@
     (check "hosts tab lists every host" (= (count hosts) (n-visible d ".hosts .unit")))
     (check "panel hidden on load" (zero? (n-visible d ".panel"))))
   (check "font is embedded and loaded" (js d "return document.fonts.check('12px \"JetBrains Mono\"') && [...document.fonts].some(f => f.status === 'loaded')"))
-
-  ;; host: a host with guests and a folded service list if there is one
   (let [host (js d "const us = [...document.querySelectorAll('.hosts .unit')]; const u = us.find(u => u.querySelector('.host-svcs .more') && u.querySelector('.slot')) ?? us.find(u => u.querySelector('.slot')); return u.querySelector('.label').textContent")
         unit (str "//article[.//span[@class='label' and text()='" host "']]")]
     (click d {:xpath (str unit "//button[contains(@class,'plate')]")})
@@ -91,8 +85,6 @@
         (check "show fewer folds back to 12" (= 12 (shown)))))
     (shot d "hosts" :top)
     (shot d "panel-host")
-
-    ;; host panel -> its most shared service -> machine
     (let [runs-on #(js d (str "return document.querySelectorAll(\"section[aria-labelledby='" (panel-id "service" %) "'] tbody tr\").length"))
           svc     (last (sort-by runs-on (texts d (str "section[aria-labelledby='" (panel-id "host" host) "'] .svcs button"))))]
       (when svc
@@ -102,16 +94,12 @@
         (shot d "panel-service")
         (click d (in-panel d host))
         (panel-is d (panel-id "host" host))))
-
-    ;; guest slot -> guest panel -> parent
     (let [guest (js d (str "return document.evaluate(\"" unit "//div[contains(@class,'slot')]//span[@class='name']\", document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue.textContent"))]
       (click d {:xpath (str unit "//div[contains(@class,'slot')]//button[.//span[@class='name' and text()='" guest "']]")})
       (panel-is d (panel-id "guest" guest))
       (check "guest slot marked selected" (= 1 (n-visible d ".slot.selected")))
       (click d (in-panel d host))
       (panel-is d (panel-id "host" host))))
-
-  ;; port light -> network panel and highlight on the hosts tab
   (press d "Escape")
   (check "Escape closes the panel" (zero? (n-visible d ".panel")))
   (let [net (js d "return document.querySelector('.hosts .strip .port').getAttribute('aria-label').split(' ')[0]")]
@@ -126,8 +114,6 @@
       (click d (in-panel d member))
       (check "network member opens its machine" (re-find #"^d-(host|guest)-" (first (panel d))))
       (check "highlight off after leaving the network" (zero? (js d "return document.querySelectorAll('#app.netfocus').length")))))
-
-  ;; networks tab
   (press d "Escape")
   (press d "n")
   (check "networks tab shows lanes" (pos? (n-visible d ".networks .lane")))
@@ -146,8 +132,6 @@
       (click d q)))
   (click d {:xpath "(//section[contains(@class,'lane')]//li[contains(@class,'jack') and not(contains(@class,'device'))]//button)[1]"})
   (check "lane jack opens a machine" (re-find #"^d-(host|guest)-" (first (panel d))))
-
-  ;; cabling tab
   (press d "Escape")
   (press d "c")
   (let [switches (texts d ".cabling .unit .label")]
@@ -161,22 +145,16 @@
       (when-let [up (first (texts d (str "section[aria-labelledby='" (panel-id "switch" sw) "'] .facts button")))]
         (click d (in-panel d up))
         (check "plugged-into port opens the upstream switch" (= [(panel-id "switch" (first (str/split up #"/")))] (panel d))))))
-
-  ;; a port with a known machine opens that machine and marks the port
   (let [[machine] (js d "const s = [...document.querySelectorAll('.cabling .socket')].find(s => s.querySelector('.plug button')); return [s.querySelector('.plug button').textContent]")]
     (click d {:xpath (str "(//div[contains(@class,'cabling')]//li[contains(@class,'socket')][.//span[@class='plug']/button[text()='" machine "']]//button[contains(@class,'jack-btn')])[1]")})
     (check (str "port opens " machine) (re-find (re-pattern (str "^d-(host|guest|switch)-" (slug machine) "$")) (first (panel d))))
     (check "the port is marked" (pos? (n-visible d ".cabling .socket.on"))))
-
-  ;; network tag on a port lights every port native to it
   (let [net (js d "return document.querySelector('.cabling .socket .mode button').textContent")]
     (click d {:xpath (str "(//div[contains(@class,'cabling')]//span[@class='mode']/button[text()='" net "'])[1]")})
     (panel-is d (panel-id "net" net))
     (let [native (js d (str "return [...document.querySelectorAll('.cabling .socket')].filter(s => s.querySelector('.mode button').textContent === '" net "').length"))]
       (check (str "every port native to " net " lit") (= native (n-visible d ".cabling .socket.on"))))
     (shot d "cabling-net"))
-
-  ;; search on every tab
   (press d "Escape")
   (press d "h")
   (let [guest (js d "return document.querySelector('.slot .name').textContent")
@@ -194,8 +172,6 @@
     (js d "const i = document.querySelector('input[type=search]'); i.value = ''; i.dispatchEvent(new Event('input', {bubbles: true}))")
     (e/wait 0.3)
     (check "clearing the search shows every switch again" (= (n-visible d ".cabling .unit") (js d "return document.querySelectorAll('.cabling .unit').length"))))
-
-  ;; close button
   (press d "Escape")
   (press d "h")
   (click d {:css ".hosts .unit .plate"})
