@@ -22,6 +22,39 @@ let
           example = "unix:/run/app/http.sock";
           description = "Where ts-plug sends each request: ip:port, or unix:<absolute path>.";
         };
+        tag = lib.mkOption {
+          type = lib.types.strMatching "tag:[a-z0-9-]+";
+          default = tag;
+          description = "ACL tag the front's node advertises; its auth key must allow it.";
+        };
+        authKey = lib.mkOption {
+          type = lib.types.strMatching "op://.+";
+          default = "op://home-ops-prod/moot-lan/auth-key";
+          description = "1Password reference of the Tailscale auth key the node logs in with.";
+        };
+        ssh = lib.mkOption {
+          default = null;
+          description = ''
+            SSH on the node's tailnet port 22. Each session from a caller
+            carrying one of allowTags gets its own TCP connection to upstream as
+            its stdin and stdout; every other caller is refused.
+          '';
+          type = lib.types.nullOr (
+            lib.types.submodule {
+              options = {
+                upstream = lib.mkOption {
+                  type = lib.types.str;
+                  example = "10.0.0.5:22";
+                  description = "TCP ip:port each session is piped to.";
+                };
+                allowTags = lib.mkOption {
+                  type = lib.types.nonEmptyListOf (lib.types.strMatching "tag:[a-z0-9-]+");
+                  description = "ACL tags whose nodes may open sessions.";
+                };
+              };
+            }
+          );
+        };
         nodeUsers = lib.mkOption {
           default = null;
           description = ''
@@ -69,7 +102,7 @@ let
               "-hostname"
               front.hostname
               "-advertise-tags"
-              tag
+              front.tag
               "-dir"
               stateDir
               "-https-port"
@@ -82,6 +115,12 @@ let
               front.nodeUsers.tag
               "-node-users"
               (lib.concatStringsSep "," front.nodeUsers.names)
+            ]
+            ++ lib.optionals (front.ssh != null) [
+              "-ssh-stdio"
+              front.ssh.upstream
+              "-ssh-allow-tags"
+              (lib.concatStringsSep "," front.ssh.allowTags)
             ]
           )
         }
@@ -143,8 +182,9 @@ in
     default = { };
     description = ''
       LAN services the Moot agent VMs reach over the tailnet. Each front is
-      its own ts-plug node tagged ${tag}, with a Tailscale HTTPS certificate.
-      The tailnet policy decides which callers reach it.
+      its own ts-plug node, tagged ${tag} unless it names its own tag, with a
+      Tailscale HTTPS certificate. The tailnet policy decides which callers
+      reach it.
     '';
   };
 
@@ -156,8 +196,7 @@ in
     users.groups.moot-lan = { };
 
     modules.services.onepassword-systemd-credentials.consumers = lib.mapAttrs' (
-      _: front:
-      lib.nameValuePair front.unit { ${authKeyCredential} = "op://home-ops-prod/moot-lan/auth-key"; }
+      _: front: lib.nameValuePair front.unit { ${authKeyCredential} = front.authKey; }
     ) cfg;
 
     environment.persistence."/persist".directories = lib.mapAttrsToList (
