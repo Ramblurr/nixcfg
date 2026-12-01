@@ -545,6 +545,13 @@ in
       ];
     };
   };
+  systemd.timers.borgmatic.timerConfig = {
+    OnCalendar = lib.mkForce [
+      ""
+      "*-*-* 00:00:00"
+    ];
+    RandomizedDelaySec = lib.mkForce "30m";
+  };
   environment.systemPackages = [
     pkgs.keybr-standalone
     pkgs.kdePackages.okular
