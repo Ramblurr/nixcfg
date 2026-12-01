@@ -206,6 +206,7 @@ pkgs.testers.runNixOSTest {
         after = running()
         assert after[1] != before[1], "the guest did not restart"
         assert runners() == (v1_runner, v2_runner, v1_runner), runners()
+        assert host.succeed(f"readlink {state}/toplevel").strip() == v1_top
         assert guest("readlink -f /run/booted-system") == v1_top
         assert guest("cat /etc/moot-release") == "v1"
 
