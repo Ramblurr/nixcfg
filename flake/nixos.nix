@@ -50,6 +50,18 @@ let
       };
     };
 
+  sharedPkgs = lib.genAttrs [ "nixpkgs" "nixpkgs-stable" ] (
+    channel:
+    lib.genAttrs lib.systems.flakeExposed (
+      system:
+      mkPkgs {
+        inherit system;
+        flake = inputs.${channel};
+        overlays = defaultOverlays;
+      }
+    )
+  );
+
   mkHost =
     name:
     {
@@ -63,19 +75,20 @@ let
       nodes ? { },
     }:
     let
-      allOverlays = hostOverlays ++ defaultOverlays;
       actual-nixpkgs = if isStable then inputs.nixpkgs-stable else inputs.nixpkgs;
       actual-home-manager = if isStable then inputs.home-manager-stable else inputs.home-manager;
-      nixpkgs' = mkPkgs {
-        inherit system;
-        flake = actual-nixpkgs;
-        overlays = allOverlays;
-      };
-      nixpkgs-unstable = mkPkgs {
-        inherit system;
-        overlays = allOverlays;
-        flake = inputs.nixpkgs;
-      };
+      pkgsFrom =
+        channel:
+        if hostOverlays == [ ] then
+          sharedPkgs.${channel}.${system}
+        else
+          mkPkgs {
+            inherit system;
+            flake = inputs.${channel};
+            overlays = hostOverlays ++ defaultOverlays;
+          };
+      nixpkgs' = pkgsFrom (if isStable then "nixpkgs-stable" else "nixpkgs");
+      nixpkgs-unstable = if isStable then pkgsFrom "nixpkgs" else nixpkgs';
     in
     actual-nixpkgs.lib.nixosSystem {
       modules = [
@@ -115,11 +128,7 @@ let
       extraModules ? [ ],
     }:
     let
-      pkgs = mkPkgs {
-        inherit system;
-        flake = inputs.nixpkgs;
-        overlays = defaultOverlays;
-      };
+      pkgs = sharedPkgs.nixpkgs.${system};
     in
     inputs.nixpkgs.lib.nixosSystem {
       specialArgs = {
