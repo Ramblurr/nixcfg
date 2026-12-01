@@ -7,12 +7,29 @@
 
 let
   cerebrasBaseUrl = "https://api.cerebras.ai/v1";
+  sopsKey = secret: {
+    type = "sops";
+    inherit secret;
+  };
+  plainKey = value: {
+    type = "plain";
+    inherit value;
+  };
+  codexOAuth = {
+    type = "codex-oauth";
+  };
+  cliproxyProfile = model: {
+    provider = "openai";
+    inherit model;
+    key = plainKey "tailnet";
+    baseUrl = cfg.cliproxy.url;
+    maxConcurrent = null;
+  };
   llmProfiles = {
     openai-gpt-5-mini = {
       provider = "openai";
       model = "gpt-5-mini";
-      apiKeySecret = "hindsight/openai-api-key";
-      codexOAuth = false;
+      key = sopsKey "hindsight/openai-api-key";
       baseUrl = null;
       maxConcurrent = null;
     };
@@ -20,8 +37,7 @@ let
     "openai-gpt-4.1-nano" = {
       provider = "openai";
       model = "gpt-4.1-nano";
-      apiKeySecret = "hindsight/openai-api-key";
-      codexOAuth = false;
+      key = sopsKey "hindsight/openai-api-key";
       baseUrl = null;
       maxConcurrent = null;
     };
@@ -29,8 +45,7 @@ let
     "openai-codex-gpt-5.4-mini" = {
       provider = "openai-codex";
       model = "gpt-5.4-mini";
-      apiKeySecret = null;
-      codexOAuth = true;
+      key = codexOAuth;
       baseUrl = null;
       maxConcurrent = null;
     };
@@ -38,8 +53,7 @@ let
     cerebras-gpt-oss-120b = {
       provider = "openai";
       model = "gpt-oss-120b";
-      apiKeySecret = "hindsight/cerebras-api-key";
-      codexOAuth = false;
+      key = sopsKey "hindsight/cerebras-api-key";
       baseUrl = cerebrasBaseUrl;
       maxConcurrent = 2;
     };
@@ -47,8 +61,7 @@ let
     cerebras-gemma-4-31b = {
       provider = "openai";
       model = "gemma-4-31b";
-      apiKeySecret = "hindsight/cerebras-api-key";
-      codexOAuth = false;
+      key = sopsKey "hindsight/cerebras-api-key";
       baseUrl = cerebrasBaseUrl;
       maxConcurrent = 2;
     };
@@ -56,11 +69,13 @@ let
     "gemini-3.1-flash-lite" = {
       provider = "gemini";
       model = "gemini-3.1-flash-lite";
-      apiKeySecret = "hindsight/gemini-api-key";
-      codexOAuth = false;
+      key = sopsKey "hindsight/gemini-api-key";
       baseUrl = null;
       maxConcurrent = null;
     };
+
+    cliproxy-gpt-6-luna = cliproxyProfile "gpt-6-luna";
+    "cliproxy-glm-5.3-flash" = cliproxyProfile "z-ai/glm-5.3-flash";
   };
 
   embeddingsProfiles = {
@@ -68,113 +83,91 @@ let
       provider = "openai";
       model = "text-embedding-3-small";
       modelEnvironment = "HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL";
-      apiKeySecret = "hindsight/openai-api-key";
-      codexOAuth = false;
+      key = sopsKey "hindsight/openai-api-key";
     };
 
     openai-large = {
       provider = "openai";
       model = "text-embedding-3-large";
       modelEnvironment = "HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL";
-      apiKeySecret = "hindsight/openai-api-key";
-      codexOAuth = false;
+      key = sopsKey "hindsight/openai-api-key";
     };
 
     openai-codex-small = {
       provider = "openai-codex";
       model = "text-embedding-3-small";
       modelEnvironment = "HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL";
-      apiKeySecret = null;
-      codexOAuth = true;
+      key = codexOAuth;
     };
 
     openai-codex-large = {
       provider = "openai-codex";
       model = "text-embedding-3-large";
       modelEnvironment = "HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL";
-      apiKeySecret = null;
-      codexOAuth = true;
+      key = codexOAuth;
     };
 
     "local-bge-small-en-v1.5" = {
       provider = "local";
       model = "BAAI/bge-small-en-v1.5";
       modelEnvironment = "HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL";
-      apiKeySecret = null;
-      codexOAuth = false;
+      key = null;
     };
   };
 
   cfg = config.modules.services.hindsight;
   retainLlmProfile = llmProfiles.${cfg.llm.retain.profile};
-  consolidationLlmProfile =
-    if cfg.llm.consolidation.profile == null then
-      retainLlmProfile
-    else
-      llmProfiles.${cfg.llm.consolidation.profile};
-  reflectLlmProfile = llmProfiles.${cfg.llm.reflect.profile};
+  llmOperations = {
+    LLM = retainLlmProfile;
+    RETAIN_LLM = retainLlmProfile;
+    CONSOLIDATION_LLM =
+      if cfg.llm.consolidation.profile == null then
+        retainLlmProfile
+      else
+        llmProfiles.${cfg.llm.consolidation.profile};
+    REFLECT_LLM = llmProfiles.${cfg.llm.reflect.profile};
+  }
+  // lib.optionalAttrs (cfg.llm.pageRefresh.profile != null) {
+    MENTAL_MODEL_REFRESH_LLM = llmProfiles.${cfg.llm.pageRefresh.profile};
+  };
   embeddingsProfile = embeddingsProfiles.${cfg.embeddings.profile};
-  usesCodexOAuth =
-    retainLlmProfile.codexOAuth
-    || consolidationLlmProfile.codexOAuth
-    || reflectLlmProfile.codexOAuth
-    || embeddingsProfile.codexOAuth;
-  usesCerebras =
-    retainLlmProfile.baseUrl == cerebrasBaseUrl
-    || consolidationLlmProfile.baseUrl == cerebrasBaseUrl
-    || reflectLlmProfile.baseUrl == cerebrasBaseUrl;
+  keyedProfiles = {
+    EMBEDDINGS_OPENAI = embeddingsProfile;
+  }
+  // llmOperations;
+  keysOfType =
+    type: lib.filterAttrs (_: profile: profile.key != null && profile.key.type == type) keyedProfiles;
+  usesCodexOAuth = keysOfType "codex-oauth" != { };
+  usesCerebras = lib.any (profile: profile.baseUrl == cerebrasBaseUrl) (
+    builtins.attrValues llmOperations
+  );
   dbEnvironmentFile = config.sops.templates."hindsight-db.env".path;
   appEnvironmentFile = config.sops.templates."hindsight-app.env".path;
   codexAuthDir = "${cfg.dataDir}/codex";
   codexContainerDir = "/var/lib/hindsight/codex";
   codexAuthFile = "${codexAuthDir}/auth.json";
-  providerSecretEnvironment =
-    lib.optionalAttrs (retainLlmProfile.apiKeySecret != null) {
-      HINDSIGHT_API_LLM_API_KEY = retainLlmProfile.apiKeySecret;
-      HINDSIGHT_API_RETAIN_LLM_API_KEY = retainLlmProfile.apiKeySecret;
-    }
-    // lib.optionalAttrs (consolidationLlmProfile.apiKeySecret != null) {
-      HINDSIGHT_API_CONSOLIDATION_LLM_API_KEY = consolidationLlmProfile.apiKeySecret;
-    }
-    // lib.optionalAttrs (reflectLlmProfile.apiKeySecret != null) {
-      HINDSIGHT_API_REFLECT_LLM_API_KEY = reflectLlmProfile.apiKeySecret;
-    }
-    // lib.optionalAttrs (embeddingsProfile.apiKeySecret != null) {
-      HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY = embeddingsProfile.apiKeySecret;
-    };
+  providerSecretEnvironment = lib.mapAttrs' (
+    operation: profile: lib.nameValuePair "HINDSIGHT_API_${operation}_API_KEY" profile.key.secret
+  ) (keysOfType "sops");
   requiredProviderSecrets = lib.unique (builtins.attrValues providerSecretEnvironment);
-  providerEnvironment = [
-    "HINDSIGHT_API_LLM_PROVIDER=${retainLlmProfile.provider}"
-    "HINDSIGHT_API_LLM_MODEL=${retainLlmProfile.model}"
-    "HINDSIGHT_API_RETAIN_LLM_PROVIDER=${retainLlmProfile.provider}"
-    "HINDSIGHT_API_RETAIN_LLM_MODEL=${retainLlmProfile.model}"
-    "HINDSIGHT_API_CONSOLIDATION_LLM_PROVIDER=${consolidationLlmProfile.provider}"
-    "HINDSIGHT_API_CONSOLIDATION_LLM_MODEL=${consolidationLlmProfile.model}"
-    "HINDSIGHT_API_REFLECT_LLM_PROVIDER=${reflectLlmProfile.provider}"
-    "HINDSIGHT_API_REFLECT_LLM_MODEL=${reflectLlmProfile.model}"
-  ]
-  ++ lib.optional (
-    retainLlmProfile.baseUrl != null
-  ) "HINDSIGHT_API_LLM_BASE_URL=${retainLlmProfile.baseUrl}"
-  ++ lib.optional (
-    retainLlmProfile.baseUrl != null
-  ) "HINDSIGHT_API_RETAIN_LLM_BASE_URL=${retainLlmProfile.baseUrl}"
-  ++ lib.optional (
-    consolidationLlmProfile.baseUrl != null
-  ) "HINDSIGHT_API_CONSOLIDATION_LLM_BASE_URL=${consolidationLlmProfile.baseUrl}"
-  ++ lib.optional (
-    reflectLlmProfile.baseUrl != null
-  ) "HINDSIGHT_API_REFLECT_LLM_BASE_URL=${reflectLlmProfile.baseUrl}"
-  ++ lib.optional (
-    retainLlmProfile.maxConcurrent != null
-  ) "HINDSIGHT_API_RETAIN_LLM_MAX_CONCURRENT=${toString retainLlmProfile.maxConcurrent}"
-  ++ lib.optional (
-    consolidationLlmProfile.maxConcurrent != null
-  ) "HINDSIGHT_API_CONSOLIDATION_LLM_MAX_CONCURRENT=${toString consolidationLlmProfile.maxConcurrent}"
-  ++ lib.optional (
-    reflectLlmProfile.maxConcurrent != null
-  ) "HINDSIGHT_API_REFLECT_LLM_MAX_CONCURRENT=${toString reflectLlmProfile.maxConcurrent}"
-  ++ lib.optional usesCerebras "HINDSIGHT_API_LLM_MAX_CONCURRENT=4";
+  providerEnvironment =
+    lib.concatLists (
+      lib.mapAttrsToList (
+        operation: profile:
+        [
+          "HINDSIGHT_API_${operation}_PROVIDER=${profile.provider}"
+          "HINDSIGHT_API_${operation}_MODEL=${profile.model}"
+        ]
+        ++ lib.optional (profile.baseUrl != null) "HINDSIGHT_API_${operation}_BASE_URL=${profile.baseUrl}"
+        ++ lib.optional (
+          operation != "LLM" && profile.maxConcurrent != null
+        ) "HINDSIGHT_API_${operation}_MAX_CONCURRENT=${toString profile.maxConcurrent}"
+      ) llmOperations
+    )
+    ++ lib.mapAttrsToList (
+      operation: profile: "HINDSIGHT_API_${operation}_API_KEY=${profile.key.value}"
+    ) (keysOfType "plain")
+    ++ lib.optional usesCerebras "HINDSIGHT_API_LLM_MAX_CONCURRENT=4";
   providerSecrets = lib.genAttrs requiredProviderSecrets (_: { });
   codexAuthCheck = pkgs.writeShellScript "hindsight-check-codex-auth" ''
     if ! ${pkgs.podman}/bin/podman unshare ${pkgs.coreutils}/bin/test -r ${lib.escapeShellArg codexAuthFile}; then
@@ -291,6 +284,27 @@ in
         default = "openai-gpt-5-mini";
         description = "Fixed provider and model profile for reflect operations.";
       };
+
+      pageRefresh.profile = lib.mkOption {
+        type = lib.types.nullOr (lib.types.enum (builtins.attrNames llmProfiles));
+        default = null;
+        description = ''
+          Optional fixed provider and model profile for mental-model (page)
+          refreshes. When unset, Hindsight refreshes pages with the reflect
+          settings.
+        '';
+      };
+    };
+
+    cliproxy.url = lib.mkOption {
+      type = lib.types.str;
+      default = "https://moot-llm.${config.repo.secrets.global.domain.tailnet}/v1";
+      defaultText = lib.literalExpression ''"https://moot-llm.''${config.repo.secrets.global.domain.tailnet}/v1"'';
+      description = ''
+        OpenAI-compatible base URL of CLIProxyAPI, used by the cliproxy-* LLM
+        profiles. They send the non-secret key "tailnet", so CLIProxyAPI
+        attributes their calls to this host's tailnet node.
+      '';
     };
 
     embeddings.profile = lib.mkOption {

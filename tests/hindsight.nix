@@ -135,6 +135,7 @@ let
       retainLlmProfile ? "openai-gpt-5-mini",
       consolidationLlmProfile ? null,
       reflectLlmProfile ? "openai-gpt-5-mini",
+      pageRefreshLlmProfile ? null,
       embeddingsProfile ? "openai-small",
       extraEnvironment ? { },
     }:
@@ -165,10 +166,12 @@ let
             llm = {
               retain.profile = retainLlmProfile;
               reflect.profile = reflectLlmProfile;
+              pageRefresh.profile = pageRefreshLlmProfile;
             }
             // inputs.nixpkgs.lib.optionalAttrs (consolidationLlmProfile != null) {
               consolidation.profile = consolidationLlmProfile;
             };
+            cliproxy.url = "https://moot-llm.example.test/v1";
             embeddings.profile = embeddingsProfile;
             inherit extraEnvironment;
           };
@@ -209,6 +212,13 @@ let
     reflectLlmProfile = "openai-codex-gpt-5.4-mini";
     embeddingsProfile = "openai-large";
   };
+  cliproxyConfig = profileConfig {
+    retainLlmProfile = "cliproxy-gpt-6-luna";
+    consolidationLlmProfile = "cliproxy-glm-5.3-flash";
+    reflectLlmProfile = "cliproxy-gpt-6-luna";
+    pageRefreshLlmProfile = "cliproxy-gpt-6-luna";
+    embeddingsProfile = "local-bge-small-en-v1.5";
+  };
 in
 pkgs.testers.runNixOSTest {
   name = "hindsight-rootless";
@@ -236,6 +246,7 @@ pkgs.testers.runNixOSTest {
       nanoCodexTemplate = nanoCodexConfig.sops.templates."hindsight-app.env";
       cerebrasConsolidationApp = cerebrasConsolidationConfig.virtualisation.quadlet.containers.hindsight;
       cerebrasConsolidationTemplate = cerebrasConsolidationConfig.sops.templates."hindsight-app.env";
+      cliproxyApp = cliproxyConfig.virtualisation.quadlet.containers.hindsight;
     in
     {
       imports = [
@@ -488,6 +499,47 @@ pkgs.testers.runNixOSTest {
             && builtins.hasAttr "hindsight/cerebras-api-key" cerebrasConsolidationConfig.sops.secrets
             && lib.hasInfix "HINDSIGHT_API_CONSOLIDATION_LLM_API_KEY=" cerebrasConsolidationTemplate.content;
           message = "A distinct consolidation profile must render its provider, model, base URL, concurrency, and secret.";
+        }
+        {
+          assertion =
+            lib.all (entry: lib.elem entry cliproxyApp.containerConfig.Environment) [
+              "HINDSIGHT_API_LLM_PROVIDER=openai"
+              "HINDSIGHT_API_LLM_MODEL=gpt-6-luna"
+              "HINDSIGHT_API_LLM_BASE_URL=https://moot-llm.example.test/v1"
+              "HINDSIGHT_API_LLM_API_KEY=tailnet"
+              "HINDSIGHT_API_RETAIN_LLM_PROVIDER=openai"
+              "HINDSIGHT_API_RETAIN_LLM_MODEL=gpt-6-luna"
+              "HINDSIGHT_API_RETAIN_LLM_BASE_URL=https://moot-llm.example.test/v1"
+              "HINDSIGHT_API_RETAIN_LLM_API_KEY=tailnet"
+              "HINDSIGHT_API_CONSOLIDATION_LLM_PROVIDER=openai"
+              "HINDSIGHT_API_CONSOLIDATION_LLM_MODEL=z-ai/glm-5.3-flash"
+              "HINDSIGHT_API_CONSOLIDATION_LLM_BASE_URL=https://moot-llm.example.test/v1"
+              "HINDSIGHT_API_CONSOLIDATION_LLM_API_KEY=tailnet"
+              "HINDSIGHT_API_REFLECT_LLM_PROVIDER=openai"
+              "HINDSIGHT_API_REFLECT_LLM_MODEL=gpt-6-luna"
+              "HINDSIGHT_API_REFLECT_LLM_BASE_URL=https://moot-llm.example.test/v1"
+              "HINDSIGHT_API_REFLECT_LLM_API_KEY=tailnet"
+              "HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_PROVIDER=openai"
+              "HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_MODEL=gpt-6-luna"
+              "HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_BASE_URL=https://moot-llm.example.test/v1"
+              "HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_API_KEY=tailnet"
+            ]
+            && !(lib.any (lib.hasPrefix "CODEX_HOME=") cliproxyApp.containerConfig.Environment)
+            && cliproxyApp.containerConfig.Volume == [ ]
+            && cliproxyApp.serviceConfig.ExecStartPre == app.serviceConfig.ExecStartPre
+            &&
+              builtins.attrNames cliproxyConfig.sops.secrets == [
+                "hindsight/api-key"
+                "hindsight/control-plane-access-key"
+                "hindsight/postgres-password"
+              ]
+            && !(lib.hasInfix "LLM_API_KEY=" cliproxyConfig.sops.templates."hindsight-app.env".content);
+          message = "CLIProxyAPI profiles must send the plain tailnet key to the CLIProxyAPI URL for every LLM operation, with no provider secret or Codex OAuth state.";
+        }
+        {
+          assertion =
+            !(lib.any (lib.hasPrefix "HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_") app.containerConfig.Environment);
+          message = "Without a page-refresh profile, Hindsight must fall back to the reflect settings.";
         }
         {
           assertion =
