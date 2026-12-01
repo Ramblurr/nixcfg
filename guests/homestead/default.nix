@@ -1,3 +1,4 @@
+{ lib, ... }:
 {
   imports = [
     (import ../moot-stead.nix {
@@ -6,5 +7,8 @@
       zvolSize = 65536;
     })
   ];
-  modules.microvm-guest.mootWright.homeAssistant.enable = true;
+  modules.microvm-guest.mootWright.homeAssistant = {
+    enable = true;
+    frontHostKey = lib.fileContents ../../config/ssh/moot-ha-node-host.pub;
+  };
 }
