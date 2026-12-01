@@ -131,10 +131,32 @@ let
     MENTAL_MODEL_REFRESH_LLM = llmProfiles.${cfg.llm.pageRefresh.profile};
   };
   embeddingsProfile = embeddingsProfiles.${cfg.embeddings.profile};
+  inherit (cfg) decisionModel;
+  decisionModelKey =
+    if decisionModel.apiKeySecret != null then
+      sopsKey decisionModel.apiKeySecret
+    else if decisionModel.apiKey != null then
+      plainKey decisionModel.apiKey
+    else
+      null;
+  decisionModelEnvironment = lib.optionals (decisionModel.provider != null) (
+    lib.mapAttrsToList (setting: value: "HINDSIGHT_API_DECISION_MODEL_${setting}=${toString value}") (
+      lib.filterAttrs (_: value: value != null) {
+        PROVIDER = decisionModel.provider;
+        BASE_URL = decisionModel.baseUrl;
+        MODEL = decisionModel.model;
+        MAX_REQUEST_TOKENS = decisionModel.maxRequestTokens;
+        TOKENIZER = decisionModel.tokenizer;
+      }
+    )
+  );
   keyedProfiles = {
     EMBEDDINGS_OPENAI = embeddingsProfile;
   }
-  // llmOperations;
+  // llmOperations
+  // lib.optionalAttrs (decisionModel.provider != null) {
+    DECISION_MODEL.key = decisionModelKey;
+  };
   keysOfType =
     type: lib.filterAttrs (_: profile: profile.key != null && profile.key.type == type) keyedProfiles;
   usesCodexOAuth = keysOfType "codex-oauth" != { };
@@ -308,6 +330,84 @@ in
       '';
     };
 
+    decisionModel = {
+      provider = lib.mkOption {
+        type = lib.types.nullOr (
+          lib.types.enum [
+            "hindsight"
+            "typesafe"
+            "cloudflare"
+            "openai"
+          ]
+        );
+        default = null;
+        description = ''
+          Decision model provider. Consolidation, reflect and page refreshes
+          use the decision model; with the hindsight provider, recall keeps
+          its reranker. Null leaves the decision model off.
+        '';
+      };
+
+      baseUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "http://192.0.2.10:4085";
+        description = ''
+          Endpoint base URL, without /v1. The hindsight and typesafe providers
+          POST to <baseUrl>/v1/systemone. Null takes the provider's hosted
+          endpoint.
+        '';
+      };
+
+      model = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "hs-decide-1-flash";
+        description = "Model name sent to the endpoint. Null takes the provider's default.";
+      };
+
+      maxRequestTokens = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.positive;
+        default = null;
+        example = 26000;
+        description = ''
+          Most tokens one request body may carry, counted in the tokenizer
+          vocabulary. Set it below the serving model's context window. Null
+          takes Hindsight's default: no limit on the hindsight provider's
+          hosted endpoint, 54000 for the hindsight provider on any other URL,
+          26000 otherwise. Hindsight rejects values below 1000.
+        '';
+      };
+
+      tokenizer = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "hs-decide-1-flash";
+        description = ''
+          Vocabulary that maxRequestTokens is counted in. Null counts with
+          Hindsight's default encoding (o200k_base), which only approximates
+          the model's own.
+        '';
+      };
+
+      apiKey = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Non-secret bearer key, rendered into the unit environment. Hindsight
+          refuses to start with a decision provider and no key, including on a
+          self-hosted endpoint.
+        '';
+      };
+
+      apiKeySecret = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "hindsight/decision-model-api-key";
+        description = "SOPS secret holding the bearer key, for an endpoint whose key is secret.";
+      };
+    };
+
     embeddings.profile = lib.mkOption {
       type = lib.types.enum (builtins.attrNames embeddingsProfiles);
       default = "openai-small";
@@ -370,6 +470,12 @@ in
       {
         assertion = cfg.ports.api != cfg.ports.controlPlane;
         message = "Hindsight API and control-plane ports must be different.";
+      }
+      {
+        assertion =
+          decisionModel.provider == null
+          || (decisionModel.apiKey == null) != (decisionModel.apiKeySecret == null);
+        message = "modules.services.hindsight.decisionModel needs exactly one of apiKey and apiKeySecret.";
       }
     ];
 
@@ -535,6 +641,7 @@ in
               "HINDSIGHT_API_STARTUP_WAIT_SECONDS=${toString startupSeconds}"
             ]
             ++ providerEnvironment
+            ++ decisionModelEnvironment
             ++ lib.optionals usesCodexOAuth [
               "CODEX_HOME=${codexContainerDir}"
             ]

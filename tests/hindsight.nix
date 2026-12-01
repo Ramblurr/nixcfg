@@ -138,6 +138,7 @@ let
       pageRefreshLlmProfile ? null,
       embeddingsProfile ? "openai-small",
       extraEnvironment ? { },
+      decisionModel ? { },
     }:
     (inputs.nixpkgs.lib.nixosSystem {
       system = pkgs.stdenv.hostPlatform.system;
@@ -173,7 +174,7 @@ let
             };
             cliproxy.url = "https://moot-llm.example.test/v1";
             embeddings.profile = embeddingsProfile;
-            inherit extraEnvironment;
+            inherit extraEnvironment decisionModel;
           };
 
           sops = {
@@ -219,6 +220,22 @@ let
     pageRefreshLlmProfile = "cliproxy-gpt-6-luna";
     embeddingsProfile = "local-bge-small-en-v1.5";
   };
+  selfHostedDecisionConfig = profileConfig {
+    decisionModel = {
+      provider = "hindsight";
+      baseUrl = "http://192.0.2.10:4085";
+      model = "hs-decide-1-flash";
+      maxRequestTokens = 26000;
+      tokenizer = "hs-decide-1-flash";
+      apiKey = "hindsight-decision";
+    };
+  };
+  hostedDecisionConfig = profileConfig {
+    decisionModel = {
+      provider = "hindsight";
+      apiKeySecret = "hindsight/decision-model-api-key";
+    };
+  };
 in
 pkgs.testers.runNixOSTest {
   name = "hindsight-rootless";
@@ -247,6 +264,8 @@ pkgs.testers.runNixOSTest {
       cerebrasConsolidationApp = cerebrasConsolidationConfig.virtualisation.quadlet.containers.hindsight;
       cerebrasConsolidationTemplate = cerebrasConsolidationConfig.sops.templates."hindsight-app.env";
       cliproxyApp = cliproxyConfig.virtualisation.quadlet.containers.hindsight;
+      selfHostedDecisionApp = selfHostedDecisionConfig.virtualisation.quadlet.containers.hindsight;
+      hostedDecisionApp = hostedDecisionConfig.virtualisation.quadlet.containers.hindsight;
     in
     {
       imports = [
@@ -542,6 +561,36 @@ pkgs.testers.runNixOSTest {
               ]
             && !(lib.hasInfix "LLM_API_KEY=" cliproxyConfig.sops.templates."hindsight-app.env".content);
           message = "CLIProxyAPI profiles must send the plain tailnet key to the CLIProxyAPI URL for every LLM operation, with no provider secret or Codex OAuth state.";
+        }
+        {
+          assertion =
+            lib.all (entry: lib.elem entry selfHostedDecisionApp.containerConfig.Environment) [
+              "HINDSIGHT_API_DECISION_MODEL_PROVIDER=hindsight"
+              "HINDSIGHT_API_DECISION_MODEL_BASE_URL=http://192.0.2.10:4085"
+              "HINDSIGHT_API_DECISION_MODEL_MODEL=hs-decide-1-flash"
+              "HINDSIGHT_API_DECISION_MODEL_MAX_REQUEST_TOKENS=26000"
+              "HINDSIGHT_API_DECISION_MODEL_TOKENIZER=hs-decide-1-flash"
+              "HINDSIGHT_API_DECISION_MODEL_API_KEY=hindsight-decision"
+            ]
+            && !(lib.hasInfix "DECISION_MODEL"
+              selfHostedDecisionConfig.sops.templates."hindsight-app.env".content
+            );
+          message = "A self-hosted decision model must render its endpoint, request ceiling, tokenizer and non-secret key into the environment.";
+        }
+        {
+          assertion =
+            lib.elem "HINDSIGHT_API_DECISION_MODEL_PROVIDER=hindsight" hostedDecisionApp.containerConfig.Environment
+            && !(lib.any (lib.hasPrefix "HINDSIGHT_API_DECISION_MODEL_API_KEY=") hostedDecisionApp.containerConfig.Environment)
+            && builtins.hasAttr "hindsight/decision-model-api-key" hostedDecisionConfig.sops.secrets
+            &&
+              lib.hasInfix "HINDSIGHT_API_DECISION_MODEL_API_KEY="
+                hostedDecisionConfig.sops.templates."hindsight-app.env".content;
+          message = "A secret decision-model key must come from SOPS through the environment file.";
+        }
+        {
+          assertion =
+            !(lib.any (lib.hasPrefix "HINDSIGHT_API_DECISION_MODEL_") app.containerConfig.Environment);
+          message = "Without a decision provider, Hindsight must get no decision-model settings.";
         }
         {
           assertion =
