@@ -33,6 +33,7 @@ in
   imports = [
     ./llms/agents.nix
     ./llms/clients.nix
+    ./llms/hindsight.nix
     ./llms/pi.nix
     ./llms/plugins-sync.nix
     ./llms/profile.nix

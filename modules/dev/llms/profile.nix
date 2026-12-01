@@ -240,6 +240,7 @@ in
           );
         };
       };
+      hindsight.enable = lib.mkDefault (cfg.onepasswordConnect.tokenFile != null);
       codex = {
         enable = true;
         settings = codexSettings;

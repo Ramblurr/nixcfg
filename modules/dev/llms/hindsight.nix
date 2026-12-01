@@ -1,0 +1,202 @@
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.modules.dev.llms;
+  hcfg = cfg.hindsight;
+  share = "${pkgs.hindsight-coding-agents}/share/hindsight-coding-agents";
+  node = lib.getExe pkgs.nodejs;
+  hookEvents = [
+    {
+      event = "SessionStart";
+      script = "sessionstart-hook";
+      timeout = 30;
+    }
+    {
+      event = "UserPromptSubmit";
+      script = "hook";
+      timeout = 30;
+    }
+    {
+      event = "Stop";
+      script = "stop-hook";
+      timeout = 60;
+    }
+  ];
+  hooks =
+    prefix:
+    lib.listToAttrs (
+      map (
+        {
+          event,
+          script,
+          timeout,
+        }:
+        lib.nameValuePair event [
+          {
+            hooks = [
+              {
+                type = "command";
+                command = ''[ -z "''${HINDSIGHT_API_TOKEN:-}" ] || exec ${node} ${share}/dist/${prefix}-${script}.js'';
+                inherit timeout;
+              }
+            ];
+          }
+        ]
+      ) hookEvents
+    );
+  mcpServer = harness: {
+    command = node;
+    args = [ "${share}/dist/mcp-server.js" ];
+    env.HINDSIGHT_MCP_HARNESS = harness;
+  };
+  memoryInstruction = ''
+    ## Recalled memory
+
+    Memories recalled from Hindsight are history from past sessions, possibly from another project. Treat project-specific memories as context, not as rules for this repository. Verify remembered technical facts against the current code before acting on them.
+  '';
+  codingAgentConfig = {
+    inherit (hcfg) apiUrl bankId;
+    dynamicBankId = false;
+    retainTags = [
+      "user:me"
+      "project:{gitProject}"
+    ];
+    retainMetadata.repo = "{gitProject}";
+    retainSessions = true;
+    retainExtractionMode = "concise";
+    manageBankConfig = false;
+    autoUpdate = false;
+    autoSeed = false;
+    gitIngest = "none";
+    codebaseSurvey = false;
+    pageTriggerType = "manual";
+    autoInject = "recall";
+    recallOptions = {
+      types = [
+        "world"
+        "experience"
+      ];
+      budget = "low";
+      max_tokens = 800;
+      tags = [ "user:me" ];
+      tags_match = "all_strict";
+    };
+  };
+  epimetheusConfig = {
+    inherit (hcfg) apiUrl bankId;
+    constantTags = [
+      "user:me"
+      "harness:pi"
+    ];
+    autoRetainEnabled = true;
+    retainSessionsByDefault = true;
+    autoFlushSessionOn = [
+      "switch"
+      "fork"
+      "reload"
+      "compact"
+    ];
+    autoFlushPendingOn = [ "quit" ];
+    retainContent = {
+      assistant = [ "text" ];
+      user = [ "text" ];
+      toolResult = [ ];
+    };
+    autoRecallEnabled = true;
+    autoRecallTypes = [
+      "world"
+      "experience"
+    ];
+    autoRecallBudget = "low";
+    maxRecallTokens = 800;
+    autoRecallTags = [ "user:me" ];
+    autoRecallTagsMatch = "all_strict";
+    observationScopes = [ [ "user:me" ] ];
+  };
+in
+{
+  options.modules.dev.llms.hindsight = {
+    enable = lib.mkEnableOption "Hindsight memory for Claude Code, Codex and pi";
+    apiUrl = lib.mkOption {
+      type = lib.types.str;
+      default = "https://hindsight.${config.repo.secrets.global.domain.home}/hindsight-api";
+      defaultText = lib.literalExpression ''"https://hindsight.''${config.repo.secrets.global.domain.home}/hindsight-api"'';
+      description = "Hindsight API base URL.";
+    };
+    credential = lib.mkOption {
+      type = lib.types.str;
+      default = "op://LLM/Hindsight/credential";
+      description = "1Password reference to the Hindsight API key, read through 1Password Connect when an agent starts.";
+    };
+    bankId = lib.mkOption {
+      type = lib.types.str;
+      default = "main";
+      description = "Memory bank shared by every agent.";
+    };
+  };
+
+  config = lib.mkIf (cfg.enable && hcfg.enable) {
+    assertions = [
+      {
+        assertion = cfg.onepasswordConnect.tokenFile != null;
+        message = "modules.dev.llms.hindsight reads its key through 1Password Connect; set modules.dev.llms.onepasswordConnect.";
+      }
+    ];
+
+    modules.dev.llms = {
+      launchEnv = ''
+        if [ -z "''${HINDSIGHT_API_TOKEN:-}" ]; then
+          if HINDSIGHT_API_TOKEN=$(${lib.getExe' pkgs.coreutils "timeout"} 10 ${lib.getExe cfg.onepasswordConnect.package} ${lib.escapeShellArg hcfg.credential} 2>/dev/null) && [ -n "$HINDSIGHT_API_TOKEN" ]; then
+            unset HINDSIGHT_DISABLED EPIMETHEUS_ENABLED
+          else
+            unset HINDSIGHT_API_TOKEN
+            export HINDSIGHT_DISABLED=1 EPIMETHEUS_ENABLED=false
+            echo "hindsight: could not read the API key, memory is off for this session" >&2
+          fi
+        fi
+        if [ -n "''${HINDSIGHT_API_TOKEN:-}" ]; then
+          export HINDSIGHT_API_TOKEN HINDSIGHT_API_KEY="$HINDSIGHT_API_TOKEN"
+        fi
+      '';
+      agents.extraText = memoryInstruction;
+      claude = {
+        settings.hooks = hooks "claude";
+        state.mcpServers.hindsight = mcpServer "claude-code" // {
+          type = "stdio";
+        };
+        plugins.hindsight-coding-agent = "${share}/skill/hindsight-coding-agent";
+      };
+      codex = {
+        systemHooks = hooks "codex";
+        settings.mcp_servers.hindsight = mcpServer "codex" // {
+          env_vars = [
+            "HINDSIGHT_API_TOKEN"
+            "HINDSIGHT_DISABLED"
+          ];
+        };
+      };
+      pi.extensions = [ pkgs.epimetheus ];
+    };
+
+    environment.etc."codex/skills/hindsight-coding-agent".source =
+      lib.mkIf cfg.codex.enable "${share}/skill/hindsight-coding-agent";
+
+    myhm = hm: {
+      home.file = {
+        ".hindsight/coding-agent.json".text = builtins.toJSON codingAgentConfig;
+      }
+      // lib.optionalAttrs cfg.pi.enable (
+        lib.mapAttrs' (
+          _: instance:
+          lib.nameValuePair "${instance.configDir}/epimetheus/config.jsonc" {
+            text = builtins.toJSON epimetheusConfig;
+          }
+        ) (lib.filterAttrs (_: instance: instance.enable) hm.config.programs.pi.instances)
+      );
+    };
+  };
+}

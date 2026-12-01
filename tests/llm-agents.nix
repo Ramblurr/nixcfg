@@ -8,6 +8,7 @@ let
       modules = [
         ../modules/dev/llms/agents.nix
         ../modules/dev/llms/clients.nix
+        ../modules/dev/llms/hindsight.nix
         ../modules/dev/llms/pi.nix
         ../modules/dev/llms/plugins-sync.nix
         ../modules/dev/llms/profile.nix
@@ -30,6 +31,14 @@ let
               repo.secrets.global.domain.tailnet = lib.mkOption {
                 type = lib.types.str;
                 default = "example.test";
+              };
+              repo.secrets.global.domain.home = lib.mkOption {
+                type = lib.types.str;
+                default = "home.test";
+              };
+              assertions = lib.mkOption {
+                type = lib.types.listOf lib.types.attrs;
+                default = [ ];
               };
               environment = lib.mkOption { type = lib.types.anything; };
               modules.dev.llms.t3 = lib.mkOption { type = lib.types.anything; };
@@ -190,6 +199,52 @@ let
   );
   pi = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.pi.override { useBun = false; };
 
+  printEnv =
+    name:
+    pkgs.writeShellScriptBin name ''
+      echo "token=''${HINDSIGHT_API_TOKEN:-} key=''${HINDSIGHT_API_KEY:-} disabled=''${HINDSIGHT_DISABLED:-} epimetheus=''${EPIMETHEUS_ENABLED:-}"
+    '';
+  memorySystem =
+    opRead:
+    evaluateSystem {
+      profile.enable = true;
+      proxy.enable = true;
+      onepasswordConnect = {
+        tokenFile = "/run/fixture-token";
+        package = pkgs.writeShellScriptBin "op-read-llm" opRead;
+      };
+      claude.package = printEnv "claude";
+      codex.package = printEnv "codex";
+      pi.package = lib.mkForce (printEnv "pi");
+    };
+  memory = memorySystem ''test "$1" = op://LLM/Hindsight/credential && echo fixture-key'';
+  memoryReadFails = memorySystem "echo leaked-key; exit 1";
+  memoryHm =
+    (inputs.home-manager.lib.homeManagerConfiguration {
+      inherit pkgs;
+      modules = [
+        memory.config.myhm
+        {
+          home.username = "test";
+          home.homeDirectory = "/home/test";
+          home.stateVersion = "26.05";
+        }
+      ];
+    }).config;
+  launchers =
+    system:
+    let
+      llms = system.config.modules.dev.llms;
+    in
+    map lib.getExe [
+      llms.claude.finalPackage
+      llms.codex.finalPackage
+      llms.pi.finalPackage
+    ];
+  memoryCodexSystem = memory.config.environment.etc."codex/config.toml".source;
+  memoryActivation = name: pkgs.writeText name memoryHm.home.activation.${name}.data;
+  memoryFile = name: pkgs.writeText "memory-file" memoryHm.home.file.${name}.text;
+
   activation = name: pkgs.writeText name configured.home.activation.${name}.data;
   piFile = instance: name: configured.home.file."/home/test/.config/${instance}/agent/${name}".text;
 in
@@ -275,6 +330,18 @@ assert lib.hasInfix
   codexSystemHook;
 assert profileHm.systemd.user.timers ? harness-plugins-sync;
 assert lib.elem "modern-web-guidance@googlechrome" profile.pluginsSync.defaultPlugins;
+assert !profile.hindsight.enable;
+assert lib.all (instance: lib.last instance.settings.packages == toString pkgs.epimetheus) (
+  lib.attrValues memoryHm.programs.pi.instances
+);
+assert lib.hasInfix "Verify remembered technical facts"
+  memoryHm.xdg.configFile."claude/CLAUDE.md".text;
+assert lib.hasInfix "Verify remembered technical facts"
+  memoryHm.xdg.configFile."codex/AGENTS.md".text;
+assert lib.hasInfix "Verify remembered technical facts"
+  memoryHm.home.file."/home/test/.config/pi/agent/AGENTS.md".text;
+assert memoryHm.xdg.configFile ? "claude/skills/hindsight-coding-agent";
+assert memory.config.environment.etc ? "codex/skills/hindsight-coding-agent";
 assert profileHm.home.sessionVariables.DISABLE_TELEMETRY == "1";
 assert profileHm.systemd.user.sessionVariables.DISABLE_TELEMETRY == "1";
 assert lib.elem "DISABLE_TELEMETRY=1" profileHm.systemd.user.services.t3code.Service.Environment;
@@ -315,6 +382,57 @@ pkgs.runCommand "llm-agents-test"
       'plugin marketplace add ${marketplace} --json' \
       'plugin add my@fixture --json' > expected-calls
     diff expected-calls "$home/.config/codex/calls"
+
+    # Each launcher reads the key into both variables, and a failed read starts the agent
+    # with memory off and without printing what the reader wrote.
+    for launcher in ${lib.escapeShellArgs (launchers memory)}; do
+      test "$("$launcher")" = "token=fixture-key key=fixture-key disabled= epimetheus="
+    done
+    for launcher in ${lib.escapeShellArgs (launchers memoryReadFails)}; do
+      "$launcher" > launch.out 2>&1
+      grep -qx "token= key= disabled=1 epimetheus=false" launch.out
+      if grep -q leaked-key launch.out; then exit 1; fi
+    done
+
+    # Codex trusts hooks only from /etc/codex/config.toml: pstack and Hindsight share it.
+    jaq --from toml -e '
+      (.hooks.SessionStart | length) == 2
+      and (.hooks.SessionStart[0].hooks[0].command | contains("pstack/hooks/session-start.sh"))
+      and ([.hooks.SessionStart[1], .hooks.UserPromptSubmit[0], .hooks.Stop[0]]
+        | map(.hooks[0] | [(.command | test("dist/codex-(sessionstart-hook|hook|stop-hook)[.]js$")), .timeout])
+        == [[true, 30], [true, 30], [true, 60]])' ${memoryCodexSystem}
+
+    # The MCP server merges beside the user's own .claude.json state and the other servers.
+    memoryHome="$TMPDIR/memory-home"
+    mkdir -p "$memoryHome/.config/claude" "$memoryHome/.config/codex"
+    printf '%s\n' '{"numStartups":3,"mcpServers":{"mine":{"command":"x"}}}' > "$memoryHome/.config/claude/.claude.json"
+    chmod 600 "$memoryHome/.config/claude/.claude.json"
+    for script in ${memoryActivation "claudeState"} ${memoryActivation "claudeSettings"} ${memoryActivation "codexSettings"}; do
+      sed "s|/home/test|$memoryHome|g" "$script" > activate.sh
+      bash activate.sh
+    done
+    jq -e '.numStartups == 3 and .mcpServers.mine.command == "x"
+      and .mcpServers.hindsight.env.HINDSIGHT_MCP_HARNESS == "claude-code"
+      and (.mcpServers.hindsight.args[0] | endswith("dist/mcp-server.js"))' "$memoryHome/.config/claude/.claude.json"
+    jq -e '[.hooks.SessionStart, .hooks.UserPromptSubmit, .hooks.Stop]
+      | map(.[0].hooks[0] | (.command | test("dist/claude-(sessionstart-hook|hook|stop-hook)[.]js$")), .timeout)
+      == [true, 30, true, 30, true, 60]' "$memoryHome/.config/claude/settings.json"
+    jaq --from toml -e '.mcp_servers.hindsight.env.HINDSIGHT_MCP_HARNESS == "codex"
+      and .mcp_servers.hindsight.env_vars == ["HINDSIGHT_API_TOKEN", "HINDSIGHT_DISABLED"]
+      and .mcp_servers["plannotator-inbox"] != null' "$memoryHome/.config/codex/config.toml"
+
+    jq -e '.apiUrl == "https://hindsight.home.test/hindsight-api" and .bankId == "main"
+      and .manageBankConfig == false and .recallOptions.tags_match == "all_strict"' \
+      ${memoryFile ".hindsight/coding-agent.json"}
+    for instance in pi pi-t3; do
+      jq -e '.bankId == "main" and .constantTags == ["user:me", "harness:pi"]' \
+        "${
+          pkgs.linkFarm "epimetheus-configs" {
+            pi = memoryFile "/home/test/.config/pi/agent/epimetheus/config.jsonc";
+            pi-t3 = memoryFile "/home/test/.config/pi-t3/agent/epimetheus/config.jsonc";
+          }
+        }/$instance"
+    done
 
     python3 ${./pi-proxy-rpc.py} ${lib.getExe pi} ${rpcProfiles}
 
