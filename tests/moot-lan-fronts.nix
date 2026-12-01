@@ -9,7 +9,6 @@ let
     cgit = 18085;
     neogrok = 13081;
     mcp = 13082;
-    nixbot = 13500;
     shim = 9080;
   };
   echo = pkgs.writeText "echo.py" ''
@@ -77,14 +76,9 @@ pkgs.testers.runNixOSTest {
             script = lib.mkForce "echo DESEC_API_TOKEN=test > /run/caddy-env/caddy.env";
           };
         }
-        // lib.genAttrs [ "moot-lan-git" "moot-lan-src" "moot-lan-ci" ] (_: {
+        // lib.genAttrs [ "moot-lan-git" "moot-lan-src" ] (_: {
           wantedBy = lib.mkForce [ ];
         });
-        repo.secrets.home-ops = {
-          workDomain = "example.test";
-          ports.nixbot = ports.nixbot;
-        };
-        site.net.mgmt.hosts4.mootforge = [ "127.0.0.1" ];
         modules.services = {
           caddy.edge = {
             certificateHosts = [ "git.example.test" ];
@@ -114,6 +108,10 @@ pkgs.testers.runNixOSTest {
             assertion =
               config.modules.services.mootLanFronts.git.nodeUsers.names == import ../config/moot-wrights.nix;
             message = "moot-git names exactly the wrights";
+          }
+          {
+            assertion = !(config.modules.services.mootLanFronts ? ci);
+            message = "moot-ci runs on mootforge, beside nixbot";
           }
         ];
       };
@@ -246,8 +244,8 @@ pkgs.testers.runNixOSTest {
           headers = peirce.succeed(f"{as_front} curl -s -D - -o /dev/null --unix-socket {git_sock} -H '{wright}' 'http://x/api/v1/repos/casey/pub'")
           assert "set-cookie" not in headers.lower(), headers
 
-      with subtest("code archive and nixbot fronts"):
-          for backend, port in [("cgit", ${toString ports.cgit}), ("neogrok", ${toString ports.neogrok}), ("mcp", ${toString ports.mcp}), ("nixbot", ${toString ports.nixbot})]:
+      with subtest("code archive front"):
+          for backend, port in [("cgit", ${toString ports.cgit}), ("neogrok", ${toString ports.neogrok}), ("mcp", ${toString ports.mcp})]:
               peirce.succeed(f"python3 ${echo} {port} {backend} >/dev/null 2>&1 &")
               peirce.wait_for_open_port(port)
 
@@ -261,7 +259,6 @@ pkgs.testers.runNixOSTest {
               return got
 
           src = "http://127.0.0.1:3411"
-          ci = "http://127.0.0.1:3412"
           check(200, "cgit", f"'{src}/github.com/a/b/info/refs?service=git-upload-pack'")
           check(200, "cgit", f"-X POST '{src}/github.com/a/b/git-upload-pack'")
           check(200, "cgit", f"'{src}/github.com/a/b/tree/README.md'")
@@ -276,10 +273,5 @@ pkgs.testers.runNixOSTest {
           check(403, None, f"-X POST '{src}/mcp'")
           check(403, None, f"-X POST '{src}/mcp/all'")
           check(403, None, f"'{src}/edit/'")
-          check(200, "nixbot", f"'{ci}/api/repos'")
-          check(403, None, f"-X POST '{ci}/builds/cancel-all'")
-          check(403, None, f"'{ci}/settings'")
-          check(403, None, f"'{ci}/login/gitea'")
-          check(403, None, f"'{ci}/api/v1/current-task/state/x/data'")
     '';
 }

@@ -6,12 +6,10 @@
 }:
 let
   inherit (import ../../config/moot-lan.nix) nodes;
-  inherit (config.repo.secrets.home-ops) workDomain;
   forgejo = config.modules.services.forgejo;
   mirror = config.modules.services.dependency-mirror;
   neogrok = config.modules.services.neogrok;
   codeSearch = config.modules.services.code-search-mcp;
-  nixbot = "http://${lib.head config.site.net.mgmt.hosts4.mootforge}:${toString config.repo.secrets.home-ops.ports.nixbot}";
   gitSocketDir = "/run/moot-lan-git";
   proxyForgejo = ''
     uri query -token
@@ -21,7 +19,6 @@ let
   ports = {
     git = 3410;
     src = 3411;
-    ci = 3412;
   };
   loopback = port: "http://:${toString port}";
   proxyAs = host: upstream: ''
@@ -50,10 +47,6 @@ in
     src = {
       hostname = nodes.src;
       upstream = "127.0.0.1:${toString ports.src}";
-    };
-    ci = {
-      hostname = nodes.ci;
-      upstream = "127.0.0.1:${toString ports.ci}";
     };
   };
 
@@ -151,25 +144,6 @@ in
       }
       handle @browse {
         ${proxyAs mirror.domain "${mirror.listenAddress}:${toString mirror.cgitPort}"}
-      }
-      handle {
-        respond 403
-      }
-    '';
-  };
-
-  services.caddy.virtualHosts.${loopback ports.ci} = {
-    listenAddresses = [ "127.0.0.1" ];
-    logFormat = null;
-    extraConfig = ''
-      @closed path /login /login/* /logout /auth/* /settings /settings/* /metrics /api/v1/* /webhooks/*
-      @read method GET HEAD
-
-      handle @closed {
-        respond 403
-      }
-      handle @read {
-        ${proxyAs "ci.${workDomain}" nixbot}
       }
       handle {
         respond 403

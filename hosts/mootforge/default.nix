@@ -11,6 +11,7 @@
     ./hardware.nix
     ./networking.nix
     ./moot.nix
+    ./moot-ci.nix
     ./nixbot.nix
     ../../config
     ../../modules/site-net
