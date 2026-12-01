@@ -243,6 +243,27 @@ in
       codex = {
         enable = true;
         settings = codexSettings;
+        systemHooks.SessionStart =
+          let
+            pstack = "${cfg.pluginsSync.stateDir}/packs/harness-plugins/active/plugins/pstack";
+          in
+          lib.mkIf (cfg.skills.enable && cfg.profile.codexSessionHookUsers != [ ]) [
+            {
+              matcher = "startup|resume|clear|compact";
+              hooks = [
+                {
+                  type = "command";
+                  command =
+                    lib.optionalString (cfg.profile.codexSessionHookUsers != null) ''
+                      case "$(id -un)" in ${
+                        lib.concatMapStringsSep "|" lib.escapeShellArg cfg.profile.codexSessionHookUsers
+                      }) ;; *) exit 0 ;; esac;
+                    ''
+                    + ''[ -x "${pstack}/hooks/session-start.sh" ] || exit 0; CLAUDE_PLUGIN_ROOT="${pstack}" "${pstack}/hooks/session-start.sh" codex'';
+                }
+              ];
+            }
+          ];
         removeSettings = [
           [
             "features"
@@ -280,33 +301,5 @@ in
         ];
       };
     };
-
-    environment.etc."codex/config.toml" =
-      lib.mkIf (cfg.skills.enable && cfg.profile.codexSessionHookUsers != [ ])
-        {
-          source =
-            let
-              pstack = "${cfg.pluginsSync.stateDir}/packs/harness-plugins/active/plugins/pstack";
-            in
-            (pkgs.formats.toml { }).generate "codex-system-config.toml" {
-              hooks.SessionStart = [
-                {
-                  matcher = "startup|resume|clear|compact";
-                  hooks = [
-                    {
-                      type = "command";
-                      command =
-                        lib.optionalString (cfg.profile.codexSessionHookUsers != null) ''
-                          case "$(id -un)" in ${
-                            lib.concatMapStringsSep "|" lib.escapeShellArg cfg.profile.codexSessionHookUsers
-                          }) ;; *) exit 0 ;; esac;
-                        ''
-                        + ''[ -x "${pstack}/hooks/session-start.sh" ] || exit 0; CLAUDE_PLUGIN_ROOT="${pstack}" "${pstack}/hooks/session-start.sh" codex'';
-                    }
-                  ];
-                }
-              ];
-            };
-        };
   };
 }

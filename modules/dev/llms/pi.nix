@@ -26,6 +26,24 @@ in
       default = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.pi;
       description = "Pi CLI package.";
     };
+    finalPackage = lib.mkOption {
+      type = lib.types.package;
+      readOnly = true;
+      default =
+        if cfg.launchEnv == "" then
+          cfg.pi.package
+        else
+          pkgs.writeShellScriptBin "pi" ''
+            ${cfg.launchEnv}
+            exec ${lib.getExe cfg.pi.package} "$@"
+          '';
+      description = "Pi package with the launch environment.";
+    };
+    extensions = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
+      default = [ ];
+      description = "Pi packages every instance loads after its own.";
+    };
     instances = lib.mkOption {
       type = lib.types.attrsOf lib.types.attrs;
       default = { };
@@ -40,7 +58,7 @@ in
       ) cfg.onepasswordConnect.package;
       programs.pi = {
         enable = true;
-        package = cfg.pi.package;
+        package = cfg.pi.finalPackage;
         instances = lib.mapAttrs (
           _: instance:
           instance
@@ -48,7 +66,14 @@ in
             instructions = lib.optionalString (cfg.agents.enable && cfg.pi.agents.enable) (
               instance.instructions or instructions
             );
-            settings = lib.recursiveUpdate cfg.pi.settings (instance.settings or { });
+            settings =
+              let
+                settings = lib.recursiveUpdate cfg.pi.settings (instance.settings or { });
+              in
+              settings
+              // lib.optionalAttrs (cfg.pi.extensions != [ ]) {
+                packages = settings.packages or [ ] ++ map toString cfg.pi.extensions;
+              };
             models =
               if (instance.models or null) == null && cfg.pi.models == { } then
                 null

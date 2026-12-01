@@ -12,7 +12,7 @@ let
     providerPackages =
       lib.optional config.modules.dev.llms.codex.enable config.modules.dev.llms.codex.finalPackage
       ++ lib.optional config.modules.dev.llms.claude.enable config.modules.dev.llms.claude.finalPackage
-      ++ lib.optional config.modules.dev.llms.pi.enable config.modules.dev.llms.pi.package;
+      ++ lib.optional config.modules.dev.llms.pi.enable config.modules.dev.llms.pi.finalPackage;
   };
   jsonFormat = pkgs.formats.json { };
   json5 = pkgs.python3Packages.toPythonApplication pkgs.python3Packages.json5;

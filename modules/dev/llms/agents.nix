@@ -1,10 +1,12 @@
 {
   config,
   lib,
+  pkgs,
   ...
 }:
 let
   cfg = config.modules.dev.llms;
+  json = pkgs.formats.json { };
   extraFiles = lib.mkOption {
     type = lib.types.listOf lib.types.path;
     default = [ ];
@@ -45,9 +47,9 @@ let
       description = "Host-declared nested setting paths removed during mutable configuration merging.";
     };
     settings = lib.mkOption {
-      type = lib.types.attrs;
+      inherit (json) type;
       default = { };
-      description = "Host-declared tool-native settings. Never include secret values.";
+      description = "Tool-native settings, merged deeply across modules. Never include secret values.";
     };
   };
 in
@@ -70,6 +72,11 @@ in
         default = "";
         description = "Shared instruction text supplied by the consuming NixOS configuration.";
       };
+    };
+    launchEnv = lib.mkOption {
+      type = lib.types.lines;
+      default = "";
+      description = "Shell lines the claude, codex and pi launchers run before they start the agent, to set its environment.";
     };
     proxy = {
       enable = lib.mkOption {
@@ -113,6 +120,11 @@ in
         default = { };
         description = "Additional personal Claude plugin directories keyed by installation name.";
       };
+      state = lib.mkOption {
+        inherit (json) type;
+        default = { };
+        description = "Settings merged into Claude's mutable state file .claude.json, such as user-scope mcpServers.";
+      };
     };
     codex = toolOptions // {
       agents = instructionOptions "Codex" "~/.config/codex/AGENTS.md";
@@ -131,6 +143,11 @@ in
         type = lib.types.listOf lib.types.str;
         default = [ ];
         description = "Additional plugin@marketplace selectors installed through the Codex CLI.";
+      };
+      systemHooks = lib.mkOption {
+        type = lib.types.attrsOf (lib.types.listOf json.type);
+        default = { };
+        description = "Hook matcher groups by event, written to /etc/codex/config.toml, which Codex trusts without per-user approval. Codex reads that file for every account.";
       };
     };
   };

@@ -12,20 +12,16 @@ let
   toml = pkgs.formats.toml { };
   wrap =
     name: package: variable: extraArgs:
-    pkgs.writeShellScriptBin name ''
-      ${lib.optionalString cfg.proxy.enable "export ${variable}=tailnet"}
-      exec ${lib.getExe package} ${lib.escapeShellArgs extraArgs} "$@"
-    '';
-  codexPackage =
-    if cfg.proxy.enable || cfg.codex.extraArgs != [ ] then
-      wrap "codex" cfg.codex.package "CLIPROXY_API_KEY" cfg.codex.extraArgs
+    if cfg.proxy.enable || extraArgs != [ ] || cfg.launchEnv != "" then
+      pkgs.writeShellScriptBin name ''
+        ${lib.optionalString cfg.proxy.enable "export ${variable}=tailnet"}
+        ${cfg.launchEnv}
+        exec ${lib.getExe package} ${lib.escapeShellArgs extraArgs} "$@"
+      ''
     else
-      cfg.codex.package;
-  claudePackage =
-    if cfg.proxy.enable || cfg.claude.extraArgs != [ ] then
-      wrap "claude" cfg.claude.package "ANTHROPIC_AUTH_TOKEN" cfg.claude.extraArgs
-    else
-      cfg.claude.package;
+      package;
+  codexPackage = wrap "codex" cfg.codex.package "CLIPROXY_API_KEY" cfg.codex.extraArgs;
+  claudePackage = wrap "claude" cfg.claude.package "ANTHROPIC_AUTH_TOKEN" cfg.claude.extraArgs;
   instructions =
     tool:
     lib.concatStringsSep "\n\n" (
@@ -66,6 +62,9 @@ in
     };
   };
   config = lib.mkIf cfg.enable {
+    environment.etc."codex/config.toml" = lib.mkIf (cfg.codex.enable && cfg.codex.systemHooks != { }) {
+      source = toml.generate "codex-system-config.toml" { hooks = cfg.codex.systemHooks; };
+    };
     myhm =
       hm:
       let
@@ -135,6 +134,11 @@ in
             claudeSettings = hm.lib.hm.dag.entryAfter [ "linkGeneration" ] (
               merge "json" "${claudeHome}/settings.json" cfg.claude.settings
                 "$dynamic * $static | delpaths(${builtins.toJSON cfg.claude.removeSettings})"
+            );
+          }
+          // lib.optionalAttrs (cfg.claude.enable && cfg.claude.state != { }) {
+            claudeState = hm.lib.hm.dag.entryAfter [ "linkGeneration" ] (
+              merge "json" "${claudeHome}/.claude.json" cfg.claude.state "$dynamic * $static"
             );
           }
           //
