@@ -41,7 +41,12 @@
 
 (defn- color [net-id] (:color (net net-id)))
 
-(defn- gib [mib] (str (quot mib 1024) " GiB"))
+(defn- ram
+  "`mib` in GiB when it is whole GiB, else in MiB."
+  [mib]
+  (if (zero? (mod mib 1024))
+    (str (quot mib 1024) " GiB")
+    (str mib " MiB")))
 
 (defn- speed [mbit]
   (cond
@@ -223,7 +228,7 @@
        [:dl.facts
         [:div [:dt "role"] [:dd (:role m)]]
         [:div [:dt "addr"] [:dd (address m)]]
-        [:div [:dt "os"] [:dd (:os m) (when (:ram-mib m) (str " · " (gib (:ram-mib m))))]]
+        [:div [:dt "os"] [:dd (:os m) (when (:ram-mib m) (str " · " (ram (:ram-mib m))))]]
         [:div [:dt "cable"] [:dd (cables m)]]
         [:div [:dt "guests"] [:dd.count (count guests)]]
         [:div [:dt "services"] [:dd.count (count (:services m))]]]
@@ -416,7 +421,7 @@
                             ["role" (:role m)]
                             ["os" (if (str/blank? (:os m)) "unknown" (:os m))]
                             ["hardware" (if (str/blank? (:hardware m)) "unknown" (:hardware m))]]
-                     (:ram-mib m) (conj ["ram" (gib (:ram-mib m))])
+                     (:ram-mib m) (conj ["ram" (ram (:ram-mib m))])
                      true         (conj ["address" (address m)]
                                         ["interface" (or (get-in m [:address :interface]) "unknown")]
                                         ["managed" (if (:managed m) "by Nix" "no")]

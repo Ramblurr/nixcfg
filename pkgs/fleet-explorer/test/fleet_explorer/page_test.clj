@@ -52,6 +52,11 @@
                                   (str "data-show=\"$sel === " (quoted "net:lan0") "\""))
                          to-core)))))
 
+(deftest ram-shows-gib-only-when-it-divides-evenly
+  (is (str/includes? html "16 GiB"))
+  (is (str/includes? html "8000 MiB"))
+  (is (not (str/includes? html "7 GiB"))))
+
 (deftest long-service-lists-fold-behind-show-all
   (is (str/includes? html "show all 18")))
 

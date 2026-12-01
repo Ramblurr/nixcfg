@@ -15,7 +15,7 @@
     "laptop": {
       "address": { "interface": "dock", "ipv4": "10.0.4.9", "net": "prim" },
       "board": null, "cpu": null, "gpu": null, "homeOps": false, "isRpi": false,
-      "managed": true, "os": "nixos", "purpose": "Laptop", "ramMiB": null, "role": "laptop",
+      "managed": true, "os": "nixos", "purpose": "Laptop", "ramMiB": 8000, "role": "laptop",
       "siteHostname": "laptop-wired", "siteInterface": "dock",
       "channel": "stable", "system": "x86_64-linux"
     }
