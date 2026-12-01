@@ -489,10 +489,6 @@ in
           label = "mali";
           path = "\${NAS_REPOSITORY}";
         }
-        {
-          label = "offsite2";
-          path = "\${OFFSITE_REPOSITORY2}";
-        }
       ];
       exclude-patterns = [
         "etc/ssl"
