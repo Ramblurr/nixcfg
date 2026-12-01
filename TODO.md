@@ -8,7 +8,6 @@
   MicroVMs or something like it), for all our MicroVM guests, not only the
   agents. Document how to deploy a single guest.
 - [ ] moot: deploy bb workers to the wrights instead of T3.
-- [ ] debord: zfs replication to mali verify if it is working or fix
 
 ### Temporary package fixes and pins
 
