@@ -407,7 +407,7 @@ in
       search = lib.mkOption {
         type = lib.types.str;
         # renovate: docker-image
-        default = "docker.io/metabrainz/mb-solr:4.1.0@sha256:d1ddb06f3b3b5e113a8aa8780c4f899b7e1233d1c3c475643b4fbeb907fbd381";
+        default = "docker.io/metabrainz/mb-solr:4.1.1@sha256:f0f0a45a3e116434f770d9a509e73115113e93cd26fbcf8a20734e385b799217";
         description = "MusicBrainz Solr image.";
       };
 
