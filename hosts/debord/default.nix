@@ -88,6 +88,7 @@ in
     enable = true;
     containers.enable = true;
     hypervisor.enable = true;
+    dns.resolveTailnet = true;
     apps = {
       hindsight.enable = true;
       musicbrainz.enable = true;
@@ -129,10 +130,10 @@ in
   modules.services.musicbrainz.zfsDataset = "tank/encrypted/musicbrainz";
   modules.services.hindsight = {
     llm = {
-      retain.profile = "openai-codex-gpt-5.4-mini";
-      consolidation.profile = "openai-codex-gpt-5.4-mini";
-      #consolidation.profile = "cerebras-gpt-oss-120b";
-      reflect.profile = "openai-codex-gpt-5.4-mini";
+      retain.profile = "cliproxy-gpt-6-luna";
+      consolidation.profile = "cliproxy-glm-5.3-flash";
+      reflect.profile = "cliproxy-gpt-6-luna";
+      pageRefresh.profile = "cliproxy-gpt-6-luna";
     };
     embeddings.profile = "local-bge-small-en-v1.5";
     # Temporary CPU-only profile to limit contention between local Hindsight jobs.
