@@ -50,7 +50,7 @@ let
     guest.host
     (
       if guest.managed then
-        guestTypes.${guest.type}
+        guestTypes.${guest.type} or guest.type
       else
         "${guest.type}, ${osName guest.os}, not managed by Nix"
     )
