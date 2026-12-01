@@ -225,6 +225,7 @@ pkgs.runCommand "james-caddy-source-test"
       | ($sites | length) == 1
       and ($sites[0] as $site
         | [$site | .. | objects | select(.handler == "vars" and .log_skip == true)] != []
+        and [$site | .. | objects | select(.handler == "vars" and .access_logger_names == ["t3_hooks"])] != []
         and [$site | .. | objects | select(.handler == "request_body" and .max_size == 1000000)] != []
         and [$site | .. | objects | select(.handler == "static_response" and .status_code == 404)] != []
         and ([$site | .. | objects | select(.match // [] | any(.path == ["/t3/quine/*"]))] as $hooks
@@ -233,7 +234,7 @@ pkgs.runCommand "james-caddy-source-test"
             | [$hook | .. | objects | .handler? // empty]
               == ["subroute", "rewrite", "subroute", "rewrite", "static_response", "reverse_proxy", "static_response"]
             and [$hook | .. | objects | .path_regexp? // empty | .pattern]
-              == ["^/scheduled-task:[A-Za-z0-9-]+/[A-Za-z0-9_-]+$"]
+              == ["^/scheduled-task:[^/]+/[A-Za-z0-9_-]+$"]
             and [$hook | .. | objects | select(.handler == "static_response") | .status_code]
               == [405, 404]
             and [$hook | .. | objects | select(.handler == "rewrite") | .strip_path_prefix // .uri]
@@ -247,6 +248,26 @@ pkgs.runCommand "james-caddy-source-test"
                 | select(.upstreams == [{dial: "quine.tailnet.example.test:8443"}]
                   and .transport.tls == {})]
               != [])))
+    ' "$TMPDIR/caddy.json"
+    jq -e '
+      .logging.logs as $logs
+      | [$logs[] | select(.include == ["http.log.error.t3_hooks"])] as $site
+      | [$logs[] | select(.include == ["http.handlers.reverse_proxy"])] as $proxy
+      | $logs.default.level == "ERROR"
+      and ($logs.default.exclude | index("http.log.error.t3_hooks")) != null
+      and ($logs.default.exclude | index("http.handlers.reverse_proxy")) != null
+      and ($site | length) == 1
+      and $site[0].level == "ERROR"
+      and $site[0].encoder.fields == {
+        "request>uri": {filter: "delete"},
+        "request>headers": {filter: "delete"}
+      }
+      and ($proxy | length) == 1
+      and $proxy[0].level == "ERROR"
+      and $proxy[0].encoder.fields == {
+        "request>uri": {filter: "regexp", regexp: "^/+api/+hooks(/.*)?$", value: "/api/hooks/REDACTED"},
+        "request>headers": {filter: "delete"}
+      }
     ' "$TMPDIR/caddy.json"
     grep -Fq '"token":"{env.DESEC_API_TOKEN}"' "$TMPDIR/caddy.json"
     ! grep -Fq 'test-desec-token' "$TMPDIR/caddy.json"

@@ -92,15 +92,17 @@ let
     file_server
   '';
 
+  t3HookErrorLogger = "t3_hooks";
   t3HooksHandler = ''
     log_skip
+    log_name ${t3HookErrorLogger}
     request_body {
       max_size 1MB
     }
     @t3_hook_not_post not method POST
     ${lib.concatMapAttrsStringSep "\n" (name: upstream: ''
       handle_path /t3/${name}/* {
-        @t3_scheduled_task_hook path_regexp ^/scheduled-task:[A-Za-z0-9-]+/[A-Za-z0-9_-]+$
+        @t3_scheduled_task_hook path_regexp ^/scheduled-task:[^/]+/[A-Za-z0-9_-]+$
         handle @t3_scheduled_task_hook {
           respond @t3_hook_not_post 405
           rewrite * /api/hooks{path}
@@ -387,6 +389,24 @@ in
               fallback_policy require
             }
             tls
+          }
+        }
+        log t3_hook_errors {
+          include http.log.error.${t3HookErrorLogger}
+          level ERROR
+          format filter {
+            wrap json
+            request>uri delete
+            request>headers delete
+          }
+        }
+        log t3_hook_proxy_errors {
+          include http.handlers.reverse_proxy
+          level ERROR
+          format filter {
+            wrap json
+            request>uri regexp "^/+api/+hooks(/.*)?$" "/api/hooks/REDACTED"
+            request>headers delete
           }
         }
       '';
