@@ -257,7 +257,9 @@
             fold (assoc :style "display:none"
                         :data-show (str "(" fold " || ($ql.length > 1 && " (js text) ".includes($ql))) && ("
                                         (show-if text) ")")))
-      (go (:sel n) (list [:span.name (:name d)] [:span.addr (first (:ipv4s d))]) {:class "link device"})])))
+      (go (or (model/device-sel *model* (:name d)) (:sel n))
+          (list [:span.name (:name d)] [:span.addr (first (:ipv4s d))])
+          {:class "link device"})])))
 
 (defn- net-hay [n]
   (str/lower-case
@@ -480,7 +482,7 @@
               (list [:h3 (str "other devices (" (count (:devices n)) ")")]
                     (table "other devices" ["name" "addresses"]
                            (for [d (:devices n)]
-                             [:tr [:th {:scope "row"} (:name d)] [:td (str/join ", " (:ipv4s d))]]))))))))
+                             [:tr [:th {:scope "row"} (device-go (:name d))] [:td (str/join ", " (:ipv4s d))]]))))))))
 
 (defn- switch-panel [sw]
   (panel (:sel sw) (:id sw) "switch"

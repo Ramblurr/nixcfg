@@ -129,6 +129,12 @@
       (click d q)
       (check (str "show all reveals " total " devices") (= total (lane-devices)))
       (click d q)))
+  (when-let [[device net] (js d "const sw = new Set([...document.querySelectorAll('.cabling .unit .label')].map(x => x.textContent)); const j = [...document.querySelectorAll('.lane .jack.device')].find(j => sw.has(j.querySelector('.name').textContent)); return j ? [j.querySelector('.name').textContent, j.closest('.lane').querySelector('.lane-name').textContent] : null")]
+    (click d {:xpath (str "(//section[contains(@class,'lane')]//li[contains(@class,'device')]//button[.//span[@class='name' and text()='" device "']])[1]")})
+    (panel-is d (panel-id "switch" device))
+    (click d {:xpath (str "(//section[contains(@class,'lane')]//button[contains(@class,'lane-btn')][.//span[@class='lane-name' and text()='" net "']])[1]")})
+    (click d {:xpath (str (open-panel d) "//table[caption='other devices']//button[normalize-space(.)='" device "']")})
+    (check (str "the " net " panel links " device " to its switch panel") (= [(panel-id "switch" device)] (panel d))))
   (click d {:xpath "(//section[contains(@class,'lane')]//li[contains(@class,'jack') and not(contains(@class,'device'))]//button)[1]"})
   (check "lane jack opens a machine" (re-find #"^d-(host|guest)-" (first (panel d))))
   (press d "Escape")

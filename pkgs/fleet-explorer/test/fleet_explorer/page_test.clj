@@ -17,6 +17,13 @@
 (defn- quoted [sel]
   (str/replace (json/generate-string sel) "\"" "&quot;"))
 
+(defn- between
+  "The part of `html` from the first `from` after `after` up to the next `to`."
+  ([from to] (between from to ""))
+  ([from to after]
+   (let [start (str/index-of html from (str/index-of html after))]
+     (subs html start (str/index-of html to start)))))
+
 (deftest every-entity-has-a-panel-and-a-link-to-it
   (doseq [{sel :sel} (entities)]
     (is (str/includes? html (str "data-show=\"$sel === " (quoted sel) "\"")) (str sel " panel"))
@@ -34,6 +41,16 @@
     (is (= (count (entities)) (count panels)))
     (doseq [[_ labelled-by heading] panels]
       (is (= labelled-by heading)))))
+
+(deftest known-devices-on-a-network-link-to-their-switch
+  (let [to-core (str "data-on:click=\"$sel = " (quoted "switch:core") "\"")]
+    (testing "the lan0 lane"
+      (is (str/includes? (between (str "data-class:selected=\"$sel === " (quoted "net:lan0") "\"") "</section>")
+                         to-core)))
+    (testing "the other devices of the lan0 panel"
+      (is (str/includes? (between "other devices</caption>" "</table>"
+                                  (str "data-show=\"$sel === " (quoted "net:lan0") "\""))
+                         to-core)))))
 
 (deftest long-service-lists-fold-behind-show-all
   (is (str/includes? html "show all 18")))
