@@ -231,7 +231,7 @@ in
         inherit name;
         type = "microvm";
         purpose = null;
-      }) (lib.attrNames (config.microvm.vms or { }))
+      }) (lib.attrNames (config.microvm.vms or { }) ++ config.modules.microvm-host.selfDeployedGuests or [ ])
       ++ lib.mapAttrsToList (name: container: {
         inherit name;
         type = "nspawn";

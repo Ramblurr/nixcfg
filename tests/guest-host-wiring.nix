@@ -11,20 +11,18 @@ let
     let
       hostName = guestHosts.${guestName};
       guest = configurations.${guestName};
-      attachedGuest = configurations.${hostName}.config.microvm.vms.${guestName};
+      attachedGuest = configurations.${hostName}.config.modules.microvm-host.guests.${guestName};
     in
-    attachedGuest.evaluatedConfig.config.networking.hostName == guest.config.networking.hostName
+    attachedGuest.networking.hostName == guest.config.networking.hostName
     && guest.config.modules.microvm-guest.host == hostName;
   placementHasMacvtapParents =
     guestName:
     let
       hostName = guestHosts.${guestName};
       host = configurations.${hostName}.config;
-      attachedGuest = host.microvm.vms.${guestName};
+      attachedGuest = host.modules.microvm-host.guests.${guestName};
       macvtapParents = map (interface: interface.macvtap.link) (
-        builtins.filter (
-          interface: interface.type == "macvtap"
-        ) attachedGuest.evaluatedConfig.config.microvm.interfaces
+        builtins.filter (interface: interface.type == "macvtap") attachedGuest.microvm.interfaces
       );
       hostNetdevNames = lib.mapAttrsToList (
         _: netdev: netdev.netdevConfig.Name

@@ -1,4 +1,3 @@
-guestConfig:
 {
   config,
   lib,
@@ -74,7 +73,8 @@ let
     ) uplinkSubnets
   );
 
-  guestOf = vm: (guestConfig vm config.microvm.vms.${vm}).modules.microvm-guest;
+  inherit (cfg) guests;
+  guestOf = vm: guests.${vm}.modules.microvm-guest;
   isMootVm = vm: (guestOf vm).mootVm.enable or false;
   guestFailures =
     vm: node:
@@ -153,10 +153,10 @@ let
         "modules.microvm-host.mootNodes have overlapping uplink subnets: ${lib.concatStringsSep ", " overlappingUplinks}"
     ++ lib.concatLists (lib.mapAttrsToList linkFailures nodes)
     ++ lib.concatLists (
-      lib.mapAttrsToList guestFailures (lib.filterAttrs (vm: _: config.microvm.vms ? ${vm}) nodes)
+      lib.mapAttrsToList guestFailures (lib.filterAttrs (vm: _: guests ? ${vm}) nodes)
     )
     ++ map (vm: "Moot MicroVM ${vm} has no modules.microvm-host.mootNodes record.") (
-      lib.filter (vm: isMootVm vm && !(nodes ? ${vm})) (builtins.attrNames config.microvm.vms)
+      lib.filter (vm: isMootVm vm && !(nodes ? ${vm})) (builtins.attrNames guests)
     );
 
   setupNamespace = pkgs.writeShellScript "moot-node-netns" ''

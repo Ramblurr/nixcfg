@@ -2,6 +2,7 @@
   config,
   inputs,
   lib,
+  nodes,
   pkgs,
   ...
 }:
@@ -22,6 +23,11 @@ let
       vm.evaluatedConfig.config
     else
       vm.config.config;
+  guests =
+    lib.mapAttrs guestConfig config.microvm.vms
+    // lib.genAttrs (lib.filter (name: nodes ? ${name}) cfg.selfDeployedGuests) (
+      name: nodes.${name}.config
+    );
   # Retain upstream routing, but let our strict host-key policy take effect.
   verifiedMicrovm = pkgs.runCommand "microvm-verified-ssh" { } ''
     mkdir -p "$out/bin"
@@ -33,8 +39,9 @@ let
 in
 {
   imports = [
-    (import ./macvtap-parents.nix guestConfig)
-    (import ./moot-nodes.nix guestConfig)
+    ./macvtap-parents.nix
+    ./moot-nodes.nix
+    ./self-deployed.nix
   ];
 
   options.modules.microvm-host = {
@@ -42,6 +49,16 @@ in
     baseZfsDataset = lib.mkOption {
       type = lib.types.str;
       description = "Base ZFS dataset under which microvm shares are created.";
+    };
+    guests = lib.mkOption {
+      type = lib.types.attrsOf lib.types.raw;
+      readOnly = true;
+      internal = true;
+      default = guests;
+      description = ''
+        The NixOS configuration of each guest this host runs, keyed by name.
+        A self-deployed guest appears only when nodes holds its configuration.
+      '';
     };
   };
   config = lib.mkIf cfg.enable {
@@ -215,8 +232,8 @@ in
     # A Moot VM's guest processes could otherwise send sd_notify messages
     # to its host unit over the VSOCK notify relay.
     // lib.concatMapAttrs (
-      name: vm:
-      lib.optionalAttrs ((guestConfig name vm).modules.microvm-guest.mootVm.enable or false) {
+      name: guest:
+      lib.optionalAttrs (guest.modules.microvm-guest.mootVm.enable or false) {
         "microvm@${name}" = {
           overrideStrategy = "asDropin";
           serviceConfig = {
@@ -225,7 +242,7 @@ in
           };
         };
       }
-    ) config.microvm.vms;
+    ) guests;
 
     nix.settings = {
       min-free =

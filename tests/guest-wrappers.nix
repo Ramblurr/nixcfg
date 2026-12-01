@@ -105,6 +105,16 @@ assert
       guest.config.microvm.deploy.sshSwitch = null;
     }
   )).activation == "restart";
+assert
+  resolveVsock (
+    configurations
+    // {
+      host.config = builtins.removeAttrs host.config [ "microvm" ] // {
+        microvm.stateDir = "/var/lib/microvms";
+        modules.microvm-host.selfDeployedGuests = [ "guest" ];
+      };
+    }
+  ) == resolved.guest;
 pkgs.runCommand "guest-build-deploy-wrappers"
   {
     nativeBuildInputs = [ pkgs.python3 ];
