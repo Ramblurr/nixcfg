@@ -143,6 +143,7 @@
     ./services/paperless-gpt.nix
     ./services/podman.nix
     ./services/text-embeddings-inference.nix
+    ./services/hindsight-decision.nix
     ./services/postgresql.nix
     ./services/printing.nix
     ./services/roon-server.nix
