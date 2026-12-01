@@ -133,6 +133,7 @@ assert
   ];
 assert lib.hasInfix "OnCalendar=\nOnCalendar=*-*-* 04:00:00\n" timerUnit;
 assert lib.hasInfix "StrictHostKeyChecking=accept-new" sshCommand;
+assert lib.hasInfix "ServerAliveInterval=60" sshCommand;
 assert !(lib.hasInfix "StrictHostKeyChecking=yes" sshCommand);
 assert !(enabled.environment.persistence ? "/persist");
 assert builtins.elem "/var/lib/borgmatic" splitHomeDirs;

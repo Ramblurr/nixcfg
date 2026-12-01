@@ -121,7 +121,7 @@ in
         exclude_patterns = cfg.exclude-patterns;
         exclude_if_present = [ ".nobackup" ];
         encryption_passphrase = "\${PASSPHRASE}";
-        ssh_command = "ssh -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/root/.ssh/known_hosts -i /run/secrets/borgmatic-ssh-key";
+        ssh_command = "ssh -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/root/.ssh/known_hosts -o ServerAliveInterval=60 -o ServerAliveCountMax=10 -i /run/secrets/borgmatic-ssh-key";
         archive_name_format = "${cfg.name}-{now:%Y-%m-%dT%H:%M:%S.%f}";
         keep_within = "1d";
         keep_daily = 7;
