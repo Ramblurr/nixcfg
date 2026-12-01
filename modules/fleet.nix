@@ -141,14 +141,6 @@ let
     }
   ];
 
-  netPreference = [
-    "prim"
-    "mgmt"
-    "svc"
-    "data"
-  ];
-
-  name = config.node.name;
   homeOps = config.home-ops.enable or false;
 
   moduleEnabled =
@@ -178,19 +170,6 @@ let
       && !wrappedByModule service
     ) stockServices
   );
-
-  nets = config.site.net or { };
-  netOrder =
-    lib.filter (net: nets ? ${net}) netPreference
-    ++ lib.subtractLists netPreference (lib.attrNames nets);
-  addresses = lib.concatMap (
-    net:
-    map (ipv4: { inherit net ipv4; }) (nets.${net}.hosts4.${name} or [ ])
-    ++ map (reservation: {
-      inherit net;
-      ipv4 = reservation.ip-address;
-    }) (lib.filter (reservation: reservation.hostname == name) (nets.${net}.dhcp.reservations or [ ]))
-  ) netOrder;
 in
 {
   options.fleet.facts = lib.mkOption {
@@ -214,14 +193,6 @@ in
         };
         services.modules = lib.mkOption { type = types.listOf types.str; };
         services.stock = lib.mkOption { type = types.listOf types.str; };
-        address = lib.mkOption {
-          type = types.nullOr (
-            types.submodule {
-              options.net = lib.mkOption { type = types.str; };
-              options.ipv4 = lib.mkOption { type = types.str; };
-            }
-          );
-        };
       };
     };
   };
@@ -238,6 +209,5 @@ in
         type = "nspawn";
       }) (lib.attrNames config.containers);
     services = { inherit modules stock; };
-    address = if addresses == [ ] then null else builtins.head addresses;
   };
 }
