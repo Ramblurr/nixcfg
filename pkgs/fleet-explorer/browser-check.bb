@@ -9,7 +9,7 @@
 
 (let [[page out prefix] *command-line-args*]
   (when-not (and page out)
-    (binding [*out* *err*] (println "Usage: bb browser-check.bb <page.html> <screenshot-dir> [<prefix>]"))
+    (binding [*out* *err*] (println "Usage: bb browser-check.bb <page.html> <screenshot-dir> [<prefix>]\nNeeds chromedriver and chromium on PATH."))
     (System/exit 2))
   (def url (str "file://" (fs/absolutize page)))
   (def out out)
