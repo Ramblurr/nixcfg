@@ -51,6 +51,11 @@ in
         interface = "bond0";
         speed = 1000;
       };
+      "14" = trunk // {
+        machine = "quine";
+        interface = "lan0";
+        speed = null;
+      };
       "15" = trunk // {
         machine = "debord";
         interface = "lan0";
@@ -136,6 +141,7 @@ in
       };
       "4" = access "prim" // {
         machine = "zigbee2mqtt";
+        interface = "eth0";
         speed = 1000;
       };
       "5" = access "prim" // {
@@ -177,6 +183,7 @@ in
       };
       "4" = access "prim" // {
         machine = "thinkpad1";
+        interface = "dock";
         speed = null;
       };
       "5" = trunk // {
@@ -203,6 +210,16 @@ in
 
   mikrotik-crs309 = {
     model = "MikroTik CRS309-1G-8S+";
-    ports = { };
+    ports = {
+      "1" = trunk // {
+        machine = "quine";
+        interface = "lan1";
+        speed = 10000;
+      };
+      "8" = trunk // {
+        machine = "usw-pro-24";
+        speed = 10000;
+      };
+    };
   };
 }

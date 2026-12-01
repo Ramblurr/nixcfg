@@ -138,8 +138,8 @@ in
 
   ## Cabling
 
-  From nixcfg `site/cabling.nix`, drafted from the UniFi controller on
-  2026-12-01; ports that were down and unidentified are left out. Machine is an
+  From nixcfg `site/cabling.nix`, drafted from the UniFi controller; ports
+  that were down and unidentified are left out. Machine is an
   inventory or guest name, another switch, or the name UniFi reports for a
   device Nix does not manage. Native is the site network a port carries
   untagged; Tagged "all" means every other VLAN is tagged on it.

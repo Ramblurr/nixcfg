@@ -154,6 +154,7 @@ let
       ramMiB = 16384;
       gpu = "Intel UHD Graphics";
       siteHostname = "laptop-lenovo-wired";
+      siteInterface = "dock";
     };
     witt = {
       # Ludwig Wittgenstein - https://en.wikipedia.org/wiki/Ludwig_Wittgenstein
@@ -194,6 +195,7 @@ let
       board = "Raspberry Pi 4 Model B Rev 1.5";
       ramMiB = 2048;
       siteHostname = "zigbee2mqtt0";
+      siteInterface = "eth0";
     };
   };
 in
