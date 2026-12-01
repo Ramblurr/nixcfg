@@ -757,7 +757,7 @@ pkgs.testers.runNixOSTest {
         hop = wright("ssh -G home.int.example.test")
         assert "user root" in hop and "proxycommand " in hop and "-T moot-ha.example.ts.net" in hop, hop
         front = wright("ssh -G moot-ha.example.ts.net")
-        assert f"-X connect -x {tap_host}:1056 moot-ha.example.ts.net 22" in front, front
+        assert f"-X connect -x {tap_host}:1056 %h %p" in front, front
         known = guest("cat /etc/ssh/ssh_known_hosts")
         assert "moot-ha.example.ts.net" in known and "home.int.example.test" in known, known
 
