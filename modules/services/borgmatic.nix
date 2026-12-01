@@ -75,6 +75,7 @@ in
     sops.secrets.borgmatic-ssh-key = { };
     sops.secrets.borgmatic-env = { };
     systemd.services.borgmatic = {
+      restartIfChanged = false;
       environment.BORG_USE_CHUNKS_ARCHIVE = "no";
       serviceConfig = {
         EnvironmentFile = "/run/secrets/borgmatic-env";
