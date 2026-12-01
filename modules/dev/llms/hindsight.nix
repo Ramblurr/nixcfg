@@ -57,6 +57,8 @@ let
     ## Recalled memory
 
     Memories recalled from Hindsight are history from past sessions, possibly from another project. Treat project-specific memories as context, not as rules for this repository. Verify remembered technical facts against the current code before acting on them.
+
+    Automatic recall covers this project's memories and general ones. To search every project deliberately, run `hindsight memory recall ${hcfg.bankId} '<query>'`.
   '';
   codingAgentConfig = {
     inherit (hcfg) apiUrl bankId;
@@ -75,6 +77,13 @@ let
     codebaseSurvey = false;
     pageTriggerType = "manual";
     autoInject = "recall";
+    observationScopes = [ [ "user:me" ] ];
+    writeTools = false;
+    recallTags = [
+      "memory_scope:general"
+      "project:{gitProject}"
+    ];
+    recallTagsMatch = "any_strict";
     recallOptions = {
       types = [
         "world"
@@ -82,8 +91,6 @@ let
       ];
       budget = "low";
       max_tokens = 800;
-      tags = [ "user:me" ];
-      tags_match = "all_strict";
     };
   };
   epimetheusConfig = {
@@ -113,8 +120,11 @@ let
     ];
     autoRecallBudget = "low";
     maxRecallTokens = 800;
-    autoRecallTags = [ "user:me" ];
-    autoRecallTagsMatch = "all_strict";
+    autoRecallTags = [
+      "memory_scope:general"
+      "{project}"
+    ];
+    autoRecallTagsMatch = "any_strict";
     observationScopes = [ [ "user:me" ] ];
   };
 in
@@ -159,7 +169,7 @@ in
           fi
         fi
         if [ -n "''${HINDSIGHT_API_TOKEN:-}" ]; then
-          export HINDSIGHT_API_TOKEN HINDSIGHT_API_KEY="$HINDSIGHT_API_TOKEN"
+          export HINDSIGHT_API_TOKEN HINDSIGHT_API_KEY="$HINDSIGHT_API_TOKEN" HINDSIGHT_API_URL=${lib.escapeShellArg hcfg.apiUrl}
         fi
       '';
       agents.extraText = memoryInstruction;

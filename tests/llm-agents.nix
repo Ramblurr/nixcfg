@@ -422,7 +422,7 @@ pkgs.runCommand "llm-agents-test"
       and .mcp_servers["plannotator-inbox"] != null' "$memoryHome/.config/codex/config.toml"
 
     jq -e '.apiUrl == "https://hindsight.home.test/hindsight-api" and .bankId == "main"
-      and .manageBankConfig == false and .recallOptions.tags_match == "all_strict"' \
+      and .manageBankConfig == false and .recallTagsMatch == "any_strict"' \
       ${memoryFile ".hindsight/coding-agent.json"}
     for instance in pi pi-t3; do
       jq -e '.bankId == "main" and .constantTags == ["user:me", "harness:pi"]' \
