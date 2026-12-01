@@ -362,8 +362,17 @@
 (defn- cabling-tab []
   (map switch-unit (sort-by :id (vals (:switches *model*)))))
 
+(defn- panel-id
+  "The DOM id of the heading of the panel of `sel`. Letters, digits and
+  hyphens of the name stay; each other character becomes `_<hex>_`, so
+  distinct selections never share an id."
+  [sel]
+  (let [[kind entity] (str/split sel #":" 2)]
+    (str "d-" kind "-"
+         (str/replace entity #"[^A-Za-z0-9-]" #(format "_%x_" (.codePointAt ^String % 0))))))
+
 (defn- panel [sel title kind body]
-  (let [id (str "d-" (model/slug sel))]
+  (let [id (panel-id sel)]
     [:section.detail {:style "display:none" :data-show (str "$sel === " (js sel)) :aria-labelledby id}
      [:h2 {:id id :tabindex "-1"} [:span.label title] " " [:span.muted kind]]
      body]))

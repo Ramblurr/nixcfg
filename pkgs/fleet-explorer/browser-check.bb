@@ -51,9 +51,8 @@
 
 (defn open-panel [d] (str "//section[@aria-labelledby='" (first (panel d)) "']"))
 
-(defn slug [s] (-> (str/lower-case s) (str/replace #"[^a-z0-9]+" "-") (str/replace #"^-|-$" "")))
-
-(defn panel-id [kind id] (str "d-" (slug (str kind ":" id))))
+(defn panel-id [kind id]
+  (str "d-" kind "-" (str/replace id #"[^A-Za-z0-9-]" #(format "_%x_" (.codePointAt ^String % 0)))))
 
 (defn in-panel [d text]
   {:xpath (str (open-panel d) "//button[normalize-space(.)='" text "']")})
@@ -147,7 +146,7 @@
         (check "plugged-into port opens the upstream switch" (= [(panel-id "switch" (first (str/split up #"/")))] (panel d))))))
   (let [[machine] (js d "const s = [...document.querySelectorAll('.cabling .socket')].find(s => s.querySelector('.plug button')); return [s.querySelector('.plug button').textContent]")]
     (click d {:xpath (str "(//div[contains(@class,'cabling')]//li[contains(@class,'socket')][.//span[@class='plug']/button[text()='" machine "']]//button[contains(@class,'jack-btn')])[1]")})
-    (check (str "port opens " machine) (re-find (re-pattern (str "^d-(host|guest|switch)-" (slug machine) "$")) (first (panel d))))
+    (check (str "port opens " machine) (some #{(first (panel d))} (map #(panel-id % machine) ["host" "guest" "switch"])))
     (check "the port is marked" (pos? (n-visible d ".cabling .socket.on"))))
   (let [net (js d "return document.querySelector('.cabling .socket .mode button').textContent")]
     (click d {:xpath (str "(//div[contains(@class,'cabling')]//span[@class='mode']/button[text()='" net "'])[1]")})

@@ -33,8 +33,8 @@
       "stock": ["Caddy", "chrony"]
     },
     "laptop": { "modules": [], "stock": [] },
-    "vm-a": { "modules": ["webapp"], "stock": ["Caddy"] },
-    "ct-b": { "modules": [], "stock": ["PostgreSQL"] }
+    "vm-a": { "modules": ["matrix-synapse", "webapp"], "stock": ["Caddy"] },
+    "ct-b": { "modules": [], "stock": ["Matrix Synapse", "PostgreSQL"] }
   },
   "networks": {
     "prim": {

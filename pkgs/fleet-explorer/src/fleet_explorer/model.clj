@@ -13,7 +13,7 @@
   ["#f1cf8a" "#70a5eb" "#9dd68d" "#5fe1ff" "#e05f65"
    "#f9a872" "#78dba9" "#9378de" "#c68aee" "#f5a6b8"])
 
-(defn slug
+(defn- slug
   "Returns `s` in lower case with each run of other characters as one hyphen."
   [s]
   (-> (str/lower-case s)
