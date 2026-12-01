@@ -103,7 +103,7 @@
     "  Solves plugin sync across 3 axes: harnesses, provider accounts/profiles, and machines."
     ""
     "  Where pieces live:"
-    "    Pack repos   Git repos (default: harness-plugins -> git.outskirtslabs.com/casey/skills);"
+    "    Pack repos   Git repos (default: harness-plugins -> git.outskirtslabs.com/ramblurr/skills);"
     "                 additional host- or env-specific packs can be declared in config.edn."
     "    Config       $XDG_CONFIG_HOME/ol-plugins-sync/config.edn (EDN; usually Nix-managed,"
     "                 defaults apply if absent). Declares packs, peers, defaults, and overrides."
@@ -146,7 +146,7 @@
    :footer      root-footer
    :examples    ["harness-plugins-sync sync"
                  "harness-plugins-sync sync --all"
-                 "harness-plugins-sync apply --local harness-plugins=~/src/git.outskirtslabs.com/casey/skills"
+                 "harness-plugins-sync apply --local harness-plugins=~/src/git.outskirtslabs.com/ramblurr/skills"
                  "harness-plugins-sync status --json"
                  "harness-plugins-sync config"]
    :options     {:config  {:alias :c :coerce :string :ref "<path>"
@@ -207,7 +207,7 @@
      :description "Promote staged pack snapshots (or --local overrides) to active and bind every discovered harness profile without running git fetch."
      :options     [:config :all :host :pack :profile :local :force :dry-run]
      :examples    ["harness-plugins-sync apply"
-                   "harness-plugins-sync apply --local harness-plugins=~/src/git.outskirtslabs.com/casey/skills"
+                   "harness-plugins-sync apply --local harness-plugins=~/src/git.outskirtslabs.com/ramblurr/skills"
                    "harness-plugins-sync apply --profile pi-t3 --force"]
      :output      [:map {:registry shared-registry}
                    [:host :string]

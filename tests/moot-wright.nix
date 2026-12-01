@@ -724,7 +724,7 @@ pkgs.testers.runNixOSTest {
         for d in ["pi", "pi-t3"]:
             pi_mcp = json.loads(guest(f"cat {home}/.config/{d}/agent/mcp.json"))["mcpServers"]
             assert pi_mcp["code-search"]["url"] == read, pi_mcp
-        assert "https://moot-git.example.ts.net/casey/skills.git" in guest(f"cat {home}/.config/ol-plugins-sync/config.edn")
+        assert "https://moot-git.example.ts.net/ramblurr/skills.git" in guest(f"cat {home}/.config/ol-plugins-sync/config.edn")
 
     with subtest("deploy still hot-switches the guest over VSOCK"):
         host.succeed(f"timeout 600 ${cfg.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")

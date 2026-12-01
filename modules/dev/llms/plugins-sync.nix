@@ -183,7 +183,7 @@ in
       type = lib.types.attrsOf packSubmodule;
       default = {
         harness-plugins = {
-          url = "https://git.outskirtslabs.com/casey/skills.git";
+          url = "https://git.outskirtslabs.com/ramblurr/skills.git";
           branch = "main";
         };
         googlechrome = {

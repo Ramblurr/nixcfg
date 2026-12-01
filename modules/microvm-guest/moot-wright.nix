@@ -187,7 +187,7 @@ let
      :codex-bin ${builtins.toJSON (lib.getExe agents.codex)}
      :retain-revs 2
      :peers []
-     :packs {"harness-plugins" {:url ${builtins.toJSON "${fronts.git}/casey/skills.git"} :branch "main"}}
+     :packs {"harness-plugins" {:url ${builtins.toJSON "${fronts.git}/ramblurr/skills.git"} :branch "main"}}
      :defaults {:plugins ["my@harness-plugins" "pstack@harness-plugins" "tstack@harness-plugins"]}
      :profiles {"pi-cli" {:harness :pi :dir ${builtins.toJSON dirs.pi}}}}
   '';

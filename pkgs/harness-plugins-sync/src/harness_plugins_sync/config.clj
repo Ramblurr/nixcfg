@@ -20,7 +20,7 @@
 
 (def default-pack-url
   "Default Git repository URL for the `harness-plugins` pack."
-  "https://git.outskirtslabs.com/casey/skills.git")
+  "https://git.outskirtslabs.com/ramblurr/skills.git")
 
 (def default-plugins
   "Default plugin selectors bound to profiles that do not override `:plugins`."

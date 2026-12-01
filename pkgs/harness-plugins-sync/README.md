@@ -16,7 +16,7 @@ harness-plugins-sync sync                  # fetch + promote + bind this host
 harness-plugins-sync sync --all            # sync locally and fan out to peers
 harness-plugins-sync pull                  # fetch into staged snapshots only
 harness-plugins-sync apply                 # promote staged snapshots and bind
-harness-plugins-sync apply --local harness-plugins=~/src/git.outskirtslabs.com/casey/skills
+harness-plugins-sync apply --local harness-plugins=~/src/git.outskirtslabs.com/ramblurr/skills
 harness-plugins-sync status --json         # inspect revisions and drift
 harness-plugins-sync doctor                # read-only environment checks
 ```
@@ -46,7 +46,7 @@ case marks the host not current.
 
 Configuration is read as EDN data (never evaluated). Without a config file,
 built-in defaults sync `harness-plugins` from
-`https://git.outskirtslabs.com/casey/skills.git` (`main`) and discover T3 Code
+`https://git.outskirtslabs.com/ramblurr/skills.git` (`main`) and discover T3 Code
 provider instances automatically.
 
 ```clojure
@@ -54,7 +54,7 @@ provider instances automatically.
  :t3-settings "~/.config/t3/userdata/settings.json"
  :peers       ["quine" "witt" "thingstead"]
  :packs       {"harness-plugins"
-               {:url    "https://git.outskirtslabs.com/casey/skills.git"
+               {:url    "https://git.outskirtslabs.com/ramblurr/skills.git"
                 :branch "main"}}
  :defaults    {:plugins ["my@harness-plugins"
                          "pstack@harness-plugins"
