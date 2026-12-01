@@ -153,9 +153,10 @@
       (service-go (:name s) (:name s) {:class "link svc"})])))
 
 (defn- fold-toggle
-  "The show-all button of a folded list whose fold signal is `flag`."
-  [flag total]
-  [:li.more
+  "The show-all button of a folded list whose fold signal is `flag`. `attrs`
+  go on its list item."
+  [flag total attrs]
+  [:li.more attrs
    [:button {:type                    "button"
              :aria-expanded           "false"
              :data-attr:aria-expanded (str flag " ? 'true' : 'false'")
@@ -172,7 +173,7 @@
         [:ul.chips {:role "list"}
          (map chip (take fold-at services))
          (map #(chip % flag) (drop fold-at services))
-         (fold-toggle flag (count services))]))))
+         (fold-toggle flag (count services) {})]))))
 
 (defn- guest-slot [id]
   (let [m (machine id)]
@@ -241,10 +242,15 @@
        (sort-by :id)
        (map (comp host-card :id))))
 
-(defn- jack [member]
+(defn- lane-hay
+  "Lower-case search text of network `n` itself, without its members."
+  [n]
+  (str/lower-case (str/join " " [(:id n) (vlan n) (:cidr n) (:domain n)])))
+
+(defn- jack [n member]
   (let [m (machine (:machine member))]
     [:li {:class     (str "jack " (name (:kind m)))
-          :data-show (show-if (hay (:id m) false))}
+          :data-show (show-if (str (lane-hay n) "\n" (hay (:id m) false)))}
      (machine-go (:id m)
                  (list (when (:parent m) [:span.parent (str (:parent m) "/")])
                        [:span.name (:id m)]
@@ -253,7 +259,7 @@
 (defn- device-jack
   ([n d] (device-jack n d nil))
   ([n d fold]
-   (let [text (str/lower-case (str (:name d) " " (str/join " " (:ipv4s d))))]
+   (let [text (str (lane-hay n) "\n" (str/lower-case (str (:name d) " " (str/join " " (:ipv4s d)))))]
      [:li (cond-> {:class "jack device" :data-show (show-if text)}
             fold (assoc :style "display:none"
                         :data-show (str "(" fold " || ($ql.length > 1 && " (js text) ".includes($ql))) && ("
@@ -264,7 +270,7 @@
 
 (defn- net-hay [n]
   (str/lower-case
-   (str/join " " (concat [(:id n) (vlan n) (:cidr n) (:domain n)]
+   (str/join " " (concat [(lane-hay n)]
                          (map #(hay (:machine %) false) (:members n))
                          (mapcat #(cons (:name %) (:ipv4s %)) (:devices n))))))
 
@@ -277,7 +283,7 @@
          (map #(device-jack n %) devices)
          (list (map #(device-jack n %) (take fold-at devices))
                (map #(device-jack n % flag) (drop fold-at devices))
-               (fold-toggle flag (count devices))))])))
+               (fold-toggle flag (count devices) {:data-show "$ql.length < 2"})))])))
 
 (defn- lane-head [n]
   (go (:sel n)
@@ -291,7 +297,7 @@
                   :data-class:selected (str "$sel === " (js (:sel n)))}
    [:h2.lane-head (lane-head n)
     [:span.muted (str (count (:members n)) " machines, " (count (:devices n)) " other devices")]]
-   [:ul.cable {:role "list"} (map jack (:members n))]
+   [:ul.cable {:role "list"} (map #(jack n %) (:members n))]
    (devices-list n)])
 
 (defn- stub [n]

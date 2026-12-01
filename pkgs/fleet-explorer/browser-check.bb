@@ -54,6 +54,10 @@
 (defn panel-id [kind id]
   (str "d-" kind "-" (str/replace id #"[^A-Za-z0-9-]" #(format "_%x_" (.codePointAt ^String % 0)))))
 
+(defn search [d q]
+  (js d (str "const i = document.querySelector('input[type=search]'); i.value = " (pr-str q) "; i.dispatchEvent(new Event('input', {bubbles: true}))"))
+  (e/wait 0.3))
+
 (defn in-panel [d text]
   {:xpath (str (open-panel d) "//button[normalize-space(.)='" text "']")})
 
@@ -137,6 +141,13 @@
       (click d q)
       (check (str "show all reveals " total " devices") (= total (lane-devices)))
       (click d q)))
+  (let [lane (js d "const ls = [...document.querySelectorAll('.networks section.lane:not(.stubs)')]; return (ls.find(l => l.querySelector('.devices .more')) ?? ls[0]).querySelector('.lane-name').textContent")
+        cidr (js d (str "return [...document.querySelectorAll('.networks section.lane:not(.stubs)')].find(l => l.querySelector('.lane-name').textContent === '" lane "').querySelector('.cidr').textContent.split(' · ')[1]"))
+        jacks (str "[...document.querySelectorAll('.networks section.lane:not(.stubs)')].find(l => l.querySelector('.lane-name').textContent === '" lane "').querySelectorAll('.jack')")]
+    (search d cidr)
+    (check (str "searching " cidr " shows every jack of " lane) (js d (str "return [..." jacks "].every(j => j.checkVisibility())")))
+    (check "no show-all toggle while nothing is folded" (zero? (n-visible d ".networks .more")))
+    (search d ""))
   (when-let [[device net] (js d "const sw = new Set([...document.querySelectorAll('.cabling .unit .label')].map(x => x.textContent)); const j = [...document.querySelectorAll('.lane .jack.device')].find(j => sw.has(j.querySelector('.name').textContent)); return j ? [j.querySelector('.name').textContent, j.closest('.lane').querySelector('.lane-name').textContent] : null")]
     (click d {:xpath (str "(//section[contains(@class,'lane')]//li[contains(@class,'device')]//button[.//span[@class='name' and text()='" device "']])[1]")})
     (panel-is d (panel-id "switch" device))
@@ -182,8 +193,7 @@
     (check "search filters lanes" (every? #(str/includes? % guest) (texts d ".networks .cable:not(.devices) .jack")))
     (press d "c")
     (check "search filters switches" (< (n-visible d ".cabling .unit") (js d "return document.querySelectorAll('.cabling .unit').length")))
-    (js d "const i = document.querySelector('input[type=search]'); i.value = ''; i.dispatchEvent(new Event('input', {bubbles: true}))")
-    (e/wait 0.3)
+    (search d "")
     (check "clearing the search shows every switch again" (= (n-visible d ".cabling .unit") (js d "return document.querySelectorAll('.cabling .unit').length"))))
   (press d "Escape")
   (press d "h")
