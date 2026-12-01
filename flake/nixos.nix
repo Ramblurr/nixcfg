@@ -135,6 +135,7 @@ let
         inputs.impermanence.nixosModules.impermanence
         inputs.sops-nix.nixosModules.sops
         ../config/guests.nix
+        ../modules/fleet.nix
         ../modules/shell/zsh
         ../modules/shell/atuin.nix
         {

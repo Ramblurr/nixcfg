@@ -7,6 +7,7 @@
     ./services/bb.nix
     ./services/bb-isolation
     ./emergency-patch.nix
+    ./fleet.nix
     ./boot/zfs.nix
     ./desktop/browser/chromium.nix
     ./desktop/browser/firefox.nix
