@@ -12,6 +12,14 @@ let
     "sshd"
   ];
 
+  collectionModules = {
+    mootLanFronts = [ ];
+    opencloud = [ "instances" ];
+    pocket-id = [ "instances" ];
+    rclone = [ "mounts" ];
+    staticSites = [ "sites" ];
+  };
+
   stockServices = [
     {
       name = "AdGuard Home";
@@ -137,20 +145,21 @@ let
   name = config.node.name;
   homeOps = config.home-ops.enable or false;
 
-  enabledNames =
-    attrs:
-    lib.attrNames (
-      lib.filterAttrs (_: value: builtins.isAttrs value && (value.enable or false) == true) attrs
-    );
-
-  modules = lib.naturalSort (
-    lib.subtractLists excludedModules (
-      lib.unique (
-        lib.optionals homeOps (enabledNames config.home-ops.apps)
-        ++ enabledNames (config.modules.services or { })
+  moduleEnabled =
+    name: value:
+    if collectionModules ? ${name} then
+      lib.any (entry: entry.enable or true) (
+        lib.attrValues (lib.attrByPath collectionModules.${name} { } value)
       )
-    )
+    else
+      builtins.isAttrs value && (value.enable or false) == true;
+  enabledNames = attrs: lib.attrNames (lib.filterAttrs moduleEnabled attrs);
+
+  enabledModules = lib.unique (
+    lib.optionals homeOps (enabledNames config.home-ops.apps)
+    ++ enabledNames (config.modules.services or { })
   );
+  modules = lib.naturalSort (lib.subtractLists excludedModules enabledModules);
 
   isEnabled = value: value == true || (builtins.isAttrs value && value != { });
   wrappedByModule =
