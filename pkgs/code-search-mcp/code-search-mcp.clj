@@ -1524,6 +1524,35 @@
       (cancel-session! session)
       (swap! sessions dissoc id))))
 
+(defn evict-least-recent!
+  "Evict the least recently used session in `sessions` that matches `pred` and has no
+  request in flight. Return the evicted ID, or nil when every match is busy."
+  [sessions pred]
+  (when-let [[id {:keys [session]}]
+             (->> @sessions
+                  (filter (fn [[_ entry]]
+                            (and (pred entry)
+                                 (empty? (:is-cancelled-by-request-id @(:session entry))))))
+                  (sort-by (comp :last-seen val))
+                  first)]
+    (cancel-session! session)
+    (swap! sessions dissoc id)
+    id))
+
+(defn make-room!
+  "Make room for a new session on `endpoint`, evicting idle sessions when a cap is reached.
+  Clients reinitialize after a 404 for an evicted session. Return false when every
+  session in the full scope has a request in flight."
+  [sessions endpoint]
+  (let [own-endpoint #(= endpoint (:endpoint %))
+        cap (get endpoint-max-sessions endpoint)]
+    (boolean
+     (and (or (nil? cap)
+              (< (count (filter own-endpoint (vals @sessions))) cap)
+              (evict-least-recent! sessions own-endpoint))
+          (or (< (count @sessions) max-sessions)
+              (evict-least-recent! sessions any?))))))
+
 (defn handle-supported-message
   "Dispatch `message` through the SDK, exposing only this service's methods.
 
@@ -1608,9 +1637,7 @@
                 (cond
                   session-id {:error (response 400 "Initialize without a session ID")}
                   (not (contains? message :id)) {:error (response 400 "initialize requires an ID")}
-                  (or (>= (count @sessions) max-sessions)
-                      (when-let [cap (get endpoint-max-sessions (:uri request))]
-                        (>= (count (filter #(= (:uri request) (:endpoint %)) (vals @sessions))) cap)))
+                  (not (make-room! sessions (:uri request)))
                   {:error (response 503 "Session capacity reached")}
                   :else
                   (let [id (str (random-uuid))

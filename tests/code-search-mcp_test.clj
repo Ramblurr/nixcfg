@@ -278,11 +278,17 @@
   (fixture
    (fn [{:keys [origin]}]
      (with-redefs [sut/max-sessions 1]
-       (let [first-session (initialize origin)]
-         (is (= 200 (:status first-session)))
-         (is (= 503 (:status (initialize origin))))
-         (is (= 204 (:status (call-http origin :delete nil (session-headers first-session)))))
-         (is (= 200 (:status (initialize origin))))))))
+       (let [first-session (initialize origin)
+             second-session (initialize origin)
+             list-tools {:jsonrpc "2.0" :id 2 :method "tools/list"}]
+         (is (= 200 (:status first-session) (:status second-session)))
+         (is (= 404 (:status (call-http origin :post list-tools (session-headers first-session)))))
+         (is (= 200 (:status (call-http origin :post list-tools (session-headers second-session)))))))))
+  (let [busy (atom {:is-cancelled-by-request-id {1 (atom false)}})
+        sessions (atom {"busy" {:last-seen 0 :endpoint "/mcp" :session busy}})]
+    (with-redefs [sut/max-sessions 1]
+      (is (false? (sut/make-room! sessions "/mcp"))))
+    (is (= #{"busy"} (set (keys @sessions)))))
   (let [cancelled (atom false)
         sessions (atom {"old" {:last-seen 0 :session (atom {:is-cancelled-by-request-id {1 cancelled}})}
                         "new" {:last-seen sut/session-idle-ms :session (atom {})}})]
@@ -947,10 +953,15 @@
            stop (sut/start! {:port port :origin origin :neogrok-url (str backend "/search")})]
        (try
          (with-redefs [sut/endpoint-max-sessions {"/mcp/read" 1}]
-           (binding [*endpoint* "/mcp/read"]
-             (is (= 200 (:status (initialize origin))))
-             (is (= 503 (:status (initialize origin)))))
-           (is (= 200 (:status (initialize origin)))))
+           (let [list-tools {:jsonrpc "2.0" :id 2 :method "tools/list"}
+                 core (initialize origin)
+                 [first-read second-read] (binding [*endpoint* "/mcp/read"]
+                                            [(initialize origin) (initialize origin)])]
+             (is (= 200 (:status core) (:status first-read) (:status second-read)))
+             (binding [*endpoint* "/mcp/read"]
+               (is (= 404 (:status (call-http origin :post list-tools (session-headers first-read)))))
+               (is (= 200 (:status (call-http origin :post list-tools (session-headers second-read))))))
+             (is (= 200 (:status (call-http origin :post list-tools (session-headers core)))))))
          (finally (stop)))))))
 
 (when (= *file* (System/getProperty "babashka.file"))
