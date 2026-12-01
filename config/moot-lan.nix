@@ -4,5 +4,6 @@
     git = "moot-git";
     src = "moot-src";
     ci = "moot-ci";
+    ha = "moot-ha";
   };
 }

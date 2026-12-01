@@ -32,6 +32,7 @@ in
     ./networking.nix
     ./label-printer.nix
     ./microvm-host.nix
+    ./moot-ha.nix
     ./prometheus.nix
     #./grafana
     ../../config
