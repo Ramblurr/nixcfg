@@ -18,6 +18,7 @@
         git-credential-cache = import ../tests/git-credential-cache.nix { inherit inputs pkgs; };
         neogrok = import ../tests/neogrok.nix { inherit pkgs; };
         inherit (pkgs) code-search-mcp harness-plugins-sync kagi-search;
+        inherit (pkgs) fleet-explorer;
         motd-pkg = pkgs.motd;
         motd = import ../tests/motd.nix { inherit inputs pkgs; };
         code-search-mcp-vm = import ../tests/code-search-mcp-vm.nix { inherit pkgs; };

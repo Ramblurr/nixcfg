@@ -1,0 +1,78 @@
+{
+  "hosts": {
+    "router": {
+      "address": { "interface": null, "ipv4": "10.0.4.1", "net": "prim" },
+      "board": "Mini PC", "cpu": "Example CPU", "gpu": null, "homeOps": false, "isRpi": false,
+      "managed": true, "os": "nixos", "purpose": "Router", "ramMiB": 16384, "role": "server",
+      "channel": "unstable", "system": "x86_64-linux"
+    },
+    "box": {
+      "address": { "interface": null, "ipv4": "10.0.4.2", "net": "prim" },
+      "board": "Example NUC", "cpu": null, "gpu": null, "homeOps": true, "isRpi": false,
+      "managed": true, "os": "nixos", "purpose": "Home server", "ramMiB": 65536, "role": "server",
+      "channel": "unstable", "system": "x86_64-linux"
+    },
+    "laptop": {
+      "address": { "interface": "dock", "ipv4": "10.0.4.9", "net": "prim" },
+      "board": null, "cpu": null, "gpu": null, "homeOps": false, "isRpi": false,
+      "managed": true, "os": "nixos", "purpose": "Laptop", "ramMiB": null, "role": "laptop",
+      "siteHostname": "laptop-wired", "siteInterface": "dock",
+      "channel": "stable", "system": "x86_64-linux"
+    }
+  },
+  "guests": [
+    { "address": { "interface": null, "ipv4": "10.0.5.3", "net": "svc" }, "host": "box", "managed": true,
+      "name": "vm-a", "os": "nixos", "purpose": "Web apps", "type": "microvm" },
+    { "address": null, "host": "box", "managed": true, "name": "ct-b", "os": "nixos",
+      "purpose": "Database", "type": "nspawn" }
+  ],
+  "services": {
+    "router": { "modules": ["powerdns"], "stock": ["Kea DHCP", "chrony"] },
+    "box": {
+      "modules": ["mootLanFronts", "s01", "s02", "s03", "s04", "s05", "s06", "s07", "s08", "s09", "s10", "s11", "s12", "s13", "s14", "s15"],
+      "stock": ["Caddy", "chrony"]
+    },
+    "laptop": { "modules": [], "stock": [] },
+    "vm-a": { "modules": ["webapp"], "stock": ["Caddy"] },
+    "ct-b": { "modules": [], "stock": ["PostgreSQL"] }
+  },
+  "networks": {
+    "prim": {
+      "vlan": 4, "subnet4": "10.0.4.0/24", "domainName": "prim.example.org",
+      "addresses": {
+        "router": ["10.0.4.1"], "box": ["10.0.4.2"], "laptop-wired": ["10.0.4.9"],
+        "printer": ["10.0.4.50"]
+      }
+    },
+    "svc": {
+      "vlan": 5, "subnet4": "10.0.5.0/24", "domainName": "svc.example.org",
+      "addresses": { "router": ["10.0.5.1"], "box": ["10.0.5.2"], "vm-a": ["10.0.5.3"] }
+    },
+    "lan0": {
+      "vlan": null, "subnet4": "192.168.1.0/24", "domainName": "trunk.example.org",
+      "addresses": { "router": ["192.168.1.1"], "core": ["192.168.1.2"] }
+    },
+    "guest": {
+      "vlan": 3, "subnet4": "10.0.3.0/24", "domainName": "guest.example.org",
+      "addresses": { "router": ["10.0.3.1"] }
+    }
+  },
+  "cabling": {
+    "core": {
+      "model": "Example 24",
+      "ports": {
+        "1": { "interface": "lan0", "machine": "router", "native": "lan0", "speed": 1000, "tagged": true },
+        "2": { "interface": "lan0", "machine": "box", "native": "lan0", "speed": 2500, "tagged": true },
+        "10": { "interface": null, "machine": "printer", "native": "prim", "speed": 100, "tagged": false },
+        "24": { "interface": null, "machine": "desk", "native": "lan0", "speed": 1000, "tagged": true }
+      }
+    },
+    "desk": {
+      "model": "Example 5",
+      "ports": {
+        "1": { "interface": null, "machine": "core", "native": "lan0", "speed": 1000, "tagged": true },
+        "4": { "interface": "dock", "machine": "laptop", "native": "prim", "speed": null, "tagged": false }
+      }
+    }
+  }
+}
