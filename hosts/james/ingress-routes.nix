@@ -9,6 +9,7 @@ let
     moot
     ov
     partner
+    tailnet
     work
     work2
     ;
@@ -45,6 +46,10 @@ in
     "matrix.${work}"
     "data.${work}"
   ];
+
+  t3HookHosts = {
+    quine = "quine.${tailnet}:8443";
+  };
 
   thingsteadServices = [
     moot

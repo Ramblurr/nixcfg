@@ -81,6 +81,7 @@ let
     "code.${domains.caseylink}"
     "code.${domains.work}"
     "docs.${domains.work}"
+    "hooks.${domains.work}"
     domains.et
     "www.${domains.et}"
     "id.${domains.work}"
@@ -217,6 +218,31 @@ pkgs.runCommand "james-caddy-source-test"
           and (.challenges.dns // null) == null
           and (.challenges["tls-alpn"].disabled // false) == false
         )))
+    ' "$TMPDIR/caddy.json"
+    jq -e '
+      [.apps.http.servers[].routes[]
+        | select(.match | any(.host | index("hooks.work.example.test")))] as $sites
+      | ($sites | length) == 1
+      and ($sites[0] as $site
+        | [$site | .. | objects | select(.handler == "vars" and .log_skip == true)] != []
+        and [$site | .. | objects | select(.handler == "request_body" and .max_size == 1000000)] != []
+        and [$site | .. | objects | select(.handler == "static_response" and .status_code == 404)] != []
+        and ([$site | .. | objects | select(.match // [] | any(.path == ["/t3/quine/*"]))] as $hooks
+          | ($hooks | length) == 1
+          and ($hooks[0] as $hook
+            | [$hook | .. | objects | .handler? // empty]
+              == ["subroute", "rewrite", "rewrite", "static_response", "reverse_proxy"]
+            and [$hook | .. | objects | select(.handler == "rewrite") | .strip_path_prefix // .uri]
+              == ["/t3/quine", "/api/hooks{http.request.uri.path}"]
+            and [$hook | .. | objects | select(.handle? | arrays | any(.handler == "static_response"))]
+              == [{
+                handle: [{handler: "static_response", status_code: 405}],
+                match: [{not: [{method: ["POST"]}]}]
+              }]
+            and [$hook | .. | objects | select(.handler == "reverse_proxy")
+                | select(.upstreams == [{dial: "quine.tailnet.example.test:8443"}]
+                  and .transport.tls == {})]
+              != [])))
     ' "$TMPDIR/caddy.json"
     grep -Fq '"token":"{env.DESEC_API_TOKEN}"' "$TMPDIR/caddy.json"
     ! grep -Fq 'test-desec-token' "$TMPDIR/caddy.json"

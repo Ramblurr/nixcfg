@@ -17,6 +17,7 @@ let
     work2
     ;
   caseyLink = config.repo.secrets.global.domain."casey.link";
+  ingressRoutes = import ./ingress-routes.nix { inherit config; };
   docsDeployUser = "docs.${work}";
   inherit (config.repo.secrets.local) atprotoDid;
 
@@ -90,6 +91,24 @@ let
     root * ${workRoot}
     file_server
   '';
+
+  t3HooksHandler = ''
+    log_skip
+    request_body {
+      max_size 1MB
+    }
+    @t3_hook_not_post not method POST
+    ${lib.concatMapAttrsStringSep "\n" (name: upstream: ''
+      handle_path /t3/${name}/* {
+        respond @t3_hook_not_post 405
+        rewrite * /api/hooks{path}
+        reverse_proxy https://${upstream}
+      }
+    '') ingressRoutes.t3HookHosts}
+    handle {
+      respond 404
+    }
+  '';
   baseRoutes = {
     data-star-guide = {
       hosts = [ "data-star.guide" ];
@@ -159,6 +178,10 @@ let
     work-docs = {
       hosts = [ "docs.${work}" ];
       handler = docsHandler;
+    };
+    t3-hooks = {
+      hosts = [ "hooks.${work}" ];
+      handler = t3HooksHandler;
     };
     elusive-truth = {
       hosts = [
