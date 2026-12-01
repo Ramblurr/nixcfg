@@ -68,6 +68,7 @@ let
     model_provider = if cfg.proxy.enable then "cliproxy" else "openai";
     features = {
       hooks = true;
+      memories = false;
     };
     tui.notifications = false;
   }
@@ -87,6 +88,7 @@ let
     model = models.defaults.claude;
     spinnerTipsEnabled = false;
     alwaysThinkingEnabled = true;
+    autoMemoryEnabled = false;
     effortLevel = "xhigh";
     modelSettings."claude-opus-5".effortLevel = "high";
     tui = "fullscreen";

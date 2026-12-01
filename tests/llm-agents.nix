@@ -260,6 +260,8 @@ assert lib.elem [
 assert lib.elem [ "env" "ANTHROPIC_AUTH_TOKEN" ] profile.claude.removeSettings;
 assert profile.claude.settings.env.ANTHROPIC_BASE_URL == profile.proxy.url;
 assert profile.claude.settings.promptCacheTtl == "1h";
+assert !profile.claude.settings.autoMemoryEnabled;
+assert !profile.codex.settings.features.memories;
 assert profile.pluginsSync.enable;
 assert profile.claude.plugins == { };
 assert profile.codex.plugins == [ ];
