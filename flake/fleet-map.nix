@@ -6,6 +6,10 @@ let
     configurations.${name}.config.fleet.facts or {
       homeOps = false;
       guests = [ ];
+      services = {
+        modules = [ ];
+        stock = [ ];
+      };
       address = null;
     };
 
