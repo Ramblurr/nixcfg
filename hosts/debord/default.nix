@@ -136,6 +136,14 @@ in
       pageRefresh.profile = "cliproxy-gpt-6-luna";
     };
     embeddings.profile = "local-bge-small-en-v1.5";
+    decisionModel = {
+      provider = "hindsight";
+      baseUrl = "http://${builtins.head config.site.net.svc.hosts4.quine}:4085";
+      model = "hs-decide-1-flash";
+      tokenizer = "hs-decide-1-flash";
+      maxRequestTokens = 26000;
+      apiKey = "hindsight-decision";
+    };
     # Temporary CPU-only profile to limit contention between local Hindsight jobs.
     extraEnvironment = {
       # Active GPU reranker.
