@@ -28,10 +28,10 @@
            [java.util.concurrent CompletableFuture ExecutionException Future Semaphore TimeUnit TimeoutException]))
 
 (def protocol-versions ["2025-06-18" "2025-11-25"])
-(def max-sessions 64)
+(def max-sessions 256)
 (def endpoint-max-sessions
   "Session caps below max-sessions, so clients of one endpoint cannot take every session."
-  {"/mcp/read" 16})
+  {"/mcp/read" 192})
 (def session-idle-ms (* 30 60 1000))
 (def max-request-bytes 65536)
 (def max-response-bytes (* 2 1024 1024))
