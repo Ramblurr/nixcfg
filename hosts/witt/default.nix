@@ -178,5 +178,8 @@ in
 
   environment.persistence."/persist".directories = [ "/var/lib/bluetooth" ];
 
-  services.tailscale.extraSetFlags = [ "--accept-routes=false" ];
+  services.tailscale.extraSetFlags = [
+    "--accept-routes=false"
+    "--ssh=true"
+  ];
 }

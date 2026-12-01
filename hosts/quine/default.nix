@@ -87,6 +87,7 @@ in
   environment.etc."machine-id".text = config.repo.secrets.local.machineId;
   environment.persistence."/persist".directories = [ "/var/lib/containers" ];
   networking.hostId = lib.my.generateHostId config.networking.hostName;
+  services.tailscale.extraSetFlags = [ "--ssh=true" ];
 
   time.timeZone = "Europe/Berlin";
 
