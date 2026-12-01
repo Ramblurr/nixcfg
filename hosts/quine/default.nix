@@ -365,6 +365,22 @@ in
           };
         };
       };
+      hindsight-decision = {
+        enable = true;
+        listenAddress = serviceAddress;
+        listenInterface = "svc";
+        allowedIPv4Ranges = [ "${debordServiceAddress}/32" ];
+        gpuMemoryUtilization = 0.13;
+        extraArgs = [
+          "--quantization"
+          "fp8_per_tensor"
+          "--limit-mm-per-prompt"
+          (builtins.toJSON {
+            image = 0;
+            video = 0;
+          })
+        ];
+      };
       subwave-analyzer = {
         enable = true;
         listenAddress = serviceAddress;
