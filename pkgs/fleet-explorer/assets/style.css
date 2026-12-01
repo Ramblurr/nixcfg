@@ -310,3 +310,51 @@ ul.plain li { padding: 1px 0; }
   position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
 }
 .detail tbody th { text-align: left; font-weight: 400; }
+
+.detail dd, .detail td { overflow-wrap: anywhere; }
+
+@media (max-width: 720px) {
+  #app, #app.has-detail { grid-template: "top" auto "main" 1fr / 1fr; }
+  .keys, .tabs kbd, .search kbd { display: none; }
+  .top { position: static; padding: 8px; gap: 8px; }
+  .top h1 { flex-basis: 100%; }
+  .tabs { flex: 1 1 100%; }
+  .tabs button { flex: 1; padding: 6px 8px; }
+  .search { flex: 1 1 100%; }
+  .search input { width: 100%; padding: 6px 8px; font-size: 16px; }
+  main { padding: 8px 4px; }
+
+  .hosts, .cabling {
+    background:
+      radial-gradient(circle at 50% 50%, #000 2px, transparent 2.5px) 0 0 / 12px 14px repeat-y,
+      radial-gradient(circle at 50% 50%, #000 2px, transparent 2.5px) 100% 0 / 12px 14px repeat-y,
+      linear-gradient(90deg, #1b2028 0 12px, transparent 12px calc(100% - 12px), #1b2028 calc(100% - 12px));
+  }
+  .unit { grid-template-columns: 10px 1fr 10px; margin: 0 1px; }
+  .face { padding: 8px; }
+  .strip { grid-template-columns: 1fr; grid-template-areas: "head" "facts" "bay"; }
+  .unit-head { flex-wrap: wrap; gap: 4px 10px; }
+  .purpose { white-space: normal; flex-basis: 100%; }
+  .unit .facts, .body { margin-left: 0; }
+  .bay { max-width: none; justify-content: flex-start; }
+  .port { padding: 4px 5px; }
+  .bays { grid-template-columns: 1fr; }
+  .slot-id .addr { overflow-wrap: anywhere; }
+
+  .lane { padding: 6px 8px 8px; }
+  .stubs { flex-wrap: wrap; padding: 8px; }
+  .uplink { margin-left: 0; flex-basis: 100%; }
+  .socket { min-width: 56px; }
+
+  .panel {
+    position: fixed; inset: 0; z-index: 3; align-self: stretch;
+    width: auto; max-height: none; border-left: 0; padding: 0 12px 24px;
+  }
+  .panel .close {
+    position: sticky; top: 0; z-index: 1; float: none; display: block;
+    width: calc(100% + 24px); margin: 0 -12px 8px; padding: 10px 12px; text-align: right;
+    border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: var(--card);
+  }
+  .panel .close kbd { display: none; }
+  .detail button.link { padding: 3px 0; }
+}

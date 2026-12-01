@@ -202,5 +202,40 @@
   (click d {:css ".panel .close"})
   (check "close button closes" (zero? (n-visible d ".panel"))))
 
+(defn fits-width? [d] (js d "return document.documentElement.scrollWidth <= document.documentElement.clientWidth"))
+
+(defn tap [d q]
+  (e/js-execute d "arguments[0].scrollIntoView({block: 'center'})" (e/el->ref (e/query d q)))
+  (e/click d q)
+  (e/wait d 0.25))
+
+(e/with-chrome-headless {:capabilities {:goog:chromeOptions {:mobileEmulation {:deviceMetrics {:width 390 :height 844 :pixelRatio 3 :touch true}}}}} d
+  (e/go d url)
+  (e/wait-predicate #(js d "return document.querySelector('.cabling')?.style.display === 'none'"))
+  (e/wait 1)
+  (doseq [[k tab] [["h" "hosts"] ["n" "networks"] ["c" "cabling"]]]
+    (tap d {:css (str "#tab-" tab)})
+    (check (str "phone: " tab " fits the screen width") (fits-width? d))
+    (shot d (str "phone-" tab) :top))
+  (tap d {:css "#tab-hosts"})
+  (let [host (js d "return document.querySelector('.hosts .unit .label').textContent")]
+    (tap d {:css ".hosts .unit .plate"})
+    (panel-is d (panel-id "host" host))
+    (check "phone: the panel covers the screen"
+           (js d "const r = document.querySelector('.panel').getBoundingClientRect(), v = document.documentElement; return r.top === 0 && r.left === 0 && r.width === v.clientWidth && r.height === v.clientHeight"))
+    (check "phone: the panel fits its width" (js d "const p = document.querySelector('.panel'); return p.scrollWidth <= p.clientWidth"))
+    (check "phone: a long panel scrolls inside the screen"
+           (js d "const p = document.querySelector('.panel'); p.scrollTop = p.scrollHeight; const last = [...p.querySelectorAll('.detail')].find(x => x.checkVisibility()).lastElementChild.getBoundingClientRect(); p.scrollTop = 0; return last.bottom <= window.innerHeight"))
+    (shot d "phone-panel-host")
+    (when-let [svc (first (texts d (str "section[aria-labelledby='" (panel-id "host" host) "'] .svcs button")))]
+      (tap d (in-panel d svc))
+      (panel-is d (panel-id "service" svc)))
+    (js d "const p = document.querySelector('.panel'); p.scrollTop = p.scrollHeight")
+    (e/wait d 0.2)
+    (check "phone: close stays on screen while the panel scrolls"
+           (js d "const r = document.querySelector('.panel .close').getBoundingClientRect(); return r.top >= 0 && r.bottom <= window.innerHeight"))
+    (tap d {:css ".panel .close"})
+    (check "phone: close button closes" (zero? (n-visible d ".panel")))))
+
 (println (if (zero? @failures) "all checks passed" (str @failures " checks failed")))
 (System/exit (if (zero? @failures) 0 1))
