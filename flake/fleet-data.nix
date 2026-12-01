@@ -26,7 +26,10 @@ let
     lib.filter (net: site.net ? ${net}) netPreference
     ++ lib.subtractLists netPreference (lib.attrNames site.net);
   address =
-    name:
+    entry:
+    let
+      name = inventory.${entry}.siteHostname or entry;
+    in
     lib.findFirst (_: true) null (
       lib.concatMap (
         net:

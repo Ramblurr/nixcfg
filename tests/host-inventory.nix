@@ -18,6 +18,7 @@ let
     "role"
     "os"
     "showInReadme"
+    "siteHostname"
     "managed"
     "parent"
     "hypervisor"
