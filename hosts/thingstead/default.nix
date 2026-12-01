@@ -10,7 +10,6 @@
     ./hardware.nix
     ./networking.nix
     ./matrix.nix
-    ./hirde.nix
     ./ingress.nix
     ./llm.nix
     ./moot.nix
@@ -109,6 +108,5 @@
 
   modules.zfs.datasets.properties = {
     "rpool/encrypted/safe/svc/postgresql"."mountpoint" = "/var/lib/postgresql";
-    "rpool/encrypted/safe/svc/wrights/wright-000"."mountpoint" = "/var/lib/wrights/wright-000";
   };
 }

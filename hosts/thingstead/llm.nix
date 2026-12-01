@@ -4,7 +4,6 @@ let
 in
 {
   modules.dev.llms = {
-    # hirde's Codex reads the same /etc/codex/config.toml.
     profile = {
       enable = true;
       codexSessionHookUsers = [ username ];
