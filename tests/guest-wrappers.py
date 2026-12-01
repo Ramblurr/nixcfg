@@ -36,6 +36,7 @@ elif command == "nix" and args[0] == "eval":
         result[name] = {"guest": guest, "buildAttribute": "nixosConfigurations." + name + ".config." + ("microvm.declaredRunner" if guest else "system.build.toplevel")}
         if guest:
             result[name].update(host="host", activation="hot" if name == "guest" else "restart",
+                                stateDir=os.environ["ROOT"] + "/microvms",
                                 guestSSH="vsock-mux//var/lib/microvms/guest/notify.vsock" if name == "guest" else "vsock/4244")
     print(json.dumps(result))
 elif command in ("nom", "nix") and args[0] == "build":
@@ -50,8 +51,12 @@ elif command == "nix" and args[0] == "copy":
     sys.exit(46 if os.environ.get("FAIL_COPY") else 0)
 elif command == "microvm-install-on-host":
     sys.exit(45 if os.environ.get("FAIL_INSTALL") else 0)
+elif command == "systemctl":
+    pass
 elif command == "ssh":
     remote = " ".join(args[args.index("--") + 1:]) if "--" in args else ""
+    if remote.startswith("bash -c "):
+        sys.exit(__import__("subprocess").run(["bash", "-c", remote]).returncode)
     if "microvm-switch" in remote and os.environ.get("FAIL_SWITCH"):
         sys.exit(44)
     if remote.startswith("nix-store --check-validity") and os.environ.get("FAIL_VALID"):
@@ -86,6 +91,10 @@ def guest_steps(commands):
                 steps.append("activate:" + remote[2])
             elif remote[:2] == ["systemctl", "restart"]:
                 steps.append("restart")
+            elif remote[:2] == ["systemctl", "start"]:
+                steps.append("start")
+            elif remote[:2] == ["bash", "-c"] and remote[3] == "microvm-rollback":
+                steps.append("rollback")
             elif remote[0] == "nvd" and "-nixos-system-guest" in remote[-1]:
                 steps.append("diff")
     return steps
@@ -113,7 +122,7 @@ class Wrappers(unittest.TestCase):
         self.log = self.root / "commands.jsonl"
         installer = self.root / "microvm.deploy.installOnHost" / "bin"
         installer.mkdir(parents=True)
-        for path in [self.bin / name for name in ("git", "nix", "nom", "ssh")] + [installer / "microvm-install-on-host"]:
+        for path in [self.bin / name for name in ("git", "nix", "nom", "ssh", "systemctl")] + [installer / "microvm-install-on-host"]:
             path.write_text(f"#!{sys.executable}\n" + STUB)
             path.chmod(0o755)
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}",
@@ -137,6 +146,8 @@ class Wrappers(unittest.TestCase):
             ("guest2", "diff"): ["diff"],
             ("guest2", "boot"): ["install"],
             ("guest2", "switch"): ["install", "restart"],
+            ("guest", "install"): ["install", "start"],
+            ("guest2", "install"): ["install", "start"],
         }
         for (guest, action), steps in plans.items():
             with self.subTest(guest=guest, action=action):
@@ -156,6 +167,36 @@ class Wrappers(unittest.TestCase):
                 self.log.unlink(missing_ok=True)
                 commands = self.run_wrapper(DEPLOY, action, "guest", "guest2", success=False)
                 self.assertIn(f"error: Guest guest2 cannot {action}: ", self.stderr)
+                self.assertTrue(all(c[0] == "git" or c[:2] == ["nix", "eval"] for c in commands))
+
+    def test_rollback_swaps_runners_and_restarts_without_building(self):
+        state = self.root / "microvms" / "guest"
+        state.mkdir(parents=True)
+        v1, v2 = str(self.root / "v1"), str(self.root / "v2")
+        os.mkdir(v1)
+        os.mkdir(v2)
+        (state / "current").symlink_to(v2)
+        (state / "old").symlink_to(v1)
+        commands = self.run_wrapper(DEPLOY, "rollback", "guest")
+        self.assertEqual(guest_steps(commands), ["rollback"])
+        self.assertEqual((os.readlink(state / "current"), os.readlink(state / "old")), (v1, v2))
+        self.assertIn(["systemctl", "restart", "microvm@guest.service"], commands)
+        self.assertFalse(any(c[0] == "nom" or c[:2] in (["nix", "build"], ["nix", "copy"]) for c in commands))
+        self.log.unlink()
+        self.run_wrapper(DEPLOY, "rollback", "guest")
+        self.assertEqual((os.readlink(state / "current"), os.readlink(state / "old")), (v2, v1))
+        (state / "old").unlink()
+        self.log.unlink()
+        commands = self.run_wrapper(DEPLOY, "rollback", "guest", success=False)
+        self.assertIn("guest has no old runner to roll back to", self.stderr)
+        self.assertNotIn(["systemctl", "restart", "microvm@guest.service"], commands)
+
+    def test_guest_only_actions_refuse_hosts_before_build(self):
+        for action in ("install", "rollback"):
+            with self.subTest(action=action):
+                self.log.unlink(missing_ok=True)
+                commands = self.run_wrapper(DEPLOY, action, "guest", "host", success=False)
+                self.assertIn(f"error: host is not a guest; {action} applies only to guests", self.stderr)
                 self.assertTrue(all(c[0] == "git" or c[:2] == ["nix", "eval"] for c in commands))
 
     def test_failed_activation_leaves_the_runner(self):

@@ -36,6 +36,8 @@ let
 
       function die() { echo "error: $*" >&2; exit 1; }
       ${import ./target-helpers.nix { inherit jq lib; }}
+      # shellcheck disable=SC2016
+      ROLLBACK_SCRIPT=${lib.escapeShellArg (builtins.readFile ./microvm-rollback.sh)}
 
 
       function time_start() {
@@ -88,7 +90,7 @@ let
 
       ACTION="''${POSITIONAL_ARGS[0]}"
       case "$ACTION" in
-        switch|boot|test|dry-activate|diff) ;;
+        switch|boot|test|dry-activate|diff|install|rollback) ;;
         *) die "Unknown command: $ACTION (see deploy --help)" ;;
       esac
 
@@ -110,6 +112,10 @@ let
         [restart/diff]="diff"
         [restart/boot]="install"
         [restart/switch]="install restart"
+        [hot/install]="install start"
+        [restart/install]="install start"
+        [hot/rollback]="rollback"
+        [restart/rollback]="rollback"
       )
       declare -A GUEST_REFUSALS=(
         [restart/test]="it has no hot switch, so it only runs a system by restarting onto it as the boot default"
@@ -122,7 +128,7 @@ let
         [restart]=system.build.toplevel
       )
 
-      declare -A TOPLEVEL_FLAKE_PATHS GUEST_HOSTS GUEST_SSH GUEST_PLAN GUEST_BUILT
+      declare -A TOPLEVEL_FLAKE_PATHS GUEST_HOSTS GUEST_SSH GUEST_STATE GUEST_PLAN GUEST_BUILT
       for host in "''${HOSTS[@]}"; do
         if [[ "$(target_field "$host" guest)" == true ]]; then
           kind="$(target_field "$host" activation)/$ACTION"
@@ -133,7 +139,9 @@ let
           [[ "$guest_host" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || die "Invalid guest host: $guest_host"
           GUEST_HOSTS["$host"]="''${SSH_TARGETS[$guest_host]-$guest_host}"
           GUEST_SSH["$host"]=$(target_field "$host" guestSSH)
+          GUEST_STATE["$host"]=$(target_field "$host" stateDir)/$host
         else
+          [[ "$ACTION" != install && "$ACTION" != rollback ]] || die "$host is not a guest; $ACTION applies only to guests"
           TOPLEVEL_FLAKE_PATHS["$host"]=".#$(target_field "$host" buildAttribute)"
         fi
       done
@@ -159,6 +167,7 @@ let
         else
           build_targets=("''${TOPLEVEL_FLAKE_PATHS[$host]}")
         fi
+        [[ ''${#build_targets[@]} -gt 0 ]] || continue
         echo "[1;36m    Building [m📦 [34m$host[m"
         TOPLEVEL_STORE_PATHS["$host"]=$($BUILD_CMD --no-link --print-out-paths "''${OPTIONS[@]}" "''${build_targets[@]}") \
           || die "Failed to build ''${build_targets[*]}"
@@ -190,9 +199,9 @@ let
         for step in ''${GUEST_PLAN[$host]}; do
           [[ "$step" == install || -z "''${GUEST_BUILT[$host/$step]-}" ]] || host_paths+=("''${GUEST_BUILT[$host/$step]}")
         done
-        echo "[1;36m     Copying [m➡️ [34m$host[m to [34m''${GUEST_HOSTS[$host]}[m"
         ssh "$vm_host" -- true || die "Failed to authenticate to ''${GUEST_HOSTS[$host]}"
         if [[ ''${#host_paths[@]} -gt 0 ]]; then
+          echo "[1;36m     Copying [m➡️ [34m$host[m to [34m''${GUEST_HOSTS[$host]}[m"
           nix copy --substitute-on-destination --to "ssh://$vm_host" "''${host_paths[@]}" \
             || die "Failed to copy $host's build to ''${GUEST_HOSTS[$host]}"
         fi
@@ -215,6 +224,17 @@ let
               echo "[1;36m  Installing [m⚙️ [34m$host[m runner as current on ''${GUEST_HOSTS[$host]}"
               "''${GUEST_BUILT[$host/install]}/bin/microvm-install-on-host" "$vm_host" \
                 || die "Failed to install $host's runner on ''${GUEST_HOSTS[$host]}; rerun deploy $ACTION $host"
+              ;;
+            start)
+              echo "[1;36m    Starting [m⚙️ microvm@$host on ''${GUEST_HOSTS[$host]} unless it is running"
+              ssh "$vm_host" -- systemctl start "microvm@$host.service" \
+                || die "Failed to start microvm@$host on ''${GUEST_HOSTS[$host]}"
+              ;;
+            rollback)
+              echo "[1;36m Rolling back [m⚙️ [34m$host[m on ''${GUEST_HOSTS[$host]} to its old runner"
+              printf -v remote_command '%q ' bash -c "$ROLLBACK_SCRIPT" microvm-rollback "''${GUEST_STATE[$host]}" "$host"
+              ssh "$vm_host" -- "$remote_command" \
+                || die "Failed to roll back $host on ''${GUEST_HOSTS[$host]}"
               ;;
             restart)
               running=$(guest_running "$host")
@@ -345,11 +365,11 @@ let
       done
 
       for host in "''${HOSTS[@]}"; do
-        store_path="''${TOPLEVEL_STORE_PATHS["$host"]}"
         if [[ -n "''${GUEST_HOSTS[$host]-}" ]]; then
           deploy_guest "$host"
           continue
         fi
+        store_path="''${TOPLEVEL_STORE_PATHS["$host"]}"
         if [[ "$ACTION" == diff ]]; then
           if [[ "$host" == "$localTargetHost" ]]; then
             nvd --color always diff /run/current-system "$store_path" \

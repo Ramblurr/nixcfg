@@ -2,7 +2,7 @@
 let
   resolve = import ../pkgs/resolve-targets.nix;
   host.config = {
-    microvm.vms.guest = { };
+    modules.microvm-host.guests.guest = { };
     microvm.stateDir = "/var/lib/microvms";
     programs.ssh.knownHosts.microvm-guest.publicKey = "pinned";
   };
@@ -61,6 +61,7 @@ assert
       host = "host";
       guestSSH = "vsock/4244";
       activation = "hot";
+      stateDir = "/var/lib/microvms";
     };
   };
 assert fails (guestArgs // { names = [ "missing" ]; });
@@ -105,16 +106,12 @@ assert
       guest.config.microvm.deploy.sshSwitch = null;
     }
   )).activation == "restart";
-assert
-  resolveVsock (
-    configurations
-    // {
-      host.config = builtins.removeAttrs host.config [ "microvm" ] // {
-        microvm.stateDir = "/var/lib/microvms";
-        modules.microvm-host.selfDeployedGuests = [ "guest" ];
-      };
-    }
-  ) == resolved.guest;
+assert fails {
+  configurations = configurations // {
+    host.config = builtins.removeAttrs host.config [ "modules" ];
+  };
+  names = [ "guest" ];
+};
 pkgs.runCommand "guest-build-deploy-wrappers"
   {
     nativeBuildInputs = [ pkgs.python3 ];

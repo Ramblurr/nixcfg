@@ -32,14 +32,12 @@ builtins.listToAttrs (
           fail "guest has no host"
         else if hostConfig.modules.microvm-guest.enable or false then
           fail "guest host is itself a guest"
-        else if
-          !(builtins.hasAttr name (hostConfig.microvm.vms or { }))
-          && !(builtins.elem name (hostConfig.modules.microvm-host.selfDeployedGuests or [ ]))
-        then
+        else if !(builtins.hasAttr name (hostConfig.modules.microvm-host.guests or { })) then
           fail "guest is not registered on ${host}"
         else
           {
             inherit host guestSSH;
+            inherit (hostConfig.microvm) stateDir;
             activation = if (config.microvm.deploy.sshSwitch or null) == null then "restart" else "hot";
           };
     in

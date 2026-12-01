@@ -46,6 +46,10 @@
       '  dry-activate    Show activation changes without activating.' \
       '  diff            Show package changes against the running system (nvd).' \
       '                  Copies the build to remote hosts; activates nothing.' \
+      '  install         Guests only: install the runner as current on the VM host' \
+      '                  and start the guest if it is stopped.' \
+      '  rollback        Guests only: swap the current and old runners on the VM' \
+      '                  host and restart the guest onto old. Again rolls forward.' \
       "" \
       '  Guests: boot and switch install the runner as current on the VM host;' \
       '  switch, test and dry-activate activate in the guest over VSOCK.' \
