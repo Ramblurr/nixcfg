@@ -53,7 +53,8 @@ in
     );
   };
 
-  microvm.vms = lib.genAttrs steads (_: {
+  modules.microvm-host.selfDeployedGuests = [ "outstead" ];
+  microvm.vms = lib.genAttrs (lib.remove "outstead" steads) (_: {
     autostart = true;
     restartIfChanged = true;
   });
