@@ -92,8 +92,9 @@
     (shot d "hosts" :top)
     (shot d "panel-host")
 
-    ;; host panel -> service -> machine
-    (let [svc (js d (str "return document.querySelector('section[aria-labelledby=\"" (panel-id "host" host) "\"] .svcs button')?.textContent ?? null"))]
+    ;; host panel -> its most shared service -> machine
+    (let [runs-on #(js d (str "return document.querySelectorAll(\"section[aria-labelledby='" (panel-id "service" %) "'] tbody tr\").length"))
+          svc     (last (sort-by runs-on (texts d (str "section[aria-labelledby='" (panel-id "host" host) "'] .svcs button"))))]
       (when svc
         (click d (in-panel d svc))
         (panel-is d (panel-id "service" svc))
