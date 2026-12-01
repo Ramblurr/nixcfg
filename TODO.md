@@ -7,9 +7,6 @@
 - [ ] moot: separate guest MicroVM lifecycles from their hosts (imperative
   MicroVMs or something like it), for all our MicroVM guests, not only the
   agents. Document how to deploy a single guest.
-- [ ] moot: how every wright reaches Forgejo (https://git.outskirtslabs.com/)
-  and the code archive with its search and MCP (https://src.outskirtslabs.com/).
-- [ ] moot: how wrights in homestead reach Home Assistant and its MCP server.
 - [ ] moot: deploy bb workers to the wrights instead of T3.
 - [ ] debord: zfs replication to mali verify if it is working or fix
 
