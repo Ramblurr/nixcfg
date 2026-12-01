@@ -240,7 +240,10 @@ in
           );
         };
       };
-      hindsight.enable = lib.mkDefault (cfg.onepasswordConnect.tokenFile != null);
+      hindsight = {
+        enable = lib.mkDefault (cfg.onepasswordConnect.tokenFile != null);
+        projectAliases."${config.modules.users.primaryUser.homeDirectory}/nixcfg-private" = "nixcfg";
+      };
       codex = {
         enable = true;
         settings = codexSettings;

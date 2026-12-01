@@ -422,8 +422,24 @@ pkgs.runCommand "llm-agents-test"
       and .mcp_servers["plannotator-inbox"] != null' "$memoryHome/.config/codex/config.toml"
 
     jq -e '.apiUrl == "https://hindsight.home.test/hindsight-api" and .bankId == "main"
-      and .manageBankConfig == false and .recallTagsMatch == "any_strict"' \
+      and .manageBankConfig == false and .recallTagsMatch == "any_strict"
+      and .retainTags == ["user:me", "project:{gitProject}"]
+      and .paths["/home/test/nixcfg-private"] == {
+        retainTags: ["user:me", "project:nixcfg"],
+        retainMetadata: {repo: "nixcfg"},
+        recallTags: ["memory_scope:general", "project:nixcfg"]
+      }' \
       ${memoryFile ".hindsight/coding-agent.json"}
+
+    # pi takes the alias from the checkout's project config, written only where the checkout exists.
+    aliasHome="$TMPDIR/alias-home"
+    mkdir -p "$aliasHome/nixcfg-private/.git"
+    sed "s|/home/test|$aliasHome|g" ${memoryActivation "epimetheusProjectNames"} > activate.sh
+    bash -c 'run() { "$@"; }; source activate.sh'
+    jq -e '.projectName == "nixcfg"' "$aliasHome/nixcfg-private/.pi/epimetheus/config.jsonc"
+    sed "s|/home/test|$TMPDIR/no-checkout|g" ${memoryActivation "epimetheusProjectNames"} > activate.sh
+    bash -c 'run() { "$@"; }; source activate.sh'
+    test ! -e "$TMPDIR/no-checkout"
     for instance in pi pi-t3; do
       jq -e '.bankId == "main" and .constantTags == ["user:me", "harness:pi"]' \
         "${

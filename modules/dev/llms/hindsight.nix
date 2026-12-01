@@ -60,14 +60,21 @@ let
 
     Automatic recall covers this project's memories and general ones. To search every project deliberately, run `hindsight memory recall ${hcfg.bankId} '<query>'`.
   '';
-  codingAgentConfig = {
-    inherit (hcfg) apiUrl bankId;
-    dynamicBankId = false;
+  projectScope = project: {
     retainTags = [
       "user:me"
-      "project:{gitProject}"
+      "project:${project}"
     ];
-    retainMetadata.repo = "{gitProject}";
+    retainMetadata.repo = project;
+    recallTags = [
+      "memory_scope:general"
+      "project:${project}"
+    ];
+  };
+  codingAgentConfig = projectScope "{gitProject}" // {
+    inherit (hcfg) apiUrl bankId;
+    dynamicBankId = false;
+    paths = lib.mapAttrs (_: projectScope) hcfg.projectAliases;
     retainSessions = true;
     retainExtractionMode = "concise";
     manageBankConfig = false;
@@ -79,10 +86,6 @@ let
     autoInject = "recall";
     observationScopes = [ [ "user:me" ] ];
     writeTools = false;
-    recallTags = [
-      "memory_scope:general"
-      "project:{gitProject}"
-    ];
     recallTagsMatch = "any_strict";
     recallOptions = {
       types = [
@@ -147,6 +150,17 @@ in
       default = "main";
       description = "Memory bank shared by every agent.";
     };
+    projectAliases = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      example = {
+        "/home/alice/app-private" = "app";
+      };
+      description = ''
+        Project name to retain and recall under, keyed by the absolute path of a repository's main checkout, for a repository that shares a project with another.
+        Covers subdirectories and linked worktrees for Claude Code and Codex. pi reads the name from `<checkout>/.pi/epimetheus/config.jsonc`, written on activation when the checkout exists.
+      '';
+    };
   };
 
   config = lib.mkIf (cfg.enable && hcfg.enable) {
@@ -196,6 +210,26 @@ in
       lib.mkIf cfg.codex.enable "${share}/skill/hindsight-coding-agent";
 
     myhm = hm: {
+      home.activation.epimetheusProjectNames = lib.mkIf (cfg.pi.enable && hcfg.projectAliases != { }) (
+        hm.lib.hm.dag.entryAfter [ "linkGeneration" ] (
+          lib.concatStrings (
+            lib.mapAttrsToList (
+              checkout: project:
+              let
+                dir = lib.escapeShellArg "${checkout}/.pi/epimetheus";
+              in
+              ''
+                if [ -d ${lib.escapeShellArg checkout}/.git ]; then
+                  run mkdir -p ${dir}
+                  run ln -sfn ${
+                    pkgs.writeText "epimetheus-project.jsonc" (builtins.toJSON { projectName = project; })
+                  } ${dir}/config.jsonc
+                fi
+              ''
+            ) hcfg.projectAliases
+          )
+        )
+      );
       home.file = {
         ".hindsight/coding-agent.json".text = builtins.toJSON codingAgentConfig;
       }
