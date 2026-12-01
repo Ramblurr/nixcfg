@@ -14,11 +14,27 @@ let
   inherit (config.modules.users.primaryUser) username;
   credentialDir = "/run/user/${toString config.users.users.${username}.uid}/onepassword";
   credentialUnit = "onepassword-credentials.service";
-  bitflipTokenFile = "${credentialDir}/bitflip-git-token";
-  bitflipCredentialHelper = pkgs.writeShellScript "git-credential-bitflip" ''
-    [ "$1" = get ] && [ -r ${bitflipTokenFile} ] || exit 0
-    printf 'username=ramblurr\npassword=%s\n' "$(< ${bitflipTokenFile})"
-  '';
+  gitForgeTokens = {
+    "git.bitflip.ai" = {
+      username = "ramblurr";
+      reference = "op://home-ops-prod/git.bitflip.ai/credential";
+    };
+    "git.${domain.home}" = {
+      username = "ramblurr";
+      reference = "op://home-ops-prod/git.${domain.home}/credential";
+    };
+    "git.${domain.work}" = {
+      username = "casey";
+      reference = "op://LLM/nwmo6e3i5gmwdjf7o5odi3g3em/credential";
+    };
+  };
+  gitTokenFile = host: "${credentialDir}/git-token-${host}";
+  gitCredentialHelper =
+    host: forge:
+    pkgs.writeShellScript "git-credential-${host}" ''
+      [ "$1" = get ] && [ -r ${gitTokenFile host} ] || exit 0
+      printf 'username=%s\npassword=%s\n' ${forge.username} "$(< ${gitTokenFile host})"
+    '';
 in
 {
   imports = [
@@ -552,20 +568,28 @@ in
           mistral=$($read op://LLM/Mistral-quine/credential)
           hass=$($read op://home-ops-prod/vmxwbsjwa6ziohzyg63xfbveai/credential)
           mqtt=$($read op://home-ops-prod/ln3ygj3s5aeexoma6trqfdgbkq/password)
-          bitflip=$($read op://home-ops-prod/git.bitflip.ai/credential)
           ${pkgs.coreutils}/bin/mkdir -p ${credentialDir}
           printf 'VOXTYPE_WHISPER_API_KEY=%s\n' "$mistral" > ${credentialDir}/voxtype.env
           printf 'HASS_TOKEN=%s\nHASS_DEVICE_NAME=quine\n' "$hass" > ${credentialDir}/hacompanion.env
           printf '%s' "$mqtt" > ${credentialDir}/homeassistant-mqtt-password
-          printf '%s' "$bitflip" > ${bitflipTokenFile}
+          ${lib.concatStrings (
+            lib.mapAttrsToList (host: forge: ''
+              $read ${forge.reference} > ${gitTokenFile host}
+            '') gitForgeTokens
+          )}
         '';
         ExecStopPost = "${pkgs.coreutils}/bin/rm -rf ${credentialDir}";
       };
     };
-    programs.git.settings.credential."https://git.bitflip.ai".helper = [
-      ""
-      "${bitflipCredentialHelper}"
-    ];
+    programs.git.settings.credential = lib.mapAttrs' (
+      host: forge:
+      lib.nameValuePair "https://${host}" {
+        helper = [
+          ""
+          "${gitCredentialHelper host forge}"
+        ];
+      }
+    ) gitForgeTokens;
     nix.registry.nixpkgs.flake = actual-nixpkgs;
     home.packages = with pkgs; [
       libation
