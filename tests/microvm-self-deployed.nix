@@ -20,10 +20,16 @@ let
     microvm.vms = lib.mkForce { };
     modules.microvm-host.selfDeployedGuests = [ "zvol-guest" ];
   };
+  packageBump = {
+    systemd.services."microvm-zfs-datasets@".path = [ pkgs.hello ];
+  };
 in
 pkgs.testers.runNixOSTest {
   name = "microvm-self-deployed";
-  node.specialArgs = { inherit inputs; };
+  node.specialArgs = {
+    inherit inputs;
+    nodes.zvol-guest = v1;
+  };
 
   nodes.host = {
     imports = [
@@ -42,9 +48,13 @@ pkgs.testers.runNixOSTest {
       restartIfChanged = true;
     };
     specialisation = {
+      declared-bump.configuration = packageBump;
       self-deployed.configuration = selfDeployed;
       host-changed.configuration = {
-        imports = [ selfDeployed ];
+        imports = [
+          selfDeployed
+          packageBump
+        ];
         environment.etc."host-release".text = "changed";
         systemd.services."microvm@zvol-guest".environment.HOST_RELEASE = "changed";
         systemd.services."microvm-virtiofsd@zvol-guest".environment.HOST_RELEASE = "changed";
@@ -98,7 +108,10 @@ pkgs.testers.runNixOSTest {
     v2_runner = "${v2.config.microvm.declaredRunner}"
     v1_top = "${v1.config.system.build.toplevel}"
     v2_top = "${v2.config.system.build.toplevel}"
+    v2_unrooted = ["${installer v2}", "${v2.config.microvm.deploy.sshSwitch}"]
+    rollback = "bash ${../pkgs/microvm-rollback.sh}"
     units = ["microvm@zvol-guest.service", "microvm-virtiofsd@zvol-guest.service"]
+    datasets = "microvm-zfs-datasets@zvol-guest.service"
 
 
     def guest(cmd):
@@ -126,6 +139,14 @@ pkgs.testers.runNixOSTest {
         host.succeed(f"/run/booted-system/specialisation/{specialisation}/bin/switch-to-configuration test")
 
 
+    def started(unit):
+        return host.succeed(f"systemctl show -P ActiveEnterTimestampMonotonic {unit}").strip()
+
+
+    def guest_tmpfiles():
+        return set(host.succeed("systemd-tmpfiles --cat-config | grep -F zvol-guest").splitlines())
+
+
     host.start()
     host.wait_for_unit("multi-user.target")
     host.succeed("zpool create -O mountpoint=none tank /dev/vdb")
@@ -137,6 +158,15 @@ pkgs.testers.runNixOSTest {
     with subtest("the declared guest carries its system as a restart trigger"):
         unit = host.succeed("systemctl cat microvm@zvol-guest.service")
         assert "X-Restart-Triggers=" in unit, unit
+        declared_type = host.succeed("systemctl show -P Type microvm@zvol-guest.service").strip()
+        declared_tmpfiles = guest_tmpfiles()
+        datasets_started = started(datasets)
+
+    with subtest("a package bump in a declared guest's helper units restarts nothing"):
+        switch_host("declared-bump")
+        host.succeed(f"systemctl cat {datasets} | grep -q hello")
+        assert started(datasets) == datasets_started
+        assert running() == before, (running(), before)
 
     with subtest("switching the host to a self-deployed guest restarts nothing"):
         switch_host("self-deployed")
@@ -148,25 +178,30 @@ pkgs.testers.runNixOSTest {
         for root in ["zvol-guest", "booted-zvol-guest", "old-zvol-guest"]:
             host.succeed(f"test -L /nix/var/nix/gcroots/microvm/{root}")
         host.succeed("systemctl show -P Wants microvms.target | grep -qw microvm@zvol-guest.service")
+        assert host.succeed("systemctl show -P Type microvm@zvol-guest.service").strip() == declared_type
+        assert declared_tmpfiles <= guest_tmpfiles(), declared_tmpfiles - guest_tmpfiles()
 
-    with subtest("a host change, including the guest's own host units, restarts nothing"):
+    with subtest("a host change, including the guest's own host units and a package bump, restarts nothing"):
         switch_host("host-changed")
         host.succeed("grep -qx changed /etc/host-release")
         host.succeed("systemctl cat microvm@zvol-guest.service | grep -q HOST_RELEASE=changed")
+        host.succeed(f"systemctl cat {datasets} | grep -q hello")
+        assert started(datasets) == datasets_started
         assert running() == before, (running(), before)
         assert guest("cat /etc/moot-release") == "v1"
 
     with subtest("installing a new runner and switching updates the guest in place"):
         host.succeed("timeout 600 ${installer v2}/bin/microvm-install-on-host root@localhost")
         assert runners() == (v2_runner, v1_runner, v1_runner), runners()
+        assert host.succeed(f"readlink {state}/toplevel").strip() == v2_top
         host.succeed(f"timeout 600 ${v2.config.microvm.deploy.sshSwitch}/bin/microvm-switch {target} switch")
         assert guest("cat /etc/moot-release") == "v2"
         assert guest("readlink -f /run/current-system") == v2_top
         assert running() == before, (running(), before)
 
     with subtest("rollback restarts the guest onto its previous runner"):
-        host.fail("microvm-rollback other-guest")
-        host.succeed("microvm-rollback zvol-guest")
+        host.fail(f"{rollback} /var/lib/microvms/other-guest other-guest")
+        host.succeed(f"{rollback} {state} zvol-guest")
         boot_guest()
         after = running()
         assert after[1] != before[1], "the guest did not restart"
@@ -174,7 +209,16 @@ pkgs.testers.runNixOSTest {
         assert guest("readlink -f /run/booted-system") == v1_top
         assert guest("cat /etc/moot-release") == "v1"
 
-    with subtest("a host with no installed runner boots cleanly and starts the guest once it is installed"):
+    with subtest("after a boot's tmpfiles pass, garbage collection keeps the current, old and booted runners"):
+        host.succeed("systemd-tmpfiles --create")
+        host.succeed("nix-store --gc")
+        for path in v2_unrooted:
+            host.fail(f"test -e {path}")
+        for link in ["current", "old", "booted"]:
+            host.succeed(f"readlink -e {state}/{link}")
+        assert guest("cat /etc/moot-release") == "v1"
+
+    with subtest("a host with no installed runner boots cleanly and starts the guest once it has one"):
         host.succeed("systemctl stop microvm@zvol-guest.service microvm-set-booted@zvol-guest.service")
         host.succeed(f"rm -f {state}/current {state}/old {state}/booted")
         host.succeed("systemctl reset-failed")
@@ -183,7 +227,7 @@ pkgs.testers.runNixOSTest {
             assert host.succeed(f"systemctl show -P ConditionResult {unit}").strip() == "no", unit
             host.fail(f"systemctl is-active {unit}")
         host.fail("systemctl --failed --no-legend | grep zvol-guest")
-        host.succeed("timeout 600 ${installer v2}/bin/microvm-install-on-host root@localhost")
+        host.succeed(f"ln -sfnT {v2_runner} {state}/current")
         host.succeed("systemctl start microvm@zvol-guest.service")
         boot_guest()
         assert runners() == (v2_runner, "", v2_runner), runners()

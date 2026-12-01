@@ -25,8 +25,10 @@ let
       vm.config.config;
   guests =
     lib.mapAttrs guestConfig config.microvm.vms
-    // lib.genAttrs (lib.filter (name: nodes ? ${name}) cfg.selfDeployedGuests) (
-      name: nodes.${name}.config
+    // lib.genAttrs cfg.selfDeployedGuests (
+      name:
+      nodes.${name}.config
+        or (throw "modules.microvm-host.selfDeployedGuests names ${name}, which has no configuration in nodes.")
     );
   # Retain upstream routing, but let our strict host-key policy take effect.
   verifiedMicrovm = pkgs.runCommand "microvm-verified-ssh" { } ''
@@ -56,8 +58,8 @@ in
       internal = true;
       default = guests;
       description = ''
-        The NixOS configuration of each guest this host runs, keyed by name.
-        A self-deployed guest appears only when nodes holds its configuration.
+        The NixOS configuration of each guest this host runs, keyed by name:
+        microvm.vms and selfDeployedGuests. Its names are the host's guest list.
       '';
     };
   };
