@@ -44,7 +44,9 @@
   (System/exit 2))
 
 (defn -main [& args]
-  (let [{:keys [opts args]} (cli/parse-args args {:spec cli-spec})
+  (let [{:keys [opts args]} (cli/parse-args args {:spec     cli-spec
+                                                  :restrict true
+                                                  :error-fn (fn [{:keys [msg]}] (fail msg))})
         [in out]            args
         assets-dir          (or (:assets opts) (System/getenv "FLEET_EXPLORER_ASSETS"))
         docs                (:docs opts)]
