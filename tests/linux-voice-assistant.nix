@@ -16,6 +16,7 @@ let
     inputs.nixpkgs.lib.nixosSystem {
       system = pkgs.stdenv.hostPlatform.system;
       modules = [
+        { nixpkgs.pkgs = pkgs; }
         ../modules/services/linux-voice-assistant.nix
         {
           networking.hostName = "lva-test";

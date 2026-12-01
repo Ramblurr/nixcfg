@@ -6,6 +6,7 @@ let
     (lib.nixosSystem {
       system = pkgs.stdenv.hostPlatform.system;
       modules = [
+        { nixpkgs.pkgs = pkgs; }
         ../modules/desktop/services/ha-mqtt
         ({ lib, ... }: {
           options.modules.users.primaryUser.username = lib.mkOption {

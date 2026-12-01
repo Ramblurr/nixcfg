@@ -4,6 +4,7 @@ let
   configuration = inputs.nixpkgs.lib.nixosSystem {
     system = pkgs.stdenv.hostPlatform.system;
     modules = [
+      { nixpkgs.pkgs = pkgs; }
       (import ../modules/quadlet-nix.nix inputs)
       ../modules/services/opencloud.nix
       {

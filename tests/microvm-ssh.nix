@@ -7,6 +7,7 @@ let
       system = pkgs.stdenv.hostPlatform.system;
       specialArgs = { inherit inputs; };
       modules = [
+        { nixpkgs.pkgs = pkgs; }
         inputs.microvm.nixosModules.host
         inputs.impermanence.nixosModules.impermanence
         ../modules/motd.nix

@@ -7,6 +7,7 @@ let
     inputs.nixpkgs.lib.nixosSystem {
       system = pkgs.stdenv.hostPlatform.system;
       modules = [
+        { nixpkgs.pkgs = pkgs; }
         ../modules/firewall/default.nix
         ({ lib, ... }: {
           options = {

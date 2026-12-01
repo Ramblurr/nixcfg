@@ -6,6 +6,7 @@ let
     (inputs.nixpkgs.lib.nixosSystem {
       system = pkgs.stdenv.hostPlatform.system;
       modules = [
+        { nixpkgs.pkgs = pkgs; }
         inputs.home-manager.nixosModules.home-manager
         ../modules/users/deploy-user.nix
         (
