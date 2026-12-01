@@ -64,10 +64,13 @@ in
           root_fs = receiveRoot;
           interval = "10m";
           recv = {
-            properties.override = {
-              mountpoint = "none";
-              canmount = "off";
-              readonly = "on";
+            properties = {
+              "inherit" = [
+                "mountpoint"
+                "canmount"
+                "overlay"
+              ];
+              override.readonly = "on";
             };
             placeholder.encryption = "inherit";
           };
