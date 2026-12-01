@@ -67,7 +67,7 @@ in
         speed = 100;
       };
       "23" = trunk // {
-        machine = "us-24-250w";
+        machine = "usw-24-poe";
         speed = 1000;
       };
       "24" = access "mgmt" // {
@@ -80,17 +80,17 @@ in
         speed = 10000;
       };
       "26" = trunk // {
-        machine = "mikrotik-crs309";
+        machine = "mikrotik-crs309-1g-8s-in";
         speed = 10000;
       };
     };
   };
 
-  us-24-250w = {
+  usw-24-poe = {
     model = "US-24-250W";
     ports = {
       "2" = trunk // {
-        machine = "ap-office";
+        machine = "uap-ac-lite-office";
         speed = 100;
       };
       "15" = trunk // {
@@ -98,11 +98,11 @@ in
         speed = 1000;
       };
       "17" = trunk // {
-        machine = "ap-closet";
+        machine = "uap-ac-lite-closet";
         speed = 1000;
       };
       "19" = trunk // {
-        machine = "usw-flex-mini-office";
+        machine = "usw-flex-office";
         speed = 1000;
       };
       "20" = access "prim" // {
@@ -110,25 +110,25 @@ in
         speed = 1000;
       };
       "22" = trunk // {
-        machine = "ap-bedroom";
+        machine = "uap-iw-hd-bedroom";
         speed = 1000;
       };
       "23" = trunk // {
-        machine = "ap-living-room";
+        machine = "u6-lite-living-room";
         speed = 1000;
       };
       "24" = trunk // {
-        machine = "us-8-living-room";
+        machine = "usw-8-living-room";
         speed = 1000;
       };
     };
   };
 
-  us-8-living-room = {
+  usw-8-living-room = {
     model = "US-8";
     ports = {
       "1" = trunk // {
-        machine = "us-24-250w";
+        machine = "usw-24-poe";
         speed = 1000;
       };
       "2" = access "prim" // {
@@ -155,11 +155,11 @@ in
     };
   };
 
-  usw-flex-mini-office = {
+  usw-flex-office = {
     model = "USW-Flex-Mini";
     ports = {
       "1" = trunk // {
-        machine = "us-24-250w";
+        machine = "usw-24-poe";
         speed = 1000;
       };
       "4" = access "prim" // {
@@ -174,7 +174,7 @@ in
     };
   };
 
-  ap-bedroom = {
+  uap-iw-hd-bedroom = {
     model = "UAP-IW-HD";
     ports = {
       "3" = access "prim" // {
@@ -187,28 +187,28 @@ in
         speed = null;
       };
       "5" = trunk // {
-        machine = "us-24-250w";
+        machine = "usw-24-poe";
         speed = 1000;
       };
     };
   };
 
-  ap-office = {
+  uap-ac-lite-office = {
     model = "UAP-AC-Lite";
     ports = { };
   };
 
-  ap-closet = {
+  uap-ac-lite-closet = {
     model = "UAP-AC-Lite";
     ports = { };
   };
 
-  ap-living-room = {
+  u6-lite-living-room = {
     model = "U6-Lite";
     ports = { };
   };
 
-  mikrotik-crs309 = {
+  mikrotik-crs309-1g-8s-in = {
     model = "MikroTik CRS309-1G-8S+";
     ports = {
       "1" = trunk // {
