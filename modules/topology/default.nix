@@ -46,6 +46,22 @@ let
       ) config.fleet.stockServices
     )
   );
+
+  macvlanLinks = lib.concatLists (
+    lib.mapAttrsToList (
+      _: network:
+      map (child: {
+        parent = lib.head (lib.toList network.matchConfig.Name);
+        inherit child;
+      }) (lib.toList (network.networkConfig.MACVLAN or [ ]))
+    ) (lib.filterAttrs (_: network: network ? matchConfig.Name) config.systemd.network.networks)
+  );
+  sharedInterfaces = lib.mkMerge (
+    map (link: {
+      ${link.parent}.sharesNetworkWith = [ (other: other == link.child) ];
+      ${link.child}.sharesNetworkWith = [ (other: other == link.parent) ];
+    }) macvlanLinks
+  );
 in
 {
   imports = [
@@ -59,4 +75,6 @@ in
     moduleServices
     // stockServices
     // lib.optionalAttrs config.services.openssh.enable { openssh.hidden = true; };
+
+  topology.self.interfaces = sharedInterfaces;
 }
