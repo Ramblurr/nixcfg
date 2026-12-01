@@ -8,5 +8,8 @@ ln -sfnT "$previous" current.rollback
 mv -Tf current.rollback current
 ln -sfnT "$current" old.rollback
 mv -Tf old.rollback old
+if [[ -L current/share/microvm/system ]]; then
+  ln -sfnT "$(readlink current/share/microvm/system)" toplevel
+fi
 echo "Restarting $2 onto $previous"
 systemctl restart "microvm@$2.service"
