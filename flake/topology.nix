@@ -29,7 +29,7 @@ let
     );
 
   interfaceNetworks = lib.mapAttrs (node: value: {
-    interfaces = lib.mapAttrs (_: network: { inherit network; }) (
+    interfaces = lib.mapAttrs (_: network: { network = lib.mkDefault network; }) (
       lib.filterAttrs (_: network: network != null) (
         lib.mapAttrs (_: netOfInterface node) value.interfaces
       )
