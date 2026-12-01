@@ -2,13 +2,8 @@
 let
   inherit (pkgs) lib;
   sshKeys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
-  mkGuest =
-    name: hostPath:
-    inputs.self.lib.nixcfg.mkGuest name {
-      inherit hostPath;
-    };
-  guest = mkGuest "anvil" ./fixtures/moot-builder;
-  wrightGuest = mkGuest "workstead" ./fixtures/moot-wright;
+  moot = import ./lib/moot-failures.nix { inherit pkgs; };
+  guest = inputs.self.lib.nixcfg.mkGuest "anvil" { hostPath = ./fixtures/moot-builder; };
   cfg = guest.config;
   builder = cfg.modules.microvm-guest.mootBuilder;
   inherit (cfg.modules.microvm-guest.mootVm) network;
@@ -37,40 +32,7 @@ let
     inherit (network) dnsResolver;
   };
   daemon = "${network.guestAddress}:${toString builder.daemonPort}";
-  mkHost =
-    nodes: vms:
-    (inputs.nixpkgs.lib.nixosSystem {
-      inherit (pkgs.stdenv.hostPlatform) system;
-      specialArgs = { inherit inputs; };
-      modules = [
-        { nixpkgs.pkgs = pkgs; }
-        inputs.microvm.nixosModules.host
-        inputs.impermanence.nixosModules.impermanence
-        ../modules/motd.nix
-        ../modules/microvm-host
-        {
-          modules.microvm-host = {
-            enable = true;
-            baseZfsDataset = "rpool/test";
-            mootNodeUplinks = [ "eth1" ];
-            mootNodes = nodes;
-          };
-          microvm.vms = lib.mapAttrs (_: evaluatedConfig: {
-            inherit evaluatedConfig;
-            autostart = false;
-          }) vms;
-          networking.hostName = "mootforge";
-          system.stateVersion = "26.05";
-        }
-      ];
-    }).config;
-  host = mkHost { ${name} = record; } { ${name} = guest; };
-  failures =
-    c:
-    lib.filter (lib.hasInfix "mootNodes") (
-      map (a: a.message) (lib.filter (a: !a.assertion) c.assertions)
-    );
-  envFile = host.environment.etc."moot-nodes/${name}.env".text;
+  nodeFailures = nodes: guests: moot.host { inherit nodes guests; };
 
   tlsCert = pkgs.runCommand "headscale-cert" { nativeBuildInputs = [ pkgs.openssl ]; } ''
     mkdir $out
@@ -127,45 +89,23 @@ let
     outstead = 1056;
   };
 in
-assert lib.assertMsg
-  (
-    cfg.microvm.hypervisor == "cloud-hypervisor"
-    && cfg.microvm.storeOnDisk
-    && cfg.microvm.balloon
-    && cfg.modules.microvm-guest.zvols.nix-rw.size == 4096
-    && cfg.microvm.vsock.ssh.enable
-    && map (i: i.type) cfg.microvm.interfaces == [ "tap" ]
-    && !cfg.modules.microvm-guest.hostSecrets.enable
-    && cfg.microvm.credentialFiles == { }
-  )
-  "the builder runs under cloud-hypervisor with balloon, a zvol store, VSOCK SSH, only its tap and no secrets";
 assert lib.assertMsg (
-  cfg.systemd.sockets.nix-remote.listenStreams == [ daemon ]
-  && cfg.systemd.services."nix-remote@".environment.NIX_REMOTE == "daemon"
-  && cfg.nix.settings.max-jobs == 1
-  && !(cfg.systemd.services ? "t3-${name}")
-  && !cfg.services.tailscale.enable
-) "the builder serves only its nix-daemon on the tap, and runs no tailnet node or T3";
-assert lib.assertMsg (
-  lib.hasInfix "MOOT_SSH_STDIO=${daemon}\n" envFile
-  && lib.hasInfix "MOOT_SSH_ALLOW_TAGS=tag:moot-workstead\n" envFile
-  && lib.hasInfix "MOOT_T3_PORT=\n" envFile
-  &&
-    builtins.elem "ssh-host-key:${record.builder.hostKeyFile}"
-      host.systemd.services."moot-node@${name}".serviceConfig.LoadCredential
-) "a builder's node serves SSH to its tags with its own host key, and no T3";
-assert lib.assertMsg (
-  failures host == [ ]
+  nodeFailures { ${name} = record; } { ${name} = cfg; } == [ ]
   && lib.any (lib.hasInfix "disagrees with its guest on daemonPort") (
-    failures (
-      mkHost { ${name} = lib.recursiveUpdate record { builder.daemonPort = 7701; }; } { ${name} = guest; }
-    )
+    nodeFailures { ${name} = lib.recursiveUpdate record { builder.daemonPort = 7701; }; } {
+      ${name} = cfg;
+    }
   )
   && lib.any (lib.hasInfix "is not a Moot builder") (
-    failures (mkHost { workstead = record; } { workstead = wrightGuest; })
+    nodeFailures { workstead = record; } {
+      workstead.modules.microvm-guest = {
+        mootVm.enable = true;
+        mootWright.enable = true;
+      };
+    }
   )
   && lib.any (lib.hasInfix "is not a Moot wright") (
-    failures (mkHost { ${name} = builtins.removeAttrs record [ "builder" ]; } { ${name} = guest; })
+    nodeFailures { ${name} = builtins.removeAttrs record [ "builder" ]; } { ${name} = cfg; }
   )
 ) "the host checks a builder record against a builder guest";
 pkgs.testers.runNixOSTest {

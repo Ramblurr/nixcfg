@@ -2,32 +2,22 @@
 let
   inherit (pkgs) lib;
   sshKeys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
-  mkGuest =
-    extra:
-    inputs.self.lib.nixcfg.mkGuest "workstead" {
-      hostPath = ./fixtures/moot-wright;
-      extraModules = [ extra ];
-    };
-  guest = mkGuest {
-    modules.microvm-guest.mootWright.homeAssistant = {
-      enable = true;
-      frontHostKey = sshKeys.snakeOilEd25519PublicKey;
-    };
+  moot = import ./lib/moot-failures.nix { inherit pkgs; };
+  guest = inputs.self.lib.nixcfg.mkGuest "workstead" {
+    hostPath = ./fixtures/moot-wright;
+    extraModules = [
+      {
+        modules.microvm-guest.mootWright.homeAssistant = {
+          enable = true;
+          frontHostKey = sshKeys.snakeOilEd25519PublicKey;
+        };
+      }
+    ];
   };
   cfg = guest.config;
-  builderCfg =
-    (mkGuest {
-      modules.microvm-guest.mootWright.nix.remoteBuilder = {
-        hostName = "moot-builder.example.ts.net";
-        publicHostKey = sshKeys.snakeOilEd25519PublicKey;
-      };
-    }).config;
-  wright = cfg.modules.microvm-guest.mootWright;
-  inherit (wright) name;
-  inherit (cfg.modules.microvm-guest.mootVm) network zvolSize;
+  inherit (cfg.modules.microvm-guest.mootWright) name;
+  inherit (cfg.modules.microvm-guest.mootVm) network;
   netns = "moot-${name}";
-  service = n: cfg.systemd.services.${n};
-  gitConfig = lib.foldl' lib.recursiveUpdate { } cfg.programs.git.config;
   owner = cfg.modules.users.primaryUser;
   record = {
     tap = {
@@ -71,30 +61,29 @@ let
       ];
     }).config;
   bareHost = mkBareHost { };
-  failures =
-    scope: c:
-    lib.filter (lib.hasInfix scope) (map (a: a.message) (lib.filter (a: !a.assertion) c.assertions));
   nodeHost =
-    {
-      nodes ? {
-        ${name} = record;
-      },
-      vms ? {
-        ${name} = {
-          evaluatedConfig = guest;
-          autostart = false;
-        };
-      },
-    }:
+    nodes:
     mkBareHost {
       modules.microvm-host = {
         mootNodeUplinks = [ "eth1" ];
         mootNodes = nodes;
       };
-      microvm.vms = vms;
+      microvm.vms.${name} = {
+        evaluatedConfig = guest;
+        autostart = false;
+      };
     };
-  nodeFailures = args: failures "mootNodes" (nodeHost args);
-  host = nodeHost { };
+  nodeFailures =
+    {
+      nodes ? {
+        ${name} = record;
+      },
+      guests ? {
+        ${name} = cfg;
+      },
+    }:
+    moot.host { inherit nodes guests; };
+  host = nodeHost { ${name} = record; };
   hostUnit = n: host.systemd.services.${n};
   envFile = c: c.environment.etc."moot-nodes/${name}.env".text;
   other = lib.recursiveUpdate record {
@@ -106,85 +95,8 @@ let
     endpoint.port = 41644;
   };
 in
-assert lib.assertMsg
-  (
-    cfg.microvm.hypervisor == "cloud-hypervisor"
-    && cfg.microvm.storeOnDisk
-    && cfg.modules.microvm-guest.zvols.nix-rw.size == zvolSize
-    && cfg.microvm.vsock.ssh.enable
-    && cfg.microvm.credentialFiles == { }
-    && !cfg.modules.microvm-guest.bootstrapSops.enable
-  )
-  "the wright runs under cloud-hypervisor on a blk store with a zvol overlay, VSOCK SSH and no SOPS bootstrap";
-assert lib.assertMsg (
-  map (i: { inherit (i) type id; }) cfg.microvm.interfaces == [
-    {
-      type = "tap";
-      id = network.tapId;
-    }
-  ]
-  && !cfg.modules.microvm-guest.autoNetSetup.enable
-) "the wright's only interface is its tap";
-assert lib.assertMsg (
-  !cfg.systemd.sockets.sshd.enable
-  && !(cfg.systemd.services ? sshd)
-  && !cfg.services.openssh.openFirewall
-  &&
-    cfg.services.openssh.hostKeys == [
-      {
-        path = "/var/lib/ssh/ssh_host_ed25519_key";
-        type = "ed25519";
-      }
-    ]
-) "sshd listens only on VSOCK, with a persistent host key";
-assert lib.assertMsg (
-  !cfg.modules.microvm-guest.hostSecrets.enable
-  && !(lib.any (s: s.tag == "host-secrets") cfg.microvm.shares)
-  && !(cfg.systemd.services ? moot-wright-credentials)
-) "without a remote builder the guest gets no host secrets";
-assert lib.assertMsg (
-  !builderCfg.modules.microvm-guest.hostSecrets.enable
-  && lib.all (m: m.sshKey == null) builderCfg.nix.buildMachines
-) "with a remote builder the guest still holds no SSH key";
-assert lib.assertMsg (
-  !(cfg.systemd.services ? "ts-plug-${name}")
-  && !(cfg.users.users ? "ts-${name}")
-  && !(cfg.systemd.services ? "systemd-netns-private-${netns}")
-  && lib.all (n: !((service n).serviceConfig ? NetworkNamespacePath)) [
-    "t3-${name}"
-    "nix-daemon"
-  ]
-) "the guest runs no tailnet node and no network namespace";
-assert lib.assertMsg (
-  cfg.nix.settings.max-jobs == 1
-  && cfg.nix.settings.extra-substituters == [ "https://moot-cache.example.ts.net" ]
-  && cfg.nix.buildMachines == [ ]
-  && !cfg.nix.distributedBuilds
-) "without a remote builder the guest builds locally, with the moot cache as substituter";
-assert lib.assertMsg (
-  builderCfg.nix.settings.max-jobs == 0
-  && map (m: m.protocol) builderCfg.nix.buildMachines == [ "ssh-ng" ]
-  && builderCfg.nix.distributedBuilds
-) "with a remote builder, builds go only to it over ssh-ng";
-assert lib.assertMsg (
-  builtins.attrNames wright.mcpServers == [
-    "code-search"
-    "home-assistant"
-  ]
-  && builtins.attrNames builderCfg.modules.microvm-guest.mootWright.mcpServers == [ "code-search" ]
-  && !(builderCfg.programs.ssh.knownHosts ? "moot-ha.example.ts.net")
-  && !(lib.hasInfix "moot-ha" builderCfg.environment.extraInit)
-) "only a wright with Home Assistant gets its MCP server, SSH route and REST URL";
-assert lib.assertMsg (
-  gitConfig.user.email == owner.email
-  && gitConfig.user.name == owner.name
-  && wright.identity.matrixId == "@${name}:moot.land"
-) "the wright commits as its owner and keeps its own Matrix ID";
 assert lib.assertMsg (lib.any (lib.hasInfix "distinct host addresses") (
-  failures "mootVm"
-    (mkGuest {
-      modules.microvm-guest.mootVm.network.guestAddress = lib.mkForce "10.77.0.5";
-    }).config
+  moot.guest (network // { guestAddress = "10.77.0.5"; })
 )) "the guest's tap addresses share one subnet";
 assert lib.assertMsg (
   nodeFailures { } == [ ]
@@ -215,28 +127,28 @@ assert lib.assertMsg (
 assert lib.assertMsg
   (
     lib.any (lib.hasInfix "share uplink ids: mn-${name}") (nodeFailures {
-      vms = { };
+      guests = { };
       nodes = {
         a = record;
         b = lib.recursiveUpdate other { uplink.id = "mn-${name}"; };
       };
     })
     && lib.any (lib.hasInfix "overlapping uplink subnets: a/b") (nodeFailures {
-      vms = { };
+      guests = { };
       nodes = {
         a = record;
         b = lib.recursiveUpdate other { uplink.prefixLength = 28; };
       };
     })
     && lib.any (lib.hasInfix "share endpoints: 192.168.1.1:41642") (nodeFailures {
-      vms = { };
+      guests = { };
       nodes = {
         a = record;
         b = lib.recursiveUpdate other { endpoint.port = 41642; };
       };
     })
     && lib.any (lib.hasInfix "uplink overlaps its tap") (nodeFailures {
-      vms = { };
+      guests = { };
       nodes.a = lib.recursiveUpdate record {
         uplink = {
           hostAddress = "10.77.0.1";
@@ -267,7 +179,7 @@ assert lib.assertMsg (
   lib.hasInfix "MOOT_ADVERTISE_TAGS=tag:moot-wright\n" (envFile host)
   && lib.hasInfix "MOOT_ADVERTISE_TAGS=\n" (
     envFile (nodeHost {
-      nodes.${name} = record // {
+      ${name} = record // {
         advertiseTags = [ ];
       };
     })
