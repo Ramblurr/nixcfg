@@ -4,6 +4,7 @@
   guests,
   services,
   cabling,
+  ...
 }:
 let
   osNames = {

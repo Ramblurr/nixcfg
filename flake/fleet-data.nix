@@ -98,6 +98,16 @@ in
 
   services = lib.mapAttrs (name: _: (facts name).services) configurations;
 
+  networks = lib.mapAttrs (_: net: {
+    inherit (net) vlan subnet4 domainName;
+    addresses = lib.zipAttrsWith (_: ips: lib.unique (lib.concatLists ips)) (
+      [ net.hosts4 ]
+      ++ map (reservation: {
+        ${reservation.hostname} = [ reservation.ip-address ];
+      }) net.dhcp.reservations
+    );
+  }) site.net;
+
   cabling =
     if unknownNets == [ ] then
       cabling
