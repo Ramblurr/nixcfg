@@ -84,6 +84,14 @@
         (check "show fewer folds back to 12" (= 12 (shown)))))
     (shot d "hosts" :top)
     (shot d "panel-host")
+    (click d {:xpath (str unit "//button[contains(@class,'fold')]")})
+    (check "the fold button closes the selected host" (zero? (n-visible d ".hosts .unit.selected .body")))
+    (let [on-guests (set (js d (str "return [...document.evaluate(\"" unit "\", document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue.querySelectorAll('.slot .chip')].map(c => c.textContent.trim())")))
+          direct    (first (remove on-guests (texts d (str "section[aria-labelledby='" (panel-id "host" host) "'] .svcs button"))))]
+      (when direct
+        (click d (in-panel d direct))
+        (check (str "selecting " direct ", which no guest of " host " runs, opens " host) (js d (str "return document.evaluate(\"" unit "//div[@class='body']\", document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue.checkVisibility()")))
+        (click d (in-panel d host))))
     (let [runs-on #(js d (str "return document.querySelectorAll(\"section[aria-labelledby='" (panel-id "service" %) "'] tbody tr\").length"))
           svc     (last (sort-by runs-on (texts d (str "section[aria-labelledby='" (panel-id "host" host) "'] .svcs button"))))]
       (when svc

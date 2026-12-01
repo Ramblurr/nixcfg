@@ -201,13 +201,14 @@
                                       (map (comp str/lower-case :name) (:services m))))
         within  (concat [(:sel m)]
                         (for [g guests n (:nets (machine g))] (str "net:" (:net n)))
-                        (for [g guests s (:services (machine g))] (str "service:" (:name s)))
+                        (for [x (cons id guests) s (:services (machine x))] (str "service:" (:name s)))
                         (map #(:sel (machine %)) guests))
-        opened  (str "$open." k " || ($ql.length > 1 && " (js inner) ".includes($ql))"
-                     " || " (js (sort (distinct within))) ".includes($sel)")]
+        opened  (str "$open." k " || ($ql.length > 1 && " (js inner) ".includes($ql))")]
     [:article.unit {:data-show           (show-if (hay id))
                     :data-class:selected (str "$sel === " (js (:sel m)))
-                    :data-class:off      (off-net (cons id guests))}
+                    :data-class:off      (off-net (cons id guests))
+                    :data-effect         (str (js (sort (distinct within))) ".includes($sel)"
+                                              " && @peek(() => $open." k " = true)")}
      [:div.ear]
      [:div.face
       [:div.strip {:data-class:off (off-net [id])}
