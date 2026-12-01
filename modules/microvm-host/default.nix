@@ -156,6 +156,7 @@ in
           "install-microvm-%i.service"
         ];
         partOf = [ "microvm@%i.service" ];
+        restartIfChanged = false;
         unitConfig.ConditionPathExists = [
           "|/var/lib/microvms/%i/current/share/microvm/virtiofs"
           "|/var/lib/microvms/%i/current/share/microvm/zvols"

@@ -44,6 +44,7 @@ let
         "microvm@${guest}.service"
       ];
       partOf = [ "microvm@${guest}.service" ];
+      restartIfChanged = false;
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;

@@ -438,6 +438,8 @@ in
               "nftables.service"
               "network.target"
             ];
+            partOf = [ "microvm@%i.service" ];
+            restartIfChanged = false;
             path = [
               pkgs.iproute2
               pkgs.nftables
