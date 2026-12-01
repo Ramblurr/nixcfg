@@ -172,6 +172,14 @@ let
   );
 in
 {
+  options.fleet.stockServices = lib.mkOption {
+    internal = true;
+    readOnly = true;
+    default = stockServices;
+    description = "Stock NixOS services the fleet facts look for, with display names and option paths.";
+    type = types.listOf (types.attrsOf types.str);
+  };
+
   options.fleet.facts = lib.mkOption {
     readOnly = true;
     description = "Facts about this machine for the generated fleet map.";
