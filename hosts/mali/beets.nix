@@ -1,4 +1,7 @@
-{ unstable, ... }:
+{ config, unstable, ... }:
+let
+  homeDomain = config.repo.secrets.global.domain.home;
+in
 {
   myhm =
     { pkgs, ... }:
@@ -8,8 +11,6 @@
       };
 
       home.packages = [ pkgs.qobuz-dl ];
-
-      xdg.configFile."beets/plugins/brainzmashua.py".source = ./beets-brainzmash-ua.py;
 
       programs.beets = {
         enable = true;
@@ -44,9 +45,9 @@
           per_disc_numbering = true;
           ui.color = true;
           musicbrainz = {
-            host = "api.brainzmash.cc";
+            host = "musicbrainz.${homeDomain}";
             https = true;
-            ratelimit = 2;
+            ratelimit = 50;
             ratelimit_interval = 1;
           };
           pluginpath = [ "~/.config/beets/plugins" ];
@@ -74,7 +75,6 @@
             "rewrite"
             "scrub"
             "types"
-            "brainzmashua"
           ];
           replaygain = {
             backend = "ffmpeg";
