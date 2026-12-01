@@ -81,6 +81,10 @@
   nix.settings = {
     min-free = lib.mkForce (32 * 1024 * 1024 * 1024);
     max-free = lib.mkForce (64 * 1024 * 1024 * 1024);
+    extra-substituters = [ "https://cache.nixos-cuda.org" ];
+    extra-trusted-public-keys = [
+      "cache.nixos-cuda.org:74DUi4Ye579gUqzH4ziL9IyiJBlDpMRn9MBN8oNan9M="
+    ];
   };
 
   security.sudo.wheelNeedsPassword = false;
