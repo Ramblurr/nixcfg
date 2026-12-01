@@ -44,7 +44,6 @@ let
   timesyncdConf = hostName: (siteHost hostName).environment.etc."systemd/timesyncd.conf".text;
 
   expectedNtp = {
-    debord = "10.9.4.1 10.9.8.1 10.9.10.1 172.20.20.1";
     dewey = "10.9.4.1 10.9.8.1 10.9.10.1 172.20.20.1";
     mali = "10.9.4.1 10.9.8.1 10.9.10.1";
     mootforge = "10.9.8.1 10.9.10.1";

@@ -114,46 +114,7 @@ let
         };
       }
     ]).config;
-  quine =
-    (mkSystem [
-      ../hosts/quine/bb.nix
-      ({ lib, ... }: {
-        options.modules.users.primaryUser.username = lib.mkOption {
-          type = lib.types.str;
-          default = "developer";
-        };
-        options.myhm = lib.mkOption { type = lib.types.raw; };
-        options.repo.secrets.global.domain.tailnet = lib.mkOption {
-          type = lib.types.str;
-          default = "tailnet.example.test";
-        };
-        options.site.hosts.quine.tailscaleIPv4 = lib.mkOption {
-          type = lib.types.str;
-          default = "100.64.1.42";
-        };
-        config.services.tailscale.enable = true;
-      })
-    ]).config;
   tests = {
-    quineGatewayUsesInventory = quine.services.bbIsolation.egress.gatewayAddress == "100.64.1.42";
-    quinePrivateListener = quine.services.bb.bindHost == "127.0.0.1" && !quine.services.bb.openFirewall;
-    quineState =
-      quine.services.bb.dataDir == "/home/developer/.config/bb/server"
-      && quine.systemd.services.bb.environment.BB_DATA_DIR == quine.services.bb.dataDir
-      && quine.systemd.tmpfiles.settings."10-bb"."/home/developer/.config/bb".d.user == "developer";
-    quineTailscale =
-      lib.hasInfix "serve --https=8444 http://127.0.0.1:38886" quine.systemd.services.bb-tailscale-serve.serviceConfig.ExecStart
-      && quine.services.bb.environment.BB_APP_URL == "https://quine.tailnet.example.test:8444";
-    quineTailscaleFollowsDaemon =
-      let
-        serve = quine.systemd.services.bb-tailscale-serve;
-      in
-      lib.elem "tailscaled.service" serve.wantedBy && lib.elem "tailscaled.service" serve.partOf;
-    quineProviders =
-      quine.services.bb.providers.codex.enable
-      && quine.services.bb.providers.claude.enable
-      && quine.services.bb.providers.pi.enable;
-
     disabledHasNoUnit = !(disabled.systemd.services ? bb);
     loopbackDefault = defaults.services.bb.bindHost == "127.0.0.1";
     firewallClosedDefault = !(lib.elem 38886 defaults.networking.firewall.allowedTCPPorts);

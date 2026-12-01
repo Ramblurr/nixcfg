@@ -22,19 +22,32 @@ let
         }
       ];
     }).config;
-  # Exercise the shared guest module using existing secret fixtures.
   guest =
     name:
-    (inputs.self.lib.nixcfg.mkGuest "immich-home" {
-      extraModules = [
+    (inputs.nixpkgs.lib.nixosSystem {
+      specialArgs = { inherit inputs; };
+      modules = [
+        inputs.microvm.nixosModules.microvm
+        inputs.home-manager.nixosModules.home-manager
+        inputs.sops-nix.nixosModules.sops
+        inputs.impermanence.nixosModules.impermanence
+        ../modules/motd.nix
+        ../modules/microvm-guest
         {
-          networking.hostName = lib.mkForce name;
-          modules.microvm-guest.autoNetSetup.enable = lib.mkForce false;
-          services.resolved.settings.Resolve.FallbackDNS = lib.mkForce [ ];
-          repo.secretFiles = {
-            global = lib.mkForce ./fixtures/immich/global.nix;
-            site = lib.mkForce ./fixtures/immich/site.nix;
-            local = lib.mkForce ./fixtures/immich/local.nix;
+          options.modules = {
+            services = lib.mkOption { type = lib.types.anything; };
+            shell = lib.mkOption { type = lib.types.anything; };
+            users = lib.mkOption { type = lib.types.anything; };
+          };
+        }
+        {
+          nixpkgs.pkgs = pkgs;
+          networking.hostName = name;
+          system.stateVersion = "26.05";
+          modules.microvm-guest = {
+            enable = true;
+            host = "dewey";
+            autoNetSetup.enable = false;
           };
         }
       ];

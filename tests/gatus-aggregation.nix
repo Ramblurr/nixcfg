@@ -27,86 +27,69 @@ let
     };
   };
 
-  commonModules = [
-    ../modules/motd.nix
-    ../modules/site
-    testOptions
-  ];
-
-  hosts = inputs.self.lib.nixcfg.mkHosts {
-    debord = {
-      enableDefaultModules = false;
-      hostPath = ./fixtures/gatus-host;
-      hostExtraModules = commonModules ++ [
-        ../modules/services/gatus.nix
+  evaluate =
+    module:
+    inputs.nixpkgs.lib.nixosSystem {
+      specialArgs.nodes = hosts;
+      modules = [
+        ../modules/motd.nix
+        ../modules/site
+        testOptions
+        module
         {
-          networking.hostName = "debord";
+          nixpkgs.pkgs = pkgs;
           system.stateVersion = "26.05";
           modules.services.onepassword-systemd-credentials.enable = true;
-          modules.services.gatus = {
-            enable = true;
-            domain = "status.example.test";
-          };
-          site.gatus.endpoints = [
-            {
-              name = "dewey";
-              group = "hosts";
-              url = "https://dewey.example.test";
-            }
-          ];
         }
       ];
     };
 
-    dewey = {
-      enableDefaultModules = false;
-      hostPath = ./fixtures/gatus-host;
-      hostExtraModules = commonModules ++ [
-        ../modules/services/paperless.nix
+  hosts = {
+    debord = evaluate {
+      imports = [ ../modules/services/gatus.nix ];
+      networking.hostName = "debord";
+      modules.services.gatus = {
+        enable = true;
+        domain = "status.example.test";
+      };
+      site.gatus.endpoints = [
         {
-          networking.hostName = "dewey";
-          system.stateVersion = "26.05";
-          repo.secrets.global.nodes.mali.dataCIDR = "192.0.2.1";
-          modules.services.onepassword-systemd-credentials.enable = true;
-          modules.services.paperless = {
-            enable = true;
-            domain = "paperless.example.test";
-            ports.http = 28981;
-            nfsShare = "paperless";
-            user = {
-              name = "paperless";
-              uid = 991;
-            };
-            group = {
-              name = "paperless";
-              gid = 991;
-            };
-          };
-          site.gatus.endpoints = [
-            {
-              name = "dewey";
-              group = "hosts";
-              url = "https://dewey.example.test";
-            }
-          ];
-          site.gatus.externalEndpoints = [
-            {
-              name = "paperless-worker";
-              token = "test-token";
-            }
-          ];
+          name = "dewey";
+          group = "hosts";
+          url = "https://dewey.example.test";
         }
       ];
     };
 
-    disabled = {
-      enableDefaultModules = false;
-      hostPath = ./fixtures/gatus-host;
-      hostExtraModules = commonModules ++ [
-        ../modules/services/paperless.nix
+    dewey = evaluate {
+      imports = [ ../modules/services/paperless.nix ];
+      networking.hostName = "dewey";
+      repo.secrets.global.nodes.mali.dataCIDR = "192.0.2.1";
+      modules.services.paperless = {
+        enable = true;
+        domain = "paperless.example.test";
+        ports.http = 28981;
+        nfsShare = "paperless";
+        user = {
+          name = "paperless";
+          uid = 991;
+        };
+        group = {
+          name = "paperless";
+          gid = 991;
+        };
+      };
+      site.gatus.endpoints = [
         {
-          networking.hostName = "disabled";
-          system.stateVersion = "26.05";
+          name = "dewey";
+          group = "hosts";
+          url = "https://dewey.example.test";
+        }
+      ];
+      site.gatus.externalEndpoints = [
+        {
+          name = "paperless-worker";
+          token = "test-token";
         }
       ];
     };
