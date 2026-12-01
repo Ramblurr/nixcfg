@@ -2,7 +2,9 @@
 let
   inherit (pkgs) lib;
   inherit (inputs.self.lib.nixcfg) hosts hostInventory;
-  names = builtins.attrNames (lib.filterAttrs (_: host: host.managed) hostInventory);
+  names = builtins.attrNames (
+    lib.filterAttrs (_: host: host.managed && host.role != "inactive") hostInventory
+  );
   fields = [
     "purpose"
     "documentation"

@@ -40,10 +40,11 @@
         octoprint.hostOverlays = [ (import ../overlays/rpi4.nix) ];
         wyoming-satellite-bedroom.hostOverlays = [ (import ../overlays/rpi4.nix) ];
       };
+      builtInventory = lib.filterAttrs (_: host: host.managed && host.role != "inactive") hostInventory;
       hosts =
-        assert lib.assertMsg (lib.all (name: hostInventory.${name}.managed or false) (
+        assert lib.assertMsg (lib.all (name: builtInventory ? ${name}) (
           builtins.attrNames hostExtras
-        )) "Host additions must have a managed public inventory entry";
+        )) "Host additions must have a managed, active public inventory entry";
         lib.mapAttrs (
           name: host:
           (hostExtras.${name} or { })
@@ -56,7 +57,7 @@
               }
               .${host.channel};
           }
-        ) (lib.filterAttrs (_: host: host.managed) hostInventory);
+        ) builtInventory;
       guestNames = builtins.attrNames (
         lib.filterAttrs (_: type: type == "directory") (builtins.readDir ../guests)
       );
