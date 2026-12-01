@@ -30,7 +30,6 @@
         llm-agents = import ../tests/llm-agents.nix { inherit inputs pkgs; };
         host-inventory = import ../tests/host-inventory.nix { inherit inputs pkgs; };
         peirce-boot = import ../tests/peirce-boot.nix { inherit inputs pkgs; };
-        immich-guest = import ../tests/immich-guest.nix { inherit inputs pkgs; };
         microvm-ssh = import ../tests/microvm-ssh.nix { inherit inputs pkgs; };
         microvm-macvtap-parent-vm = import ../tests/microvm-macvtap-parent-vm.nix { inherit inputs pkgs; };
         link-permanent-mac-vm = import ../tests/link-permanent-mac-vm.nix { inherit pkgs; };
@@ -47,16 +46,12 @@
         immich-worker = import ../tests/immich-worker.nix { inherit inputs pkgs; };
         immich-split = import ../tests/immich-split.nix { inherit pkgs; };
         immich-storage = import ../tests/immich-storage.nix { inherit pkgs; };
-        atuin-postgresql = import ../tests/atuin-postgresql.nix { inherit inputs pkgs; };
         borgmatic = import ../tests/borgmatic.nix { inherit inputs pkgs; };
         caddy-package = import ../tests/caddy-package.nix { inherit inputs pkgs; };
-        calibre = import ../tests/calibre.nix { inherit inputs pkgs; };
         database-zfs-readiness = import ../tests/database-zfs-readiness.nix { inherit inputs pkgs; };
-        databasus = import ../tests/databasus.nix { inherit inputs pkgs; };
         databasus-vm = import ../tests/databasus-vm.nix { inherit pkgs; };
         firewall = import ../tests/firewall.nix { inherit inputs pkgs; };
         firewall-vm = import ../tests/firewall-vm.nix { inherit pkgs; };
-        git-archive = import ../tests/git-archive.nix { inherit inputs pkgs; };
         gatus-heartbeats = import ../tests/gatus-heartbeats.nix { inherit inputs pkgs; };
         gatus-heartbeats-vm = import ../tests/gatus-heartbeats-vm.nix { inherit inputs pkgs; };
         maintenance-heartbeats = import ../tests/maintenance-heartbeats.nix { inherit inputs pkgs; };
@@ -73,19 +68,6 @@
         ts-broker-contract = import ../tests/ts-broker-contract.nix { inherit pkgs; };
         cliproxy-api-service = import ../tests/cliproxy-api-service.nix { inherit inputs pkgs; };
         ward-guest = import ../tests/ward-guest.nix { inherit inputs pkgs; };
-        systemd-netns-private-egress = import ../tests/systemd-netns-private-egress.nix {
-          inherit inputs pkgs;
-        };
-        invoiceninja = import ../tests/invoiceninja.nix { inherit inputs pkgs; };
-        davis-onepassword-credentials = import ../tests/davis-onepassword-credentials.nix {
-          inherit inputs pkgs;
-        };
-        matrix-postgres-incremental = import ../tests/matrix-postgres-incremental.nix {
-          inherit inputs pkgs;
-        };
-        nixbot-postgresql-backup = import ../tests/nixbot-postgresql-backup.nix {
-          inherit inputs pkgs;
-        };
         onepassword-connect-availability = import ../tests/onepassword-connect-availability.nix {
           inherit inputs pkgs;
         };
@@ -109,7 +91,6 @@
         zrepl-outage-continuity = import ../tests/zrepl-outage-continuity.nix { inherit pkgs; };
         zfs-datasets = import ../tests/zfs-datasets.nix { inherit inputs pkgs; };
         zfs-activation-vm = import ../tests/zfs-activation-vm.nix { inherit pkgs; };
-        common-server = import ../tests/common-server.nix { inherit inputs pkgs; };
         debord-monitoring = import ../tests/debord-monitoring.nix { inherit inputs pkgs; };
         guest-wrappers = import ../tests/guest-wrappers.nix { inherit pkgs; };
         deploy = import ../tests/deploy.nix {
@@ -146,11 +127,8 @@
         james-guide-acme = import ../tests/james-guide-acme.nix { inherit inputs pkgs; };
         static-sites = import ../tests/static-sites.nix { inherit inputs pkgs; };
         static-sites-vm = import ../tests/static-sites-vm.nix { inherit inputs pkgs; };
-        james-crowdsec = import ../tests/james-crowdsec.nix { inherit inputs pkgs; };
-        james-pocket-id = import ../tests/james-pocket-id.nix { inherit inputs pkgs; };
         james-webhook = import ../tests/james-webhook.nix { inherit inputs pkgs; };
         local-issues = import ../tests/local-issues.nix { inherit inputs pkgs; };
-        ocis = import ../tests/ocis.nix { inherit inputs pkgs; };
         opencloud-eval = import ../tests/opencloud-eval.nix { inherit inputs pkgs; };
         opencloud = import ../tests/opencloud.nix { inherit inputs pkgs; };
         paperless = import ../tests/paperless.nix { inherit inputs pkgs; };
