@@ -75,7 +75,7 @@ let
     speed:
     if speed == null then
       "down"
-    else if speed >= 1000 then
+    else if lib.mod speed 1000 == 0 then
       "${toString (speed / 1000)}G"
     else
       "${toString speed}M";

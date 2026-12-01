@@ -69,8 +69,10 @@ let
     }) (facts host).guests
   ) (lib.attrNames inventory);
 
-  unknownNets = lib.filter (net: !(site.net ? ${net})) (
-    lib.concatMap (switch: lib.catAttrs "native" (lib.attrValues switch.ports)) (lib.attrValues cabling)
+  unknownNets = lib.unique (
+    lib.filter (net: !(site.net ? ${net})) (
+      lib.concatMap (switch: lib.catAttrs "native" (lib.attrValues switch.ports)) (lib.attrValues cabling)
+    )
   );
 
   inventoryGuests = lib.mapAttrsToList (name: guest: {
