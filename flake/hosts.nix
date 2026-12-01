@@ -88,6 +88,7 @@
           mkDnsTerranix
           mkGarageTerranix
           ;
+        fleetData = import ./fleet-data.nix { inherit lib; };
         renderFleetMap = import ./fleet-map.nix { inherit lib; };
       };
 
