@@ -2,7 +2,7 @@
 let
   inherit (pkgs) lib;
   inherit (inputs.self.lib.nixcfg) hosts hostInventory;
-  names = builtins.attrNames hostInventory;
+  names = builtins.attrNames (lib.filterAttrs (_: host: host.managed) hostInventory);
   fields = [
     "purpose"
     "documentation"
@@ -16,6 +16,9 @@ let
     "role"
     "os"
     "showInReadme"
+    "managed"
+    "parent"
+    "hypervisor"
   ];
   validHost =
     name:
@@ -42,6 +45,11 @@ let
 in
 assert lib.assertMsg (builtins.attrNames hosts == names) "Builder and inventory host names differ";
 assert builtins.all validHost names;
+assert lib.assertMsg (lib.all (
+  host:
+  lib.subtractLists fields (builtins.attrNames host) == [ ]
+  && (host ? parent -> hostInventory.${host.parent}.managed or false)
+) (builtins.attrValues hostInventory)) "Inventory entries need known fields and a managed parent";
 pkgs.runCommand "check-host-inventory"
   {
     nativeBuildInputs = [ pkgs.babashka ];

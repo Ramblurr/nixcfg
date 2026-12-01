@@ -41,9 +41,9 @@
         wyoming-satellite-bedroom.hostOverlays = [ (import ../overlays/rpi4.nix) ];
       };
       hosts =
-        assert lib.assertMsg (lib.all (name: builtins.hasAttr name hostInventory) (
+        assert lib.assertMsg (lib.all (name: hostInventory.${name}.managed or false) (
           builtins.attrNames hostExtras
-        )) "Host additions must have a public inventory entry";
+        )) "Host additions must have a managed public inventory entry";
         lib.mapAttrs (
           name: host:
           (hostExtras.${name} or { })
@@ -56,7 +56,7 @@
               }
               .${host.channel};
           }
-        ) hostInventory;
+        ) (lib.filterAttrs (_: host: host.managed) hostInventory);
       guestNames = builtins.attrNames (
         lib.filterAttrs (_: type: type == "directory") (builtins.readDir ../guests)
       );

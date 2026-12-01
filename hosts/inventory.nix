@@ -103,6 +103,15 @@ let
       ramMiB = 65536;
       gpu = "NVIDIA GeForce GTX 1070 Ti";
     };
+    homeassistant = {
+      purpose = "Home Assistant";
+      role = "vm";
+      os = "haos";
+      managed = false;
+      parent = "debord";
+      hypervisor = "libvirt";
+      showInReadme = false;
+    };
     quine = {
       # Willard Van Orman Quine - https://en.wikipedia.org/wiki/Willard_Van_Orman_Quine
       purpose = "Primary workstation";
@@ -114,6 +123,15 @@ let
       cpu = "AMD Ryzen 9 7950X3D";
       ramMiB = 65536;
       gpu = "NVIDIA GeForce RTX 4090";
+    };
+    rpi4 = {
+      purpose = "Raspberry Pi 4 SD card base configuration";
+      system = "aarch64-linux";
+      channel = "stable";
+      role = "inactive";
+      showInReadme = false;
+      isRpi = true;
+      board = "Raspberry Pi 4";
     };
     thingstead = {
       purpose = "Moot agent VM host";
@@ -146,6 +164,15 @@ let
       ramMiB = 32768;
       gpu = "AMD Radeon 760M";
     };
+    work = {
+      purpose = "Work VM";
+      role = "vm";
+      os = null;
+      managed = false;
+      parent = "quine";
+      hypervisor = "libvirt";
+      showInReadme = false;
+    };
     wyoming-satellite-bedroom = {
       purpose = "Bedroom voice satellite";
       system = "aarch64-linux";
@@ -155,12 +182,22 @@ let
       isRpi = true;
       board = "Raspberry Pi 4"; # hosts/wyoming-satellite-bedroom/hardware.nix
     };
+    zigbee2mqtt = {
+      purpose = "Zigbee controller";
+      role = "server";
+      os = "debian";
+      managed = false;
+      showInReadme = false;
+      board = "Raspberry Pi 4 Model B Rev 1.5";
+      ramMiB = 2048;
+    };
   };
 in
 builtins.mapAttrs (
   _: host:
   {
     os = "nixos";
+    managed = true;
     isRpi = false;
     board = null;
     cpu = null;
