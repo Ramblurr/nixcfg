@@ -7,23 +7,6 @@
 let
   inherit (config.networking) hostName;
   nadApiPort = config.repo.secrets.home-ops.ports.nad-api;
-  hindsightConversationMission = lib.replaceStrings [ "\n" ] [ " " ] (
-    lib.trim ''
-      Extract durable knowledge useful in future coding sessions across projects:
-      the user's stated or repeatedly demonstrated preferences (coding style,
-      languages, libraries, tooling, testing, review, documentation, communication,
-      workflow); project conventions, architecture, commands and dependencies;
-      technical decisions and their rationale; operational constraints; recurring
-      failure modes and the fixes that worked. Name the project each fact belongs
-      to. Do not turn a choice made in one project into a user-wide preference
-      unless the user says so or it recurs across projects. Distinguish adopted,
-      verified decisions from proposals, hypotheses and assistant claims. Ignore
-      raw tool output, file contents and source code, logs, model thinking,
-      temporary task state, one-off failures with no reusable lesson, and anything
-      that came from the memory system itself (recalled or injected memories,
-      memory tool results).
-    ''
-  );
 in
 {
   imports = [
@@ -173,22 +156,7 @@ in
       HINDSIGHT_API_RETAIN_LLM_MAX_CONCURRENT = "8";
       HINDSIGHT_API_WORKER_MAX_SLOTS = "4";
     };
-    banks.main.config = {
-      retain_extraction_mode = "concise";
-      retain_mission = hindsightConversationMission;
-      retain_default_strategy = "conversation";
-      retain_strategies.conversation = {
-        retain_mission = hindsightConversationMission;
-        retain_extraction_mode = "concise";
-        retain_chunk_size = 12000;
-      };
-      enable_observations = false;
-      enable_auto_consolidation = false;
-      knowledge_page_default_trigger = {
-        refresh_after_consolidation = false;
-        refresh_cron = null;
-      };
-    };
+    banks.main.config = import ./hindsight-main-bank.nix { inherit lib; };
   };
   home.nix-lan-cache.enable = true;
   myhm = _: {
