@@ -23,18 +23,29 @@ pkgs.testers.runNixOSTest {
           };
         };
         virtualisation.rootDevice = "/dev/mapper/cryptroot";
-      };
-      entryOverride = line: {
-        imports = [ encryptedConfig ];
         boot.loader.systemd-boot.extraInstallCommands = ''
-          entry=$(awk '$1 == "default" {print $2}' /boot/loader/loader.conf)
-          printf '%s\n' ${lib.escapeShellArg line} >> "/boot/loader/entries/$entry"
-        '';
-      };
-      loaderOverride = line: {
-        imports = [ encryptedConfig ];
-        boot.loader.systemd-boot.extraInstallCommands = ''
-          printf '%s\n' ${lib.escapeShellArg line} >> /boot/loader/loader.conf
+          fault=/run/tpm-deploy-fault
+          if [ -e "$fault" ]; then
+            { IFS= read -r kind; IFS= read -r line; } < "$fault"
+            case "$kind" in
+              fail)
+                # Recovery must remount the real ESP, not write into the bare directory.
+                systemctl stop boot.mount
+                echo "deliberate boot installation failure" >&2
+                exit 42
+                ;;
+              menu)
+                printf broken > /boot/EFI/systemd/systemd-bootx64.efi
+                ;;
+              entry)
+                entry=$(awk '$1 == "default" {print $2}' /boot/loader/loader.conf)
+                printf '%s\n' "$line" >> "/boot/loader/entries/$entry"
+                ;;
+              loader)
+                printf '%s\n' "$line" >> /boot/loader/loader.conf
+                ;;
+            esac
+          fi
         '';
       };
     in
@@ -74,49 +85,10 @@ pkgs.testers.runNixOSTest {
       ];
 
       specialisation.encrypted.configuration = encryptedConfig;
-      specialisation.settings.configuration = {
-        imports = [ encryptedConfig ];
-        environment.etc."tpm-deploy-example".text = "settings changed";
-      };
-      specialisation.settings2.configuration = {
-        imports = [ encryptedConfig ];
-        environment.etc."tpm-deploy-example".text = "second settings change";
-      };
-      specialisation.settings3.configuration = {
-        imports = [ encryptedConfig ];
-        environment.etc."tpm-deploy-example".text = "third settings change";
-      };
-      specialisation.failedInstall.configuration = {
-        imports = [ encryptedConfig ];
-        boot.loader.systemd-boot.extraInstallCommands = ''
-          # Recovery must remount the real ESP, not write into the bare directory.
-          systemctl stop boot.mount
-          echo "deliberate boot installation failure" >&2
-          exit 42
-        '';
-      };
-      specialisation.failedMenu.configuration = {
-        imports = [ encryptedConfig ];
-        boot.loader.systemd-boot.extraInstallCommands = ''
-          printf broken > /boot/EFI/systemd/systemd-bootx64.efi
-        '';
-      };
-      specialisation.duplicateOptions.configuration = entryOverride "options unexpected=1";
-      specialisation.duplicateLinux.configuration = entryOverride "linux /EFI/BOOT/other.efi";
-      specialisation.alternateEntry.configuration = entryOverride "efi /EFI/BOOT/other.efi";
-      specialisation.preferredEntry.configuration = loaderOverride "preferred nixos-generation-1.conf";
-      specialisation.duplicateDefault.configuration = loaderOverride " default\tmissing.conf";
-      specialisation.changedInitrd.configuration = {
-        imports = [ encryptedConfig ];
-        boot.initrd.systemd.storePaths = [ pkgs.hello ];
-      };
-      specialisation.changedMicrocode.configuration = {
-        imports = [ encryptedConfig ];
-        hardware.cpu.intel.updateMicrocode = true;
-      };
       specialisation.changedKernel.configuration = {
         imports = [ encryptedConfig ];
         boot.kernelPackages = pkgs.linuxPackages_6_12;
+        hardware.cpu.intel.updateMicrocode = true;
       };
       specialisation.changedBootloader.configuration = {
         imports = [ encryptedConfig ];
@@ -131,67 +103,43 @@ pkgs.testers.runNixOSTest {
           '';
         });
       };
-      specialisation.failedLoader.configuration = {
-        imports = [ encryptedConfig ];
-        systemd.package = bootloaderSystemd;
-        boot.loader.systemd-boot.extraInstallCommands = ''
-          echo "deliberate failure after loader replacement" >&2
-          exit 42
-        '';
-      };
-      specialisation.invalidArguments.configuration = {
-        imports = [ encryptedConfig ];
-        boot.kernelParams = lib.mkAfter [ "example=\"quiet\nunexpected\"" ];
-      };
-      specialisation.emptyArguments.configuration = {
-        imports = [ encryptedConfig ];
-        boot.kernelParams = lib.mkForce [ ];
-      };
     };
 
   testScript =
     { nodes, ... }:
     let
-      encrypted = nodes.machine.specialisation.encrypted.configuration.system.build.toplevel;
-      settings = nodes.machine.specialisation.settings.configuration.system.build.toplevel;
-      settings2 = nodes.machine.specialisation.settings2.configuration.system.build.toplevel;
-      settings3 = nodes.machine.specialisation.settings3.configuration.system.build.toplevel;
-      failedInstall = nodes.machine.specialisation.failedInstall.configuration.system.build.toplevel;
-      failedLoader = nodes.machine.specialisation.failedLoader.configuration.system.build.toplevel;
-      failedMenu = nodes.machine.specialisation.failedMenu.configuration.system.build.toplevel;
-      duplicateOptions =
-        nodes.machine.specialisation.duplicateOptions.configuration.system.build.toplevel;
-      duplicateLinux = nodes.machine.specialisation.duplicateLinux.configuration.system.build.toplevel;
-      alternateEntry = nodes.machine.specialisation.alternateEntry.configuration.system.build.toplevel;
-      preferredEntry = nodes.machine.specialisation.preferredEntry.configuration.system.build.toplevel;
-      duplicateDefault =
-        nodes.machine.specialisation.duplicateDefault.configuration.system.build.toplevel;
-      changedInitrd = nodes.machine.specialisation.changedInitrd.configuration.system.build.toplevel;
-      changedMicrocode =
-        nodes.machine.specialisation.changedMicrocode.configuration.system.build.toplevel;
-      changedKernel = nodes.machine.specialisation.changedKernel.configuration.system.build.toplevel;
-      changedBootloader =
-        nodes.machine.specialisation.changedBootloader.configuration.system.build.toplevel;
-      rebuiltSystemd = nodes.machine.specialisation.rebuiltSystemd.configuration.system.build.toplevel;
-      invalidArguments =
-        nodes.machine.specialisation.invalidArguments.configuration.system.build.toplevel;
-      emptyArguments = nodes.machine.specialisation.emptyArguments.configuration.system.build.toplevel;
+      toplevel = name: nodes.machine.specialisation.${name}.configuration.system.build.toplevel;
+      encrypted = toplevel "encrypted";
+      changedKernel = toplevel "changedKernel";
+      changedBootloader = toplevel "changedBootloader";
+      rebuiltSystemd = toplevel "rebuiltSystemd";
+      encryptedCopy =
+        tag: extraCommands:
+        encrypted.overrideAttrs (old: {
+          name = "${old.name}-${tag}";
+          buildCommand = old.buildCommand + extraCommands;
+        });
+      withKernelParams =
+        tag: filter:
+        encryptedCopy tag ''
+          ${pkgs.jq}/bin/jq ${pkgs.lib.escapeShellArg ''.["org.nixos.bootspec.v1"].kernelParams |= ${filter}''} "$out/boot.json" > boot.json
+          mv boot.json "$out/boot.json"
+        '';
+      settings = encryptedCopy "settings" "";
+      settings2 = encryptedCopy "settings2" "";
+      settings3 = encryptedCopy "settings3" "";
+      failing = encryptedCopy "failing" "";
+      invalidArguments = withKernelParams "invalid" ". + ${
+        builtins.toJSON [ "example=\"quiet\nunexpected\"" ]
+      }";
+      emptyArguments = withKernelParams "empty" "[]";
       registration = pkgs.closureInfo {
         rootPaths = [
           encrypted
           settings
           settings2
           settings3
-          failedInstall
-          failedLoader
-          failedMenu
-          duplicateOptions
-          duplicateLinux
-          alternateEntry
-          preferredEntry
-          duplicateDefault
-          changedInitrd
-          changedMicrocode
+          failing
           changedKernel
           changedBootloader
           rebuiltSystemd
@@ -236,6 +184,13 @@ pkgs.testers.runNixOSTest {
           assert status != 0 and message in output, output
           assert snapshot() == before, "refused deployment changed enrollment/profile/default"
           assert machine.succeed(firmware) == before_firmware, "refused deployment changed firmware selection"
+
+      def deploy_with_fault(kind, candidate, argument=""):
+          machine.succeed("printf '%s\\n%s\\n' " + shlex.join([kind, argument]) + " > /run/tpm-deploy-fault")
+          try:
+              return machine.execute(f"{candidate}/thinkpad1-tpm-deploy boot {candidate} 2>&1")
+          finally:
+              machine.succeed("rm /run/tpm-deploy-fault")
 
       start_all()
       machine.wait_for_unit("multi-user.target")
@@ -346,7 +301,7 @@ pkgs.testers.runNixOSTest {
       with subtest("settings-changing deployment prepares unattended unlock"):
           machine.succeed("${settings}/thinkpad1-tpm-deploy switch ${settings}")
           check_boot_menu()
-          machine.succeed("grep 'settings changed' /etc/tpm-deploy-example")
+          machine.succeed("test $(readlink -f /run/current-system) = ${settings}")
           for candidate in ["${settings2}", "${settings}"] * 4:
               started = time.monotonic()
               output = machine.succeed(f"{candidate}/thinkpad1-tpm-deploy boot {candidate}")
@@ -365,7 +320,7 @@ pkgs.testers.runNixOSTest {
           machine.succeed("sync")
           machine.crash()
           machine.wait_for_unit("multi-user.target")
-          machine.succeed("grep 'settings changed' /etc/tpm-deploy-example")
+          machine.succeed("grep -F 'init=${settings}/init' /proc/cmdline")
           machine.succeed("findmnt -n -o SOURCE / | grep /dev/mapper/cryptroot")
       with subtest("known-good rollback survives ordinary generation pruning"):
           machine.succeed("nix-env --profile /nix/var/nix/profiles/system --delete-generations old")
@@ -390,7 +345,7 @@ pkgs.testers.runNixOSTest {
           machine.wait_for_unit("multi-user.target")
           machine.succeed("grep -F 'init=${settings}/init' /proc/cmdline")
           before = snapshot()
-          status, output = machine.execute("${failedMenu}/thinkpad1-tpm-deploy boot ${failedMenu} 2>&1")
+          status, output = deploy_with_fault("menu", "${failing}")
           assert status != 0 and "bootloader changed during installation" in output, output
           after = snapshot()
           assert all(after[key] == before[key] for key in ["profile", "loader", "efi"]), "previous boot default was not restored"
@@ -468,7 +423,7 @@ pkgs.testers.runNixOSTest {
           machine.succeed("sync")
           machine.crash()
           machine.wait_for_unit("multi-user.target")
-          machine.succeed("grep 'third settings change' /etc/tpm-deploy-example")
+          machine.succeed("grep -F 'init=${settings3}/init' /proc/cmdline")
           # Exercise retention after another successful boot, not only repeated
           # deployments from the original enrollment.
           for candidate in ["${settings2}", "${settings}"] * 2:
@@ -477,22 +432,22 @@ pkgs.testers.runNixOSTest {
           machine.succeed("sync")
           machine.crash()
           machine.wait_for_unit("multi-user.target")
-          machine.succeed("grep 'settings changed' /etc/tpm-deploy-example")
+          machine.succeed("grep -F 'init=${settings}/init' /proc/cmdline")
           machine.succeed("${settings2}/thinkpad1-tpm-deploy boot ${settings2}")
           luks = snapshot()["luks"]
           assert set(luks["keyslots"]) >= {"0", "1", "2"}
           assert len(luks["keyslots"]) <= 6
       with subtest("failed boot installation restores the selected default and profile"):
-          for candidate, message in [
-              ("${failedInstall}", "deliberate boot installation failure"),
-              ("${duplicateOptions}", "ambiguous boot options"),
-              ("${duplicateLinux}", "installed kernel path mismatch"),
-              ("${alternateEntry}", "unsupported boot entry directive: efi"),
-              ("${preferredEntry}", "unsupported loader directive: preferred"),
-              ("${duplicateDefault}", "no explicit boot default"),
+          for kind, argument, message in [
+              ("fail", "", "deliberate boot installation failure"),
+              ("entry", "options unexpected=1", "ambiguous boot options"),
+              ("entry", "linux /EFI/BOOT/other.efi", "installed kernel path mismatch"),
+              ("entry", "efi /EFI/BOOT/other.efi", "unsupported boot entry directive: efi"),
+              ("loader", "preferred nixos-generation-1.conf", "unsupported loader directive: preferred"),
+              ("loader", " default\tmissing.conf", "no explicit boot default"),
           ]:
               before = snapshot()
-              status, output = machine.execute(f"{candidate}/thinkpad1-tpm-deploy boot {candidate} 2>&1")
+              status, output = deploy_with_fault(kind, "${failing}", argument)
               assert status != 0 and message in output, output
               after = snapshot()
               assert after["profile"] == before["profile"] and after["loader"] == before["loader"]
@@ -510,15 +465,15 @@ pkgs.testers.runNixOSTest {
       with subtest("unattended enrollment does not attempt PIN-protected disk tokens"):
           # Disposable VM PIN, unrelated to the laptop's login PIN.
           machine.succeed("NEWPIN=test-pin systemd-cryptenroll --unlock-tpm2-device=auto --tpm2-device=auto --tpm2-pcrs=4:sha256+9:sha256 --tpm2-with-pin=yes /dev/vdb")
-          refused("PIN-protected disk tokens", "${failedInstall}")
+          refused("PIN-protected disk tokens", "${failing}")
           pin_token = next(token for token in snapshot()["luks"]["tokens"].values() if token.get("tpm2-pin"))
           machine.succeed("systemd-cryptenroll --wipe-slot=" + pin_token["keyslots"][0] + " /dev/vdb")
       with subtest("boot artifact updates preserve unattended unlock and rollback"):
-          machine.succeed("cmp -n $(stat -c %s ${pkgs.microcode-intel}/intel-ucode.img) ${pkgs.microcode-intel}/intel-ucode.img ${changedMicrocode}/initrd")
+          machine.succeed("cmp -n $(stat -c %s ${pkgs.microcode-intel}/intel-ucode.img) ${pkgs.microcode-intel}/intel-ucode.img ${changedKernel}/initrd")
           original_token = next(key for key, token in snapshot()["luks"]["tokens"].items() if token.get("keyslots") == ["2"])
           original_unlock = f"LD_LIBRARY_PATH=${encrypted}/systemd/lib/cryptsetup cryptsetup open --test-passphrase --token-only --token-id {original_token} /dev/vdb"
           machine.succeed(original_unlock)
-          for candidate in ["${changedInitrd}", "${changedMicrocode}", "${changedKernel}", "${changedBootloader}", "${encrypted}"]:
+          for candidate in ["${changedKernel}", "${changedBootloader}", "${encrypted}"]:
               started = time.monotonic()
               action = "switch" if candidate == "${changedBootloader}" else "boot"
               output = machine.succeed(f"{candidate}/thinkpad1-tpm-deploy {action} {candidate}")
@@ -599,14 +554,14 @@ pkgs.testers.runNixOSTest {
           try:
               for token in fillers:
                   machine.succeed(f"cryptsetup token import --token-id {token} --json-file /tmp/capacity-token.json /dev/vdb")
-              refused("insufficient LUKS enrollment capacity", "${failedLoader}")
+              refused("insufficient LUKS enrollment capacity", "${changedBootloader}")
           finally:
               for token in fillers:
                   machine.succeed(f"cryptsetup token remove --token-id {token} /dev/vdb")
       with subtest("failed loader replacement restores both EFI images and the prior default"):
           before = snapshot()
-          status, output = machine.execute("${failedLoader}/thinkpad1-tpm-deploy boot ${failedLoader} 2>&1")
-          assert status != 0 and "deliberate failure after loader replacement" in output, output
+          status, output = deploy_with_fault("fail", "${changedBootloader}")
+          assert status != 0 and "deliberate boot installation failure" in output, output
           after = snapshot()
           for key in ["profile", "loader", "efi"]:
               assert after[key] == before[key], f"failed loader update changed {key}"
