@@ -153,6 +153,7 @@ inputs: [
       hindsight-cli = prev.lib.callPackageWith (
         prev // { inherit pkgs-lib; }
       ) ./hindsight-cli/package.nix { };
+      hindsight-coding-agents = prev.callPackage ./hindsight-coding-agents/package.nix { };
       #linux-voice-assistant = (import ./linux-voice-assistant.nix) prev;
       linux-voice-assistant-unstable = prev.lib.callPackageWith (
         prev // { inherit pkgs-lib; }
