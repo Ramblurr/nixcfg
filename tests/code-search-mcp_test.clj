@@ -39,9 +39,7 @@
               :params {:protocolVersion "2025-11-25" :capabilities {}
                        :clientInfo {:name "code-search-test" :version "1"}}} {}))
 
-(defn- session-headers [initialized]
-  {"mcp-session-id" (get-in initialized [:headers :mcp-session-id])
-   "mcp-protocol-version" "2025-11-25"})
+(def ^:private version-headers {"mcp-protocol-version" "2025-11-25"})
 
 (defn- fixture [f]
   (let [backend-port (free-port)
@@ -74,10 +72,10 @@
   (fixture
    (fn [{:keys [origin seen]}]
      (let [init (initialize origin)
-           headers (session-headers init)]
-       (is (= {:status 200 :protocol-version "2025-11-25"}
-              {:status (:status init) :protocol-version (get-in init [:message :result :protocolVersion])}))
-       (is (string? (get headers "mcp-session-id")))
+           headers version-headers]
+       (is (= {:status 200 :protocol-version "2025-11-25" :session-id nil}
+              {:status (:status init) :protocol-version (get-in init [:message :result :protocolVersion])
+               :session-id (get-in init [:headers :mcp-session-id])}))
        (is (= 202 (:status (call-http origin :post {:jsonrpc "2.0" :method "notifications/initialized"} headers))))
        (let [listed (call-http origin :post {:jsonrpc "2.0" :id 2 :method "tools/list" :params {}} headers)]
          (is (= #{"grep" "list_repos"} (set (map :name (get-in listed [:message :result :tools]))))))
@@ -95,23 +93,22 @@
                             (get-in value [:results 0 :id]))}))))
        (is (= {:path "/search/api/search" :payload {:query "sym:main" :contextLines 3 :files 4 :matches 5}}
               (last @seen)))
-       (is (= 204 (:status (call-http origin :delete nil headers))))
-       (is (= 404 (:status (call-http origin :post {:jsonrpc "2.0" :id 4 :method "tools/list"} headers))))))))
+       (is (= 2 (count (get-in (call-http origin :post {:jsonrpc "2.0" :id 4 :method "tools/list"} headers)
+                               [:message :result :tools]))))))))
 
-(deftest june-protocol-and-pre-initialization-rejection
+(deftest requests-need-no-handshake
   (fixture
    (fn [{:keys [origin]}]
      (let [init (call-http origin :post
                            {:jsonrpc "2.0" :id 1 :method "initialize"
                             :params {:protocolVersion "2025-06-18" :capabilities {}
-                                     :clientInfo {:name "test" :version "1"}}} {})
-           headers (assoc (session-headers init) "mcp-protocol-version" "2025-06-18")]
-       (is (= "2025-06-18" (get-in init [:message :result :protocolVersion])))
-       (is (get-in (call-http origin :post {:jsonrpc "2.0" :id 2 :method "tools/list"} headers)
-                   [:message :error]))
-       (is (= 202 (:status (call-http origin :post {:jsonrpc "2.0" :method "notifications/initialized"} headers))))
-       (is (= 2 (count (get-in (call-http origin :post {:jsonrpc "2.0" :id 3 :method "tools/list"} headers)
-                               [:message :result :tools]))))))))
+                                     :clientInfo {:name "test" :version "1"}}} {})]
+       (is (= "2025-06-18" (get-in init [:message :result :protocolVersion]))))
+     (doseq [version sut/protocol-versions]
+       (is (= 2 (count (get-in (call-http origin :post {:jsonrpc "2.0" :id 1 :method "tools/list"}
+                                          {"mcp-protocol-version" version})
+                               [:message :result :tools])))
+           version)))))
 
 (deftest advertises-and-accepts-only-supported-methods
   (fixture
@@ -121,9 +118,8 @@
                              {:jsonrpc "2.0" :id 1 :method "initialize"
                               :params {:protocolVersion version :capabilities {}
                                        :clientInfo {:name "test" :version "1"}}} {})
-             headers (assoc (session-headers init) "mcp-protocol-version" version)]
+             headers {"mcp-protocol-version" version}]
          (is (= {:tools {}} (get-in init [:message :result :capabilities])))
-         (call-http origin :post {:jsonrpc "2.0" :method "notifications/initialized"} headers)
          (doseq [method ["resources/subscribe" "resources/list" "prompts/list" "logging/setLevel"
                          "completion/complete" "subscriptions/listen" "tasks/list"]]
            (is (= -32601
@@ -132,67 +128,56 @@
                                       :params {:uri "file:///anything" :level "debug"}} headers)
                           [:message :error :code])))))))))
 
-(deftest cancellation-over-http-closes-streams
-  (doseq [action [:notification :delete :disconnect]]
-    (let [port (free-port)
-          backend-port (free-port)
-          origin (str "http://127.0.0.1:" port)
-          started (promise)
-          closed (promise)
-          slots (Semaphore. 1)
-          sessions (atom {})
-          stop-backend (http/run-server
-                        (fn [request]
-                          (http/as-channel request
-                                           {:on-open (fn [channel]
-                                                       (http/send! channel {:status 200 :body " "} false)
-                                                       (deliver started true))
-                                            :on-close (fn [_ _] (deliver closed true))}))
-                        {:ip "127.0.0.1" :port backend-port})
-          stop (http/run-server (sut/handler origin sessions
-                                             (sut/search-tools (str "http://127.0.0.1:" backend-port) slots))
-                                {:ip "127.0.0.1" :port port})]
-      (try
-        (let [headers (session-headers (initialize origin))]
-          (call-http origin :post {:jsonrpc "2.0" :method "notifications/initialized"} headers)
-          (let [message {:jsonrpc "2.0" :id 7 :method "tools/call"
-                         :params {:name "grep" :arguments {:query "main"}}}
-                pending (if (= :disconnect action)
-                          (jdk-client/request {:uri (str origin "/mcp") :method :post
-                                               :async true :raw true :timeout 2000
-                                               :headers (merge {"content-type" "application/json"
-                                                                "accept" "application/json, text/event-stream"} headers)
-                                               :body (json/generate-string message)})
-                          (future (call-http origin :post message headers)))]
-            (is (= true (deref started 1000 false)))
-            (case action
-              :delete (is (= 204 (:status (call-http origin :delete nil headers))))
-              :notification (is (= 202 (:status (call-http origin :post
-                                                           {:jsonrpc "2.0" :method "notifications/cancelled"
-                                                            :params {:requestId 7}} headers))))
-              :disconnect (when-not (.cancel ^CompletableFuture pending true)
-                            (.close (.body (.join ^CompletableFuture pending)))))
-            (when-not (= :disconnect action)
-              (is (= {:status 200 :body ""} (select-keys (deref pending 1000 {}) [:status :body]))))
-            (is (= true (deref closed 1000 false)))
-            (is (.tryAcquire slots 1000 TimeUnit/MILLISECONDS))))
-        (finally (stop :timeout 100) (stop-backend :timeout 100))))))
+(deftest disconnect-cancels-in-flight-request
+  (let [port (free-port)
+        backend-port (free-port)
+        origin (str "http://127.0.0.1:" port)
+        started (promise)
+        closed (promise)
+        slots (Semaphore. 1)
+        stop-backend (http/run-server
+                      (fn [request]
+                        (http/as-channel request
+                                         {:on-open (fn [channel]
+                                                     (http/send! channel {:status 200 :body " "} false)
+                                                     (deliver started true))
+                                          :on-close (fn [_ _] (deliver closed true))}))
+                      {:ip "127.0.0.1" :port backend-port})
+        stop (http/run-server (sut/handler origin
+                                           (sut/search-tools (str "http://127.0.0.1:" backend-port) slots))
+                              {:ip "127.0.0.1" :port port})]
+    (try
+      (let [pending (jdk-client/request {:uri (str origin "/mcp") :method :post
+                                         :async true :raw true :timeout 2000
+                                         :headers (merge {"content-type" "application/json"
+                                                          "accept" "application/json, text/event-stream"}
+                                                         version-headers)
+                                         :body (json/generate-string
+                                                {:jsonrpc "2.0" :id 7 :method "tools/call"
+                                                 :params {:name "grep" :arguments {:query "main"}}})})]
+        (is (= true (deref started 1000 false)))
+        (when-not (.cancel ^CompletableFuture pending true)
+          (.close (.body (.join ^CompletableFuture pending))))
+        (is (= true (deref closed 1000 false)))
+        (is (.tryAcquire slots 1000 TimeUnit/MILLISECONDS)))
+      (finally (stop :timeout 100) (stop-backend :timeout 100)))))
 
 (deftest transport-rejects-untrusted-and-invalid-requests
   (fixture
    (fn [{:keys [origin]}]
-     (let [init (initialize origin)
-           headers (session-headers init)
+     (let [headers version-headers
            request {:jsonrpc "2.0" :id 2 :method "tools/list"}]
        (is (= 403 (:status (call-http origin :post request (assoc headers "host" "attacker.example")))))
        (is (= 403 (:status (call-http origin :post request (assoc headers "origin" "https://attacker.example")))))
-       (is (= 400 (:status (call-http origin :post request {}))))
        (doseq [[status modified] [[400 (dissoc headers "mcp-protocol-version")]
                                   [400 (assoc headers "mcp-protocol-version" "1900-01-01")]
+                                  [400 (assoc headers "mcp-protocol-version" "2025-03-26")]
                                   [415 (assoc headers "content-type" "text/plain")]
                                   [406 (assoc headers "accept" "application/json")]]]
          (is (= status (:status (call-http origin :post request modified)))))
-       (is (= 405 (:status (call-http origin :get nil headers))))
+       (doseq [method [:get :delete]]
+         (let [result (call-http origin method nil headers)]
+           (is (= [405 "POST"] [(:status result) (get-in result [:headers :allow])]))))
        (is (= 400 (:status (call-http origin :post "{broken" headers))))
        (is (= 400 (:status (call-http origin :post [] headers))))
        (is (= 413 (:status (call-http origin :post (apply str (repeat 70000 "x")) headers))))))))
@@ -200,8 +185,7 @@
 (deftest tool-errors-and-invalid-arguments
   (fixture
    (fn [{:keys [origin seen]}]
-     (let [headers (session-headers (initialize origin))]
-       (call-http origin :post {:jsonrpc "2.0" :method "notifications/initialized"} headers)
+     (let [headers version-headers]
        (let [result (call-http origin :post {:jsonrpc "2.0" :id 2 :method "tools/call"
                                              :params {:name "grep" :arguments {:query "invalid"}}} headers)]
          (is (= {:is-error true :text "invalid regex"}
@@ -273,28 +257,6 @@
         (is (= true (deref closed 1000 false)))
         (is (= 1 (.availablePermits slots))))
       (finally (stop :timeout 100)))))
-
-(deftest session-capacity-and-expiry
-  (fixture
-   (fn [{:keys [origin]}]
-     (with-redefs [sut/max-sessions 1]
-       (let [first-session (initialize origin)
-             second-session (initialize origin)
-             list-tools {:jsonrpc "2.0" :id 2 :method "tools/list"}]
-         (is (= 200 (:status first-session) (:status second-session)))
-         (is (= 404 (:status (call-http origin :post list-tools (session-headers first-session)))))
-         (is (= 200 (:status (call-http origin :post list-tools (session-headers second-session)))))))))
-  (let [busy (atom {:is-cancelled-by-request-id {1 (atom false)}})
-        sessions (atom {"busy" {:last-seen 0 :endpoint "/mcp" :session busy}})]
-    (with-redefs [sut/max-sessions 1]
-      (is (false? (sut/make-room! sessions "/mcp"))))
-    (is (= #{"busy"} (set (keys @sessions)))))
-  (let [cancelled (atom false)
-        sessions (atom {"old" {:last-seen 0 :session (atom {:is-cancelled-by-request-id {1 cancelled}})}
-                        "new" {:last-seen sut/session-idle-ms :session (atom {})}})]
-    (sut/expire-sessions! sessions sut/session-idle-ms)
-    (is (= #{"new"} (set (keys @sessions))))
-    (is @cancelled)))
 
 (defn- fixture-git! [dir & args]
   (:out (apply process/shell {:dir (str dir) :out :string :err :string
@@ -868,8 +830,7 @@
                                 :mirror-root root :state-dir (:state-dir catalog) :editor-url editor})]
           (try
             (binding [*endpoint* "/mcp/all"]
-             (let [headers (session-headers (initialize origin))]
-              (call-http origin :post {:jsonrpc "2.0" :method "notifications/initialized"} headers)
+             (let [headers version-headers]
               (is (= (set (map :name sut/tool-specs))
                      (set (map :name (get-in (call-http origin :post {:jsonrpc "2.0" :id "list" :method "tools/list"} headers)
                                              [:message :result :tools])))))
@@ -920,14 +881,12 @@
                                 :disabled-tools #{"glob" "commit_search"} :editor-url "http://127.0.0.1:1/edit"})
               listed (fn [endpoint]
                        (binding [*endpoint* endpoint]
-                         (let [headers (session-headers (initialize origin))]
-                           (call-http origin :post {:jsonrpc "2.0" :method "notifications/initialized"} headers)
-                           [headers (set (map :name (get-in (call-http origin :post {:jsonrpc "2.0" :id 2 :method "tools/list"} headers)
-                                                            [:message :result :tools])))])))]
+                         (set (map :name (get-in (call-http origin :post {:jsonrpc "2.0" :id 2 :method "tools/list"} version-headers)
+                                                 [:message :result :tools])))))]
           (try
-            (let [[core-headers core] (listed "/mcp")
-                  [_ all] (listed "/mcp/all")
-                  [read-headers read] (listed "/mcp/read")]
+            (let [core (listed "/mcp")
+                  all (listed "/mcp/all")
+                  read (listed "/mcp/read")]
               (is (= (disj sut/core-tools "commit_search") core))
               (is (= (disj (set (map :name sut/tool-specs)) "glob" "commit_search") all))
               (is (= (disj all "upsert_repos" "sync_repos") read))
@@ -935,34 +894,12 @@
                 (doseq [[tool args] [["upsert_repos" {:repos [{:url "https://github.com/a/b"}]}]
                                      ["sync_repos" {:all true}]]]
                   (is (= -32602 (get-in (call-http origin :post {:jsonrpc "2.0" :id tool :method "tools/call"
-                                                                  :params {:name tool :arguments args}} read-headers)
+                                                                  :params {:name tool :arguments args}} version-headers)
                                         [:message :error :code]))
                       tool)))
-              (binding [*endpoint* "/mcp/all"]
-                (is (= 404 (:status (call-http origin :post {:jsonrpc "2.0" :id 3 :method "tools/list"} core-headers))))
-                (is (= 404 (:status (call-http origin :delete nil core-headers)))))
               (binding [*endpoint* "/mcp/other"]
-                (is (= 404 (:status (call-http origin :post {:jsonrpc "2.0" :id 3 :method "tools/list"} core-headers))))))
+                (is (= 404 (:status (call-http origin :post {:jsonrpc "2.0" :id 3 :method "tools/list"} version-headers))))))
             (finally (stop)))))))))
-
-(deftest read-endpoint-session-cap
-  (fixture
-   (fn [{:keys [backend]}]
-     (let [port (free-port)
-           origin (str "http://127.0.0.1:" port)
-           stop (sut/start! {:port port :origin origin :neogrok-url (str backend "/search")})]
-       (try
-         (with-redefs [sut/endpoint-max-sessions {"/mcp/read" 1}]
-           (let [list-tools {:jsonrpc "2.0" :id 2 :method "tools/list"}
-                 core (initialize origin)
-                 [first-read second-read] (binding [*endpoint* "/mcp/read"]
-                                            [(initialize origin) (initialize origin)])]
-             (is (= 200 (:status core) (:status first-read) (:status second-read)))
-             (binding [*endpoint* "/mcp/read"]
-               (is (= 404 (:status (call-http origin :post list-tools (session-headers first-read)))))
-               (is (= 200 (:status (call-http origin :post list-tools (session-headers second-read))))))
-             (is (= 200 (:status (call-http origin :post list-tools (session-headers core)))))))
-         (finally (stop)))))))
 
 (when (= *file* (System/getProperty "babashka.file"))
   (let [{:keys [fail error]} (run-tests 'code-search.mcp-test)]

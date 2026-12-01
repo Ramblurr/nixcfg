@@ -28,11 +28,6 @@
            [java.util.concurrent CompletableFuture ExecutionException Future Semaphore TimeUnit TimeoutException]))
 
 (def protocol-versions ["2025-06-18" "2025-11-25"])
-(def max-sessions 256)
-(def endpoint-max-sessions
-  "Session caps below max-sessions, so clients of one endpoint cannot take every session."
-  {"/mcp/read" 192})
-(def session-idle-ms (* 30 60 1000))
 (def max-request-bytes 65536)
 (def max-response-bytes (* 2 1024 1024))
 (def upstream-timeout-ms 10000)
@@ -1509,49 +1504,23 @@
   [status body]
   {:status status :headers {"content-type" "text/plain; charset=utf-8"} :body body})
 
-(defn cancel-session!
-  "Signal cancellation for all active requests in the SDK `session` atom."
-  [session]
-  (doseq [flag (vals (:is-cancelled-by-request-id @session))]
-    (reset! flag true)))
+(defn request-session
+  "Return a fresh SDK session atom that serves `tools` for one HTTP request.
 
-(defn expire-sessions!
-  "Evict expired sessions before allocating or accessing a session."
-  [sessions now]
-  (locking sessions
-    (doseq [[id {:keys [last-seen session]}] @sessions
-            :when (>= (- now last-seen) session-idle-ms)]
-      (cancel-session! session)
-      (swap! sessions dissoc id))))
-
-(defn evict-least-recent!
-  "Evict the least recently used session in `sessions` that matches `pred` and has no
-  request in flight. Return the evicted ID, or nil when every match is busy."
-  [sessions pred]
-  (when-let [[id {:keys [session]}]
-             (->> @sessions
-                  (filter (fn [[_ entry]]
-                            (and (pred entry)
-                                 (empty? (:is-cancelled-by-request-id @(:session entry))))))
-                  (sort-by (comp :last-seen val))
-                  first)]
-    (cancel-session! session)
-    (swap! sessions dissoc id)
-    id))
-
-(defn make-room!
-  "Make room for a new session on `endpoint`, evicting idle sessions when a cap is reached.
-  Clients reinitialize after a 404 for an evicted session. Return false when every
-  session in the full scope has a request in flight."
-  [sessions endpoint]
-  (let [own-endpoint #(= endpoint (:endpoint %))
-        cap (get endpoint-max-sessions endpoint)]
-    (boolean
-     (and (or (nil? cap)
-              (< (count (filter own-endpoint (vals @sessions))) cap)
-              (evict-least-recent! sessions own-endpoint))
-          (or (< (count @sessions) max-sessions)
-              (evict-least-recent! sessions any?))))))
+  With a nil `protocol-version` the session expects initialize. Otherwise it is
+  already initialized at that version, so the request needs no earlier handshake."
+  [tools protocol-version]
+  (let [session (atom (assoc (mcp/create-session
+                              {:server-info {:name "code-search" :version "0.2.0"}
+                               :server-instructions instructions
+                               :tools tools :server-capabilities {:tools {}}
+                               :on-initialized nil :on-client-root-list-changed nil})
+                             :server-supported-protocol-versions protocol-versions))]
+    (when protocol-version
+      (swap! session assoc :protocol-version protocol-version)
+      (rpc/handle-message {:session session :send-message (constantly nil)}
+                          {:jsonrpc "2.0" :method "notifications/initialized"}))
+    session))
 
 (defn handle-supported-message
   "Dispatch `message` through the SDK, exposing only this service's methods.
@@ -1560,66 +1529,59 @@
   Return a promise that settles after message handling, including cancellation."
   [context message]
   (let [send-message (:send-message context)
-        supported #{"initialize" "notifications/initialized" "notifications/cancelled"
-                    "ping" "tools/list" "tools/call"}]
+        supported #{"initialize" "ping" "tools/list" "tools/call"}]
     (if (contains? supported (:method message))
       (rpc/handle-message context message)
-      (p/resolved (when (contains? message :id)
-                    (send-message (rpc/method-not-found-response (:id message))))))))
+      (p/resolved (send-message (rpc/method-not-found-response (:id message)))))))
 
 (defn dispatch-message
-  "Return HTTP 202 for notifications or an SSE channel for an MCP request.
+  "Return an SSE channel that answers the MCP request `message` from `session`.
 
-  Close the request stream when SDK handling settles, even without a response.
-  Disconnects signal cancellation to the SDK request."
-  [request session session-id message]
-  (if-not (contains? message :id)
-    (do
-      (handle-supported-message {:session session :send-message (constantly nil)} message)
-      (response 202 ""))
-    (let [disconnected (atom false)]
-      (http/as-channel
-       request
-       {:on-close (fn [_ _]
-                    (reset! disconnected true)
-                    (when-let [flag (get (:is-cancelled-by-request-id @session) (:id message))]
-                      (reset! flag true)))
-        :on-open
-        (fn [channel]
-          (http/send! channel
-                      {:status 200
-                       :headers {"content-type" "text/event-stream"
-                                 "cache-control" "no-cache"
-                                 "mcp-session-id" session-id}}
-                      false)
-          (let [pending (handle-supported-message
-                         {:session session
-                          :send-message
-                          (fn [outbound]
-                            (http/send! channel
-                                        (str "event: message\ndata: "
-                                             (json/generate-string outbound {:key-fn protocol/encode-key})
-                                             "\n\n")
-                                        (and (= (:id message) (:id outbound))
-                                             (or (contains? outbound :result) (contains? outbound :error)))))}
-                         message)]
+  Close the stream when SDK handling settles, even without a response.
+  A disconnect cancels the request."
+  [request session message]
+  (let [disconnected (atom false)
+        cancel! #(when-let [flag (get (:is-cancelled-by-request-id @session) (:id message))]
+                   (reset! flag true))]
+    (http/as-channel
+     request
+     {:on-close (fn [_ _]
+                  (reset! disconnected true)
+                  (cancel!))
+      :on-open
+      (fn [channel]
+        (http/send! channel
+                    {:status 200
+                     :headers {"content-type" "text/event-stream"
+                               "cache-control" "no-cache"}}
+                    false)
+        (let [pending (handle-supported-message
+                       {:session session
+                        :send-message
+                        (fn [outbound]
+                          (http/send! channel
+                                      (str "event: message\ndata: "
+                                           (json/generate-string outbound {:key-fn protocol/encode-key})
+                                           "\n\n")
+                                      (and (= (:id message) (:id outbound))
+                                           (or (contains? outbound :result) (contains? outbound :error)))))}
+                       message)]
           ;; A disconnect can precede the SDK's cancellation-flag registration.
-            (when @disconnected
-              (when-let [flag (get (:is-cancelled-by-request-id @session) (:id message))]
-                (reset! flag true)))
-            (p/handle pending (fn [_ _] (http/close channel)))))}))))
+          (when @disconnected (cancel!))
+          (p/handle pending (fn [_ _] (http/close channel)))))})))
 
 (defn post-message
-  "Validate a JSON-RPC POST, select or create its session, and dispatch it.
+  "Validate a JSON-RPC POST and answer it from a fresh session serving `tools`.
 
-  `sessions` is the server's session atom; `tools` contains the SDK tool
-  definitions for the request's endpoint. A session stays bound to the
-  endpoint that created it. Return a Ring response or an asynchronous channel."
-  [request sessions tools]
+  Requests share no state. initialize opens no session, and every later request
+  names its version in the MCP-Protocol-Version header. Notifications are
+  acknowledged and dropped; a client cancels a request by closing its connection.
+  Return a Ring response or an asynchronous channel."
+  [request tools]
   (let [message (try
                   (json/parse-string (slurp (:body request)) protocol/decode-key)
                   (catch Exception _ ::invalid))
-        session-id (get-in request [:headers "mcp-session-id"])]
+        version (get-in request [:headers "mcp-protocol-version"])]
     (cond
       (= ::invalid message)
       {:status 400 :headers {"content-type" "application/json"}
@@ -1628,42 +1590,15 @@
                 (or (not (contains? message :id))
                     (string? (:id message)) (number? (:id message)))))
       (response 400 "Expected one JSON-RPC request or notification")
-      :else
-      (let [selection
-            (locking sessions
-              (expire-sessions! sessions (System/currentTimeMillis))
-              (cond
-                (= "initialize" (:method message))
-                (cond
-                  session-id {:error (response 400 "Initialize without a session ID")}
-                  (not (contains? message :id)) {:error (response 400 "initialize requires an ID")}
-                  (not (make-room! sessions (:uri request)))
-                  {:error (response 503 "Session capacity reached")}
-                  :else
-                  (let [id (str (random-uuid))
-                        session (atom (assoc (mcp/create-session
-                                              {:server-info {:name "code-search" :version "0.2.0"}
-                                               :server-instructions instructions
-                                               :tools tools :server-capabilities {:tools {}}
-                                               :on-initialized nil :on-client-root-list-changed nil})
-                                             :server-supported-protocol-versions protocol-versions))]
-                    (swap! sessions assoc id {:session session :endpoint (:uri request)
-                                              :last-seen (System/currentTimeMillis)})
-                    {:id id :session session}))
-                (nil? session-id) {:error (response 400 "Missing Mcp-Session-Id")}
-                (not= (:uri request) (get-in @sessions [session-id :endpoint]))
-                {:error (response 404 "Unknown or expired session")}
-                :else
-                (let [session (get-in @sessions [session-id :session])]
-                  (if-not (= (:protocol-version @session)
-                             (get-in request [:headers "mcp-protocol-version"]))
-                    {:error (response 400 "MCP-Protocol-Version must match the negotiated version")}
-                    (do
-                      (swap! sessions assoc-in [session-id :last-seen] (System/currentTimeMillis))
-                      {:id session-id :session session})))))]
-        (if-let [error (:error selection)]
-          error
-          (dispatch-message request (:session selection) (:id selection) message))))))
+      (= "initialize" (:method message))
+      (if (contains? message :id)
+        (dispatch-message request (request-session tools nil) message)
+        (response 400 "initialize requires an ID"))
+      ;; A missing header means 2025-03-26, which this server does not support.
+      (not (some #{version} protocol-versions))
+      (response 400 (str "MCP-Protocol-Version must be one of " (str/join ", " protocol-versions)))
+      (not (contains? message :id)) (response 202 "")
+      :else (dispatch-message request (request-session tools version) message))))
 
 (defn media-types
   "Return the lowercase media types in `header`, without parameters."
@@ -1676,8 +1611,8 @@
 
   `origin` is the allowed public origin. `tools` maps endpoint paths to SDK tool
   definitions (see [[endpoint-tools]]); a plain vector serves only `/mcp`.
-  Only POST and DELETE are supported."
-  [origin sessions tools]
+  Only POST is supported."
+  [origin tools]
   (let [host (.getRawAuthority (URI. origin))
         endpoints (if (map? tools) tools {"/mcp" tools})]
     (fn [{:keys [uri request-method headers] :as request}]
@@ -1692,20 +1627,8 @@
           (response 415 "Expected application/json")
           (not (every? (media-types (get headers "accept")) ["application/json" "text/event-stream"]))
           (response 406 "Accept must include application/json and text/event-stream")
-          :else (post-message request sessions (get endpoints uri)))
-        (= :delete request-method)
-        (locking sessions
-          (expire-sessions! sessions (System/currentTimeMillis))
-          (if-let [session (when (= uri (get-in @sessions [(get headers "mcp-session-id") :endpoint]))
-                             (get-in @sessions [(get headers "mcp-session-id") :session]))]
-            (if-not (= (:protocol-version @session) (get headers "mcp-protocol-version"))
-              (response 400 "MCP-Protocol-Version must match the negotiated version")
-              (do
-                (cancel-session! session)
-                (swap! sessions dissoc (get headers "mcp-session-id"))
-                (response 204 "")))
-            (response 404 "Unknown or expired session")))
-        :else (assoc-in (response 405 "Use POST or DELETE") [:headers "allow"] "POST, DELETE")))))
+          :else (post-message request (get endpoints uri)))
+        :else (assoc-in (response 405 "Use POST") [:headers "allow"] "POST")))))
 
 (defn start!
   "Start a loopback MCP server. Return its stop function.
@@ -1743,9 +1666,8 @@
                                               (get (neogrok-request neogrok-url "list" {}) "repositories"))
                                         (catch Exception _ nil)))))
         _ (when catalog (refresh))
-        sessions (atom {})
         tools (endpoint-tools (search-tools neogrok-url (Semaphore. 4) catalog editor-url) disabled)
-        stop (http/run-server (handler origin sessions tools)
+        stop (http/run-server (handler origin tools)
                               {:ip "127.0.0.1" :port port :max-body max-request-bytes})
         worker (when catalog
                  (future
@@ -1757,8 +1679,6 @@
       (reset! cancelled true)
       (.countDown wake)
       (when worker (future-cancel worker))
-      (doseq [{:keys [session]} (vals @sessions)] (cancel-session! session))
-      (reset! sessions {})
       (stop :timeout 1000))))
 
 (defn -main

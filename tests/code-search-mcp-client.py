@@ -21,7 +21,7 @@ def request(endpoint, headers, message=None, method="POST", extra=None):
         return response.status, response.headers, json.loads(events[0]) if events else None
 
 
-def open_session(endpoint):
+def initialize(endpoint):
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     _, initial_headers, initialized = request(endpoint, headers, {
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -30,7 +30,8 @@ def open_session(endpoint):
     })
     assert initialized["result"]["capabilities"] == {"tools": {}}, initialized
     assert "list_repos" in initialized["result"]["instructions"], initialized
-    headers |= {"Mcp-Session-Id": initial_headers["Mcp-Session-Id"], "Mcp-Protocol-Version": "2025-11-25"}
+    assert "Mcp-Session-Id" not in initial_headers, initial_headers
+    headers |= {"Mcp-Protocol-Version": "2025-11-25"}
     assert request(endpoint, headers, {"jsonrpc": "2.0", "method": "notifications/initialized"})[0] == 202
     return headers
 
@@ -48,8 +49,8 @@ def call(endpoint, headers, name, arguments):
     return response["result"]["content"][0]["text"]
 
 
-core = open_session("/mcp")
-full = open_session("/mcp/all")
+core = initialize("/mcp")
+full = initialize("/mcp/all")
 assert tool_names("/mcp", core) == CORE
 assert tool_names("/mcp/all", full) == ALL
 
@@ -100,18 +101,15 @@ assert response["result"].get("isError") and "does not support" in response["res
 assert tool("upsert_repos", {"repos": [{"url": "https://Codeberg.org/Some/Repo.git/"}]})["created"] == ["https://codeberg.org/Some/Repo"]
 assert tool("sync_repos", {"url": "https://github.com/example/added"})["status"] == "accepted"
 
-# Sessions are bound to their endpoint; untrusted origins are rejected.
-for endpoint, headers in [("/mcp/all", core), ("/mcp", full)]:
-    try:
-        request(endpoint, headers, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
-        raise AssertionError("A session was accepted on another endpoint")
-    except urllib.error.HTTPError as error:
-        assert error.code == 404, error.code
+# Untrusted origins are rejected; there are no sessions to delete.
 try:
     request("/mcp", core, {"jsonrpc": "2.0", "id": 3, "method": "ping"}, extra={"Origin": "https://untrusted.example"})
     raise AssertionError("Untrusted Origin was accepted")
 except urllib.error.HTTPError as error:
     assert error.code == 403, error.code
-assert request("/mcp", core, method="DELETE")[0] == 204
-assert request("/mcp/all", full, method="DELETE")[0] == 204
+try:
+    request("/mcp", core, method="DELETE")
+    raise AssertionError("DELETE was accepted")
+except urllib.error.HTTPError as error:
+    assert error.code == 405, error.code
 print("Every tool passed on both endpoints through Caddy against real Git, Neogrok, Zoekt and the editor.")

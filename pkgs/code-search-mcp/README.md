@@ -41,11 +41,13 @@ SQLite uses experimental native FFI, not a separate pod process.
 - `/mcp/all`: every tool, adding `glob`, `list_refs`, `compare_revisions`,
   `find_symbol_definitions` and `find_symbol_references`.
 - `/mcp/read`: every tool except `upsert_repos` and `sync_repos`, for clients
-  that may read the mirrors but not change them. It holds at most 16 of the
-  64 sessions, so its clients cannot lock out `/mcp` and `/mcp/all`.
+  that may read the mirrors but not change them.
 
-A session belongs to the endpoint that created it. The server sends a short
-`instructions` string at initialization describing the workflow.
+The server keeps no MCP sessions. `initialize` answers without an
+`Mcp-Session-Id`, and every later request stands alone, naming its protocol
+version in the `MCP-Protocol-Version` header. A disconnect cancels the
+request in flight. The server sends a short `instructions` string at
+initialization describing the workflow.
 
 ## Result contract
 
@@ -200,13 +202,13 @@ native SQLite and temporary bare Git repositories. They cover every tool in both
 formats, both endpoints and disabled tools, the size budget, citations, refs and
 tags, commit filters, comparison paging, facets, inventory changes, immutable
 reads, literal paths and Unicode, refresh publication, cache eviction,
-subprocess bounds, cancellation, protocol/session handling and Host/Origin
+subprocess bounds, cancellation, protocol version handling and Host/Origin
 checks.
 
 Supported handshake revisions are 2025-06-18 and 2025-11-25. POST requests use
-SSE responses; notifications return 202. GET returns 405. Stateless revisions,
-replay, server-initiated requests, a query CLI and a separate HTTP API are
-excluded.
+SSE responses; notifications return 202. GET and DELETE return 405. The
+2026-07-28 revision, replay, server-initiated requests, a query CLI and a
+separate HTTP API are excluded.
 
 ## NixOS service
 
