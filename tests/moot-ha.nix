@@ -71,11 +71,12 @@ pkgs.testers.runNixOSTest {
             };
             script = lib.mkForce "echo DESEC_API_TOKEN=test > /run/caddy-env/caddy.env";
           };
-          caddy = {
+          caddy.wantedBy = lib.mkForce [ ];
+          moot-ha-proxy = {
             wantedBy = lib.mkForce [ ];
             serviceConfig.LoadCredential = lib.mkForce [
-              "moot-ha-token:${secrets}/token"
-              "moot-ha-webhook-id:${secrets}/webhook-id"
+              "token:${secrets}/token"
+              "webhook-id:${secrets}/webhook-id"
             ];
           };
           moot-lan-ha.wantedBy = lib.mkForce [ ];
@@ -87,6 +88,10 @@ pkgs.testers.runNixOSTest {
                 ts-authkey = "op://home-ops-prod/moot-ha/auth-key";
               };
             message = "moot-ha logs in with its own auth key";
+          }
+          {
+            assertion = !(config.modules.services.onepassword-systemd-credentials.consumers ? caddy);
+            message = "debord's Caddy holds no 1Password credentials for moot-ha";
           }
         ];
       };
@@ -122,12 +127,13 @@ pkgs.testers.runNixOSTest {
     debord.succeed(f"python3 ${homeAssistant} {requests} >/dev/null 2>&1 &")
     debord.wait_for_open_port(8123, "10.9.4.25")
 
-    with subtest("Caddy reads the token and webhook id from its credentials"):
+    with subtest("the proxy reads the token and webhook id from its own credentials"):
         debord.succeed("install -d -m 0700 ${secrets}")
         debord.succeed(f"printf %s {token} > ${secrets}/token")
         debord.succeed(f"printf %s {webhook} > ${secrets}/webhook-id")
-        debord.succeed("systemctl start caddy")
+        debord.succeed("systemctl start caddy moot-ha-proxy")
         debord.wait_for_unit("caddy.service")
+        debord.wait_for_unit("moot-ha-proxy.service")
         debord.wait_for_open_port(3413, "127.0.0.1")
 
     with subtest("the MCP webhook arrives on the real id, without the caller's credentials"):
@@ -169,13 +175,15 @@ pkgs.testers.runNixOSTest {
             call(403, args)
         assert len(recorded()) == before, recorded()[before:]
 
-    with subtest("the secrets appear in no response, store path or admin config"):
+    with subtest("the secrets appear in no response or store path, and the proxy has no admin API"):
         for r in responses:
             assert token not in r and webhook not in r, r
-        admin = debord.succeed("curl -sf --unix-socket /run/caddy/admin.sock http://localhost/config/")
-        assert token not in admin and webhook not in admin, admin
-        assert "{file./run/credentials/caddy.service/moot-ha-token}" in admin, admin
-        debord.fail("curl -s http://127.0.0.1:2019/config/")
+        pid = debord.succeed("systemctl show -P MainPID moot-ha-proxy").strip()
+        listening = debord.succeed(f"ss -Hltnp | grep 'pid={pid},' | awk '{{print $4}}'").split()
+        assert listening == ["127.0.0.1:3413"], listening
+        debord.fail("curl -s --unix-socket /run/caddy/admin.sock http://localhost/config/")
+        admin = debord.succeed("curl -s http://127.0.0.1:2019/config/")
+        assert "3413" not in admin and "moot-ha" not in admin, admin
         leaked = debord.succeed(f"nix-store -qR /run/current-system | xargs grep -rlFs -e {token} -e {webhook} || true")
         assert leaked == "", leaked
 
@@ -183,8 +191,17 @@ pkgs.testers.runNixOSTest {
         debord.succeed("pkill -f home-assistant.py")
         call(502, f"-X POST '{front}/api/webhook/mcp_homestead'")
         call(502, f"'{front}/api/states'")
-        journal = debord.succeed("journalctl -u caddy --no-pager -o cat")
+        journal = debord.succeed("journalctl -u moot-ha-proxy --no-pager -o cat")
         assert token not in journal and webhook not in journal, journal
+
+    with subtest("debord's Caddy neither holds moot-ha's credentials nor depends on the proxy"):
+        caddy = debord.succeed("systemctl show -P LoadCredential -P Requires -P Wants -P BindsTo -P PartOf caddy")
+        assert "moot-ha" not in caddy, caddy
+        debord.succeed("systemctl stop moot-ha-proxy")
+        debord.succeed("systemctl is-active caddy")
+        debord.succeed("rm ${secrets}/token")
+        debord.fail("systemctl start moot-ha-proxy")
+        debord.succeed("systemctl is-active caddy")
 
     with subtest("the front is the moot-ha node, and pipes SSH from homestead to Home Assistant"):
         start = debord.succeed("systemctl show -P ExecStart moot-lan-ha").split("path=")[1].split(" ")[0]
