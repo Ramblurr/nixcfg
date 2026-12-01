@@ -70,6 +70,7 @@ in
   ];
 
   topology.extractors.microvm.enable = false;
+  topology.extractors.kea.enable = false;
 
   topology.self.services =
     moduleServices
