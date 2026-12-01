@@ -98,7 +98,6 @@ in
           inputs.tmux-buddy.packages.${pkgs.stdenv.hostPlatform.system}.default
           llm-agents.plannotator
           llm-agents.plannotator-tui
-          pkgs.hindsight-cli
           pkgs.ucp-cli
           pkgs.link-cli
           inputs.git-lines.packages.${pkgs.stdenv.hostPlatform.system}.default
@@ -107,6 +106,7 @@ in
           ast-grep
           nushell
         ]
+        ++ lib.optional (!cfg.hindsight.enable) pkgs.hindsight-cli
         ++ lib.optionals cfg.desktop.enable [
           pkgs.glimpseui
           pkgs.dotool

@@ -210,6 +210,20 @@ in
       lib.mkIf cfg.codex.enable "${share}/skill/hindsight-coding-agent";
 
     myhm = hm: {
+      home.packages = [
+        (pkgs.writeShellScriptBin "hindsight" ''
+          if [ -z "''${HINDSIGHT_API_KEY:-}" ]; then
+            if HINDSIGHT_API_KEY=$(${lib.getExe' pkgs.coreutils "timeout"} 10 ${lib.getExe cfg.onepasswordConnect.package} ${lib.escapeShellArg hcfg.credential} 2>/dev/null) && [ -n "$HINDSIGHT_API_KEY" ]; then
+              export HINDSIGHT_API_KEY
+            else
+              unset HINDSIGHT_API_KEY
+              echo "hindsight: could not read the API key from ${hcfg.credential}" >&2
+            fi
+          fi
+          export HINDSIGHT_API_URL="''${HINDSIGHT_API_URL:-${hcfg.apiUrl}}"
+          exec ${lib.getExe pkgs.hindsight-cli} "$@"
+        '')
+      ];
       home.activation.epimetheusProjectNames = lib.mkIf (cfg.pi.enable && hcfg.projectAliases != { }) (
         hm.lib.hm.dag.entryAfter [ "linkGeneration" ] (
           lib.concatStrings (
