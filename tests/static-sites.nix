@@ -1,24 +1,53 @@
 { inputs, pkgs }:
 let
   inherit (pkgs) lib;
-  base = (import ./james-caddy.nix { inherit inputs pkgs; }).evaluated.extendModules {
-    modules = [
-      {
-        modules.services.staticSites.sites.primary = site // {
-          path = "/docs/";
-        };
-      }
-    ];
-  };
   site = {
     domain = "static.example.test";
     authorizedKeys = [ "ssh-ed25519 AAAATEST" ];
   };
+  evaluate =
+    patch:
+    (lib.evalModules {
+      modules = [
+        (inputs.nixpkgs + "/nixos/modules/misc/assertions.nix")
+        ../modules/services/static-sites.nix
+        ../hosts/james/caddy.nix
+        ../hosts/james/ingress-haproxy.nix
+        (
+          { lib, ... }:
+          {
+            options.modules.services.caddy = {
+              routes = lib.mkOption { default = { }; };
+              protectedRoutes = lib.mkOption { default = { }; };
+            };
+          }
+        )
+        {
+          _module.freeformType = lib.types.lazyAttrsOf lib.types.anything;
+          _module.args.pkgs = pkgs;
+          repo.secrets.global.domain = {
+            be = "binary.example.test";
+            caseylink = "caseylink.example.test";
+            "casey.link" = "casey.example.test";
+            et = "truth.example.test";
+            family = "family.example.test";
+            home = "home.example.test";
+            moot = "moot.example.test";
+            ov = "vagrancy.example.test";
+            partner = "partner.example.test";
+            work = "work.example.test";
+            work2 = "legacy-work.example.test";
+          };
+          modules.services.staticSites.sites.primary = site // {
+            path = "/docs/";
+          };
+        }
+        patch
+      ];
+    }).config;
   failures =
     patch:
-    map (entry: entry.message) (
-      lib.filter (entry: !entry.assertion) (base.extendModules { modules = [ patch ]; }).config.assertions
-    );
+    map (entry: entry.message) (lib.filter (entry: !entry.assertion) (evaluate patch).assertions);
   rejects = patch: message: lib.any (lib.hasInfix message) (failures patch);
   sameUser = {
     modules.services.staticSites.sites = {
@@ -44,14 +73,9 @@ let
       };
     };
   };
-  disabled =
-    (base.extendModules {
-      modules = [
-        {
-          modules.services.staticSites.sites.primary.enable = false;
-        }
-      ];
-    }).config;
+  disabled = evaluate {
+    modules.services.staticSites.sites.primary.enable = false;
+  };
 in
 assert failures sharedHost == [ ];
 assert rejects sameUser "different deployment user";
