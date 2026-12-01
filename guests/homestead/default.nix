@@ -6,4 +6,5 @@
       zvolSize = 65536;
     })
   ];
+  modules.microvm-guest.mootWright.homeAssistant.enable = true;
 }

@@ -8,7 +8,12 @@ let
       hostPath = ./fixtures/moot-wright;
       extraModules = [ extra ];
     };
-  guest = mkGuest { };
+  guest = mkGuest {
+    modules.microvm-guest.mootWright.homeAssistant = {
+      enable = true;
+      frontHostKey = sshKeys.snakeOilEd25519PublicKey;
+    };
+  };
   cfg = guest.config;
   builderCfg =
     (mkGuest {
@@ -160,6 +165,15 @@ assert lib.assertMsg (
   && map (m: m.protocol) builderCfg.nix.buildMachines == [ "ssh-ng" ]
   && builderCfg.nix.distributedBuilds
 ) "with a remote builder, builds go only to it over ssh-ng";
+assert lib.assertMsg (
+  builtins.attrNames wright.mcpServers == [
+    "code-search"
+    "home-assistant"
+  ]
+  && builtins.attrNames builderCfg.modules.microvm-guest.mootWright.mcpServers == [ "code-search" ]
+  && !(builderCfg.programs.ssh.knownHosts ? "moot-ha.example.ts.net")
+  && !(lib.hasInfix "moot-ha" builderCfg.environment.extraInit)
+) "only a wright with Home Assistant gets its MCP server, SSH route and REST URL";
 assert lib.assertMsg (
   gitConfig.user.email == owner.email
   && gitConfig.user.name == owner.name
@@ -725,6 +739,27 @@ pkgs.testers.runNixOSTest {
             pi_mcp = json.loads(guest(f"cat {home}/.config/{d}/agent/mcp.json"))["mcpServers"]
             assert pi_mcp["code-search"]["url"] == read, pi_mcp
         assert "https://moot-git.example.ts.net/ramblurr/skills.git" in guest(f"cat {home}/.config/ol-plugins-sync/config.edn")
+
+    with subtest("Home Assistant through moot-ha: MCP in every harness, REST URL, SSH key and route"):
+        ha = "https://moot-ha.example.ts.net/api/webhook/mcp_workstead"
+        claude_mcp = json.loads(guest(f"cat {home}/.config/claude/.claude.json"))["mcpServers"]
+        assert claude_mcp["home-assistant"] == {"type": "http", "url": ha}, claude_mcp
+        assert f'url = "{ha}"' in guest(f"cat {home}/.config/codex/config.toml")
+        for d in ["pi", "pi-t3"]:
+            pi_mcp = json.loads(guest(f"cat {home}/.config/{d}/agent/mcp.json"))["mcpServers"]
+            assert pi_mcp["home-assistant"]["url"] == ha, pi_mcp
+        assert wright("echo $HASS_SERVER").strip() == "https://moot-ha.example.ts.net"
+        pub = wright("cat ~/.ssh/id_ed25519.pub")
+        assert pub.startswith("ssh-ed25519 ") and pub.strip().endswith(f" {name}"), pub
+        assert guest(f"stat -c '%U %a' {home}/.ssh/id_ed25519").strip() == f"{name} 600"
+        guest("systemctl restart moot-wright-config.service")
+        assert wright("cat ~/.ssh/id_ed25519.pub") == pub, "restarting the config replaced the key"
+        hop = wright("ssh -G home.int.example.test")
+        assert "user root" in hop and "proxycommand " in hop and "-T moot-ha.example.ts.net" in hop, hop
+        front = wright("ssh -G moot-ha.example.ts.net")
+        assert f"-X connect -x {tap_host}:1056 moot-ha.example.ts.net 22" in front, front
+        known = guest("cat /etc/ssh/ssh_known_hosts")
+        assert "moot-ha.example.ts.net" in known and "home.int.example.test" in known, known
 
     with subtest("deploy still hot-switches the guest over VSOCK"):
         host.succeed(f"timeout 600 ${cfg.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")

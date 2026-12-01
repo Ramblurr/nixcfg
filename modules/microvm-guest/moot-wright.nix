@@ -9,12 +9,11 @@ let
   cfg = config.modules.microvm-guest.mootWright;
   inherit (cfg) name;
   inherit (config.repo.secrets.global.domain) tailnet work;
-  fronts =
-    lib.mapAttrs (_: node: "https://${node}.${tailnet}")
-      (import ../../config/moot-lan.nix).nodes;
-  codeSearch = {
-    url = "${fronts.src}/mcp/read";
-    description = "Search code across the mirrored dependency repositories.";
+  lanNodes = (import ../../config/moot-lan.nix).nodes;
+  fronts = lib.mapAttrs (_: node: "https://${node}.${tailnet}") lanNodes;
+  homeAssistant = {
+    front = "${lanNodes.ha}.${tailnet}";
+    sshHost = "home.int.${config.repo.secrets.global.domain.home}";
   };
   vm = config.modules.microvm-guest.mootVm;
   agents = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system};
@@ -46,6 +45,7 @@ let
     vm.proxyEnv
     // caEnv
     // lib.genAttrs cfg.credentials (n: "TS_EGRESS_PLACEHOLDER_${n}")
+    // lib.optionalAttrs cfg.homeAssistant.enable { HASS_SERVER = fronts.ha; }
     // {
       # Node's fetch ignores the proxy variables without this, and tailnet
       # names resolve only through the proxy.
@@ -106,10 +106,10 @@ let
     promptCacheTtl = "1h";
     env.ANTHROPIC_BASE_URL = cfg.cliproxy.url;
   };
-  claudeState.mcpServers.code-search = {
+  claudeState.mcpServers = lib.mapAttrs (_: server: {
     type = "http";
-    inherit (codeSearch) url;
-  };
+    inherit (server) url;
+  }) cfg.mcpServers;
   codexSettings = {
     model = models.defaults.codex;
     model_provider = "cliproxy";
@@ -120,7 +120,7 @@ let
       requires_openai_auth = false;
       env_key = "CLIPROXY_API_KEY";
     };
-    mcp_servers.code-search = { inherit (codeSearch) url; };
+    mcp_servers = lib.mapAttrs (_: server: { inherit (server) url; }) cfg.mcpServers;
   };
   piDefaults = {
     defaultProvider = "cliproxy";
@@ -133,7 +133,7 @@ let
       "${pkgs.pi-mcp-adapter}"
     ];
   };
-  piMcp.mcpServers.code-search = codeSearch;
+  piMcp.mcpServers = cfg.mcpServers;
   piModels.providers.cliproxy = import ../dev/llms/cliproxy-pi-provider.nix {
     inherit (cfg.cliproxy) url;
   };
@@ -274,8 +274,18 @@ let
       ]
     }
     ${writeConfig "${configHome}/ol-plugins-sync/config.edn" pluginsSyncConfig}
+    ${lib.optionalString cfg.homeAssistant.enable ''
+      install -d -m 0700 .ssh
+      if [ ! -s .ssh/id_ed25519 ]; then
+        rm -f .ssh/id_ed25519 .ssh/id_ed25519.pub
+        ${sshKeygen} -q -t ed25519 -N "" -C ${name} -f .ssh/id_ed25519
+      fi
+      [ -s .ssh/id_ed25519.pub ] || ${sshKeygen} -y -f .ssh/id_ed25519 > .ssh/id_ed25519.pub
+    ''}
   '';
 
+  sshKeygen = lib.getExe' pkgs.openssh "ssh-keygen";
+  viaProxy = "${lib.getExe' pkgs.netcat-openbsd "nc"} -X connect -x ${proxyAddress} %h %p";
   configUnit = "moot-wright-config.service";
   builder = cfg.nix.remoteBuilder;
 in
@@ -380,6 +390,41 @@ in
       };
     };
 
+    mcpServers = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            url = lib.mkOption {
+              type = lib.types.str;
+              description = "Streamable HTTP endpoint.";
+            };
+            description = lib.mkOption {
+              type = lib.types.str;
+              description = "What the server is for, shown to the agent where the harness supports it.";
+            };
+          };
+        }
+      );
+      default = { };
+      description = "MCP servers configured in Claude, Codex and Pi, by name.";
+    };
+
+    homeAssistant = {
+      enable = lib.mkEnableOption ''
+        Home Assistant through the moot-ha front: its MCP server, its REST
+        API with the front's token, and root SSH to its host. The wright
+        holds only an SSH key, generated in its home on first start
+      '';
+      frontHostKey = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          The SSH host key of the moot-ha node, as an OpenSSH public key line.
+          SSH to Home Assistant is configured once it is set.
+        '';
+      };
+    };
+
     credentials = lib.mkOption {
       type = lib.types.listOf (lib.types.strMatching "[A-Z][A-Z0-9_]*");
       default = [ ];
@@ -400,6 +445,16 @@ in
   config = lib.mkIf cfg.enable {
     modules.motd.units = [ config.systemd.services."t3-${name}".name ];
     modules.microvm-guest = {
+      mootWright.mcpServers = {
+        code-search = {
+          url = "${fronts.src}/mcp/read";
+          description = "Search code across the mirrored dependency repositories.";
+        };
+        home-assistant = lib.mkIf cfg.homeAssistant.enable {
+          url = "${fronts.ha}/api/webhook/mcp_${name}";
+          description = "Inspect and control Home Assistant. Its REST API is at ${fronts.ha}/api/ with no token needed, and `ssh ${homeAssistant.sshHost}` reaches its host as root.";
+        };
+      };
       mootVm = {
         enable = true;
         network.ingressPort = cfg.t3Port;
@@ -451,13 +506,28 @@ in
         protocol = "ssh-ng";
       };
     };
-    programs.ssh = lib.mkIf (builder != null) {
-      knownHosts.${builder.hostName}.publicKey = builder.publicHostKey;
-      extraConfig = ''
-        Host ${builder.hostName}
-          ProxyCommand ${lib.getExe' pkgs.netcat-openbsd "nc"} -X connect -x ${proxyAddress} %h %p
-      '';
-    };
+    programs.ssh = lib.mkMerge [
+      (lib.mkIf (builder != null) {
+        knownHosts.${builder.hostName}.publicKey = builder.publicHostKey;
+        extraConfig = ''
+          Host ${builder.hostName}
+            ProxyCommand ${viaProxy}
+        '';
+      })
+      (lib.mkIf (cfg.homeAssistant.enable && cfg.homeAssistant.frontHostKey != null) {
+        knownHosts = {
+          ${homeAssistant.front}.publicKey = cfg.homeAssistant.frontHostKey;
+          ${homeAssistant.sshHost}.publicKey = lib.fileContents ../../config/ssh/home-assistant-host.pub;
+        };
+        extraConfig = ''
+          Host ${homeAssistant.front}
+            ProxyCommand ${viaProxy}
+          Host ${homeAssistant.sshHost}
+            User root
+            ProxyCommand ${lib.getExe' config.programs.ssh.package "ssh"} -T ${homeAssistant.front}
+        '';
+      })
+    ];
 
     users = {
       groups.${name}.gid = uid;
