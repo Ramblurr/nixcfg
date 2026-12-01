@@ -16,6 +16,8 @@ let
       };
     };
 
+  cabling = import ../site/cabling.nix;
+
   netPreference = [
     "prim"
     "mgmt"
@@ -67,6 +69,10 @@ let
     }) (facts host).guests
   ) (lib.attrNames inventory);
 
+  unknownNets = lib.filter (net: !(site.net ? ${net})) (
+    lib.concatMap (switch: lib.catAttrs "native" (lib.attrValues switch.ports)) (lib.attrValues cabling)
+  );
+
   inventoryGuests = lib.mapAttrsToList (name: guest: {
     inherit name;
     host = guest.parent;
@@ -89,4 +95,10 @@ in
   );
 
   services = lib.mapAttrs (name: _: (facts name).services) configurations;
+
+  cabling =
+    if unknownNets == [ ] then
+      cabling
+    else
+      throw "fleet: site/cabling.nix names unknown site networks: ${lib.concatStringsSep ", " unknownNets}";
 }

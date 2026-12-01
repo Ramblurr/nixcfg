@@ -3,6 +3,7 @@
   hosts,
   guests,
   services,
+  cabling,
 }:
 let
   osNames = {
@@ -70,6 +71,35 @@ let
     (formatAddress guest.address)
   ];
 
+  formatSpeed =
+    speed:
+    if speed == null then
+      "down"
+    else if speed >= 1000 then
+      "${toString (speed / 1000)}G"
+    else
+      "${toString speed}M";
+
+  switchRows = lib.mapAttrsToList (name: switch: [
+    name
+    switch.model
+  ]) cabling;
+
+  portRows = lib.concatLists (
+    lib.mapAttrsToList (
+      name: switch:
+      map (port: [
+        name
+        port
+        switch.ports.${port}.machine
+        (lib.defaultTo "" switch.ports.${port}.interface)
+        switch.ports.${port}.native
+        (if switch.ports.${port}.tagged then "all" else "")
+        (formatSpeed switch.ports.${port}.speed)
+      ]) (lib.sortOn lib.toInt (lib.attrNames switch.ports))
+    ) cabling
+  );
+
   serviceRows = lib.concatLists (
     lib.mapAttrsToList (
       name: service:
@@ -105,4 +135,24 @@ in
   upstream NixOS services from the table in `modules/fleet.nix`.
 
   ${table [ "Configuration" "Modules" "Stock services" ] serviceRows}
+
+  ## Cabling
+
+  From nixcfg `site/cabling.nix`, drafted from the UniFi controller on
+  2026-12-01; ports that were down and unidentified are left out. Machine is an
+  inventory or guest name, another switch, or the name UniFi reports for a
+  device Nix does not manage. Native is the site network a port carries
+  untagged; Tagged "all" means every other VLAN is tagged on it.
+
+  ${table [ "Switch" "Model" ] switchRows}
+
+  ${table [
+    "Switch"
+    "Port"
+    "Machine"
+    "Interface"
+    "Native"
+    "Tagged"
+    "Speed"
+  ] portRows}
 ''
