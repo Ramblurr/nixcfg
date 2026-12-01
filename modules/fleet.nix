@@ -12,6 +12,12 @@ let
     "sshd"
   ];
 
+  impliedModules = {
+    immich-worker = [ "immich" ];
+    ocis-home = [ "ocis" ];
+    ocis-work = [ "ocis" ];
+  };
+
   collectionModules = {
     mootLanFronts = [ ];
     opencloud = [ "instances" ];
@@ -159,11 +165,12 @@ let
     lib.optionals homeOps (enabledNames config.home-ops.apps)
     ++ enabledNames (config.modules.services or { })
   );
-  modules = lib.naturalSort (lib.subtractLists excludedModules enabledModules);
+  implied = lib.concatMap (module: impliedModules.${module} or [ ]) enabledModules;
+  modules = lib.naturalSort (lib.subtractLists (excludedModules ++ implied) enabledModules);
 
   isEnabled = value: value == true || (builtins.isAttrs value && value != { });
   wrappedByModule =
-    service: builtins.elem (builtins.elemAt (lib.splitString "." service.path) 1) modules;
+    service: builtins.elem (builtins.elemAt (lib.splitString "." service.path) 1) (modules ++ implied);
   stock = map (service: service.name) (
     lib.filter (
       service:
