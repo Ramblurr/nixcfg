@@ -100,9 +100,13 @@ let
     @t3_hook_not_post not method POST
     ${lib.concatMapAttrsStringSep "\n" (name: upstream: ''
       handle_path /t3/${name}/* {
-        respond @t3_hook_not_post 405
-        rewrite * /api/hooks{path}
-        reverse_proxy https://${upstream}
+        @t3_scheduled_task_hook path_regexp ^/scheduled-task:[A-Za-z0-9-]+/[A-Za-z0-9_-]+$
+        handle @t3_scheduled_task_hook {
+          respond @t3_hook_not_post 405
+          rewrite * /api/hooks{path}
+          reverse_proxy https://${upstream}
+        }
+        respond 404
       }
     '') ingressRoutes.t3HookHosts}
     handle {

@@ -231,10 +231,14 @@ pkgs.runCommand "james-caddy-source-test"
           | ($hooks | length) == 1
           and ($hooks[0] as $hook
             | [$hook | .. | objects | .handler? // empty]
-              == ["subroute", "rewrite", "rewrite", "static_response", "reverse_proxy"]
+              == ["subroute", "rewrite", "subroute", "rewrite", "static_response", "reverse_proxy", "static_response"]
+            and [$hook | .. | objects | .path_regexp? // empty | .pattern]
+              == ["^/scheduled-task:[A-Za-z0-9-]+/[A-Za-z0-9_-]+$"]
+            and [$hook | .. | objects | select(.handler == "static_response") | .status_code]
+              == [405, 404]
             and [$hook | .. | objects | select(.handler == "rewrite") | .strip_path_prefix // .uri]
               == ["/t3/quine", "/api/hooks{http.request.uri.path}"]
-            and [$hook | .. | objects | select(.handle? | arrays | any(.handler == "static_response"))]
+            and [$hook | .. | objects | select(.handle? | arrays | any(.status_code == 405))]
               == [{
                 handle: [{handler: "static_response", status_code: 405}],
                 match: [{not: [{method: ["POST"]}]}]
