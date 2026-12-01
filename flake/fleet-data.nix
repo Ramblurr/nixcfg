@@ -37,9 +37,10 @@ let
           inherit (site.net.${net}) hosts4 dhcp;
           reserved = lib.filter (reservation: reservation.hostname == name) dhcp.reservations;
         in
-        map (ipv4: { inherit net ipv4; }) (
-          hosts4.${name} or [ ] ++ map (reservation: reservation.ip-address) reserved
-        )
+        map (ipv4: {
+          inherit net ipv4;
+          interface = inventory.${entry}.siteInterface or null;
+        }) (hosts4.${name} or [ ] ++ map (reservation: reservation.ip-address) reserved)
       ) netOrder
     );
 

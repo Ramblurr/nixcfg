@@ -19,6 +19,7 @@ let
     "os"
     "showInReadme"
     "siteHostname"
+    "siteInterface"
     "managed"
     "parent"
     "hypervisor"

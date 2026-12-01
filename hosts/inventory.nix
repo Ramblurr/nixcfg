@@ -91,6 +91,7 @@ let
       cpu = "ARM Cortex-A72 (4 cores)";
       ramMiB = 2048;
       gpu = "Broadcom BCM2711 V3D";
+      siteInterface = "wlan0";
     };
     peirce = {
       # Charles Sanders Peirce - https://en.wikipedia.org/wiki/Charles_Sanders_Peirce
@@ -152,6 +153,7 @@ let
       cpu = "Intel Core i5-10310U";
       ramMiB = 16384;
       gpu = "Intel UHD Graphics";
+      siteHostname = "laptop-lenovo-wired";
     };
     witt = {
       # Ludwig Wittgenstein - https://en.wikipedia.org/wiki/Ludwig_Wittgenstein
@@ -181,6 +183,7 @@ let
       showInReadme = false;
       isRpi = true;
       board = "Raspberry Pi 4"; # hosts/wyoming-satellite-bedroom/hardware.nix
+      siteInterface = "wlan0";
     };
     zigbee2mqtt = {
       purpose = "Zigbee controller";

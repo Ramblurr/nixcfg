@@ -16,7 +16,19 @@ let
     nspawn = "nspawn";
   };
 
-  formatAddress = address: if address == null then "" else "${address.ipv4} (${address.net})";
+  formatAddress =
+    address:
+    if address == null then
+      ""
+    else
+      "${address.ipv4} (${
+        lib.concatStringsSep ", " (
+          lib.filter (part: part != null) [
+            address.net
+            address.interface
+          ]
+        )
+      })";
 
   table =
     header: rows:
@@ -76,7 +88,8 @@ in
   What runs where, generated from nixcfg `hosts/inventory.nix`, the site
   networks and each NixOS configuration's `fleet.facts` (`modules/fleet.nix`).
   Addresses are the first static or DHCP-reserved site address, preferring the
-  prim, mgmt, svc and data networks.
+  prim, mgmt, svc and data networks, with the interface when the inventory
+  names it.
 
   ## Hosts
 
