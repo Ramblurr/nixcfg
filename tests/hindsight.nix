@@ -345,6 +345,13 @@ pkgs.testers.runNixOSTest {
         }
         {
           assertion =
+            lib.elem "HINDSIGHT_API_STARTUP_WAIT_SECONDS=900" app.containerConfig.Environment
+            && app.containerConfig.HealthStartPeriod == "900s"
+            && app.serviceConfig.TimeoutStartSec == "900s";
+          message = "The image's startup wait must match the unit's start window, so long migrations are not killed at 300s.";
+        }
+        {
+          assertion =
             lib.elem "HINDSIGHT_API_LLM_PROVIDER=openai" app.containerConfig.Environment
             && lib.elem "HINDSIGHT_API_LLM_MODEL=gpt-5-mini" app.containerConfig.Environment
             && lib.elem "HINDSIGHT_API_RETAIN_LLM_PROVIDER=openai" app.containerConfig.Environment
@@ -573,7 +580,7 @@ pkgs.testers.runNixOSTest {
           assertion =
             options.modules.services.hindsight.image.default
             # renovate: docker-image
-            == "ghcr.io/vectorize-io/hindsight:1.1.0@sha256:50311d02b4d5d2b7c5242bd336edf8735df8374eaad496a92f49c83b37d2aa06";
+            == "ghcr.io/vectorize-io/hindsight:1.3.0@sha256:469ca4b49bf3863ec383cc0c509483bb58180def7c6ae0e6a592dc27369c9ff5";
           message = "The production Hindsight image must remain pinned.";
         }
         {

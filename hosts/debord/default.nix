@@ -156,6 +156,7 @@ in
       #HINDSIGHT_API_RETAIN_BATCH_ENABLED = "true";
       HINDSIGHT_API_RETAIN_LLM_MAX_CONCURRENT = "8";
       HINDSIGHT_API_WORKER_MAX_SLOTS = "4";
+      HINDSIGHT_API_ENABLE_KB = "false";
     };
     banks.main.config = import ./hindsight-main-bank.nix { inherit lib; };
   };

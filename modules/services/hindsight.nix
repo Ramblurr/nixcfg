@@ -141,6 +141,7 @@ let
   usesCerebras = lib.any (profile: profile.baseUrl == cerebrasBaseUrl) (
     builtins.attrValues llmOperations
   );
+  startupSeconds = 900;
   dbEnvironmentFile = config.sops.templates."hindsight-db.env".path;
   appEnvironmentFile = config.sops.templates."hindsight-app.env".path;
   codexAuthDir = "${cfg.dataDir}/codex";
@@ -248,7 +249,7 @@ in
     image = lib.mkOption {
       type = lib.types.str;
       # renovate: docker-image
-      default = "ghcr.io/vectorize-io/hindsight:1.1.0@sha256:50311d02b4d5d2b7c5242bd336edf8735df8374eaad496a92f49c83b37d2aa06";
+      default = "ghcr.io/vectorize-io/hindsight:1.3.0@sha256:469ca4b49bf3863ec383cc0c509483bb58180def7c6ae0e6a592dc27369c9ff5";
       description = "Hindsight standalone container image.";
     };
 
@@ -513,12 +514,13 @@ in
             Restart = "on-failure";
             RestartMode = "direct";
             RestartSec = "5s";
-            TimeoutStartSec = "900s";
+            TimeoutStartSec = "${toString startupSeconds}s";
             TimeoutStopSec = "120s";
           };
           containerConfig = {
             Image = cfg.image;
             ContainerName = "hindsight";
+            StopTimeout = 75;
             Network = "hindsight.network";
             EnvironmentFile = [ appEnvironmentFile ];
             Environment = [
@@ -530,6 +532,7 @@ in
               "HINDSIGHT_API_PORT=8888"
               "HINDSIGHT_CP_DATAPLANE_API_URL=http://127.0.0.1:8888"
               "HINDSIGHT_API_TENANT_EXTENSION=hindsight_api.extensions.builtin.tenant:ApiKeyTenantExtension"
+              "HINDSIGHT_API_STARTUP_WAIT_SECONDS=${toString startupSeconds}"
             ]
             ++ providerEnvironment
             ++ lib.optionals usesCodexOAuth [
@@ -548,8 +551,7 @@ in
             HealthInterval = "30s";
             HealthTimeout = "10s";
             HealthRetries = 5;
-            # Startup runs schema migrations, including large-table index rebuilds.
-            HealthStartPeriod = "900s";
+            HealthStartPeriod = "${toString startupSeconds}s";
             HealthOnFailure = "kill";
           };
         };
