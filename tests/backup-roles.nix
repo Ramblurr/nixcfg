@@ -36,7 +36,13 @@ let
   ruleMethod = rule: builtins.elemAt rule (if isLocal rule then 3 else 4);
   listField = field: lib.splitString "," field;
 
-  databasusAddress = builtins.head configurations.dewey.config.site.net.mgmt.hosts4.mali;
+  mgmtHosts = configurations.dewey.config.site.net.mgmt.hosts4;
+  databasusAddress = builtins.head mgmtHosts.mali;
+  outsideAddresses = lib.unique (
+    lib.subtractLists [ databasusAddress ] (
+      lib.concatLists (builtins.attrValues (removeAttrs mgmtHosts [ "mali" ])) ++ [ "203.0.113.1" ]
+    )
+  );
   ipv4 = import ../lib/ipv4.nix { inherit lib; };
   containsAddress =
     cidr: address:
@@ -61,7 +67,7 @@ let
     isLocal rule == probe.local
     && databaseMatches
     && (builtins.elem "all" users || builtins.elem probe.user users)
-    && (probe.local || containsAddress (builtins.elemAt rule 3) databasusAddress);
+    && (probe.local || containsAddress (builtins.elemAt rule 3) probe.from);
   decision =
     rules: probe:
     let
@@ -125,7 +131,13 @@ let
                 probe = database: {
                   inherit local database;
                   user = role;
+                  from = databasusAddress;
                 };
+                outsideProbes = lib.optionals (!local) (
+                  lib.concatMap (
+                    from: map (database: probe database // { inherit from; }) (lib.subtractLists keywords candidates)
+                  ) outsideAddresses
+                );
               in
               map (database: "${host}/${instanceName}: ${role} cannot reach ${database}") (
                 builtins.filter (database: decision rules (probe database) != "scram-sha-256") allowed
@@ -134,6 +146,9 @@ let
                 builtins.filter (database: decision (rules ++ catchAll) (probe database) != "reject") (
                   lib.subtractLists (allowed ++ keywords) candidates
                 )
+              )
+              ++ map (probe: "${host}/${instanceName}: ${role} reaches ${probe.database} from ${probe.from}") (
+                builtins.filter (probe: decision rules probe != "reject") outsideProbes
               );
           in
           map (role: "${host}/${instanceName}: undeclared backup role ${role}") (
@@ -167,6 +182,7 @@ let
                 "logical"
               ]
               && (settings.max_wal_senders or 10) > 0
+              && (settings.max_replication_slots or 10) > 0
             )
           ) "${host}/${instanceName}"
         ) hostRoles
@@ -226,9 +242,9 @@ assert lib.assertMsg (lib.all (
   host: roleUnits host != { }
 ) hosts) "Every listed host must provision at least one Databasus role";
 assert lib.assertMsg (hbaFailures == [ ])
-  "Backup roles must reach exactly the databases they back up from Databasus's address: ${lib.concatStringsSep "; " hbaFailures}";
+  "Backup roles must reach exactly the databases they back up, only from Databasus's address: ${lib.concatStringsSep "; " hbaFailures}";
 assert lib.assertMsg (walFailures == [ ])
-  "PostgreSQL instances with a replicating backup role need summarize_wal, wal_level replica and WAL senders: ${toString walFailures}";
+  "PostgreSQL instances with a replicating backup role need summarize_wal, wal_level replica, WAL senders and replication slots: ${toString walFailures}";
 assert lib.assertMsg (credentialFailures == [ ])
   "Backup role setup units must load the credentials they read from the 1Password provider: ${toString credentialFailures}";
 assert lib.assertMsg (davisFailures == [ ])
