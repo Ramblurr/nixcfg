@@ -66,9 +66,18 @@
 
 (defn- guest-service [target] (str "microvm@" (:name target) ".service"))
 
-(defn- guest-system-cmd [target]
-  (str "ssh -n -o BatchMode=yes -o ConnectTimeout=5 " (q (str "root@" (get-in target [:guest :vsock])))
-       " readlink -e /run/current-system 2>/dev/null"))
+(defn- guest-cmd
+  "Returns shell for the VM host that runs `cmd` in guest `target` over VSOCK only if the guest there
+  has the target's name as its host name. Another guest answering at that address runs nothing."
+  [target cmd]
+  (str "ssh -n -o BatchMode=yes -o ConnectTimeout=5 " (q (str "root@" (get-in target [:guest :vsock]))) " "
+       (q (str "[ \"$(cat /proc/sys/kernel/hostname)\" = " (q (:name target)) " ] && " cmd))))
+
+(defn- guest-system-cmd
+  "Returns shell for the VM host that prints the system guest `target` runs, or nothing when the guest
+  does not answer as itself."
+  [target]
+  (str (guest-cmd target "readlink -e /run/current-system") " 2>/dev/null"))
 
 (defn- rollback-script
   "Moves the runner links from `from` to `to` once `to` can boot a system. First saves the pin on the
@@ -102,7 +111,10 @@
                              :profile                 (str "nix-env -p /nix/var/nix/profiles/system --set " (q out))
                              :switch-to-configuration (str (q (str out "/bin/switch-to-configuration")) " " action)
                              :program                 (str (q (str out "/" (:program target))) " " action " " (q out))
-                             :hot-switch              (str (q (str (get-in target [:guest :switch :out]) "/bin/microvm-switch"))
+                             :hot-switch              (str (guest-cmd target "true") " || { echo "
+                                                           (q (str (get-in target [:guest :vsock]) " does not answer as " (:name target)))
+                                                           " >&2; exit 1; }\n"
+                                                           (q (str (get-in target [:guest :switch :out]) "/bin/microvm-switch"))
                                                            " " (q (str "root@" (get-in target [:guest :vsock]))) " " action)
                              :install                 (str "bash -e <<'NIXCFG_INSTALL'\n" install-script "\nNIXCFG_INSTALL\n"
                                                            "rm -f " (q (str (state-dir target) "/rollback-pin")))

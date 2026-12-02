@@ -222,7 +222,7 @@
         sys-b (world/system! w "guest-b")
         state (fs/path w "microvms" "g")]
     (world/machine! w "dewey" host)
-    (world/machine! w "vm-g" sys-b)
+    (world/machine! w "vm-g" sys-b :hostname "g")
     (doseq [[runner sys mem] [["runner-a" (if same-system? sys-b sys-a) 512] ["runner-b" sys-b 1024]]]
       (fs/create-dirs (fs/path w runner "bin"))
       (spit (str (fs/path w runner "bin" "microvm-run")) (str "exec qemu -m " mem " -append 'init=" sys "/init'\n")))
@@ -1060,6 +1060,28 @@
               :systems {:after {:current sys-b :runner {:current runner-b :old runner-a}}}}
              (select-keys (first (world/records w)) [:id :kind :revision :outcome :systems])))
       (is (nil? (unit-files w "dewey"))))))
+
+(deftest takes-no-state-from-a-guest-that-answers-as-another
+  (let [{:keys [w runner-a runner-b]} (guest-world)
+        sys-h (world/system! w "guest-h")
+        sha   (world/git-rev w "main~1")]
+    (world/targets! w (saved-targets w) sha)
+    (testing "the guest's endpoint now answers as guest h"
+      (spit (str (fs/path w "m" "vm-g" "hostname")) "h\n")
+      (fs/delete (fs/path w "m" "vm-g" "run" "current-system"))
+      (fs/create-sym-link (fs/path w "m" "vm-g" "run" "current-system") sys-h)
+      (testing "collect records its running system as unknown"
+        (world/unit! w "dewey" (str "deploy install g rev " sha " run r1 by t3 thread-9 via swamp") :done 0)
+        (let [[disposition _ record] (answer (world/deploy w ["collect" "dewey" "--record-only" "--run-id" "r1"] :env as-agent))]
+          (is (= ["unknown" {:current nil :runner {:current runner-b :old runner-a}}] [disposition (get-in record [:systems :after])])))
+        (is (= 0 (:exit (world/deploy w ["--direct" "collect" "dewey"] :env as-agent))))
+        (is (= {:current nil :runner {:current runner-b :old runner-a}} (get-in (first (world/records w)) [:systems :after]))))
+      (testing "diff cannot read its running system"
+        (is (= 1 (:exit (world/deploy w ["diff" "g"] :env as-agent)))))
+      (testing "a hot switch does not switch it"
+        (let [{:keys [exit out]} (world/deploy w (into ["test" "g"] direct) :env as-agent)]
+          (is (= 1 exit) out))
+        (is (not (fs/exists? (fs/path w "activations"))) "guest h ran no switch")))))
 
 (deftest clears-nothing-when-it-cannot-read-the-unit
   (doseq [fault ["show-fails" "show-empty"]]

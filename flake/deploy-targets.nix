@@ -47,6 +47,8 @@ builtins.mapAttrs (
         fail "guest host is itself a guest"
       else if !(builtins.hasAttr name (machineConfig.modules.microvm-host.guests or { })) then
         fail "guest is not registered on ${machine}"
+      else if config.networking.hostName != name then
+        fail "guest host name must be its name; the engine checks it on every VSOCK read"
       else
         {
           inherit vsock;

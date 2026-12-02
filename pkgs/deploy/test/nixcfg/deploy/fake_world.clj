@@ -166,11 +166,13 @@
     (str dir)))
 
 (defn machine!
-  "Creates machine `m` running `system`, with `units` or [[healthy]] ones, booted as `boot-<m>`."
-  [w m system & {:keys [units] :or {units healthy}}]
+  "Creates machine `m` running `system`, with `units` or [[healthy]] ones, booted as `boot-<m>`.
+  Its host name is `hostname`, by default `m`."
+  [w m system & {:keys [units hostname] :or {units healthy}}]
   (let [dir (fs/path w "m" m)]
     (fs/create-dirs dir)
     (spit (str (fs/path dir "boot_id")) (str "boot-" m "\n"))
+    (spit (str (fs/path dir "hostname")) (str (or hostname m) "\n"))
     (fs/create-dirs (fs/path dir "run"))
     (fs/create-dirs (fs/path dir "profiles"))
     (doseq [link ["run/current-system" "run/booted-system" "profiles/system"]]

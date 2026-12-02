@@ -34,6 +34,7 @@ let
           installOnHost = pkgs.writeText "${name}-install" "";
         };
       };
+      networking.hostName = name;
       system.build.toplevel = pkgs.writeText "${name}-system" "";
     } extra;
   };
@@ -93,6 +94,7 @@ assert rejects { immich-home.config.modules.microvm-guest.host = "missing"; };
 assert rejects { immich-home.config.modules.microvm-guest.host = "ward"; };
 assert rejects { immich-home.config.microvm.vsock.ssh.enable = false; };
 assert rejects { immich-home.config.microvm.hypervisor = "unsupported"; };
+assert rejects { immich-home.config.networking.hostName = "ward"; };
 assert rejectsWithoutHostOption "modules";
 assert rejectsWithoutHostOption "programs";
 import ./lib/deploy-target-schema.nix { inherit pkgs targets; }
