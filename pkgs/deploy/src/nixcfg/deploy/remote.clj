@@ -28,9 +28,8 @@
      :control-dir (when-not local? (str (fs/create-temp-dir {:dir base :prefix "nixcfg-deploy."})))}))
 
 (defn ssh-opts [{:keys [control-dir]}]
-  ["-o" "ConnectTimeout=5" "-o" "ServerAliveInterval=5" "-o" "ServerAliveCountMax=2"
-   "-o" "ControlMaster=auto" "-o" (str "ControlPath=" control-dir "/cm-%C")
-   "-o" "ControlPersist=300"])
+  ["-o" "ConnectTimeout=5" "-o" "ServerAliveInterval=5" "-o" "ServerAliveCountMax=2" "-o" "ControlMaster=auto"
+   "-o" (str "ControlPath=" control-dir "/cm-%C") "-o" "ControlPersist=300"])
 
 (defn- ssh-target [conn] (str "root@" (:alias conn)))
 
@@ -44,8 +43,7 @@
 (defn- kill!
   "Stops `proc` and the processes under it: TERM, then KILL after 2 s. Waits at most 3 s."
   [proc]
-  (let [handle (.toHandle ^Process (:proc proc))
-        tree   (cons handle (iterator-seq (.iterator (.descendants handle))))]
+  (let [tree (cons (.toHandle ^Process (:proc proc)) (iterator-seq (.iterator (.descendants ^Process (:proc proc)))))]
     (run! #(.destroy ^java.lang.ProcessHandle %) tree)
     (when-not (deref proc 2000 nil)
       (run! #(.destroyForcibly ^java.lang.ProcessHandle %) tree)
@@ -66,10 +64,9 @@
          (concat ["timeout" (str (/ ms 1000.0)) "ssh"] (ssh-opts conn) ["-O" "exit" (ssh-target conn)])))
 
 (defn run
-  "Runs `script` with bash on the machine and returns `{:exit :out :err}`.
-  An attempt ends after 25 s. Over SSH a failed or stalled attempt (exit 255
-  or 124) is tried again. Nothing runs past `deadline` ([[now-ms]], default
-  120 s from now) or after `give-up?` holds. `once?` makes one attempt only."
+  "Runs `script` with bash on the machine and returns `{:exit :out :err}`. An attempt ends after 25 s;
+  over SSH a failed or stalled one (exit 255 or 124) is tried again unless `once?`. Nothing runs
+  past `deadline` ([[now-ms]], default 120 s from now) or after `give-up?` holds."
   [conn script & {:keys [in deadline once? give-up?] :or {give-up? (constantly false)}}]
   (let [deadline (or deadline (+ (now-ms) reconnect-ms))
         left     #(- deadline (now-ms))]
@@ -84,24 +81,17 @@
               (recur))
             result))))))
 
-(defn release!
-  "Ends the lock `holder` of [[lock!]]."
-  [holder]
-  (.close (:in holder))
-  (when-not (deref holder 5000 nil) (kill! holder)))
-
 (defn lock!
-  "Takes the flock on `file` on the machine without waiting and holds it until
-  [[release!]]. Returns the holder, or nil when another process holds the lock."
+  "Takes the flock on `file` on the machine without waiting. Returns a function that releases it,
+  or nil when another process holds it."
   [conn file]
-  (let [holder (apply p/process {:err :string}
-                      (argv conn (str "exec 9>>" (quote-arg file) " || exit 1\nflock -n 9 || { echo busy; exit 0; }\n"
-                                      "echo held\nexec cat >/dev/null")))
-        line   (deref (future (.readLine (io/reader (:out holder)))) 25000 nil)]
-    (case line
-      "held" holder
+  (let [holder  (apply p/process {:err :string} (argv conn (str "exec 9>>" (quote-arg file) " || exit 1\nflock -n 9 || "
+                                                                "{ echo busy; exit 0; }\necho held\nexec cat >/dev/null")))
+        release #(do (.close (:in holder)) (or (deref holder 5000 nil) (kill! holder)))]
+    (case (deref (future (.readLine (io/reader (:out holder)))) 25000 nil)
+      "held" release
       "busy" nil
-      (do (release! holder) (throw (ex-info (str "cannot take the activation lock on " (:machine conn)) {}))))))
+      (do (release) (throw (ex-info (str "cannot take the activation lock on " (:machine conn)) {}))))))
 
 (defn- checked
   "Returns the trimmed stdout of process `result`, or throws `what` failed."
@@ -129,8 +119,7 @@
   (fs/set-posix-file-permissions (fs/path dir cmd) "rwxr-xr-x"))
 
 (defn install-script!
-  "Runs the guest `installer` here and returns the script it would run on the
-  machine. The installer still copies its derivations there."
+  "Runs the guest `installer` here and returns the script it would run on the machine, to which it copies."
   [conn installer]
   (let [dir      (fs/create-temp-dir {:prefix "nixcfg-install."})
         captured (str (fs/path dir "script"))

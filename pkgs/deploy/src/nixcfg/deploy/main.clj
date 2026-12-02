@@ -98,8 +98,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     out))
 
 (defn- targets
-  "Evaluates each named target once at commit `rev` of this checkout. Refuses
-  an unknown name, or with `skip-unknown?` leaves it out."
+  "Evaluates each named target once at commit `rev`. Refuses an unknown name, or skips it if `skip-unknown?`."
   [rev names & [skip-unknown?]]
   (let [flake (str "git+file://" (git "rev-parse" "--show-toplevel") "?rev=" (:sha rev))
         known (set (json/parse-string (nix-eval flake "deployTargets" "--json" "--apply" "builtins.attrNames")))]
