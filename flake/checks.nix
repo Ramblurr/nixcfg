@@ -135,6 +135,7 @@ let
     };
     james-caddy = import ../tests/james-caddy.nix { inherit inputs pkgs; };
     james-guide-acme = import ../tests/james-guide-acme.nix { inherit inputs pkgs; };
+    swamp-hooks-ingress = import ../tests/swamp-hooks-ingress.nix { inherit inputs pkgs; };
     static-sites = import ../tests/static-sites.nix { inherit inputs pkgs; };
     static-sites-vm = import ../tests/static-sites-vm.nix { inherit inputs pkgs; };
     james-webhook = import ../tests/james-webhook.nix { inherit inputs pkgs; };
