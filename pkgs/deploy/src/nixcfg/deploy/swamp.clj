@@ -177,8 +177,8 @@
 (defn run-method!
   "Runs `method` of `machine`'s definition in `repo` with `input` as data, waiting up to `timeout-ms`
   for the machine's lock. Passes each line the method logs to `on-line`, and says when it holds the lock.
-  Swamp runs in a process group of its own and writes to files, so it finishes the method and records it
-  even when this command ends first; with `detach?` a Ctrl-C says so.
+  Swamp writes to files, and a Ctrl-C stops it with this command, unless `detach?`: then Swamp runs in a
+  process group of its own, so it finishes the method and records it even when this command ends first.
   Returns `{:exit :disposition :error :interrupted?}`: Swamp's exit code, the method's disposition line
   parsed, if it printed one, what Swamp said went wrong, and whether a Ctrl-C stopped a detached run
   before Swamp started. Throws when the method printed more than one disposition line."
@@ -217,7 +217,7 @@
                           (let [proc (start (concat ["bash" "--noprofile" "--norc" "-c" own-group "bash" (str started)] argv))]
                             (deliver promised proc)
                             (follow proc))))
-              [(follow (start (concat ["bash" "--noprofile" "--norc" "-c" own-group "bash" (str started)] argv))) false])
+              [(follow (start argv)) false])
             err (slurp err)]
         (when (< 1 (count @dispositions))
           (throw (ex-info (str "Swamp's " method " method printed " (count @dispositions) " disposition lines; it prints one") {})))

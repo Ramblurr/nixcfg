@@ -38,8 +38,9 @@ Commands
 
 A change takes the Swamp lock of the target's machine, deploy-<machine>, in
 the worktree that has main checked out. A busy or held machine is refused
-before anything is built. Ctrl-C leaves a running deploy to Swamp, which
-finishes and records it; a second Ctrl-C stops watching.
+before anything is built. Ctrl-C leaves a running deploy or rollback to
+Swamp, which finishes and records it; a second Ctrl-C stops watching. Ctrl-C
+stops release, import and status, with their Swamp run.
 
 For the Swamp method, each ending with a JSON disposition line
   engine          Deploy one evaluated target.
