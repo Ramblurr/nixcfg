@@ -2,6 +2,7 @@
   (:require
    [babashka.fs :as fs]
    [babashka.process :as p]
+   [cheshire.core :as json]
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
    [nixcfg.deploy.fake-world :as world]))
@@ -259,3 +260,17 @@
       (is (= "activation keeps running on peirce; Ctrl-C again to stop watching" (line lines "interrupt")))
       (is (= "unknown" (:outcome (first (world/records w)))))
       (is (= "activating\n" (slurp (str (fs/path w "m" "peirce" "unit" "state"))))))))
+
+(deftest runs-one-target-for-the-swamp-method
+  (let [{:keys [w new]} (world-with)
+        target (str (fs/path w "targets" "peirce.json"))
+        {:keys [exit lines]} (world/deploy w ["engine" "--target-json" target "--action" "switch" "--run-id" "r9"
+                                              "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"])
+        events (map #(json/parse-string % true) lines)]
+    (is (= 0 exit))
+    (is (every? #(= #{:label :text} (set (keys %))) (butlast events)))
+    (is (= {:id "r9" :path "swamp" :by {:actor "agent" :label "t3 thread-2"} :revision {:sha "abc"}
+            :outcome "succeeded" :systems {:current new :profile new}}
+           (-> (select-keys (last events) [:id :path :by :revision :outcome :systems])
+               (update :systems :after))))
+    (is (= [] (world/records w)))))
