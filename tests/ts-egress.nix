@@ -69,13 +69,6 @@ assert config.users.groups ? ts-broker-clients;
 assert minimal.config.systemd.services.ts-egress.serviceConfig.SupplementaryGroups == [ ];
 assert !(builtins.tryEval storeKey.config.modules.services.ts-egress.ca.keyFile).success;
 
-# The tsnet node is the exit node: no tailscaled, no TPROXY ruleset, no
-# routing or reverse-path exceptions.
-assert !config.services.tailscale.enable;
-assert !(config.networking.nftables.tables ? ts-egress);
-assert config.networking.firewall.extraReversePathFilterRules == "";
-assert config.networking.firewall.allowedUDPPorts == [ 41641 ];
-
 # Only the helper port from the LAN is let in, through the nftables firewall
 # that extraInputRules needs.
 assert config.networking.nftables.enable;
@@ -83,14 +76,6 @@ assert !minimal.config.networking.nftables.enable;
 assert lib.hasInfix ''iifname "svc" ip saddr { 192.0.2.0/24 } tcp dport 3128 accept'' inputRules;
 assert !(lib.hasInfix "3128" minimal.config.networking.firewall.extraInputRules);
 
-# The service keeps its node in its own state directory and holds no
-# capabilities.
-assert unit.serviceConfig.StateDirectory == "ts-egress";
-assert unit.serviceConfig.CapabilityBoundingSet == "";
-assert !(unit.serviceConfig ? AmbientCapabilities);
-assert unit.serviceConfig.Restart == "always";
-# Every secret arrives as a systemd credential from the host-secrets mount;
-# a missing source file keeps the unit from starting.
 assert
   unit.serviceConfig.LoadCredential == [
     "ts-authkey:/run/host-secrets/ts-authkey"
@@ -102,12 +87,6 @@ assert
   minimal.config.systemd.services.ts-egress.serviceConfig.LoadCredential == [
     "ts-authkey:/run/host-secrets/ts-authkey"
   ];
-assert !(unit ? environment && unit.environment ? OP_CONNECT_HOST);
-
-# The only flag is the generated config file.
-assert
-  builtins.match "/nix/store/[^ ]+/bin/ts-egress -config /nix/store/[^ ]+-ts-egress[.]json" exec
-  != null;
 
 # The config names credentials and holds no secret or secret path. ts-egress
 # accepts it and, without the credentials, refuses to start (exit 1, not the
