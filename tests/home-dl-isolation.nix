@@ -96,7 +96,7 @@ let
             parsed "ip netns exec ${lib.escapeRegex name} ip route add default via ${lib.escapeRegex (addressOf namespace.hostAddr)}"
             != [ ]
           && covers "ip rule add priority [0-9]+ from ([0-9./]+) table ${table}"
-          && covers "ip route replace ([0-9./]+) dev ${lib.escapeRegex namespace.hostIface}( src [0-9.]+)? table ${table}"
+          && covers "ip route replace ([0-9./]+) dev ${lib.escapeRegex namespace.hostIface}( src ${lib.escapeRegex (addressOf namespace.hostAddr)})? table ${table}"
           &&
             parsed "ip route replace default via ${lib.escapeRegex gateway} dev ${lib.escapeRegex interface} table ${table}"
             != [ ]
@@ -120,7 +120,7 @@ assert lib.assertMsg (lib.all (
 assert lib.assertMsg (orderingFailures == [ ])
   "Services trusting Caddy's external authentication need a protected route, a private namespace, and must start after nftables: ${toString orderingFailures}";
 assert lib.assertMsg (egressFailures == [ ])
-  "Namespaces with private egress must default through the host veth, source-route their address into their table, which routes back through the veth and defaults via their gateway on-link on their egress interface (not ${managementInterface}), and be masqueraded only out that interface: ${toString egressFailures}";
+  "Namespaces with private egress must default through the host veth, source-route their address into their table, which routes back through the veth (from the host's veth address, if it names a source) and defaults via their gateway on-link on their egress interface (not ${managementInterface}), and be masqueraded only out that interface: ${toString egressFailures}";
 pkgs.runCommand "home-dl-isolation"
   {
     nativeBuildInputs = [
