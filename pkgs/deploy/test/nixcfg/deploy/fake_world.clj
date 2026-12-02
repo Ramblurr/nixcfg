@@ -255,6 +255,7 @@
                       :extra-env (merge {"W"                w
                                          "PATH"             (str w "/bin:" (System/getenv "PATH"))
                                          "XDG_STATE_HOME"   (str w "/state")
+                                         "XDG_RUNTIME_DIR"  (str w "/runtime")
                                          "T3CODE_THREAD_ID" ""
                                          "DEPLOY_BY"        ""}
                                         env)

@@ -248,22 +248,50 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   (when (and (contains? opts :run-id) (not (run-id? (:run-id opts))))
     (stop! 1 "error" (str command " needs --run-id of letters, digits and . _ : - only"))))
 
+(defn engine-pid-file
+  "Returns the file that names the pid of run `id`'s engine on this controller, where the Swamp method
+  looks for an engine of a run it finds orphaned, to stop it before it fences the run."
+  [id]
+  (let [runtime (or (not-empty (System/getenv "XDG_RUNTIME_DIR"))
+                    (str "/run/user/" (str/trim (:out (sh "id" "-u")))))]
+    (str (fs/path runtime "nixcfg-deploy" (str "engine-" id ".pid")))))
+
+(defn- with-pid-file
+  "Calls `f` with this process's pid in run `id`'s [[engine-pid-file]], and removes the file when `f`
+  returns or the process ends. A pid file it cannot write is a warning: the fence still holds the run."
+  [id f]
+  (let [file   (engine-pid-file id)
+        remove #(fs/delete-if-exists file)
+        hook   (Thread. ^Runnable remove)]
+    (try
+      (fs/create-dirs (fs/parent file))
+      (let [tmp (fs/create-temp-file {:dir (fs/parent file) :prefix (str ".engine-" id ".") :suffix ".tmp"})]
+        (spit (str tmp) (str (.pid (java.lang.ProcessHandle/current)) "\n"))
+        (fs/move tmp file {:replace-existing true :atomic-move true}))
+      (.addShutdownHook (Runtime/getRuntime) hook)
+      (catch Exception e (say "warning" (str "cannot write the engine pid file " file ": " (ex-message e)))))
+    (try (f)
+         (finally (remove)))))
+
 (defn- engine-entry
   "Runs one target for the Swamp method. Prints JSON lines: events, `{progress}` with the run record
-  each time it is saved, and the disposition with the final record last."
+  each time it is saved, and the disposition with the final record last. Names its pid in the run's
+  [[engine-pid-file]] while it runs."
   [{{:keys [target-json action run-id by actor revision path reason] :as opts} :opts}]
   (need! "engine" opts :target-json :action :run-id :by :revision)
   (when-not (changes action) (stop! 1 "error" (str "engine cannot " action)))
   (when-not (:sha (try (json/parse-string revision true) (catch Exception _ nil)))
     (stop! 1 "error" "engine needs --revision with the deployed commit's sha"))
-  (let [target (json/parse-string (slurp target-json) true)]
-    (or (unattended-casey (:approval target) (:name target) run-id)
-        (let [record (engine/new-record target action {:id run-id :by {:actor (or actor "agent") :label by}
-                                                       :rev (json/parse-string revision true)
-                                                       :path (or path "swamp") :reason reason})
-              {:keys [record exit disposition]} (engine/run-target! target action record
-                                                                    (make-io say #(println (json/generate-string {:progress %})) false))]
-          (answer (or disposition (if (= 75 exit) "busy" (outcome-dispositions (:outcome record)))) run-id record :exit exit)))))
+  (with-pid-file run-id
+    (fn []
+      (let [target (json/parse-string (slurp target-json) true)]
+        (or (unattended-casey (:approval target) (:name target) run-id)
+            (let [record (engine/new-record target action {:id run-id :by {:actor (or actor "agent") :label by}
+                                                           :rev (json/parse-string revision true)
+                                                           :path (or path "swamp") :reason reason})
+                  {:keys [record exit disposition]} (engine/run-target! target action record
+                                                                        (make-io say #(println (json/generate-string {:progress %})) false))]
+              (answer (or disposition (if (= 75 exit) "busy" (outcome-dispositions (:outcome record)))) run-id record :exit exit)))))))
 
 (defn- engine-clear
   "Clears the ended activation unit of a run whose record the Swamp method has stored. Answers

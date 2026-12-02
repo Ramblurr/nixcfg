@@ -367,6 +367,42 @@
     (is (nil? (unit-files w "peirce")))
     (is (not (fs/exists? (fs/path w "activations"))))))
 
+(defn- pid-file [w id] (fs/path w "runtime" "nixcfg-deploy" (str "engine-" id ".pid")))
+
+(deftest names-its-run-in-a-pid-file-while-it-runs
+  (let [{:keys [w]} (world-with)
+        _    (spit (str (fs/path w "hold-copy")) "")
+        proc (world/start w ["engine" "--target-json" (str (fs/path w "targets" "peirce.json")) "--action" "switch"
+                             "--run-id" "r7" "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"])]
+    (while (and (not (fs/exists? (fs/path w "copy-held"))) (.isAlive (:proc proc))) (Thread/sleep 100))
+    (let [pid (str/trim (slurp (str (pid-file w "r7"))))]
+      (is (= (str (.pid (:proc proc))) pid) "the pid of the engine process the Swamp method started")
+      (is (some #{"r7"} (str/split (slurp (str "/proc/" pid "/cmdline")) #"\x00"))
+          "its command line names the run as one argument"))
+    (spit (str (fs/path w "release-copy")) "")
+    (is (= 0 (:exit @proc)) (:out @proc))
+    (is (not (fs/exists? (pid-file w "r7"))) "it is gone once the engine exits"))
+  (testing "a failed run removes it too"
+    (let [{:keys [w]} (world-with)]
+      (spit (str (fs/path w "copy-fails")) "")
+      (is (= 1 (last (answer (engine w "peirce" "r8")))))
+      (is (not (fs/exists? (pid-file w "r8"))))))
+  (testing "without XDG_RUNTIME_DIR it is under /run/user/<uid>"
+    (let [{:keys [w]} (world-with)
+          dir  (str "/run/user/" (str/trim (:out (p/shell {:out :string} "id" "-u"))) "/nixcfg-deploy")
+          id   (str "r9-" (System/nanoTime))
+          file (fs/path dir (str "engine-" id ".pid"))
+          _    (spit (str (fs/path w "hold-copy")) "")
+          proc (world/start w ["engine" "--target-json" (str (fs/path w "targets" "peirce.json")) "--action" "switch"
+                               "--run-id" id "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"]
+                            :env {"XDG_RUNTIME_DIR" nil})]
+      (while (and (not (fs/exists? (fs/path w "copy-held"))) (.isAlive (:proc proc))) (Thread/sleep 100))
+      (when (fs/writable? (fs/parent dir))
+        (is (= (str (.pid (:proc proc))) (str/trim (slurp (str file))))))
+      (spit (str (fs/path w "release-copy")) "")
+      (is (= 0 (:exit @proc)) (:out @proc))
+      (is (not (fs/exists? file))))))
+
 (deftest reads-the-fence-under-the-submission-lock
   (let [{:keys [w]} (world-with)
         lock    (fs/path w "m" "peirce" "run" "nixcfg-activate.lock")
