@@ -61,10 +61,9 @@
       guestNames = builtins.attrNames (
         lib.filterAttrs (_: type: type == "directory") (builtins.readDir ../guests)
       );
-      guests = (lib.genAttrs guestNames (_name: { })) // {
-        # set guest overrides
-        # hello-world = { system ...};
-      };
+      guests = lib.genAttrs guestNames (_name: {
+        system = "x86_64-linux";
+      });
       guestHosts = {
         immich-home = "dewey";
         opencloud-home = "dewey";
