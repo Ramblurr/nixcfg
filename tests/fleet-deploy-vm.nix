@@ -1,0 +1,255 @@
+{ pkgs }:
+let
+  inherit (pkgs) lib;
+  sshKeys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
+
+  system =
+    name: body:
+    pkgs.runCommand "fake-system-${name}" { } ''
+      mkdir -p "$out/bin"
+      ln -s /run/booted-system/sw "$out/sw"
+      for f in kernel initrd kernel-params; do ln -s "/run/booted-system/$f" "$out/$f"; done
+      cat > "$out/bin/switch-to-configuration" <<'EOF'
+      #!${pkgs.runtimeShell}
+      set -e
+      PATH=/run/booted-system/sw/bin
+      self=$(dirname "$(dirname "$(readlink -f "$0")")")
+      echo "activating $1 ${name}"
+      ${body}
+      case "$1" in switch|test) ln -sfn "$self" /run/current-system ;; esac
+      EOF
+      chmod +x "$out/bin/switch-to-configuration"
+    '';
+
+  dropSsh = ''
+    systemctl stop sshd.service
+    pkill -KILL -x sshd-session || true
+    sleep 3
+    systemctl start sshd.service
+  '';
+
+  systems = {
+    dropped = system "dropped" dropSsh;
+    droppedFails = system "dropped-fails" "${dropSsh}\necho 'activation failed' >&2; exit 42";
+    held = system "held" "while [ ! -e /run/release ]; do sleep 0.2; done";
+    local = system "local" "echo \"$INVOCATION_ID\" > /run/local-invocation";
+    badSetting = system "bad-setting" ''
+      mkdir -p /run/systemd/system/victim.service.d
+      printf '[Service]\nExecStart=\n' > /run/systemd/system/victim.service.d/broken.conf
+      systemctl daemon-reload
+    '';
+    stops = system "stops" ''
+      echo "stopping the following units: victim.service"
+      systemctl stop victim.service
+    '';
+  };
+
+  target = name: system: {
+    schema = 1;
+    inherit name;
+    kind = "host";
+    machine = name;
+    ssh = name;
+    approval = "agent";
+    activation = "nixos";
+    program = null;
+    guest = null;
+    system = {
+      out = "${system}";
+      drv = "${system}.drv";
+    };
+  };
+
+  fakeNix = pkgs.writeShellScriptBin "nix" ''
+    case "$1" in
+      eval)
+        case "$2" in
+          *#deployTargets) cat /root/targets/names.json ;;
+          *) cat "/root/targets/''${2##*.}.json" ;;
+        esac ;;
+      build) for a; do case $a in *^out) echo "''${a%.drv^out}" ;; esac; done ;;
+      *) exec /run/current-system/sw/bin/nix "$@" ;;
+    esac
+  '';
+
+  extraDependencies = builtins.attrValues systems;
+in
+pkgs.testers.runNixOSTest {
+  name = "fleet-deploy";
+  nodes = {
+    deployer = {
+      environment.systemPackages = [
+        pkgs.fleet-deploy
+        pkgs.git
+        pkgs.jq
+      ];
+      nix.settings.experimental-features = [ "nix-command" ];
+      system.extraDependencies = extraDependencies;
+      programs.ssh.extraConfig = ''
+        Host target
+          IdentityFile /root/.ssh/id_ed25519
+          StrictHostKeyChecking no
+          UserKnownHostsFile /dev/null
+      '';
+    };
+    target = {
+      services.openssh.enable = true;
+      users.users.root.openssh.authorizedKeys.keys = [ sshKeys.snakeOilEd25519PublicKey ];
+      nix.settings.experimental-features = [ "nix-command" ];
+      system.extraDependencies = extraDependencies;
+      programs.ssh.extraConfig = ''
+        Host localhost
+          IdentityFile /root/.ssh/id_ed25519
+          StrictHostKeyChecking no
+          UserKnownHostsFile /dev/null
+      '';
+      systemd.services.victim = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+      };
+      systemd.services."microvm@" = {
+        serviceConfig = {
+          WorkingDirectory = "/var/lib/microvms/%i";
+          ExecStartPre = pkgs.writeShellScript "set-booted" ''ln -sfn "$(readlink current)" booted'';
+          ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+        };
+      };
+    };
+  };
+
+  testScript = ''
+    import json
+
+    targets = json.loads('${builtins.toJSON (lib.mapAttrs (_: target "target") systems)}')
+
+    start_all()
+    target.wait_for_unit("sshd.service")
+    target.wait_for_unit("victim.service")
+    deployer.wait_for_unit("multi-user.target")
+    for node in [deployer, target]:
+        node.succeed("install -D -m 0600 ${sshKeys.snakeOilEd25519PrivateKey} /root/.ssh/id_ed25519")
+    target.succeed("nix-env -p /nix/var/nix/profiles/system --set $(readlink -f /run/current-system)")
+    deployer.succeed(
+        "mkdir -p /root/work /root/targets",
+        "cd /root/work && git init -q -b main && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m 'work: one commit'",
+    )
+    deployer.wait_until_succeeds("ssh target true", timeout=60)
+
+    def use_target(name, body):
+        deployer.succeed(f"echo '{json.dumps([name])}' > /root/targets/names.json")
+        deployer.succeed(f"cat > /root/targets/{name}.json <<'EOF'\n{json.dumps(body)}\nEOF")
+
+    def deploy(args, background=False):
+        command = f"cd /root/work && T3CODE_THREAD_ID=vm PATH=${fakeNix}/bin:$PATH deploy {args} --direct --reason 'vm test'"
+        if background:
+            deployer.succeed(f"({command} > /tmp/background.log 2>&1; echo $? > /tmp/background.exit) > /dev/null 2>&1 < /dev/null &")
+            return None
+        status, output = deployer.execute(f"{command} 2>&1", timeout=300)
+        print(output)
+        return status, output
+
+    def records():
+        out = deployer.succeed("cat /root/.local/state/nixcfg-deploy/direct/*.json | jq -s -c 'sort_by(.startedAt)'")
+        return json.loads(out)
+
+    def assert_no_unit(node):
+        node.fail("systemctl is-active nixcfg-activate.service")
+        assert "not-found" in node.succeed("systemctl show -p LoadState nixcfg-activate.service")
+
+    with subtest("activation survives an SSH drop and succeeds"):
+        use_target("target", targets["dropped"])
+        status, output = deploy("switch target")
+        assert status == 0, output
+        assert "activating switch dropped" in output
+        assert records()[-1]["outcome"] == "succeeded"
+        assert_no_unit(target)
+
+    with subtest("activation failure after an SSH drop fails the run"):
+        target.wait_for_unit("sshd.service")
+        use_target("target", targets["droppedFails"])
+        status, output = deploy("switch target")
+        assert status == 1, output
+        assert "activation failed" in output
+        record = records()[-1]
+        assert (record["outcome"], record["unit"]["result"]) == ("failed", "exit-code"), record
+        assert_no_unit(target)
+
+    with subtest("a second activation is refused while the first runs"):
+        target.wait_for_unit("sshd.service")
+        use_target("target", targets["held"])
+        deploy("test target", background=True)
+        target.wait_until_succeeds("systemctl show -p ActiveState --value nixcfg-activate.service | grep -qx activating", timeout=120)
+        status, output = deploy("test target")
+        assert status == 75, output
+        assert "target is busy: deploy test target run" in output
+        target.succeed("touch /run/release")
+        deployer.wait_until_succeeds("test -e /tmp/background.exit", timeout=120)
+        assert deployer.succeed("cat /tmp/background.exit").strip() == "0", deployer.succeed("cat /tmp/background.log")
+        target.succeed("rm /run/release")
+
+    with subtest("an activation whose watcher died is collected"):
+        deploy("test target", background=True)
+        target.wait_until_succeeds("systemctl show -p ActiveState --value nixcfg-activate.service | grep -qx activating", timeout=120)
+        deployer.succeed("pkill -KILL -f 'nixcfg[.]deploy[.]main'")
+        target.succeed("touch /run/release")
+        target.wait_until_succeeds("systemctl show -p SubState nixcfg-activate.service | grep -q exited", timeout=60)
+        killed = records()[-1]
+        status, output = deploy("collect target")
+        assert status == 0, output
+        record = records()[-1]
+        assert record["id"] == killed["id"], (record, killed)
+        assert record["outcome"] == "unknown" and record["collected"] is not None, record
+        assert_no_unit(target)
+        target.succeed("rm /run/release")
+
+    with subtest("local activation runs in the activation unit"):
+        use_target("deployer", json.loads('${builtins.toJSON (target "deployer" systems.local)}'))
+        status, output = deploy("test deployer")
+        assert status == 0, output
+        assert "skipped; deployer is this machine" in output
+        assert deployer.succeed("cat /run/local-invocation").strip() != ""
+        assert_no_unit(deployer)
+
+    with subtest("a unit file turned bad fails the run"):
+        use_target("target", targets["badSetting"])
+        status, output = deploy("test target")
+        assert status == 1, output
+        assert "bad unit files: victim.service" in output
+        target.succeed("rm -r /run/systemd/system/victim.service.d && systemctl daemon-reload")
+
+    with subtest("a unit the switch stopped fails the run"):
+        use_target("target", targets["stops"])
+        status, output = deploy("test target")
+        assert status == 1, output
+        assert "stopped units: victim.service" in output
+        target.succeed("systemctl start victim.service")
+
+    with subtest("a guest rollback is pinned and a repeat does nothing"):
+        running = target.succeed("readlink -e /run/current-system").strip()
+        target.succeed(
+            "mkdir -p /var/lib/microvms/g /root/runner-a/bin /root/runner-b/bin",
+            f"echo 'exec qemu -append \"init={running}/init\"' > /root/runner-a/bin/microvm-run",
+            f"echo 'exec qemu -append \"init={running}/init\"' > /root/runner-b/bin/microvm-run",
+            "cd /var/lib/microvms/g && ln -s /root/runner-b current && ln -s /root/runner-a old"
+            f" && ln -s {running} toplevel",
+            "systemctl start microvm@g.service",
+        )
+        use_target("g", {
+            "schema": 1, "name": "g", "kind": "guest", "machine": "target", "ssh": "target",
+            "approval": "agent", "activation": "microvm-hot", "program": None,
+            "system": {"out": running, "drv": running + ".drv"},
+            "guest": {"vsock": "localhost", "stateDir": "/var/lib/microvms",
+                      "switch": {"out": "/x", "drv": "/x.drv"}, "install": {"out": "/y", "drv": "/y.drv"}},
+        })
+        status, output = deploy("rollback g")
+        assert status == 0, output
+        assert "from      /root/runner-b" in output and "to        /root/runner-a" in output, output
+        assert target.succeed("readlink /var/lib/microvms/g/current").strip() == "/root/runner-a"
+        invocation = target.succeed("systemctl show -p InvocationID --value microvm@g.service")
+        status, output = deploy("rollback g")
+        assert status == 0, output
+        assert "to        /root/runner-a (already current)" in output, output
+        assert target.succeed("readlink /var/lib/microvms/g/current").strip() == "/root/runner-a"
+        assert target.succeed("systemctl show -p InvocationID --value microvm@g.service") == invocation
+  '';
+}
