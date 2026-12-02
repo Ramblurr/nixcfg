@@ -2,6 +2,7 @@
   "A fake fleet for driving the `deploy` command: a git checkout, fake nix,
   ssh, sudo and systemd commands, and machine state under one directory."
   (:require
+   [babashka.classpath :as cp]
    [babashka.fs :as fs]
    [babashka.process :as p]
    [cheshire.core :as json]
@@ -19,11 +20,19 @@
                      "[ \"$1\" != -O ] || exit 0\n"
                      "host=${1#root@}; shift; [ \"$1\" != -- ] || shift\n"
                      "echo \"ssh $host $*\" >> $W/log\n"
+                     "[ ! -e $W/hang-$host ] || exec sleep 600\n"
                      "n=$(cat $W/down-$host 2>/dev/null || echo 0)\n"
                      "if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > $W/down-$host; exit 255; fi\n"
                      "case $host in *-lan) m=${host%-lan};; *) m=$host;; esac\n"
                      "export MACHINE=$m PATH=$W/remote-bin:$PATH\n"
-                     "exec sh -c \"$(printf '%s' \"$*\" | " rewrite ")\"")
+                     "script=$(printf '%s' \"$*\" | " rewrite ")\n"
+                     "case $script in *systemd-run*) mode=$(cat $W/submit-$host 2>/dev/null); rm -f $W/submit-$host;; esac\n"
+                     "case $mode in\n"
+                     "lose) sh -c \"$script\" >/dev/null 2>&1; exit 255;;\n"
+                     "steal) d=$W/m/$m/unit; mkdir -p $d; echo inv-other > $d/inv; echo done > $d/state; echo 0 > $d/status\n"
+                     "  printf 'deploy switch %s run other by t3 thread-8 via swamp' $m > $d/desc; exit 255;;\n"
+                     "esac\n"
+                     "exec sh -c \"$script\"")
    "bin/sudo"   (str "echo \"sudo $*\" >> $W/log\n"
                      "m=" local-host "\n"
                      "export MACHINE=$m PATH=$W/remote-bin:$PATH\n"
@@ -36,8 +45,9 @@
                      "build)\n"
                      "  [ ! -e $W/build-fails ] || exit 1\n"
                      "  for a; do case $a in *^out) echo \"${a%.drv^out}\";; esac; done;;\n"
-                     "copy) [ ! -e $W/copy-fails ] || { echo 'error: copy failed' >&2; exit 1; };;\n"
-                     "store) echo 'hello: 1.0 → 1.1';;\n"
+                     "copy) [ ! -e $W/copy-fails ] || { echo 'error: copy failed' >&2; exit 1; }\n"
+                     "  if [ -e $W/hold-copy ]; then rm $W/hold-copy; touch $W/copy-held; while [ ! -e $W/release-copy ] && [ -d $W ]; do sleep 0.1; done; fi;;\n"
+                     "store) [ ! -e $W/diff-fails ] || { echo 'error: path is not valid' >&2; exit 1; }; echo 'hello: 1.0 → 1.1';;\n"
                      "esac")
    "remote-bin/nix-env"
    "ln -sfn \"$4\" \"$2\""
@@ -51,7 +61,8 @@
         "case $script in *'$'*) echo 'systemd would expand a $ in the command' >&2; exit 1;; esac\n"
         "set -- \"$1\" \"$2\" \"$(printf '%s' \"$script\" | sed 's/\\x01/$/g')\"\n"
         "echo inv-$$ > $d/inv; echo activating > $d/state\n"
-        "( \"$@\" > $d/log 2>&1; echo $? > $d/status; echo done > $d/state ) >/dev/null 2>&1 </dev/null &\n")
+        "setsid sh -c '\"$@\" > \"$0/log\" 2>&1; echo $? > \"$0/status\"; echo done > \"$0/state\"' $d \"$@\" >/dev/null 2>&1 </dev/null 9>&- &\n"
+        "echo $! > $d/pid\n")
    "remote-bin/journalctl"
    "[ \"$1\" = --sync ] || cat $W/m/$MACHINE/unit/log 2>/dev/null; true"
    "remote-bin/systemctl"
@@ -66,12 +77,23 @@
         "  esac\n"
         "}\n"
         "case \"$1 $2 $3\" in\n"
-        "'show -p InvocationID') cat $d/inv 2>/dev/null || echo;;\n"
         "'show -p Id,LoadState,ActiveState,SubState') shift 4; for u; do printf 'Id=%s\\nLoadState=not-found\\nActiveState=inactive\\nSubState=dead\\n\\n' \"$u\"; done;;\n"
-        "'show -p '*) props;;\n"
-        "'list-units '*) cat $W/m/$MACHINE/units.json;;\n"
+        "'show -p '*)\n"
+        "  [ ! -e $W/m/$MACHINE/show-fails ] || exit 1\n"
+        "  if [ \"$3 $4\" = 'Description --value' ] && [ -e $W/m/$MACHINE/successor ]; then\n"
+        "    rm $W/m/$MACHINE/successor; rm -rf $d; mkdir -p $d; echo inv-r2 > $d/inv; echo activating > $d/state\n"
+        "    printf 'deploy switch %s run r2 by casey via direct' $MACHINE > $d/desc\n"
+        "  fi\n"
+        "  props | while IFS='=' read -r k v; do case \",$3,\" in *\",$k,\"*)\n"
+        "    if [ \"$4\" = --value ]; then printf '%s\\n' \"$v\"; else printf '%s=%s\\n' \"$k\" \"$v\"; fi;; esac; done;;\n"
+        "'list-units '*)\n"
+        "  [ ! -e $W/m/$MACHINE/units-fail ] || exit 1\n"
+        "  if [ -e $W/hold-units ]; then rm $W/hold-units; touch $W/units-held; while [ ! -e $W/release-units ] && [ -d $W ]; do sleep 0.1; done; fi\n"
+        "  q=$(ls $W/m/$MACHINE/units.*.json 2>/dev/null | head -n1); [ -z \"$q\" ] || mv \"$q\" $W/m/$MACHINE/units.json\n"
+        "  cat $W/m/$MACHINE/units.json;;\n"
         "'list-sockets '*) cat $W/m/$MACHINE/sockets.json 2>/dev/null || echo '[]';;\n"
-        "'stop '*|'reset-failed '*) [ \"$(cat $d/state 2>/dev/null)\" = activating ] || rm -rf $d;;\n"
+        "'stop '*) [ ! -e $d/pid ] || kill -TERM -- -$(cat $d/pid) 2>/dev/null; rm -rf $d;;\n"
+        "'reset-failed '*) [ \"$(cat $d/state 2>/dev/null)/$(cat $d/status 2>/dev/null)\" = done/0 ] || [ ! -e $d/status ] || rm -rf $d;;\n"
         "'is-active '*) echo active;;\n"
         "'restart '*|'start '*) n=${2#microvm@}; n=${n%.service}; cd $W/microvms/$n;"
         " ln -sfn \"$(readlink current)\" booted; ln -sfn \"$(readlink toplevel)\" $W/m/vm-$n/run/current-system;"
@@ -96,30 +118,37 @@
 
 (defn system!
   "Creates a fake NixOS system named `name` and returns its path. `opts`:
-  `:exit` of its switch, `:lines` it prints, `:units` it leaves behind, and
-  `:hold?` to wait for the file `release` before it finishes."
-  [w name & {:keys [exit lines units hold?]}]
+  `:exit` of its switch, `:lines` it prints, `:units` it leaves behind,
+  `:samples` of units that `systemctl list-units` shows first, one per call,
+  `:sh` shell lines it runs, and `:hold?` to wait for the file `release`
+  before it finishes."
+  [w name & {:keys [exit lines units samples sh hold?]}]
   (let [dir (fs/path w "sys" name)]
     (write-script! (fs/path dir "bin" "switch-to-configuration")
                    (str "echo \"$MACHINE $1 " name "\" >> $W/activations\n"
-                        (when hold? "touch $W/started; while [ ! -e $W/release ]; do sleep 0.1; done\n")
+                        (when hold? "touch $W/started; while [ ! -e $W/release ] && [ -d $W ]; do sleep 0.1; done\n")
                         (str/join (for [l lines] (str "echo '" l "'\n")))
                         (when units (str "cat " dir "/units.json > $W/m/$MACHINE/units.json\n"))
+                        (str/join (for [i (range (count samples))]
+                                    (str "cp " dir "/units." i ".json $W/m/$MACHINE/\n")))
+                        (when sh (str sh "\n"))
                         "case $1 in switch|test) ln -sfn " dir " $W/m/$MACHINE/run/current-system;; esac\n"
                         "exit " (or exit 0)))
     (when units (spit (str (fs/path dir "units.json")) (units-json units)))
+    (doseq [[i sample] (map-indexed vector samples)]
+      (spit (str (fs/path dir (str "units." i ".json"))) (units-json sample)))
     (doseq [f ["kernel" "initrd" "kernel-params"]] (spit (str (fs/path dir f)) "k"))
     (str dir)))
 
 (defn machine!
-  "Creates machine `m` running `system`."
-  [w m system]
+  "Creates machine `m` running `system`, with `units` or [[healthy]] ones."
+  [w m system & {:keys [units] :or {units healthy}}]
   (let [dir (fs/path w "m" m)]
     (fs/create-dirs (fs/path dir "run"))
     (fs/create-dirs (fs/path dir "profiles"))
     (doseq [link ["run/current-system" "run/booted-system" "profiles/system"]]
       (fs/create-sym-link (fs/path dir link) system))
-    (spit (str (fs/path dir "units.json")) (units-json healthy))))
+    (spit (str (fs/path dir "units.json")) (units-json units))))
 
 (defn host-target [name system & {:as more}]
   (merge {:schema 1 :name name :kind "host" :machine name :ssh name :approval "agent"
@@ -169,8 +198,9 @@
 (defn log-lines [w] (remove str/blank? (str/split-lines (slurp (str (fs/path w "log"))))))
 
 (defn start
-  "Starts the `deploy` command in the world's checkout without waiting for it."
-  [w args & {:keys [env]}]
+  "Starts the `deploy` command in the world's checkout without waiting for it.
+  With `window-ms`, runs it from source with that SSH reconnect window."
+  [w args & {:keys [env window-ms]}]
   (apply p/process {:dir       (str (fs/path w "repo"))
                     :extra-env (merge {"W"                w
                                        "PATH"             (str w "/bin:" (System/getenv "PATH"))
@@ -181,7 +211,13 @@
                     :in        ""
                     :out       :string
                     :err       :string}
-         (System/getenv "DEPLOY") args))
+         (concat (if window-ms
+                   ["bb" "--config" "/dev/null" "--classpath" (str/join ":" (map #(str (fs/absolutize %)) (cp/split-classpath (cp/get-classpath)))) "-e"
+                    (str "(require 'nixcfg.deploy.main)"
+                         "(alter-var-root #'nixcfg.deploy.remote/reconnect-ms (constantly " window-ms "))"
+                         "(apply nixcfg.deploy.main/-main *command-line-args*)")]
+                   [(System/getenv "DEPLOY")])
+                 args)))
 
 (defn deploy
   "Runs the `deploy` command in the world's checkout. Returns `{:exit :out :err :lines}`."

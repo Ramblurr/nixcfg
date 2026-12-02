@@ -264,10 +264,12 @@
           (= "not-found" (state "LoadState")) (fail "failed-before-activation" (str unit " did not start"))
           (or (running? state) (not (started? state)))
           (do (Thread/sleep 2000) (recur (count (:lines state)) (+ (remote/now-ms) remote/reconnect-ms)))
-          :else (do (remote/run conn "journalctl --sync")
-                    (let [final (unit-state conn)]
-                      (doseq [line (drop (count (:lines state)) (:lines final))] (say "log" line))
-                      final)))))))
+          :else (let [budget {:deadline (min deadline (+ (remote/now-ms) 10000)) :give-up? stop?}
+                      final  (try (remote/run conn "journalctl --sync" budget)
+                                  (unit-state conn budget)
+                                  (catch clojure.lang.ExceptionInfo _ state))]
+                  (doseq [line (drop (count (:lines state)) (:lines final))] (say "log" line))
+                  final))))))
 
 (defn- seconds [start] (format "%.1f s" (/ (- (remote/now-ms) start) 1000.0)))
 
@@ -300,7 +302,7 @@
                                                  (q (str "deploy " action " " (:name target) " run " (:id rec)
                                                          " by " (get-in rec [:by :label]) " via " (:path rec)))
                                                  " -- /bin/sh -c " (q (str/replace (unit-script target action steps extra) "$" "$$")))
-                                       {:deadline 0})]
+                                       {:once? true})]
     (when-not (#{0 124 255} exit)
       (fail "failed-before-activation" (str "could not start " unit ": " (str/trim err))
             {:exit (if (str/includes? err "already") 75 1)}))

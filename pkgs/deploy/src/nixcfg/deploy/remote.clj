@@ -13,7 +13,10 @@
   [s]
   (str "'" (str/replace (str s) "'" "'\\''") "'"))
 
-(defn now-ms [] (System/currentTimeMillis))
+(defn now-ms
+  "Returns a monotonic clock in milliseconds."
+  []
+  (quot (System/nanoTime) 1000000))
 
 (defn connect
   "Returns a connection to `machine` through SSH alias `alias`."
@@ -33,29 +36,37 @@
 
 (defn- ssh-target [conn] (str "root@" (:alias conn)))
 
-(defn- attempt [conn script in]
-  (let [cmd (if (:local? conn)
-              ["sudo" "bash" "-c" script]
-              (concat ["timeout" "--foreground" "25" "ssh"]
-                      (ssh-opts conn)
-                      [(ssh-target conn) "--" (str "bash -c " (quote-arg script))]))]
-    (apply p/shell {:in in :out :string :err :string :continue true} cmd)))
+(defn- attempt
+  "Runs `script` once. Ends it as stalled (exit 124) at `until` or when `give-up?` holds."
+  [conn script in until give-up?]
+  (let [proc (apply p/process {:in in :out :string :err :string}
+                    (if (:local? conn)
+                      ["sudo" "bash" "-c" script]
+                      (concat ["ssh"] (ssh-opts conn) [(ssh-target conn) "--" (str "bash -c " (quote-arg script))])))]
+    (loop []
+      (or (deref proc 100 nil)
+          (if (or (give-up?) (>= (now-ms) until))
+            (do (p/destroy-tree proc) @proc {:exit 124 :out "" :err "stalled"})
+            (recur))))))
 
 (defn- reset-master! [conn]
   (apply p/shell {:out :string :err :string :continue true}
-         (concat ["timeout" "5" "ssh"] (ssh-opts conn) ["-O" "exit" (ssh-target conn)])))
+         (concat ["timeout" "2" "ssh"] (ssh-opts conn) ["-O" "exit" (ssh-target conn)])))
 
 (defn run
   "Runs `script` with bash on the machine and returns `{:exit :out :err}`.
-  Retries SSH failures (exit 255) and stalled attempts (exit 124) until
-  `deadline`, an epoch millisecond time, unless `give-up?` returns true."
+  Over SSH an attempt ends after 25 s, and a failed or stalled attempt (exit
+  255 or 124) is tried again. Nothing runs past `deadline` ([[now-ms]], default
+  120 s from now) or after `give-up?` holds. `once?` makes one attempt only."
   ([conn script] (run conn script {}))
-  ([conn script {:keys [in deadline give-up?] :or {give-up? (constantly false)}}]
+  ([conn script {:keys [in deadline once? give-up?] :or {give-up? (constantly false)}}]
    (let [deadline (or deadline (+ (now-ms) reconnect-ms))]
      (loop []
-       (let [result (attempt conn script in)]
-         (if (and (not (:local? conn)) (#{124 255} (:exit result)) (< (now-ms) deadline) (not (give-up?)))
-           (do (reset-master! conn) (Thread/sleep 2000) (recur))
+       (let [until  (if (:local? conn) Long/MAX_VALUE (cond-> (+ (now-ms) 25000) (not once?) (min deadline)))
+             result (attempt conn script in until give-up?)
+             wait   (min 2000 (- deadline (now-ms) 100))]
+         (if (and (not once?) (not (:local? conn)) (#{124 255} (:exit result)) (pos? wait) (not (give-up?)))
+           (do (reset-master! conn) (Thread/sleep wait) (recur))
            result))))))
 
 (defn- checked

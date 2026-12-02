@@ -274,3 +274,37 @@
            (-> (select-keys (last events) [:id :path :by :revision :outcome :systems])
                (update :systems :after))))
     (is (= [] (world/records w)))))
+
+(defn- finish-within
+  "Waits up to `ms` for the started `proc`. Returns its result, or kills it and returns nil."
+  [proc ms]
+  (let [result (deref proc ms nil)]
+    (when-not result (p/destroy-tree proc))
+    result))
+
+(defn- silence-mid-activation
+  "Starts a switch of `peirce` that holds, then makes the machine stop answering."
+  [w & opts]
+  (let [proc (apply world/start w (into ["switch" "peirce"] direct) :env as-agent opts)]
+    (while (and (not (fs/exists? (fs/path w "started"))) (.isAlive (:proc proc))) (Thread/sleep 100))
+    (Thread/sleep 2500)
+    (spit (str (fs/path w "hang-peirce")) "")
+    proc))
+
+(deftest gives-up-on-a-silent-machine-at-the-end-of-the-window
+  (let [{:keys [w]} (world-with :new-opts {:hold? true})
+        proc   (silence-mid-activation w :window-ms 3000)
+        result (finish-within proc 15000)]
+    (is (= 1 (:exit result)) "a 3 s window ends the watch well before one 25 s try")
+    (is (= "unknown" (:outcome (first (world/records w)))))))
+
+(deftest stops-watching-a-silent-machine-on-the-second-interrupt
+  (let [{:keys [w]} (world-with :new-opts {:hold? true})
+        proc    (silence-mid-activation w)
+        signal! #(p/shell "kill" "-INT" (str (.pid (:proc proc))))]
+    (Thread/sleep 1000)
+    (signal!)
+    (Thread/sleep 500)
+    (signal!)
+    (is (= 1 (:exit (finish-within proc 5000))))
+    (is (= "unknown" (:outcome (first (world/records w)))))))
