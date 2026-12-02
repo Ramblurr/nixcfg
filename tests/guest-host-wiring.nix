@@ -44,6 +44,28 @@ let
       ) guest.systemd.network.links;
       renamedMacs = lib.mapAttrsToList (_: link: lib.toLower link.matchConfig.MACAddress) renames;
       assignedNames = lib.mapAttrsToList (_: link: link.linkConfig.Name) renames;
+      namesFor =
+        mac:
+        lib.mapAttrsToList (_: link: link.linkConfig.Name) (
+          lib.filterAttrs (_: link: lib.toLower link.matchConfig.MACAddress == mac) renames
+        );
+      hostVlans = lib.listToAttrs (
+        lib.mapAttrsToList (_: netdev: lib.nameValuePair netdev.netdevConfig.Name netdev.vlanConfig.Id) (
+          lib.filterAttrs (
+            _: netdev: netdev.netdevConfig.Kind or null == "vlan"
+          ) configurations.${guestHosts.${guestName}}.config.systemd.network.netdevs
+        )
+      );
+      vlanNetworks =
+        vlan: builtins.attrNames (lib.filterAttrs (_: net: net.vlan or null == vlan) guest.site.net);
+      misnamed = builtins.filter (
+        interface:
+        let
+          mac = lib.toLower interface.mac;
+          networks = vlanNetworks (hostVlans.${interface.macvtap.link} or null);
+        in
+        builtins.length networks != 1 || namesFor mac != networks
+      ) (builtins.filter (interface: interface.type == "macvtap") guest.microvm.interfaces);
       nftablesNames =
         lib.concatMap
           (
@@ -83,7 +105,11 @@ let
     ) "${guestName}: a guest interface MAC has no rename"
     ++ map (
       name: "${guestName}: ${name} is referenced but no link names a guest interface ${name}"
-    ) unassigned;
+    ) unassigned
+    ++ map (
+      interface:
+      "${guestName}: ${interface.id} on ${interface.macvtap.link} is not named after that VLAN's site network"
+    ) misnamed;
   interfaceFailures = lib.concatMap interfaceNameFailures placements;
 in
 assert lib.assertMsg (lib.all placementUsesSecretAwareOutput placements)
@@ -93,5 +119,5 @@ assert lib.assertMsg (lib.all placementHasMacvtapParents placements)
 assert lib.assertMsg (lib.all placementHasMootNode placements)
   "Every Moot VM guest must have a tailnet node record on its host";
 assert lib.assertMsg (interfaceFailures == [ ])
-  "Every guest interface must be renamed by a link that matches its MAC before 99-default.link, to the name its firewall and NAT use: ${lib.concatStringsSep "; " interfaceFailures}";
+  "Every guest interface must be renamed by a link that matches its MAC before 99-default.link, to the site network of its host VLAN parent, which its firewall and NAT use: ${lib.concatStringsSep "; " interfaceFailures}";
 pkgs.runCommand "check-guest-host-wiring" { } "touch $out"
