@@ -33,12 +33,24 @@ let
         { modules.shell.git.credentialCache.enable = false; }
       ];
     }).config.home-manager.users.alice;
+  credentialHelpers =
+    text:
+    let
+      parts = builtins.split "(^|\n)\\[credential]\n" text;
+      section = builtins.head (builtins.split "\n\\[" (builtins.elemAt parts 2));
+    in
+    assert builtins.length parts == 3;
+    map builtins.head (
+      builtins.filter (match: match != null) (
+        map (builtins.match "[[:space:]]*helper = \"(.*)\"") (pkgs.lib.splitString "\n" section)
+      )
+    );
 in
-assert pkgs.lib.hasInfix (builtins.unsafeDiscardStringContext ''
-  [credential]
-  	helper = "cache --timeout 86400"
-  	helper = "${pkgs.git-credential-oauth}/bin/git-credential-oauth"
-'') unmanaged.xdg.configFile."git/config".text;
+assert
+  credentialHelpers unmanaged.xdg.configFile."git/config".text == [
+    "cache --timeout 86400"
+    "${pkgs.git-credential-oauth}/bin/git-credential-oauth"
+  ];
 assert !(unmanaged.systemd.user.services ? git-credential-cache);
 pkgs.testers.runNixOSTest {
   name = "git-credential-cache";
