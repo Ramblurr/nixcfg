@@ -142,7 +142,9 @@
   whether booting `out` needs a reboot. Throws when the units cannot be read."
   [conn target out]
   (let [paths (if (guest? target)
-                (into {[:runner :pin] (str "cat " (q (str (state-dir target) "/rollback-pin")) " 2>/dev/null")}
+                (into {[:runner :pin]   (str "cat " (q (str (state-dir target) "/rollback-pin")) " 2>/dev/null")
+                       [:runner :boots] (str "grep -o -m1 'init=/[^ ]*/init' " (q (str (state-dir target) "/current/bin/microvm-run"))
+                                             " 2>/dev/null | sed 's,^init=,,; s,/init$,,'")}
                       (for [l ["current" "old" "toplevel"]]
                         [[:runner (keyword l)] (str "readlink " (q (str (state-dir target) "/" l)))]))
                 {[:current] "readlink -e /run/current-system" [:profile] "readlink -e /nix/var/nix/profiles/system"})
@@ -389,6 +391,22 @@
   (assoc (system-facts snap) :bootId (:boot-id snap)))
 
 (defn- facts-now [conn target] (try (system-facts (snapshot conn target nil)) (catch Exception _ nil)))
+
+(defn- persisted
+  "Returns whether `target`'s machine shows its system set to run, as an activation of it leaves it,
+  or nil when it cannot tell. A host: its running system or boot profile is the target's. A guest:
+  its runner links the target's system, its current runner boots it, the guest runs it, or a rollback
+  is pinned. A guest that runs but does not answer as itself leaves its running system unknown."
+  [conn target]
+  (when-let [snap (try (snapshot conn target nil) (catch Exception _ nil))]
+    (let [out   (get-in target [:system :out])
+          seen  (if (guest? target)
+                  [(:current snap) (get-in snap [:runner :toplevel]) (get-in snap [:runner :boots])]
+                  [(:current snap) (:profile snap)])
+          shown (or (some #{out} seen) (and (guest? target) (get-in snap [:runner :pin])))]
+      (cond shown true
+            (some nil? (if (guest? target) (when (= "active" (:vm snap)) [(:current snap)]) seen)) nil
+            :else false))))
 
 (defn actor-of
   "Returns the kind of deployer a `by` label names."
@@ -683,9 +701,11 @@
   `target-for` (a target by name at a revision), `record-for` (a saved record by run id) and
   `unfinished` (the saved records of the machine's runs without a verdict, not yet collected).
   With `record-only?` in `io` it saves nothing and leaves the unit loaded, and with no unit
-  answers for run `run-id` with what the machine runs. Returns `{:disposition :run-id :record}`,
-  with the machine's `boot-id` when record only, else the `records` it saved and the `exit` code."
-  [host {:keys [unfinished] :as store} {:keys [say save record-only? run-id] :as io}]
+  answers for run `run-id` with what the machine runs; given the run's `target-name` and revision `sha`,
+  also with the target's system as `target-system` and whether the machine shows it as `persisted`.
+  Returns `{:disposition :run-id :record}`, with the machine's `boot-id` when record only, else the
+  `records` it saved and the `exit` code."
+  [host {:keys [unfinished] :as store} {:keys [say save record-only? run-id target-name sha] :as io}]
   (let [machine (:machine host)
         conn    (remote/connect machine (:ssh host))
         release (atom nil)]
@@ -698,8 +718,12 @@
               boot  (when record-only? (boot-id-in (:out (remote/run conn (boot-id)))))]
           (cond-> (cond
                     (and (not= "loaded" (state "LoadState")) record-only?)
-                    (do (say "collect" (str "no leftover activation on " machine))
-                        {:disposition "no-unit" :run-id run-id :record {:id run-id :machine machine :systems {:after (facts-now conn host)}}})
+                    (let [target (when (and target-name sha) (target-on conn (:target-for store) target-name sha say))]
+                      (say "collect" (str "no leftover activation on " machine))
+                      {:disposition   "no-unit" :run-id run-id
+                       :record        {:id run-id :machine machine :systems {:after (facts-now conn host)}}
+                       :target-system (get-in target [:system :out])
+                       :persisted     (some->> target (persisted conn))})
                     (not= "loaded" (state "LoadState"))
                     (assoc (collect-unseen! conn (unfinished) (:target-for store) io) :disposition "no-unit")
                     (not (ended? state))

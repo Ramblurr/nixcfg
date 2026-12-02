@@ -30,7 +30,9 @@ For the Swamp method, each ending with a JSON disposition line
   engine          Deploy one evaluated target.
   engine-clear    Clear a run's ended activation unit once its record is stored.
   engine-fence    Refuse a run any later activation, unless it has one already.
-  collect M --record-only    Read a leftover activation without clearing it.
+  collect M --record-only    Read a leftover activation without clearing it. With no
+                             activation, --target T --revision SHA tells whether M
+                             shows that target's system (persisted).
 On a target that needs Casey (engine-clear and engine-fence: --approval casey),
 each answers needs-casey without a terminal and connects to nothing.
 
@@ -46,7 +48,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (def changes #{"switch" "boot" "test" "dry-activate" "install" "rollback"})
 
 (def spec
-  (merge (zipmap [:reason :rev :target-json :action :run-id :by :actor :revision :path :machine :ssh :approval]
+  (merge (zipmap [:reason :rev :target-json :action :run-id :by :actor :revision :path :machine :ssh :approval :target]
                  (repeat {:coerce :string}))
          {:max-jobs {} :cores {}
           :direct {:coerce :boolean} :record-only {:coerce :boolean} :show-trace {:coerce :boolean}
@@ -70,11 +72,10 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   {"succeeded" 0 "cleared" 0 "fenced" 0 "no-unit" 0 "failed" 1 "unknown" 1 "needs-casey" 2 "busy" 75})
 
 (defn- answer
-  "Prints an engine command's last line, its `disposition` of run `run-id` with run `record`, and
-  returns `exit`, by default the disposition's. Given `:boot-id`, the line has the machine's boot id."
-  [disposition run-id record & {:keys [exit] :as opts}]
-  (println (json/generate-string (cond-> {:disposition disposition :runId run-id :record record}
-                                   (contains? opts :boot-id) (assoc :bootId (:boot-id opts)))))
+  "Prints an engine command's last line, its `disposition` of run `run-id` with run `record` and the
+  `:facts` of the machine, and returns `exit`, by default the disposition's."
+  [disposition run-id record & {:keys [exit facts]}]
+  (println (json/generate-string (merge {:disposition disposition :runId run-id :record record} facts)))
   (or exit (dispositions disposition)))
 
 (defn- stop! [exit & lines]
@@ -342,22 +343,31 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                        (:ended-active :ended-failed) "the run's activation has ended; collect it"
                        "cannot tell whether the run has an activation"))
         (answer (case result :fenced "fenced" :running "busy" :ended-failed "failed" "unknown") run-id nil
-                :boot-id boot-id))))
+                :facts {:bootId boot-id}))))
 
 (defn- collect-record
   "Reads the activation unit a dead run left on machine M for the Swamp method, and leaves it loaded.
   Answers the record of the unit's run, `busy` while it runs, or with no unit, `no-unit` with what
-  the machine runs for run `--run-id`. Writes no direct record. Refuses `--direct`, and
-  `--record-only` other than true, so that no spelling of it can clear a unit."
-  [{[command machine & more] :args {:keys [run-id record-only direct] :as opts} :opts}]
+  the machine runs for run `--run-id`, and given the run's `--target` and `--revision` (a sha), with
+  that target's system as `targetSystem` and whether the machine shows it as `persisted`, both null
+  when unknown. Writes no direct record. Refuses `--direct`, and `--record-only` other than true, so
+  that no spelling of it can clear a unit."
+  [{[command machine & more] :args {:keys [run-id record-only direct target] sha :revision :as opts} :opts}]
   (when-not (and (= "collect" command) (true? record-only) (not direct) machine (empty? more))
-    (stop! 1 "error" "use deploy collect <machine> --record-only [--run-id ID], without --direct"))
+    (stop! 1 "error" "use deploy collect <machine> --record-only [--run-id ID [--target T --revision SHA]], without --direct"))
   (when (contains? opts :run-id) (need! "collect --record-only" opts :run-id))
+  (when (or target sha)
+    (need! "collect --record-only" opts :run-id :target :revision)
+    (when-not (re-matches #"[0-9a-f]{7,40}" sha)
+      (stop! 1 "error" "collect --record-only needs --revision as a commit sha")))
   (let [[host] (targets (revision nil) [machine])]
     (or (unattended-casey (:approval host) machine run-id)
-        (let [{:keys [disposition run-id record boot-id]} (engine/collect! host {:target-for #(first (targets %2 [%1] true)) :record-for read-direct}
-                                                                           {:say say :record-only? true :run-id run-id})]
-          (answer disposition run-id record :boot-id boot-id)))))
+        (let [{:keys [disposition run-id record boot-id persisted target-system]}
+              (engine/collect! host {:target-for #(first (targets %2 [%1] true)) :record-for read-direct}
+                               {:say say :record-only? true :run-id run-id :target-name target :sha sha})]
+          (answer disposition run-id record
+                  :facts (cond-> {:bootId boot-id}
+                           (= "no-unit" disposition) (assoc :persisted persisted :targetSystem target-system)))))))
 
 (def ^:private engine-commands {"engine" engine-entry "engine-clear" engine-clear "engine-fence" engine-fence})
 

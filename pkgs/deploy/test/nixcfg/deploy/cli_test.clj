@@ -300,7 +300,10 @@
   [{:keys [exit lines] :as r}]
   (let [[last-line & earlier] (reverse (map #(try (json/parse-string % true) (catch Exception _ %)) lines))]
     (is (every? #(or (= #{:label :text} (set (keys %))) (= #{:progress} (set (keys %)))) earlier) (:out r))
-    (is (#{#{:disposition :runId :record} #{:disposition :runId :record :bootId}} (set (keys last-line))) (:out r))
+    (is (#{#{:disposition :runId :record} #{:disposition :runId :record :bootId}
+           #{:disposition :runId :record :bootId :persisted :targetSystem}}
+         (set (keys last-line)))
+        (:out r))
     (is (contains? disposition-exits (:disposition last-line)))
     [(:disposition last-line) (:runId last-line) (:record last-line) exit]))
 
@@ -602,6 +605,8 @@
                   ["engine" "--target-json" (str (fs/path w "targets" "peirce.json")) "--action" "switch" "--run-id" "r2"
                    "--revision" "{\"sha\":\"abc\"}"]
                   ["collect" "peirce" "--record-only" "--run-id"]
+                  ["collect" "peirce" "--record-only" "--run-id" "r2" "--target" "peirce"]
+                  ["collect" "peirce" "--record-only" "--run-id" "r2" "--target" "peirce" "--revision" "main"]
                   ["collect" "peirce" "--record-only=true" "--direct"]
                   ["collect" "peirce" "--record-only=false" "--direct"]]]
       (testing (str/join " " args)
@@ -1156,3 +1161,54 @@
       (is (= before (world/records w)))
       (is (= [desc "done"] (unit-files w "peirce")))
       (is (not-any? #(str/starts-with? % "ssh ") (world/log-lines w))))))
+
+(defn- evidence
+  "Runs `collect peirce --record-only` (or on `machine`) for run r1 of `target` at main, and returns the
+  disposition with its `persisted` and `targetSystem`."
+  [w target & {:keys [machine args] :or {machine "peirce"}}]
+  (let [{:keys [lines] :as result} (world/deploy w (concat ["collect" machine "--record-only" "--run-id" "r1"]
+                                                           (or args ["--target" target "--revision" (world/git-rev w "main")]))
+                                                 :env as-agent)
+        line (json/parse-string (last lines) true)]
+    (answer result)
+    (select-keys line [:disposition :persisted :targetSystem])))
+
+(deftest tells-whether-the-machine-has-the-run-target-system
+  (testing "a host"
+    (let [{:keys [w old new]} (world-with)
+          link! (fn [path to] (fs/delete (fs/path w "m" "peirce" path)) (fs/create-sym-link (fs/path w "m" "peirce" path) to))]
+      (is (= {:disposition "no-unit" :persisted false :targetSystem new} (evidence w "peirce")) "it runs and boots what it ran")
+      (link! "profiles/system" new)
+      (is (= {:disposition "no-unit" :persisted true :targetSystem new} (evidence w "peirce")) "its boot profile is the target")
+      (link! "profiles/system" old)
+      (link! "run/current-system" new)
+      (is (= {:disposition "no-unit" :persisted true :targetSystem new} (evidence w "peirce")) "it runs the target")
+      (testing "without the run's target and revision, or a target it cannot find there, nothing is known"
+        (is (= {:disposition "no-unit" :persisted nil :targetSystem nil} (evidence w "peirce" :args [])))
+        (is (= {:disposition "no-unit" :persisted nil :targetSystem nil} (evidence w "nowhere"))))))
+  (testing "an activation the machine accepted before a reboot lost its unit and the method"
+    (let [{:keys [w old new]} (world-with)]
+      (world/deploy w ["engine" "--target-json" (str (fs/path w "targets" "peirce.json")) "--action" "boot"
+                       "--run-id" "r1" "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"])
+      (world/reboot! w "peirce")
+      (is (nil? (unit-files w "peirce")))
+      (is (= [new new] (map #(str (fs/read-link (fs/path w "m" "peirce" %))) ["run/current-system" "run/booted-system"]))
+          "the reboot booted the boot profile the run set")
+      (is (= {:disposition "no-unit" :persisted true :targetSystem new} (evidence w "peirce")))))
+  (testing "a guest"
+    (doseq [[label change persisted]
+            [["nothing shows the change" (fn [_]) false]
+             ["its runner links the target system" (fn [{:keys [state sys-c]}] (fs/delete (fs/path state "toplevel")) (fs/create-sym-link (fs/path state "toplevel") sys-c)) true]
+             ["its current runner boots the target system" (fn [{:keys [state runner-c]}] (fs/delete (fs/path state "current")) (fs/create-sym-link (fs/path state "current") runner-c)) true]
+             ["the guest runs the target system" (fn [{:keys [w sys-c]}] (fs/delete (fs/path w "m" "vm-g" "run" "current-system")) (fs/create-sym-link (fs/path w "m" "vm-g" "run" "current-system") sys-c)) true]
+             ["a rollback is pinned" (fn [{:keys [state]}] (spit (str (fs/path state "rollback-pin")) "a b\n")) true]
+             ["the running guest answers as another" (fn [{:keys [w]}] (spit (str (fs/path w "m" "vm-g" "hostname")) "h\n")) nil]]]
+      (testing label
+        (let [{:keys [w] :as world} (guest-world)
+              sys-c    (world/system! w "guest-c")
+              runner-c (str (fs/path w "runner-c"))]
+          (fs/create-dirs (fs/path runner-c "bin"))
+          (spit (str (fs/path runner-c "bin" "microvm-run")) (str "exec qemu -append 'init=" sys-c "/init'\n"))
+          (world/targets! w (map #(cond-> % (= "g" (:name %)) (assoc :system {:out sys-c :drv (str sys-c ".drv")})) (saved-targets w)))
+          (change (assoc world :sys-c sys-c :runner-c runner-c))
+          (is (= {:disposition "no-unit" :persisted persisted :targetSystem sys-c} (evidence w "g" :machine "dewey"))))))))
