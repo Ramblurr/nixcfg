@@ -10,6 +10,7 @@
     ./disk-config.nix
     ./hardware.nix
     ./networking.nix
+    ./monitoring.nix
     ./moot.nix
     ./moot-ci.nix
     ./nixbot.nix
