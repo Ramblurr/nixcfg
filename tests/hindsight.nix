@@ -225,6 +225,8 @@ pkgs.testers.runNixOSTest {
 
     environment.etc."sops/age/keys.txt".text =
       "AGE-SECRET-" + "KEY-17234342FN8EHCK6G4REV520TDFALHLTWDV9YHYLK72XEY3VY2XRS4JWM6A\n";
+
+    systemd.targets.network-online.wantedBy = [ "multi-user.target" ];
   };
 
   testScript = ''
