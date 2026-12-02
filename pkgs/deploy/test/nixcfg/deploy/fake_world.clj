@@ -162,7 +162,7 @@
         "esac")})
 
 (def ^:private classpath
-  "This test run's classpath, absolute."
+  "This test run's classpath, absolute, for the fake `swamp`."
   (str/join ":" (map #(str (fs/absolutize %)) (cp/split-classpath (cp/get-classpath)))))
 
 (defn- write-script! [file body]
@@ -265,6 +265,8 @@
         repo (fs/path w "repo")
         git  (fn [& args] (apply sh! repo "git" "-c" "user.name=t" "-c" "user.email=t@t" args))]
     (doseq [[file body] scripts] (write-script! (fs/path w file) body))
+    (write-script! (fs/path w "bin" "swamp")
+                   (str "exec bb --config /dev/null --classpath '" classpath "' -m nixcfg.deploy.fake-swamp \"$@\""))
     (fs/create-dirs repo)
     (spit (str (fs/path w "log")) "")
     (git "init" "-q" "-b" "main")
@@ -282,10 +284,10 @@
 (defn- quoted [s] (str "'" (str/replace (str s) "'" "'\\''") "'"))
 
 (defn start
-  "Starts the `deploy` command in the world's checkout without waiting for it.
+  "Starts the `deploy` command in the world's checkout, or `dir`, without waiting for it.
   With `window-ms`, runs it from source with that SSH reconnect window. With `tty?`,
   runs it on a terminal of its own, as a person at a terminal would."
-  [w args & {:keys [env window-ms tty?]}]
+  [w args & {:keys [env window-ms tty? dir]}]
   (let [argv (concat (if window-ms
                        ["bb" "--config" "/dev/null" "--classpath" classpath "-e"
                         (str "(require 'nixcfg.deploy.main)"
@@ -293,7 +295,7 @@
                              "(apply nixcfg.deploy.main/-main *command-line-args*)")]
                        [(System/getenv "DEPLOY")])
                      args)]
-    (apply p/process {:dir       (str (fs/path w "repo"))
+    (apply p/process {:dir       (or dir (str (fs/path w "repo")))
                       :extra-env (merge {"W"                w
                                          "PATH"             (world-path w)
                                          "DEPLOY_TEST_GUARD" guard-log
@@ -323,3 +325,23 @@
       (vec (for [f (sort (map str (fs/glob dir "*.json")))] (json/parse-string (slurp f) true)))
       [])))
 
+(defn definitions!
+  "Gives each of `machines` a deploy definition in the fake Swamp."
+  [w & machines]
+  (doseq [m machines] (fs/create-dirs (fs/path w "swamp" (str "deploy-" m)))))
+
+(defn swamp-file [w m file] (fs/path w "swamp" (str "deploy-" m) file))
+
+(defn swamp-put!
+  "Writes `content` as `file` of machine `m`'s definition in the fake Swamp: `inflight.json`,
+  `hold.json`, `runs.json`, or `answer`, a disposition its next deploy answers."
+  [w m file content]
+  (spit (str (swamp-file w m file)) (if (string? content) content (json/generate-string content))))
+
+(defn swamp-get [w m file]
+  (let [f (swamp-file w m file)] (when (fs/exists? f) (json/parse-string (slurp (str f)) true))))
+
+(defn swamp-runs
+  "Returns the runs the fake Swamp stored for machine `m`, oldest first."
+  [w m]
+  (vec (swamp-get w m "runs.json")))

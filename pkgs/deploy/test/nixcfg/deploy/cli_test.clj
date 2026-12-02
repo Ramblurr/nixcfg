@@ -80,10 +80,8 @@
       (is (= 1 (:exit (world/deploy w ["build" "t-peirce"] :env guard))))
       (is (some #(str/starts-with? % "real nix reached from a test: eval ") (str/split-lines (slurp log)))))))
 
-(deftest refuses-to-change-without-direct
+(deftest refuses-direct-without-a-reason
   (let [{:keys [w]} (world-with)]
-    (is (= {:exit 1 :lines ["refused   the Swamp path is not built yet; use --direct --reason"]}
-           (select-keys (world/deploy w ["switch" "t-peirce"] :env as-agent) [:exit :lines])))
     (is (= {:exit 1 :lines ["refused   --direct needs --reason \"...\""]}
            (select-keys (world/deploy w ["switch" "t-peirce" "--direct"] :env as-agent) [:exit :lines])))
     (is (empty? (world/log-lines w)))))
@@ -298,8 +296,6 @@
   (let [{:keys [w]} (world-with)]
     (is (= "t-peirce cannot install: it is a host; install applies only to guests"
            (line (:lines (world/deploy w (into ["install" "t-peirce"] direct) :env as-agent)) "error")))
-    (is (= "t-peirce cannot rollback: host rollback needs the Swamp deploy history, which is not built yet"
-           (line (:lines (world/deploy w (into ["rollback" "t-peirce"] direct) :env as-agent)) "error")))
     (is (not-any? #(str/starts-with? % "nix build") (world/log-lines w)))))
 
 (deftest stops-watching-only-on-a-second-interrupt
@@ -1593,3 +1589,304 @@
           (change (assoc world :sys-c sys-c :runner-c runner-c))
           (is (= {:disposition "no-unit" :persisted persisted :targetSystem sys-c} (evidence w "g" :machine "t-dewey"))))))))
 
+(defn- swamp-world
+  "A [[world-with]] whose machine t-peirce has a deploy definition in the fake Swamp."
+  [& opts]
+  (let [world (apply world-with opts)]
+    (world/definitions! (:w world) "t-peirce")
+    world))
+
+(defn- method-calls [w] (filter #(re-find #"^swamp behavior run " %) (world/log-lines w)))
+
+(defn- built? [w] (some #(str/starts-with? % "nix build") (world/log-lines w)))
+
+(defn- in-flight
+  "Returns the `inflight` run of a deploy of t-peirce by an agent."
+  [id]
+  {:id id :target "t-peirce" :machine "t-peirce" :action "switch"
+   :revision {:sha "abc" :short "abcdef12" :date "2026-12-02" :subject "t-peirce: raise memory"}
+   :by {:actor "agent" :label "t3 thread-9"} :startedAt "2026-12-02T14:15:03Z" :reached "activate"})
+
+(defn- relink!
+  "Makes machine `m` run and boot `system`."
+  [w m system]
+  (doseq [link ["run/current-system" "profiles/system"]]
+    (fs/delete (fs/path w "m" m link))
+    (fs/create-sym-link (fs/path w "m" m link) system)))
+
+(defn- systems-of [w m]
+  (mapv #(str (fs/read-link (fs/path w "m" m %))) ["run/current-system" "profiles/system"]))
+
+(defn- wait-for [pred]
+  (let [deadline (+ (System/currentTimeMillis) 30000)]
+    (while (and (not (pred)) (< (System/currentTimeMillis) deadline)) (Thread/sleep 100))
+    (pred)))
+
+(deftest deploys-a-host-through-its-machine-definition
+  (let [{:keys [w new]} (swamp-world)
+        {:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent)
+        [run] (world/swamp-runs w "t-peirce")]
+    (is (= 0 exit) (str/join "\n" lines))
+    (is (labelled? lines) (str/join "\n" lines))
+    (is (= ["revision" "build" "target" "lock"] (take 4 (map #(first (str/split % #" ")) lines))))
+    (is (= "t-peirce (host)" (line lines "target")))
+    (is (= "deploy-t-peirce taken" (line lines "lock")))
+    (is (some #(re-matches #"result +succeeded in .*" %) lines))
+    (is (= {:action "switch" :path "swamp" :outcome "succeeded" :by {:actor "agent" :label "t3 thread-1"} :approval nil}
+           (select-keys run [:action :path :outcome :by :approval])))
+    (is (= [new new] (systems-of w "t-peirce")))
+    (is (= [] (world/records w)) "a deploy through Swamp leaves no direct record")
+    (is (nil? (world/swamp-get w "t-peirce" "inflight.json")))
+    (testing "Swamp runs in the worktree that has main, waits 1 s for the lock, and runs this program as the engine"
+      (let [[call] (method-calls w)]
+        (is (str/starts-with? call "swamp behavior run deploy-t-peirce deploy --no-color --literal-inputs --input-file "))
+        (is (str/ends-with? call (str "cwd=" w "/repo lock-timeout=1000"))))
+      (is (some #{(str "swamp-engine " (System/getenv "DEPLOY"))} (world/log-lines w))))))
+
+(deftest runs-swamp-where-main-is-checked-out
+  (let [{:keys [w]} (swamp-world)
+        side (str w "/side")]
+    (p/shell {:dir (str w "/repo") :out :string :err :string} "git" "worktree" "add" "-q" side "side")
+    (testing "from another worktree of the checkout, Swamp still runs in main's"
+      (let [{:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent :dir side)]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (str/includes? (first (method-calls w)) (str "cwd=" w "/repo "))))))
+  (let [{:keys [w]} (swamp-world)]
+    (p/shell {:dir (str w "/repo") :out :string :err :string} "git" "checkout" "-q" "side")
+    (testing "with main checked out nowhere it refuses before anything else"
+      (is (= {:exit 1 :lines ["error     no worktree of this checkout has main checked out; Swamp runs there"]}
+             (select-keys (world/deploy w ["switch" "t-peirce"] :env as-agent) [:exit :lines])))
+      (is (empty? (world/log-lines w))))))
+
+(deftest refuses-a-busy-machine-before-building
+  (let [{:keys [w]} (swamp-world)]
+    (world/swamp-put! w "t-peirce" "inflight.json" {:run (in-flight "r1")})
+    (let [{:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
+      (is (= 75 exit))
+      (is (= ["busy      t-peirce"
+              "holder    t3 thread-9 (agent)"
+              "doing     switch t-peirce"
+              "revision  abcdef12 2026-12-02 t-peirce: raise memory"
+              "since     2026-12-02T14:15:03Z, activate"
+              "run       r1"
+              "next      deploy switch t-peirce --wait"]
+             (rest lines)))
+      (is (not (built? w)))
+      (is (empty? (method-calls w)) "it reads Swamp without running a method"))))
+
+(deftest refuses-a-held-machine-until-it-is-released
+  (let [{:keys [w]} (swamp-world)]
+    (world/swamp-put! w "t-peirce" "hold.json" {:hold {:reason "unknown" :run "r0" :since "2026-12-02T10:00:00Z" :note "lost t-peirce"}})
+    (testing "a held machine is refused before anything is built"
+      (let [{:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
+        (is (= 75 exit))
+        (is (= ["held      t-peirce" "run       r0" "since     2026-12-02T10:00:00Z" "why       lost t-peirce"
+                "next      deploy release t-peirce --reason \"...\""]
+               (rest lines)))
+        (is (not (built? w)))))
+    (testing "a release needs a reason"
+      (is (= 1 (:exit (world/deploy w ["release" "t-peirce"] :env as-agent)))))
+    (testing "release clears the hold through the model, saying who released it and why"
+      (let [{:keys [exit lines]} (world/deploy w ["release" "t-peirce" "--reason" "checked t-peirce by hand"] :env as-agent)]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (= ["deploy-t-peirce taken" "t-peirce, held since 2026-12-02T10:00:00Z by run r0"]
+               [(line lines "lock") (line lines "released")]))
+        (is (= {:hold nil :released {:by {:actor "agent" :label "t3 thread-1"} :reason "checked t-peirce by hand"
+                                     :was {:reason "unknown" :run "r0" :since "2026-12-02T10:00:00Z" :note "lost t-peirce"}}}
+               (world/swamp-get w "t-peirce" "hold.json")))))
+    (testing "then it deploys"
+      (is (= 0 (:exit (world/deploy w ["switch" "t-peirce"] :env as-agent)))))))
+
+(deftest exits-with-the-method-disposition
+  (testing "each answer of the method"
+    (doseq [[answer exit label] [["failed" 1 "error"] ["unknown" 1 "error"] ["busy" 75 "busy"] ["needs-casey" 2 "refused"]]]
+      (let [{:keys [w]} (swamp-world)]
+        (world/swamp-put! w "t-peirce" "answer" answer)
+        (let [{:keys [lines] :as result} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
+          (is (= exit (:exit result)) answer)
+          (is (= (str "forced " answer) (line lines label)) (str/join "\n" lines))))))
+  (testing "an activation that fails is the method's failed run"
+    (let [{:keys [w]} (swamp-world :new-opts {:exit 42})
+          {:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
+      (is (= 1 exit))
+      (is (= "failed" (line lines "result")))
+      (is (= ["failed"] (map :outcome (world/swamp-runs w "t-peirce"))))))
+  (testing "a target that needs Casey is refused before Swamp for an agent"
+    (let [{:keys [w]} (swamp-world :target {:approval "casey"})
+          {:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
+      (is (= 2 exit))
+      (is (= "t-peirce needs Casey" (line lines "refused")))
+      (is (empty? (method-calls w))))))
+
+(deftest calls-a-machine-busy-when-its-lock-stays-taken
+  (let [{:keys [w]} (swamp-world)
+        lock (world/swamp-file w "t-peirce" "lock")]
+    (fs/create-dirs lock)
+    (spit (str (fs/path lock "pid")) "4242")
+    (let [{:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
+      (is (= 75 exit))
+      (is (re-find #"^deploy-t-peirce: Lock \".*\" held by tester@t-quine \(pid 4242\) — timed out after 1000ms$"
+                   (str (line lines "busy")))
+          (str/join "\n" lines))
+      (is (= "deploy switch t-peirce --wait" (line lines "next")))
+      (is (= [] (world/swamp-runs w "t-peirce"))))
+    (testing "with a deploy in flight by then, it names the holder"
+      (let [proc (world/start w ["switch" "t-peirce"] :env as-agent)]
+        (is (wait-for #(seq (method-calls w))))
+        (world/swamp-put! w "t-peirce" "inflight.json" {:run (in-flight "r2")})
+        (let [{:keys [exit out]} @proc]
+          (is (= 75 exit))
+          (is (= "r2" (line (str/split-lines out) "run"))))))))
+
+(deftest waits-for-a-busy-machine
+  (doseq [[flag wait-ms] [[["--wait" "30s"] "30000"] [["--wait"] "600000"]]]
+    (let [{:keys [w]} (swamp-world)
+          lock (world/swamp-file w "t-peirce" "lock")]
+      (world/swamp-put! w "t-peirce" "inflight.json" {:run (in-flight "r1")})
+      (fs/create-dirs lock)
+      (let [proc (world/start w (into ["switch" "t-peirce"] flag) :env as-agent)]
+        (is (wait-for #(seq (method-calls w))))
+        (fs/delete (world/swamp-file w "t-peirce" "inflight.json"))
+        (fs/delete-tree lock)
+        (let [{:keys [exit out]} @proc
+              lines (str/split-lines out)]
+          (is (= 0 exit) out)
+          (is (= "t-peirce, run r1; waiting for it" (line lines "busy")))
+          (is (str/ends-with? (first (method-calls w)) (str "lock-timeout=" wait-ms))))))))
+
+(deftest says-what-to-do-when-swamp-is-broken
+  (let [{:keys [w]} (swamp-world)]
+    (spit (str (fs/path w "swamp-broken")) "")
+    (let [{:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
+      (is (= 1 exit))
+      (is (= ["swamp     failed to load extension @ramblurr/fleet-deploy"
+              "next      if Swamp is broken: deploy switch t-peirce --direct --reason \"...\""]
+             (rest lines)))
+      (is (not (built? w))))))
+
+(deftest refuses-a-swamp-deploy-from-a-checkout-without-targets
+  (let [{:keys [w]} (swamp-world)]
+    (spit (str (fs/path w "no-targets")) "")
+    (let [{:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
+      (is (= 1 exit))
+      (is (= "this checkout cannot deploy (no deployTargets output)" (line lines "error")))
+      (is (empty? (method-calls w))))))
+
+(defn- history-run
+  "Returns a stored run of `target` on t-peirce, from system `from` to `to`."
+  [id target action outcome from to]
+  {:id id :target target :machine "t-peirce" :kind (if (= "t-peirce" target) "host" "guest") :action action
+   :revision {:sha (apply str (repeat 40 "a")) :short "aaaaaaaa" :date "2026-12-01" :subject "change"}
+   :by {:actor "casey" :label "casey"} :approval nil :path "swamp" :reason nil
+   :startedAt "2026-12-01T00:00:00Z" :finishedAt "2026-12-01T00:01:00Z" :reached "done" :outcome outcome
+   :systems {:before {:current from :profile from} :after {:current to :profile to}}
+   :checks nil :changes [] :unit nil :collected nil :error nil})
+
+(deftest rolls-a-host-back-to-the-system-before-its-newest-succeeded-change
+  (let [{:keys [w old new]} (swamp-world)
+        mid (world/system! w "mid")]
+    (relink! w "t-peirce" new)
+    (world/swamp-put! w "t-peirce" "runs.json"
+                      [(history-run "20261201T100000Z-t-peirce-0001" "t-peirce" "switch" "succeeded" old mid)
+                       (history-run "20261201T110000Z-t-peirce-0002" "t-peirce" "switch" "succeeded" mid new)
+                       (history-run "20261201T120000Z-t-peirce-0003" "t-peirce" "switch" "failed" new "/nix/store/broken")
+                       (history-run "20261201T130000Z-t-peirce-0004" "t-peirce" "dry-activate" "succeeded" new new)
+                       (history-run "20261201T140000Z-g-0005" "g" "switch" "succeeded" "/nix/store/g1" "/nix/store/g2")])
+    (let [{:keys [exit lines]} (world/deploy w ["rollback" "t-peirce"] :env as-agent)
+          stored (last (world/swamp-runs w "t-peirce"))]
+      (is (= 0 exit) (str/join "\n" lines))
+      (is (= "run 20261201T110000Z-t-peirce-0002, switch at aaaaaaaa 2026-12-01 change" (line lines "undo")))
+      (is (= mid (line lines "to")))
+      (is (= {:action "rollback" :outcome "succeeded" :rollback {:of "20261201T110000Z-t-peirce-0002" :to mid}}
+             (select-keys stored [:action :outcome :rollback])))
+      (is (= [mid mid] (systems-of w "t-peirce")))
+      (is (= "t-peirce switch mid" (last (str/split-lines (slurp (str (fs/path w "activations")))))))
+      (is (not (built? w)) "a rollback builds nothing")
+      (is (not-any? #(str/starts-with? % "nix copy") (world/log-lines w)) "nor copies"))
+    (testing "a repeat goes to the same system, never forward"
+      (let [{:keys [exit lines]} (world/deploy w ["rollback" "t-peirce"] :env as-agent)]
+        (is (= 0 exit))
+        (is (= mid (line lines "to")))
+        (is (= [mid mid] (systems-of w "t-peirce")))))
+    (testing "the history says what it rolled back to"
+      (let [{:keys [lines]} (world/deploy w ["history" "t-peirce" "-n" "1"] :env as-agent)]
+        (is (= "rollback" (line lines "action")))
+        (is (= (str mid ", undoing run 20261201T110000Z-t-peirce-0002") (line lines "to")))))))
+
+(deftest refuses-a-host-rollback-it-cannot-ground
+  (testing "without a succeeded change in the history"
+    (let [{:keys [w]} (swamp-world)
+          {:keys [exit lines]} (world/deploy w ["rollback" "t-peirce"] :env as-agent)]
+      (is (= 1 exit))
+      (is (= "no succeeded switch, boot or test of t-peirce with the system before it in its history" (line lines "refused")))
+      (is (empty? (method-calls w)))))
+  (testing "to a system the machine no longer has"
+    (let [{:keys [w old]} (swamp-world)]
+      (world/swamp-put! w "t-peirce" "runs.json" [(history-run "20261201T100000Z-t-peirce-0001" "t-peirce" "switch" "succeeded"
+                                                               "/nix/store/gone" old)])
+      (let [{:keys [exit lines]} (world/deploy w ["rollback" "t-peirce"] :env as-agent)]
+        (is (= 1 exit))
+        (is (= "/nix/store/gone is not on t-peirce to roll back to" (line lines "error")))
+        (is (= ["failed-before-activation"] (map :outcome (rest (world/swamp-runs w "t-peirce")))))
+        (is (not (fs/exists? (fs/path w "activations")))))))
+  (testing "with --direct, which has no history"
+    (let [{:keys [w]} (swamp-world)]
+      (is (= "t-peirce cannot rollback: a host rolls back to a system from its Swamp deploy history; run deploy rollback without --direct"
+             (line (:lines (world/deploy w (into ["rollback" "t-peirce"] direct) :env as-agent)) "error"))))))
+
+(defn- leave-direct-run!
+  "Saves a finished direct record of run `id`, a switch of t-peirce."
+  [w id]
+  (let [dir (fs/path w "state" "nixcfg-deploy" "direct")]
+    (fs/create-dirs dir)
+    (spit (str (fs/path dir (str id ".json")))
+          (json/generate-string (run-record {:id id :target "t-peirce" :machine "t-peirce" :action "switch"
+                                             :revision {:sha (world/git-rev w "main")} :reached "done"
+                                             :outcome "succeeded" :finishedAt "2026-12-01T00:00:00Z"})))))
+
+(deftest reminds-of-direct-runs-until-they-reach-swamp
+  (let [{:keys [w]} (swamp-world)]
+    (leave-direct-run! w "20261201T000000Z-t-peirce-0001")
+    (doseq [args [["build" "t-peirce"] ["status"] ["history"] ["--direct" "collect" "t-peirce"]]]
+      (is (= "direct    1 run not in Swamp yet" (last (:lines (world/deploy w args :env as-agent)))) (str args)))
+    (testing "import stores it through the machine's collect"
+      (let [{:keys [exit lines]} (world/deploy w ["import"] :env as-agent)]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (= "t-peirce" (line lines "import")))
+        (is (nil? (line lines "direct")))
+        (is (= ["20261201T000000Z-t-peirce-0001"] (map :id (world/swamp-runs w "t-peirce"))))
+        (is (= {:exit 0 :lines ["import    no direct records wait"]}
+               (select-keys (world/deploy w ["import"] :env as-agent) [:exit :lines])))))
+    (testing "a deploy of the machine imports it too, and the history shows both"
+      (leave-direct-run! w "20261201T000000Z-t-peirce-0002")
+      (let [{:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
+        (is (= 0 exit))
+        (is (nil? (line lines "direct"))))
+      (let [{:keys [exit lines]} (world/deploy w ["history" "t-peirce"] :env as-agent)]
+        (is (= 0 exit))
+        (is (= ["swamp" "direct" "direct"] (keep #(second (re-matches #"path +(\S+)" %)) lines)))))))
+
+(deftest shows-status-and-history-of-each-machine
+  (let [{:keys [w]} (swamp-world)]
+    (world/definitions! w "t-dewey")
+    (world/swamp-put! w "t-dewey" "runs.json"
+                      [(assoc (history-run "20261201T100000Z-t-dewey-0001" "t-dewey" "switch" "succeeded" "/a" "/b") :machine "t-dewey")])
+    (world/swamp-put! w "t-peirce" "inflight.json" {:run (in-flight "r1")})
+    (testing "status without targets covers every machine, taking no lock"
+      (let [{:keys [exit lines]} (world/deploy w ["status"] :env as-agent)]
+        (is (= 0 exit))
+        (is (= ["machine   t-dewey" "inflight  none" "hold      none" "last      t-dewey 20261201T100000Z-t-dewey-0001 switch succeeded"
+                "machine   t-peirce" "inflight  r1 switch t-peirce by t3 thread-9" "hold      none"]
+               lines))
+        (is (every? #(str/includes? % " status --no-color --skip-reports ") (method-calls w)))))
+    (testing "status of a target is its machine's"
+      (is (= "t-peirce" (line (:lines (world/deploy w ["status" "t-peirce"] :env as-agent)) "machine"))))
+    (testing "history, newest first across machines, at most n"
+      (world/swamp-put! w "t-peirce" "runs.json" [(history-run "20261201T110000Z-t-peirce-0002" "t-peirce" "switch" "failed" "/a" "/b")])
+      (let [{:keys [lines]} (world/deploy w ["history"] :env as-agent)]
+        (is (= ["20261201T110000Z-t-peirce-0002" "20261201T100000Z-t-dewey-0001"]
+               (keep #(second (re-matches #"run +(\S+)" %)) lines)))
+        (is (= ["run       20261201T110000Z-t-peirce-0002" "target    t-peirce" "action    switch" "outcome   failed"
+                "commit    aaaaaaaa 2026-12-01 change" "by        casey" "path      swamp" "started   2026-12-01T00:00:00Z" ""]
+               (take 9 lines))))
+      (is (= 1 (count (filter #(str/starts-with? % "run ") (:lines (world/deploy w ["history" "-n" "1"] :env as-agent)))))))))

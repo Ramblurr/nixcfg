@@ -31,6 +31,7 @@ stdenvNoCC.mkDerivation {
           openssh
         ]
       } \
+      --set DEPLOY_PROGRAM "$out/bin/deploy" \
       --add-flags "--config /dev/null --classpath $out/share/fleet-deploy -m nixcfg.deploy.main"
     runHook postInstall
   '';

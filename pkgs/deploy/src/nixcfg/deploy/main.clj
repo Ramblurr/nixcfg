@@ -1,13 +1,15 @@
 (ns nixcfg.deploy.main
-  "The `deploy` command: who, which commit, which targets, build, then the
-  engine per target."
+  "The `deploy` command: who, which commit, which targets, build, then each
+  target through its machine's Swamp definition, or with `--direct` the engine
+  itself."
   (:require
    [babashka.cli :as cli]
    [babashka.fs :as fs]
    [babashka.process :as p]
    [cheshire.core :as json]
    [clojure.string :as str]
-   [nixcfg.deploy.engine :as engine])
+   [nixcfg.deploy.engine :as engine]
+   [nixcfg.deploy.swamp :as swamp])
   (:import
    [java.time Instant ZoneOffset]
    [java.time.format DateTimeFormatter]))
@@ -21,10 +23,21 @@ Commands
   test            Activate without making the boot default.
   dry-activate    Show what activation would change.
   install         Guests: install the runner on the VM host and start the guest.
-  rollback        Guests: restart onto the old runner. A repeat does nothing.
+  rollback        A guest: restart onto the old runner. A host: switch to the
+                  system it ran before its newest succeeded switch, boot or
+                  test in the history. A repeat does nothing.
   diff            Build, copy and compare with the running system.
   build           Build only.
-  collect M       Finish the record of an activation a dead run left on machine M.
+  status [T...]   Each machine's deploy in flight, hold, last runs and direct
+                  records; all machines without targets.
+  history [T] [-n N]   The newest runs, of target T or of every machine.
+  release M --reason TEXT    Clear machine M's hold.
+  import          Import the direct records waiting, into Swamp.
+  --direct collect M    Finish the record of an activation a dead run left on M.
+
+A change takes the Swamp lock of the target's machine, deploy-<machine>, in
+the worktree that has main checked out. A busy or held machine is refused
+before anything is built.
 
 For the Swamp method, each ending with a JSON disposition line
   engine          Deploy one evaluated target.
@@ -39,6 +52,7 @@ connects to nothing. engine-clear, engine-fence, and collect with --ssh, learn
 that from --approval casey.
 
 Options
+  --wait [DUR]    Wait up to DUR (default 10m; 90s, 10m, 1h) for a busy machine.
   --direct        Deploy without Swamp: no Swamp lock, no Swamp record.
   --reason TEXT   Why Swamp is bypassed. Required with --direct.
   --rev SHA       Deploy this commit of main instead of its tip.
@@ -52,7 +66,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (def spec
   (merge (zipmap [:reason :rev :target-json :action :run-id :by :actor :revision :path :machine :ssh :approval :target]
                  (repeat {:coerce :string}))
-         {:max-jobs {} :cores {}
+         {:max-jobs {} :cores {} :n {:coerce :long}
           :direct {:coerce :boolean} :record-only {:coerce :boolean} :show-trace {:coerce :boolean}
           :help {:alias :h :coerce :boolean}}))
 
@@ -227,24 +241,145 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                                         (and (< 1 n) (not @watching)) (System/exit 130))))))
     {:say say :save save :clear? clear? :interrupts interrupts :watching watching}))
 
-(defn- deploy! [action names {:keys [direct reason rev] :as opts}]
-  (when (and (changes action) (not direct))
-    (stop! 1 "refused" "the Swamp path is not built yet; use --direct --reason"))
-  (when (and (changes action) (str/blank? reason))
+(defn- swamp-repo
+  "Returns the worktree Swamp runs in: the one of this checkout that has main checked out."
+  []
+  (or (swamp/main-worktree)
+      (stop! 1 "error" "no worktree of this checkout has main checked out; Swamp runs there")))
+
+(defn- swamp-read
+  "Returns `(f)`, which reads Swamp, or stops with what Swamp said went wrong, and with `next` when given."
+  [f & [next]]
+  (try (f)
+       (catch clojure.lang.ExceptionInfo e
+         (if (:swamp (ex-data e))
+           (apply stop! 1 "swamp" (ex-message e) (when next ["next" next]))
+           (throw e)))))
+
+(defn- program
+  "Returns this program's path, which the Swamp method runs as the engine."
+  []
+  (let [path (System/getenv "DEPLOY_PROGRAM")]
+    (if (and (seq path) (fs/absolute? path))
+      path
+      (stop! 1 "error" "cannot tell this program's own path; set DEPLOY_PROGRAM"))))
+
+(defn- commit-line [revision]
+  (cond (:short revision) (str/join " " ((juxt :short :date :subject) revision))
+        (:sha revision)   (str (:sha revision) " (date and subject not recorded)")
+        :else             "unknown"))
+
+(defn- holder-lines
+  "Returns, as label and text pairs, the deploy `run` in flight on `machine` and what to do next."
+  [machine run next]
+  ["busy" machine
+   "holder" (str (get-in run [:by :label]) " (" (get-in run [:by :actor]) ")")
+   "doing" (str (:action run) " " (:target run))
+   "revision" (commit-line (:revision run))
+   "since" (str (:startedAt run) ", " (:reached run))
+   "run" (:id run)
+   "next" next])
+
+(defn- refuse-busy!
+  "Refuses before anything is built when the machine of a target of `ts` is held, or, unless `wait?`,
+  has a deploy in flight. `again` is the command line that waits for it."
+  [repo ts again wait?]
+  (let [machines (distinct (map :machine ts))
+        state    (swamp-read #(swamp/machine-state repo machines)
+                             (str "if Swamp is broken: " again " --direct --reason \"...\""))]
+    (doseq [m machines
+            :let [{:keys [inflight hold]} (state m)]]
+      (when hold
+        (stop! 75 "held" m "run" (:run hold) "since" (:since hold) "why" (or (:note hold) (:reason hold))
+               "next" (str "deploy release " m " --reason \"...\"")))
+      (when inflight
+        (if wait?
+          (say "busy" (str m ", run " (:id inflight) "; waiting for it"))
+          (apply stop! 75 (holder-lines m inflight (str again " --wait"))))))))
+
+(defn- say-lock-busy
+  "Says who holds the lock of `machine`, which Swamp gave up waiting for with `error`, and returns 75."
+  [repo machine error again]
+  (let [run (try (:inflight (get (swamp/machine-state repo [machine]) machine)) (catch Exception _ nil))]
+    (if run
+      (doseq [[label text] (partition 2 (holder-lines machine run (str again " --wait")))] (say label text))
+      (do (say "busy" (str (swamp/definition machine) ": " error))
+          (say "next" (str again " --wait"))))
+    75))
+
+(defn- say-line [line] (println line) (flush))
+
+(defn- through-swamp!
+  "Deploys `t` with `action` through its machine's Swamp definition and returns the exit code of the
+  method's disposition: 0 succeeded, 75 busy or held, 2 needs Casey, else 1. `again` is the command line."
+  [repo t action {:keys [rev by approval reason wait-ms engine again]}]
+  (let [m     (:machine t)
+        input (cond-> {:target (:name t) :action action :revision rev :by by
+                       :targetJson (json/generate-string t) :engine engine}
+                approval (assoc :approval approval)
+                (not (str/blank? reason)) (assoc :reason reason))
+        {:keys [exit disposition error]} (swamp/run-method! repo m "deploy" input
+                                                            {:timeout-ms wait-ms :say say :on-line say-line})]
+    (cond
+      disposition (do (when (and (nil? (:record disposition)) (:reason disposition))
+                        (say (case (:disposition disposition) "busy" "busy" "needs-casey" "refused" "error") (:reason disposition)))
+                      (get dispositions (:disposition disposition) 1))
+      (= 75 exit) (say-lock-busy repo m error again)
+      :else       (do (say "swamp" error)
+                      (say "next" (str "if Swamp is broken: " again " --direct --reason \"...\""))
+                      1))))
+
+(def ^:private undoable
+  "The actions of a run a host rollback undoes: those that change its system."
+  #{"switch" "boot" "test"})
+
+(defn- rollback-target
+  "Returns host `target` set to roll back to the system its machine ran before the newest succeeded run
+  of it that changed its system, as the Swamp history has it. A guest rolls back on its own runners. A
+  repeat finds the same run, as a rollback is not one it undoes, so it never rolls forward."
+  [repo target]
+  (if (engine/guest? target)
+    target
+    (let [run (some #(when (and (= (:name target) (:target %)) (= "succeeded" (:outcome %)) (undoable (:action %))) %)
+                    (swamp-read #(swamp/runs repo (:machine target))))
+          to  (get-in run [:systems :before :current])]
+      (when-not to
+        (stop! 1 "refused" (str "no succeeded switch, boot or test of " (:name target)
+                                " with the system before it in its history")))
+      (say "undo" (str "run " (:id run) ", " (:action run) " at " (commit-line (:revision run))))
+      (say "to" to)
+      (assoc target :system {:out to :drv nil} :rollback {:of (:id run) :to to}))))
+
+(defn- deploy! [action names {:keys [direct reason rev wait-ms wait?] :as opts}]
+  (when (and direct (changes action) (str/blank? reason))
     (stop! 1 "refused" "--direct needs --reason \"...\""))
-  (let [by       (when (not= "build" action) (who))
+  (let [swamp?   (and (changes action) (not direct))
+        repo     (when swamp? (swamp-repo))
+        engine   (when swamp? (program))
+        again    (str "deploy " action " " (str/join " " names))
+        by       (when (not= "build" action) (who))
         rev      (revision rev)
-        _        (say "revision" (str/join " " ((juxt :short :date :subject) rev)))
+        _        (say "revision" (commit-line rev))
         ts       (targets rev (distinct names))
+        ts       (if (and swamp? (= "rollback" action)) (mapv #(rollback-target repo %) ts) ts)
         steps    (when (changes action) (mapv #(engine/plan % action) ts))
+        _        (when swamp? (refuse-busy! repo ts again wait?))
         approval (when by (mapv #(approve! % by) ts))]
-    (when (changes action)
+    (when (and (changes action) direct)
       (say "DIRECT" "no Swamp lock, no Swamp record")
       (say "DIRECT" "the activation unit on each machine still guards it"))
     (build! (distinct (mapcat (fn [t s] (map :drv (if s (engine/artifacts t s) [(:system t)])))
                               ts (or steps (repeat nil))))
             opts)
-    (if (changes action)
+    (cond
+      swamp?
+      (reduce (fn [_ [t ok]]
+                (say "target" (str (:name t) (if (engine/guest? t) (str " (guest on " (:machine t) ")") " (host)")))
+                (let [exit (through-swamp! repo t action {:rev rev :by by :approval ok :reason reason :wait-ms wait-ms
+                                                          :engine engine :again again})]
+                  (if (zero? exit) 0 (reduced exit))))
+              0 (map vector ts approval))
+      (changes action)
       (let [io (make-io say save-direct! true)]
         (reduce (fn [_ [t ok]]
                   (say "target" (str (:name t) (when (engine/guest? t) (str " (guest on " (:machine t) ")"))))
@@ -256,7 +391,128 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                     (when saved? (say-saved id))
                     (if (zero? exit) 0 (reduced exit))))
                 0 (map vector ts approval)))
+      :else
       (do (when (= action "diff") (doseq [t ts] (say "target" (:name t)) (engine/diff! t say))) 0))))
+
+(defn- machines-named
+  "Returns the machines of `names`: a name with a deploy definition is its machine, any other a target
+  evaluated at main for its machine."
+  [repo names]
+  (let [known     (set (swamp-read #(swamp/machines repo)))
+        evaluated (when-let [others (seq (remove known names))]
+                    (into {} (map (juxt :name :machine)) (targets (revision nil) (distinct others))))]
+    (distinct (map #(if (known %) % (evaluated %)) names))))
+
+(defn- status! [names]
+  (let [repo     (swamp-repo)
+        machines (if (seq names) (machines-named repo names) (swamp-read #(swamp/machines repo)))
+        results  (pmap (fn [m]
+                         (let [lines  (atom [])
+                               result (swamp/run-method! repo m "status" nil {:timeout-ms 1000 :skip-reports? true
+                                                                               :say (constantly nil)
+                                                                               :on-line #(swap! lines conj %)})]
+                           (assoc result :machine m :lines @lines)))
+                       machines)]
+    (reduce (fn [exit {:keys [machine lines error]}]
+              (say "machine" machine)
+              (run! say-line lines)
+              (if error (do (say "swamp" error) 1) exit))
+            0 results)))
+
+(defn- run-facts
+  "Returns the facts of run record `r`, one per line, as label and text pairs."
+  [r]
+  (cond-> [["run" (:id r)]
+           ["target" (str (:target r) (when (= "guest" (:kind r)) (str " (guest on " (:machine r) ")")))]
+           ["action" (:action r)]
+           ["outcome" (:outcome r)]
+           ["commit" (commit-line (:revision r))]
+           ["by" (get-in r [:by :label])]
+           ["path" (:path r)]
+           ["started" (str (:startedAt r))]]
+    (:rollback r)  (conj ["to" (str (get-in r [:rollback :to]) ", undoing run " (get-in r [:rollback :of]))])
+    (:reason r)    (conj ["reason" (:reason r)])
+    (:error r)     (conj ["error" (:error r)])
+    (:collected r) (conj ["collected" (str "by " (get-in r [:collected :by]) " at " (get-in r [:collected :at]))])))
+
+(defn- history!
+  "Says the newest `n` runs of target `name`, or of every machine without one."
+  [names n]
+  (when (< 1 (count names)) (stop! 1 "error" "history takes at most one target"))
+  (let [repo     (swamp-repo)
+        [name]   names
+        machines (if name (machines-named repo [name]) (swamp-read #(swamp/machines repo)))
+        runs     (->> (swamp-read #(doall (pmap (fn [m] (swamp/runs repo m)) machines)))
+                      (apply concat)
+                      (filter #(or (nil? name) (= name (:target %))))
+                      (sort-by :id #(compare %2 %1))
+                      (take (or n 20)))]
+    (if (empty? runs)
+      (say "history" "no runs")
+      (doseq [[i r] (map-indexed vector runs)]
+        (when (pos? i) (println))
+        (doseq [[label text] (run-facts r)] (say label text))))
+    0))
+
+(defn- release! [names {:keys [reason wait-ms]}]
+  (when-not (= 1 (count names)) (stop! 1 "error" "use deploy release <machine> --reason \"...\""))
+  (when (str/blank? reason) (stop! 1 "refused" "release needs --reason \"...\""))
+  (let [[machine] names
+        by        (who)
+        repo      (swamp-repo)
+        {:keys [exit error]} (swamp/run-method! repo machine "release" {:reason reason :by by}
+                                                {:timeout-ms wait-ms :say say :on-line say-line})]
+    (cond (zero? exit) 0
+          (= 75 exit)  (say-lock-busy repo machine error (str "deploy release " machine " --reason \"...\""))
+          :else        (do (say "swamp" error) 1))))
+
+(defn- waiting-direct
+  "Returns the finished direct records that wait to be imported into Swamp."
+  []
+  (for [f (when (fs/exists? direct-dir) (sort (map str (fs/glob direct-dir "*.json"))))
+        :let [r (direct-record-in f)]
+        :when (:outcome r)]
+    r))
+
+(defn- import!
+  "Imports the waiting direct records into Swamp, through the collect method of each machine they are of.
+  Returns 0 when all are imported, 75 when a machine was busy, 1 when one failed."
+  [{:keys [wait-ms]}]
+  (let [machines (sort (distinct (map :machine (waiting-direct))))]
+    (if (empty? machines)
+      (do (say "import" "no direct records wait") 0)
+      (let [repo  (swamp-repo)
+            exits (doall
+                   (for [m machines]
+                     (let [_ (say "import" m)
+                           {:keys [exit disposition error]} (swamp/run-method! repo m "collect" nil
+                                                                               {:timeout-ms wait-ms :say say :on-line say-line})]
+                       (cond (= "succeeded" (:disposition disposition)) 0
+                             disposition (do (say "deferred" (str m ": " (:reason disposition))) 75)
+                             (= 75 exit) (say-lock-busy repo m error "deploy import")
+                             :else       (do (say "swamp" error) 1)))))]
+        (if (some #{1} exits) 1 (apply max exits))))))
+
+(defn- remind-direct!
+  "Says how many finished direct records wait to be imported into Swamp, when any do."
+  []
+  (let [n (count (waiting-direct))]
+    (when (pos? n) (say "direct" (str n (if (= 1 n) " run" " runs") " not in Swamp yet")))))
+
+(defn- take-wait
+  "Returns `args` without `--wait [DUR]`, and the lock wait it asks for in ms: DUR, 10 minutes without
+  one, nil when there is no `--wait`."
+  [args]
+  (let [ms (fn [d] (when-let [[_ n unit] (re-matches #"(\d+)(ms|s|m|h)" (str d))]
+                     (* (parse-long n) ({"ms" 1 "s" 1000 "m" 60000 "h" 3600000} unit))))]
+    (loop [[a & more :as left] (seq args) out [] wait nil]
+      (cond (empty? left)                    [out wait]
+            (= "--wait" a)                   (if-let [n (ms (first more))]
+                                               (recur (next more) out n)
+                                               (recur more out 600000))
+            (str/starts-with? a "--wait=")   (recur more out (or (ms (subs a 7))
+                                                                 (stop! 1 "error" "--wait takes a duration such as 90s, 10m or 1h")))
+            :else                            (recur more (conj out a) wait)))))
 
 (defn- attended?
   "Returns whether this process has a controlling terminal, as it has when started at one, even
@@ -419,20 +675,30 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   (if-let [command (or (engine-commands (first args))
                        (and (some #(re-matches #"--record-only(=.*)?" %) args) collect-record))]
     (engine-command command args)
-    (try
-      (let [{:keys [args opts]} (cli/parse-args args {:spec spec :restrict (keys spec)})
-            [command & names] args]
-        (cond
-          (or (:help opts) (nil? command)) (do (println usage) 0)
-          (= "collect" command) (if (and (:direct opts) (= 1 (count names)))
-                                  (collect (first names))
-                                  (stop! 1 "refused" "use deploy --direct collect <machine>"))
-          (not (or (changes command) (#{"diff" "build"} command))) (stop! 1 "error" (str "unknown command " command))
-          (empty? names) (stop! 1 "error" (str command " needs a target"))
-          :else (deploy! command names opts)))
-      (catch clojure.lang.ExceptionInfo e
-        (when-not (:said (ex-data e)) (say "error" (ex-message e)))
-        (:exit (ex-data e) 1)))))
+    (let [remind? (atom false)]
+      (try
+        (let [[args wait]         (take-wait args)
+              {:keys [args opts]} (cli/parse-args args {:spec spec :restrict (keys spec)})
+              opts                (assoc opts :wait? (some? wait) :wait-ms (or wait 1000))
+              [command & names]   args]
+          (reset! remind? (not (or (:help opts) (nil? command))))
+          (cond
+            (not @remind?) (do (println usage) 0)
+            (= "collect" command) (if (and (:direct opts) (= 1 (count names)))
+                                    (collect (first names))
+                                    (stop! 1 "refused" "use deploy --direct collect <machine>"))
+            (= "status" command) (status! names)
+            (= "history" command) (history! names (:n opts))
+            (= "release" command) (release! names opts)
+            (= "import" command) (import! opts)
+            (not (or (changes command) (#{"diff" "build"} command))) (stop! 1 "error" (str "unknown command " command))
+            (empty? names) (stop! 1 "error" (str command " needs a target"))
+            :else (deploy! command names opts)))
+        (catch clojure.lang.ExceptionInfo e
+          (when-not (:said (ex-data e)) (say "error" (ex-message e)))
+          (:exit (ex-data e) 1))
+        (finally
+          (when @remind? (remind-direct!)))))))
 
 (defn -main [& args]
   (System/exit (run args)))

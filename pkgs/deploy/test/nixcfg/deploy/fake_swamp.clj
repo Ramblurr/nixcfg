@@ -1,0 +1,187 @@
+(ns nixcfg.deploy.fake-swamp
+  "A fake `swamp` for the fake world: the `@ramblurr/fleet-deploy` methods, their data and the
+  `@ramblurr/deploy-history` report, as contract v2 has them, over files in `$W/swamp/deploy-<machine>/`.
+  `deploy` runs the real engine it is given. Each machine's lock is a directory naming its holder."
+  (:require
+   [babashka.fs :as fs]
+   [babashka.process :as p]
+   [cheshire.core :as json]
+   [clojure.java.io :as io]
+   [clojure.string :as str]))
+
+(def ^:private w (System/getenv "W"))
+
+(defn- dir [definition] (fs/path w "swamp" definition))
+
+(defn- machine-of [definition] (subs definition (count "deploy-")))
+
+(defn- read-json [f] (when (fs/exists? f) (json/parse-string (slurp (str f)) true)))
+
+(defn- write-json! [f v] (spit (str f) (json/generate-string v)))
+
+(defn- log! [line] (spit (str (fs/path w "log")) (str line "\n") :append true))
+
+(defn- say
+  "Prints a line the method logs, as Swamp does: indented, under its chrome."
+  [line]
+  (println (str (apply str (repeat 14 " ")) line))
+  (flush))
+
+(defn- exit! [code & err-lines]
+  (binding [*out* *err*] (doseq [l err-lines] (println l)))
+  (flush)
+  (System/exit code))
+
+(defn- runs [definition] (vec (read-json (fs/path (dir definition) "runs.json"))))
+
+(defn- hold [definition] (:hold (read-json (fs/path (dir definition) "hold.json"))))
+
+(defn- store-run!
+  "Stores `record` unless its run id is stored, and holds the machine for an `unknown` one."
+  [definition record]
+  (when-not (some #(= (:id record) (:id %)) (runs definition))
+    (write-json! (fs/path (dir definition) "runs.json") (conj (runs definition) record))
+    (say (format "run       %s %s %s" (:id record) (:target record) (:outcome record)))
+    (when (and (= "unknown" (:outcome record)) (nil? (hold definition)))
+      (write-json! (fs/path (dir definition) "hold.json")
+                   {:hold {:reason "unknown" :run (:id record) :since "2026-12-02T12:00:00Z" :note (:error record)}}))))
+
+(defn- direct-dir [] (fs/path (System/getenv "XDG_STATE_HOME") "nixcfg-deploy" "direct"))
+
+(defn- import-direct!
+  "Stores each finished direct record of the machine and moves its file to `imported/`."
+  [definition]
+  (doseq [f (when (fs/exists? (direct-dir)) (sort (fs/glob (direct-dir) "*.json")))
+          :let [r (try (read-json f) (catch Exception _ nil))]
+          :when (and (= (machine-of definition) (:machine r)) (:finishedAt r))]
+    (store-run! definition r)
+    (fs/create-dirs (fs/path (direct-dir) "imported"))
+    (fs/move f (fs/path (direct-dir) "imported" (fs/file-name f)) {:replace-existing true})))
+
+(defn- lock!
+  "Takes the machine's lock, waiting up to SWAMP_LOCK_TIMEOUT_MS as Swamp does, or exits 75 naming the holder."
+  [definition]
+  (let [lock     (fs/path (dir definition) "lock")
+        timeout  (or (some-> (System/getenv "SWAMP_LOCK_TIMEOUT_MS") parse-long) 60000)
+        deadline (+ (System/currentTimeMillis) timeout)]
+    (loop []
+      (if (try (fs/create-dir lock) true (catch java.nio.file.FileAlreadyExistsException _ false))
+        (spit (str (fs/path lock "pid")) (str (.pid (java.lang.ProcessHandle/current))))
+        (if (< (System/currentTimeMillis) deadline)
+          (do (Thread/sleep 100) (recur))
+          (exit! 75 (format "Error: Lock \"%s/.lock\" held by tester@t-quine (pid %s) — timed out after %dms"
+                            (dir definition) (str/trim (or (try (slurp (str (fs/path lock "pid"))) (catch Exception _ nil)) "?"))
+                            timeout)))))
+    #(fs/delete-tree lock)))
+
+(defn- answer!
+  "Prints the method's disposition line, and ends the method as Swamp does: failed unless it succeeded."
+  [disposition]
+  (say (str "disposition " (json/generate-string disposition)))
+  (if (= "succeeded" (:disposition disposition))
+    (say "deploy succeeded")
+    (do (say (str "deploy failed: " (:reason disposition)))
+        (throw (ex-info (str "Error: " (or (:reason disposition) (str "answered " (:disposition disposition))) "; log: /x/raw")
+                        {:exit 1})))))
+
+(defn- engine-lines
+  "Runs the engine with `args`, says each event it prints, and returns its last line parsed."
+  [engine args]
+  (let [proc (apply p/process {:dir "/" :out :stream :err :inherit} engine args)
+        last (atom nil)]
+    (doseq [line (line-seq (io/reader (:out proc)))
+            :let [v (try (json/parse-string line true) (catch Exception _ nil))]]
+      (reset! last v)
+      (when (:label v) (say (format "%-9s %s" (:label v) (:text v)))))
+    @proc
+    @last))
+
+(defn- deploy [definition {:keys [targetJson action revision by approval reason engine]}]
+  (let [target (json/parse-string targetJson true)
+        forced (str/trim (or (try (slurp (str (fs/path (dir definition) "answer"))) (catch Exception _ nil)) ""))]
+    (import-direct! definition)
+    (when (seq forced) (answer! {:disposition forced :runId nil :record nil :reason (str "forced " forced)}))
+    (when-let [h (hold definition)]
+      (answer! {:disposition "busy" :runId (:run h) :record nil
+                :reason (str (machine-of definition) " is held since " (:since h) " by run " (:run h) ": " (:note h))}))
+    (when (and (= "casey" (:approval target)) (nil? approval))
+      (answer! {:disposition "needs-casey" :runId nil :record nil :reason (str (:name target) " needs Casey's approval")}))
+    (log! (str "swamp-engine " engine))
+    (let [id   (str (.format (.withZone (java.time.format.DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'") java.time.ZoneOffset/UTC)
+                             (java.time.Instant/now))
+                    "-" (:name target) "-" (format "%04x" (rand-int 0x10000)))
+          file (str (fs/path (dir definition) (str id ".target.json")))]
+      (write-json! (fs/path (dir definition) "inflight.json")
+                   {:run {:id id :target (:name target) :machine (:machine target) :action action :revision revision
+                          :by by :startedAt "2026-12-02T12:00:00Z" :reached "lock"}})
+      (say (str "run       " id))
+      (spit file targetJson)
+      (let [answer (engine-lines engine (concat ["engine" "--target-json" file "--action" action "--run-id" id
+                                                 "--by" (:label by) "--actor" (:actor by) "--revision" (json/generate-string revision)
+                                                 "--path" "swamp"]
+                                                (when reason ["--reason" reason])))
+            record (some-> (:record answer) (assoc :approval approval))]
+        (when record (store-run! definition record))
+        (engine-lines engine ["engine-clear" "--machine" (:machine target) "--ssh" (:ssh target) "--run-id" id])
+        (fs/delete-if-exists (fs/path (dir definition) "inflight.json"))
+        (answer! {:disposition (:disposition answer "failed") :runId id :record record
+                  :reason (when-not (= "succeeded" (:disposition answer)) (str "run " id " " (:outcome record)))})))))
+
+(defn- status [definition]
+  (let [{:keys [run]} (read-json (fs/path (dir definition) "inflight.json"))
+        h             (hold definition)]
+    (say (if run (str "inflight  " (:id run) " " (:action run) " " (:target run) " by " (get-in run [:by :label])) "inflight  none"))
+    (say (if h (str "hold      since " (:since h) " by run " (:run h) ": " (:note h)) "hold      none"))
+    (doseq [r (vals (into (sorted-map) (map (juxt :target identity)) (runs definition)))]
+      (say (str "last      " (:target r) " " (:id r) " " (:action r) " " (:outcome r))))))
+
+(defn- release [definition {:keys [reason by]}]
+  (if-let [h (hold definition)]
+    (do (write-json! (fs/path (dir definition) "hold.json") {:hold nil :released {:by by :reason reason :was h}})
+        (say (str "released  " (machine-of definition) ", held since " (:since h) " by run " (:run h))))
+    (say (str "released  " (machine-of definition) " was not held"))))
+
+(defn- run-method [[definition method & flags]]
+  (let [input-file (second (drop-while #(not= "--input-file" %) flags))
+        input      (some-> input-file slurp (json/parse-string true))]
+    (when-not (fs/exists? (dir definition)) (exit! 1 (str "Error: Behavior not found: " definition)))
+    (println (str "   Resolved   " definition " (@ramblurr/fleet-deploy)"))
+    (let [unlock (when-not (= "status" method) (lock! definition))]
+      (try
+        (println (str "  Executing   " method " · 12:00:00 UTC"))
+        (when-not (= "status" method) (say (str method ": log: /x/raw")))
+        (try
+          (case method
+            "deploy"  (deploy definition input)
+            "collect" (do (import-direct! definition) (answer! {:disposition "succeeded" :runId nil :record nil}))
+            "release" (release definition input)
+            "status"  (status definition))
+          (println (str "  Completed   " method " on " definition " succeeded"))
+          nil
+          (catch clojure.lang.ExceptionInfo e
+            (binding [*out* *err*] (println (ex-message e)))
+            (:exit (ex-data e))))
+        (finally (when unlock (unlock)))))))
+
+(defn- definitions [] (when (fs/exists? (fs/path w "swamp")) (sort (map (comp str fs/file-name) (fs/list-dir (fs/path w "swamp"))))))
+
+(defn -main [& args]
+  (log! (str "swamp " (str/join " " args) " cwd=" (System/getProperty "user.dir")
+             " lock-timeout=" (System/getenv "SWAMP_LOCK_TIMEOUT_MS")))
+  (when (fs/exists? (fs/path w "swamp-broken")) (exit! 1 "Error: failed to load extension @ramblurr/fleet-deploy"))
+  (let [[group command & more] args]
+    (case [group command]
+      ["behavior" "run"]    (when-let [code (run-method more)] (System/exit code))
+      ["behavior" "search"] (println (json/generate-string {:results (for [d (definitions)] {:name d :type "@ramblurr/fleet-deploy"})}))
+      ["data" "query"]      (println (json/generate-string
+                                      {:results (for [d (distinct (re-seq #"deploy-[a-z0-9-]+" (first more)))
+                                                      [name file] [["inflight" "inflight.json"] ["hold" "hold.json"]]
+                                                      :let [content (read-json (fs/path (dir d) file))]
+                                                      :when content]
+                                                  {:model d :name name :content content})}))
+      ["report" "get"]      (let [d (second (drop-while #(not= "--model" %) more))]
+                              (if (seq (runs d))
+                                (println (json/generate-string {:json {:runs (reverse (sort-by :id (runs d)))}}))
+                                (exit! 1 "{\"error\": \"Data not found\", \"code\": \"not_found\"}")))
+      (exit! 2 (str "fake swamp cannot " group " " command)))
+    (System/exit 0)))

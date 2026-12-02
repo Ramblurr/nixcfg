@@ -12,8 +12,9 @@
 (def plans
   "Steps of the activation unit, by target activation and action."
   {"nixos"           {"switch" [:profile :switch-to-configuration] "boot" [:profile :switch-to-configuration]
-                      "test"   [:switch-to-configuration]          "dry-activate" [:switch-to-configuration]}
-   "program"         (zipmap ["switch" "boot" "test" "dry-activate"] (repeat [:program]))
+                      "test"   [:switch-to-configuration]          "dry-activate" [:switch-to-configuration]
+                      "rollback" [:profile :switch-to-configuration]}
+   "program"         (zipmap ["switch" "boot" "test" "dry-activate" "rollback"] (repeat [:program]))
    "microvm-hot"     {"switch" [:hot-switch :install] "boot" [:hot-switch :install] "test" [:hot-switch]
                       "dry-activate" [:hot-switch] "install" [:install :start] "rollback" [:rollback]}
    "microvm-restart" {"switch" [:install :restart] "boot" [:install] "install" [:install :start] "rollback" [:rollback]}})
@@ -21,7 +22,7 @@
 (def refusals
   {"microvm-restart/test"         "it has no hot switch; it runs a new system only after a restart"
    "microvm-restart/dry-activate" "its store is a read-only image and its system has no switch-to-configuration"
-   "rollback"                     "host rollback needs the Swamp deploy history, which is not built yet"
+   "rollback"                     "a host rolls back to a system from its Swamp deploy history; run deploy rollback without --direct"
    "install"                      "it is a host; install applies only to guests"})
 
 (def expectations
@@ -30,7 +31,8 @@
   {:host  {"switch"       [[[:current] :out] [[:profile] :out]]
            "boot"         [[[:current] :before] [[:profile] :out]]
            "test"         [[[:current] :out]]
-           "dry-activate" [[[:current] :before] [[:profile] :before]]}
+           "dry-activate" [[[:current] :before] [[:profile] :before]]
+           "rollback"     [[[:current] :out] [[:profile] :out]]}
    :guest {"switch"       [[[:current] :out] [[:runner :toplevel] :out]]
            "boot"         [[[:runner :toplevel] :out]]
            "test"         [[[:current] :out]]
@@ -50,17 +52,21 @@
   (throw (ex-info msg (merge {:outcome outcome :exit 1} data))))
 
 (defn plan
-  "Returns the activation steps for `action` on `target`, or throws why not."
-  [{:keys [name activation]} action]
-  (or (get-in plans [activation action])
+  "Returns the activation steps for `action` on `target`, or throws why not. A host rolls back only to
+  the system its `:rollback` names."
+  [{:keys [name activation] :as target} action]
+  (or (when-not (and (= "rollback" action) (not (guest? target)) (nil? (:rollback target)))
+        (get-in plans [activation action]))
       (fail "failed-before-activation" (str name " cannot " action ": " (or (refusals (str activation "/" action)) (refusals action))))))
 
 (defn artifacts
-  "Returns the `{:out :drv}` paths the activation `steps` of `target` need built."
+  "Returns the `{:out :drv}` paths the activation `steps` of `target` need built. A host rollback
+  needs none: its system is one the machine ran."
   [target steps]
   (let [paths {:profile [:system] :switch-to-configuration [:system] :program [:system]
                :hot-switch [:guest :switch] :install [:guest :install]}]
-    (distinct (keep #(some->> (paths %) (get-in target)) steps))))
+    (when-not (:rollback target)
+      (distinct (keep #(some->> (paths %) (get-in target)) steps)))))
 
 (defn- state-dir [{:keys [guest name]}] (str (:stateDir guest) "/" name))
 
@@ -105,9 +111,10 @@
          " && [ \"$(" (guest-system-cmd target) ")\" = \"$sys\" ] || systemctl restart " service)))
 
 (defn unit-script
-  "Returns the shell script the activation unit runs for `steps`."
+  "Returns the shell script the activation unit runs for `steps`. A host rollback switches."
   [target action steps {:keys [pin install-script]}]
-  (let [out (get-in target [:system :out])]
+  (let [out    (get-in target [:system :out])
+        action (if (= "rollback" action) "switch" action)]
     (str/join "\n" (cons "set -e"
                          (for [step steps]
                            (case step
@@ -430,12 +437,14 @@
     (cond (= label "casey") "casey" (str/starts-with? label "land-queue") "land-queue" :else "agent")))
 
 (defn new-record
-  "Returns the run record of a deploy of `target` with `action` that starts now."
+  "Returns the run record of a deploy of `target` with `action` that starts now, with the target's
+  `:rollback` when it has one."
   [target action {:keys [id rev by approval path reason]}]
-  {:id id :target (:name target) :machine (:machine target) :kind (:kind target) :action action
-   :revision rev :by by :approval approval :path path :reason reason
-   :startedAt (str (java.time.Instant/now)) :finishedAt nil :reached "prepare" :outcome nil
-   :systems nil :checks nil :changes [] :unit nil :collected nil :error nil})
+  (cond-> {:id id :target (:name target) :machine (:machine target) :kind (:kind target) :action action
+           :revision rev :by by :approval approval :path path :reason reason
+           :startedAt (str (java.time.Instant/now)) :finishedAt nil :reached "prepare" :outcome nil
+           :systems nil :checks nil :changes [] :unit nil :collected nil :error nil}
+    (:rollback target) (assoc :rollback (:rollback target))))
 
 (def ^:private run-record-fields
   "What each field of a run record holds, as the Swamp model's run record schema has it."
@@ -533,16 +542,16 @@
   (update! assoc :reached "verify")
   (let [host?    (not (guest? target))
         out      (get-in target [:system :out])
-        after    (settled-snapshot conn target (when (#{"switch" "boot"} action) out) before)
+        after    (settled-snapshot conn target (when (#{"switch" "boot" "rollback"} action) out) before)
         stopped  (cond (not host?) #{} lines (left-stopped lines))
         units    (merge (:units after) (shown-units conn (remove (:units after) stopped)))
         sockets  (when (seq stopped)
                    (json/parse-string (remote/exec! conn "systemctl list-sockets --all --output=json") true))
         checks   (cond-> (assoc (unit-checks (:units before) units (or stopped #{}) sockets (:earlier after))
-                                :rebootPending (boolean (and host? (#{"switch" "boot"} action) (:reboot? after)))
+                                :rebootPending (boolean (and host? (#{"switch" "boot" "rollback"} action) (:reboot? after)))
                                 :incomplete [])
                    (nil? stopped) (assoc :stoppedUnits nil :incomplete ["stoppedUnits"]))
-        diff     (if (= action "rollback")
+        diff     (if (and (= action "rollback") (not host?))
                    (changes conn (get-in before [:runner :toplevel]) (get-in after [:runner :toplevel]) false)
                    (when-not (= action "dry-activate") (changes conn (:current before) out false)))
         failures (concat (when-let [h (:answers-as after)]
@@ -572,6 +581,13 @@
       (fail "failed-before-activation" (str machine " is busy: " (state "Description"))
             {:exit 75 :next (when-not (running? state) (str "deploy --direct collect " machine " once that deploy has ended"))}))))
 
+(defn- refuse-missing-system!
+  "Refuses a host rollback to a system its machine no longer has."
+  [conn target]
+  (let [out (get-in target [:system :out])]
+    (when (= "no" (remote/exec! conn (str "if [ -e " (q (str out "/bin/switch-to-configuration")) " ]; then echo yes; else echo no; fi")))
+      (fail "failed-before-activation" (str out " is not on " (:machine conn) " to roll back to")))))
+
 (defn- deploy-target!
   "Prepares, activates and verifies `target` with `action`. Records progress through `update!` and
   moves `activation` on as the unit is submitted and ends. Throws why the deploy failed."
@@ -579,7 +595,8 @@
   (let [machine (:machine conn)
         steps   (plan target action)
         _       (refuse-busy! conn)
-        pin     (when (= action "rollback") (rollback-pin target (snapshot conn target nil) say))
+        _       (when (:rollback target) (refuse-missing-system! conn target))
+        pin     (when (and (= action "rollback") (guest? target)) (rollback-pin target (snapshot conn target nil) say))
         copy    (remote/now-ms)
         _       (remote/copy! conn (map :out (remove #{(get-in target [:guest :install])} (artifacts target steps))))
         extra   (cond-> {:pin pin}
