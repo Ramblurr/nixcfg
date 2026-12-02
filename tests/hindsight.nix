@@ -226,7 +226,7 @@ pkgs.testers.runNixOSTest {
     environment.etc."sops/age/keys.txt".text =
       "AGE-SECRET-" + "KEY-17234342FN8EHCK6G4REV520TDFALHLTWDV9YHYLK72XEY3VY2XRS4JWM6A\n";
 
-    systemd.targets.network-online.wantedBy = [ "multi-user.target" ];
+    systemd.user.services.podman-user-wait-network-online.serviceConfig.TimeoutStartSec = "5s";
   };
 
   testScript = ''
@@ -237,6 +237,10 @@ pkgs.testers.runNixOSTest {
     machine.start()
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("default.target", user=user)
+    machine.succeed(
+        "systemctl --user --machine=hindsight@ show -p Result --value "
+        "podman-user-wait-network-online.service | grep -Fxq timeout"
+    )
     machine.succeed(
         "systemctl show -p Result --value sops-install-secrets.service | grep -Fxq success"
     )
