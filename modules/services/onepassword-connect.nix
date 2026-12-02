@@ -17,7 +17,7 @@ let
   dataDir = "/var/lib/onepassword-connect";
   credentials = config.sops.secrets."onepassword-connect/credentials";
   tlsKey = config.sops.secrets."onepassword-connect/tls-key";
-  heartbeat = "${pkgs.curl}/bin/curl --fail --silent --show-error --max-time 2 --cacert ${tls.certificate} ${tls.url "127.0.0.1"}/heartbeat";
+  heartbeat = import ../../scripts/onepassword-connect-heartbeat { inherit pkgs; };
   peerSet = lib.concatStringsSep ", " cfg.availability.peerAddresses;
 in
 {
@@ -181,7 +181,7 @@ in
       enable = true;
       enableScriptSecurity = true;
       vrrpScripts.onepassword-connect-heartbeat = {
-        script = "${heartbeat}";
+        script = "${lib.getExe heartbeat} ${tls.certificate} 127.0.0.1 ${toString tls.port}";
         user = cfg.user.name;
         group = cfg.group.name;
         interval = 5;

@@ -12,6 +12,8 @@ let
     user
     evaluate
     ;
+  heartbeat = import ../scripts/onepassword-connect-heartbeat { inherit pkgs; };
+  inherit (import ../configs/home-ops/onepassword-connect-tls.nix) certificate;
   configs = lib.genAttrs (replicaNames ++ [ "quine" ]) evaluate;
   enabledReplicas = lib.filter (name: configs.${name}.modules.services.onepassword-connect.enable) (
     builtins.attrNames configs
@@ -23,6 +25,7 @@ let
     let
       cfg = configs.${name};
       instance = cfg.services.keepalived.vrrpInstances.onepassword-connect;
+      check = cfg.services.keepalived.vrrpScripts.onepassword-connect-heartbeat;
     in
     instance.unicastSrcIp == addresses.${name}
     && instance.unicastPeers == expectedPeers name
@@ -32,6 +35,8 @@ let
       cfg.services.tailscale.serve.services.op-connect.endpoints == {
         "tcp:443" = "https://${virtualAddress}:9443";
       }
+    && check.script == "${lib.getExe heartbeat} ${certificate} 127.0.0.1 9443"
+    && check.user == user.name
     && cfg.systemd.units."user@${toString user.uid}.service".overrideStrategy == "asDropin";
 in
 assert enabledReplicas == replicaNames;
