@@ -78,7 +78,8 @@
 
 (defn- rollback-script
   "Moves the runner links from `from` to `to`, after it checks that `to` can
-  boot a system, and restarts the guest unless it already runs that system."
+  boot a system, and restarts the guest unless `to` was already current and
+  is the runner its service last started."
   [target {:keys [from to]}]
   (str "cd " (q (state-dir target)) "\n"
        "sys=$(grep -o -m1 'init=/[^ ]*/init' " (q (str to "/bin/microvm-run")) " | sed 's,^init=,,; s,/init$,,')\n"
@@ -94,7 +95,7 @@
        "  echo \"the current runner is $cur, not the planned one\" >&2; exit 1\n"
        "fi\n"
        "swap \"$sys\" toplevel\n"
-       "[ \"$(" (guest-system-cmd target) ")\" = \"$sys\" ] || systemctl restart " (guest-service target)))
+       "[ \"$cur\" = " (q to) " ] && [ \"$(readlink booted)\" = " (q to) " ] || systemctl restart " (guest-service target)))
 
 (defn unit-script
   "Returns the shell script the activation unit runs for `steps`."

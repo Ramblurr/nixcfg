@@ -226,12 +226,12 @@ pkgs.testers.runNixOSTest {
         assert "stopped units: victim.service" in output
         target.succeed("systemctl start victim.service")
 
-    with subtest("a guest rollback is pinned and a repeat does nothing"):
+    with subtest("a guest rollback restarts onto the pinned runner and a repeat does nothing"):
         running = target.succeed("readlink -e /run/current-system").strip()
         target.succeed(
             "mkdir -p /var/lib/microvms/g /root/runner-a/bin /root/runner-b/bin",
-            f"echo 'exec qemu -append \"init={running}/init\"' > /root/runner-a/bin/microvm-run",
-            f"echo 'exec qemu -append \"init={running}/init\"' > /root/runner-b/bin/microvm-run",
+            f"echo 'exec qemu -m 512 -append \"init={running}/init\"' > /root/runner-a/bin/microvm-run",
+            f"echo 'exec qemu -m 1024 -append \"init={running}/init\"' > /root/runner-b/bin/microvm-run",
             "cd /var/lib/microvms/g && ln -s /root/runner-b current && ln -s /root/runner-a old"
             f" && ln -s {running} toplevel",
             "systemctl start microvm@g.service",
@@ -243,11 +243,14 @@ pkgs.testers.runNixOSTest {
             "guest": {"vsock": "localhost", "stateDir": "/var/lib/microvms",
                       "switch": {"out": "/x", "drv": "/x.drv"}, "install": {"out": "/y", "drv": "/y.drv"}},
         })
+        before = target.succeed("systemctl show -p InvocationID --value microvm@g.service")
         status, output = deploy("rollback g")
         assert status == 0, output
         assert "from      /root/runner-b" in output and "to        /root/runner-a" in output, output
         assert target.succeed("readlink /var/lib/microvms/g/current").strip() == "/root/runner-a"
         invocation = target.succeed("systemctl show -p InvocationID --value microvm@g.service")
+        assert invocation != before, "the guest runs runner-a only after a restart"
+        assert target.succeed("readlink /var/lib/microvms/g/booted").strip() == "/root/runner-a"
         status, output = deploy("rollback g")
         assert status == 0, output
         assert "to        /root/runner-a (already current)" in output, output

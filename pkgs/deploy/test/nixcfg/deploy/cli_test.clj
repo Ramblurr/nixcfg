@@ -204,8 +204,9 @@
 
 (defn- guest-world
   "A world where guest `g` runs system b on VM host `dewey`, with runner b
-  current and runner a old. `booted` names the runner its service last started."
-  [& {:keys [booted] :or {booted "runner-b"}}]
+  current and runner a old. `booted` names the runner its service last started.
+  With `same-system?`, runner a boots system b too, with less memory."
+  [& {:keys [booted same-system?] :or {booted "runner-b"}}]
   (let [w     (world/create)
         host  (world/system! w "host")
         sys-a (world/system! w "guest-a")
@@ -213,9 +214,9 @@
         state (fs/path w "microvms" "g")]
     (world/machine! w "dewey" host)
     (world/machine! w "vm-g" sys-b)
-    (doseq [[runner sys] [["runner-a" sys-a] ["runner-b" sys-b]]]
+    (doseq [[runner sys mem] [["runner-a" (if same-system? sys-b sys-a) 512] ["runner-b" sys-b 1024]]]
       (fs/create-dirs (fs/path w runner "bin"))
-      (spit (str (fs/path w runner "bin" "microvm-run")) (str "exec qemu -append 'init=" sys "/init'\n")))
+      (spit (str (fs/path w runner "bin" "microvm-run")) (str "exec qemu -m " mem " -append 'init=" sys "/init'\n")))
     (fs/create-dirs state)
     (doseq [[link to] [["current" "runner-b"] ["old" "runner-a"] ["booted" booted]]]
       (fs/create-sym-link (fs/path state link) (fs/path w to)))
@@ -556,3 +557,14 @@
       (is (= 1 (:exit result)) "a queued start is not progress")
       (is (= {:outcome "unknown" :error "nixcfg-activate.service is loaded on peirce but has not started"}
              (select-keys (first (world/records w)) [:outcome :error]))))))
+
+(deftest restarts-a-guest-onto-an-old-runner-with-the-same-system
+  (let [{:keys [w state runner-a]} (guest-world :same-system? true)
+        rollback #(world/deploy w (into ["rollback" "g"] direct) :env as-agent)
+        first-run (rollback)]
+    (is (= 0 (:exit first-run)) (:out first-run))
+    (is (= runner-a (str (fs/read-link (fs/path state "current")))))
+    (is (= ["restart g"] (str/split-lines (slurp (str (fs/path w "vm-starts"))))))
+    (testing "a repeat finds the old runner booted and leaves it running"
+      (is (= 0 (:exit (rollback))))
+      (is (= ["restart g"] (str/split-lines (slurp (str (fs/path w "vm-starts")))))))))
