@@ -1430,6 +1430,32 @@
         (world/unit! w "peirce" (activation w "switch" "peirce" "r1" :by "  land-queue x ") :done 0)
         (is (= {:actor "land-queue" :label "  land-queue x "} (:by (nth (observe w "r1") 2))))))))
 
+(deftest stops-collect-when-the-invalid-record-backup-name-is-taken
+  (doseq [[label take!] [["by a file" #(spit (str %) "earlier")]
+                         ["by a directory" #(fs/create-dirs %)]
+                         ["by a symlink to a directory" #(fs/create-sym-link % (fs/create-dirs (fs/path (fs/parent %) "elsewhere")))]
+                         ["by a dangling symlink" #(fs/create-sym-link % (fs/path (fs/parent %) "missing"))]]]
+    (testing label
+      (let [{:keys [w]} (world-with)
+            dir    (fs/create-dirs (fs/path w "state" "nixcfg-deploy" "direct"))
+            file   (fs/path dir "r1.json")
+            backup (fs/path dir "r1.json.invalid")
+            desc   (activation w "switch" "peirce" "r1" :path "direct")]
+        (spit (str file) "{\"id\": \"r1\",")
+        (take! backup)
+        (world/unit! w "peirce" desc :done 0)
+        (let [listing #(sort (map str (fs/list-dir dir)))
+              before  (listing)
+              {:keys [exit lines]} (world/deploy w ["--direct" "collect" "peirce"] :env as-agent)]
+          (is (= 1 exit) (str/join "\n" lines))
+          (is (= (str "cannot keep the invalid record of run r1: " backup " exists; move it away, then collect again")
+                 (line lines "error"))
+              (str/join "\n" lines))
+          (is (= "{\"id\": \"r1\"," (slurp (str file))))
+          (is (= before (listing)))
+          (is (or (not (fs/directory? backup {:nofollow-links true})) (empty? (fs/list-dir backup))))
+          (is (= [desc "done"] (unit-files w "peirce"))))))))
+
 (deftest collects-for-swamp-through-the-route-and-policy-the-run-recorded
   (let [{:keys [w]} (world-with)]
     (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 0)

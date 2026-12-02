@@ -195,12 +195,17 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 
 (defn- save-collected!
   "Saves `record` as collect finishes it. Moves a file of its run that is no run record aside first, to
-  `<id>.json.invalid`, for a person to look at; it throws, saving nothing, when that name is taken."
+  `<id>.json.invalid`, for a person to look at. When anything has that name, it stops, saving nothing."
   [record]
-  (let [file (direct-file (:id record))]
+  (let [file   (direct-file (:id record))
+        backup (str file ".invalid")
+        taken  #(stop! 1 "error" (str "cannot keep the invalid record of run " (:id record) ": " backup
+                                      " exists; move it away, then collect again"))]
     (when (and (fs/exists? file) (nil? (direct-record-in file)))
-      (fs/move file (str file ".invalid"))
-      (say "DIRECT" (str "kept the invalid record as " (str/replace (str file ".invalid") (str (fs/home)) "~"))))
+      (when (fs/exists? backup {:nofollow-links true}) (taken))
+      (try (java.nio.file.Files/move (fs/path file) (fs/path backup) (make-array java.nio.file.CopyOption 0))
+           (catch java.nio.file.FileAlreadyExistsException _ (taken)))
+      (say "DIRECT" (str "kept the invalid record as " (str/replace backup (str (fs/home)) "~"))))
     (save-direct! record)))
 
 (defn- unfinished-direct
