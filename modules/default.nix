@@ -6,6 +6,7 @@
   imports = [
     ./services/bb.nix
     ./services/bb-isolation
+    ./deploy.nix
     ./emergency-patch.nix
     ./fleet.nix
     ./boot/zfs.nix

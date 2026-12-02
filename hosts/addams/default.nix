@@ -24,6 +24,10 @@ in
     ./unifi.nix
     ./modules/crowdsec.nix
   ];
+  nixcfg.deploy = {
+    approval = "casey";
+    sshAlias = "addams-lan";
+  };
   system.stateVersion = "23.11";
   environment.etc."machine-id".text = config.repo.secrets.local.machineId;
   sops.defaultSopsFile = ./secrets.sops.yaml;

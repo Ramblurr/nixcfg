@@ -23,6 +23,9 @@ let
   };
 in
 {
+  imports = [ ../../modules/deploy.nix ];
+  nixcfg.deploy.program = "thinkpad1-tpm-deploy";
+
   assertions = [
     {
       assertion =
