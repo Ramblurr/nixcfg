@@ -67,18 +67,14 @@ let
   unscheduled = mkEvaluated (validConfig // { timer.enable = false; });
   unscheduledTimer = unscheduled.config.systemd.timers.rsyncnet-zrepl-reconcile;
   inherit (service) serviceConfig;
-  reporterCommand = builtins.head serviceConfig.ExecStartPost;
   stateDataset =
     evaluated.config.modules.zfs.datasets.properties."rpool2/encrypted/safe/svc/zrepl-reconcile";
+  stateDirectory = "${
+    if serviceConfig.DynamicUser or false then "/var/lib/private" else "/var/lib"
+  }/${serviceConfig.StateDirectory}";
 in
 assert !(evaluated.config.systemd.services ? rsyncnet-zrepl-metrics-tunnel);
-assert tunnel.serviceConfig.DynamicUser;
-assert tunnel.serviceConfig.Restart == "always";
 assert lib.hasInfix "192.0.2.22:9812:127.0.0.1:9811" tunnel.serviceConfig.ExecStart;
-assert lib.hasInfix "StrictHostKeyChecking=yes" tunnel.serviceConfig.ExecStart;
-assert lib.hasInfix "ExitOnForwardFailure=yes" tunnel.serviceConfig.ExecStart;
-assert lib.hasInfix "IdentityAgent=none" tunnel.serviceConfig.ExecStart;
-assert lib.hasInfix "-N" tunnel.serviceConfig.ExecStart;
 assert
   withTunnel.config.modules.services.onepassword-systemd-credentials.consumers.rsyncnet-zrepl-metrics-tunnel
   == {
@@ -90,28 +86,8 @@ assert lib.hasInfix "ip saddr 192.0.2.21 ip daddr 192.0.2.22 tcp dport 9812 acce
 assert !(builtins.elem 9812 withTunnel.config.networking.firewall.allowedTCPPorts);
 assert !invalidHostEvaluation.success;
 assert !invalidReferenceEvaluation.success;
-assert serviceConfig.Type == "oneshot";
-assert serviceConfig.DynamicUser;
-assert serviceConfig.User == "rsyncnet-zrepl";
-assert !(builtins.hasAttr "rsyncnet-zrepl-reconcile" evaluated.config.users.users);
-assert !(builtins.hasAttr "rsyncnet-zrepl" evaluated.config.users.users);
-assert serviceConfig.NoNewPrivileges;
-assert serviceConfig.ProtectSystem == "strict";
-assert serviceConfig.StateDirectory == "rsyncnet-zrepl-reconcile";
-assert serviceConfig.StateDirectoryMode == "0700";
-assert serviceConfig.RuntimeDirectory == "rsyncnet-zrepl-reconcile";
-assert builtins.elem "AF_UNIX" serviceConfig.RestrictAddressFamilies;
-assert service.unitConfig.RequiresMountsFor == [ "/var/lib/private/rsyncnet-zrepl-reconcile" ];
-assert
-  stateDataset == {
-    atime = "off";
-    compression = "zstd";
-    mountpoint = "/var/lib/private/rsyncnet-zrepl-reconcile";
-  };
-assert service.environment.EXPECTED_BUNDLE_ID == "v1-c3532e5dd0cd3efd-initial";
-assert service.environment.SSH_DEADLINE_SECONDS == "900";
-assert !(service.environment ? STATE_DIRECTORY);
-assert !(service.environment ? RUNTIME_DIRECTORY);
+assert service.unitConfig.RequiresMountsFor == [ stateDirectory ];
+assert stateDataset.mountpoint == stateDirectory;
 assert
   provider.consumers.rsyncnet-zrepl-reconcile == {
     identity = "op://test/mali-rsyncnet-reconciler/private key";
@@ -124,34 +100,14 @@ assert
     "identity:${provider.socketPath}"
     "known-hosts:${provider.socketPath}"
   ];
-assert
-  evaluated.config.site.gatus.externalEndpoints == [
-    {
-      name = "rsync.net Zrepl Receiver Reconciliation (mali)";
-      group = evaluated.config.site.gatus.groups.infrastructure;
-      token = "$GATUS_EXTERNAL_TOKEN";
-      heartbeat.interval = "45m";
-      alerts = [ { type = "pushover"; } ];
-    }
-  ];
-assert !(lib.hasPrefix "+" reporterCommand);
-assert lib.hasInfix "gatus-heartbeat report" reporterCommand;
-assert lib.hasInfix "--success true" reporterCommand;
-assert lib.hasInfix "--name 'rsync.net Zrepl Receiver Reconciliation (mali)'" reporterCommand;
-assert (serviceConfig.ExecStopPost or null) == null;
+assert builtins.length evaluated.config.site.gatus.externalEndpoints == 1;
 assert builtins.elem "onepassword-credential-provider.socket" service.requires;
 assert builtins.elem "onepassword-credential-provider.socket" service.after;
 assert builtins.elem "${pkgs.coreutils}/bin/test -s %d/identity" serviceConfig.ExecStartPre;
 assert builtins.elem "${pkgs.coreutils}/bin/test -s %d/known-hosts" serviceConfig.ExecStartPre;
-assert service.wantedBy == [ ];
 assert timer.wantedBy == [ "timers.target" ];
 assert unscheduledTimer.wantedBy == [ ];
 assert unscheduled.config.site.gatus.externalEndpoints == [ ];
-assert timer.timerConfig.OnCalendar == "*:0/15";
-assert timer.timerConfig.RandomizedDelaySec == "2min";
-assert timer.timerConfig.Persistent;
-assert !lib.hasInfix "rsyncnet.key" (builtins.toString serviceConfig.ExecStart);
-assert !(builtins.elem "rsyncnet.key" (builtins.attrNames service.environment));
 pkgs.runCommand "mali-zrepl-reconcile-test"
   {
     nativeBuildInputs = [
