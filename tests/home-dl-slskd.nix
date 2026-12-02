@@ -97,6 +97,7 @@ let
   };
   inherit (evaluated) config;
   slskd = config.systemd.services.slskd;
+  qbittorrent = config.systemd.services.qbittorrent;
   envSetup = config.systemd.services.slskd-env-setup;
   envSetupScript = pkgs.writeShellScript "slskd-env-setup" (
     lib.replaceStrings [ "/run/slskd-env/slskd.env" ] [ "$OUT_ENV" ] envSetup.script
@@ -105,6 +106,14 @@ let
     lib.splitString "\n" config.networking.nftables.tables.qbtvpn-auth.content
   );
 in
+assert lib.assertMsg (
+  slskd.serviceConfig ? NetworkNamespacePath
+  && slskd.serviceConfig.NetworkNamespacePath == qbittorrent.serviceConfig.NetworkNamespacePath
+  && lib.elem "${qbittorrent.vpnConfinement.vpnNamespace}.service" slskd.bindsTo
+) "slskd must run in qBittorrent's VPN namespace and stop with it";
+assert lib.assertMsg (
+  lib.elem "nftables.service" slskd.requires && lib.elem "nftables.service" slskd.after
+) "slskd must start after the nftables guard on its UI ports";
 assert
   lib.hasInfix "5030" guardLine
   && lib.hasInfix "8085" guardLine
