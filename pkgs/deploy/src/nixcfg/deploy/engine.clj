@@ -178,49 +178,49 @@
              :reboot? (contains? props "reboot") :units (parse-units (props "units"))}
             (keys paths))))
 
-(defn switched-units
-  "Returns the units switch-to-configuration reported starting, and those it
-  stopped and did not start again, from its output `lines`."
+(defn left-stopped
+  "Returns the units switch-to-configuration reported stopping and did not
+  report starting again, from its output `lines`."
   [lines]
-  (let [said    (fn [verbs]
-                  (set (for [line lines
-                             :let [[_ verb units] (re-find #"^\s*(stopping|starting|restarting) the following units: (.+)$" line)]
-                             :when (verbs verb)
-                             u (str/split units #",\s*")]
-                         u)))
-        started (said #{"starting" "restarting"})]
-    {:started started :left-stopped (set/difference (said #{"stopping"}) started)}))
+  (let [said (fn [verbs]
+               (set (for [line lines
+                          :let [[_ verb units] (re-find #"^\s*(stopping|starting|restarting) the following units: (.+)$" line)]
+                          :when (verbs verb)
+                          u (str/split units #",\s*")]
+                      u)))]
+    (set/difference (said #{"stopping"}) (said #{"starting" "restarting"}))))
 
 (def ^:private ignored #"^(session-[^.]+\.scope|nixcfg-activate\.service|run-[^.]+\.(service|scope))$")
 
+(defn- socket-starts?
+  "Returns whether a socket of `sockets`, rows of `systemctl list-sockets
+  --output=json`, is active in `units` and activates unit `u`. An Accept=yes
+  socket `foo.socket` starts `foo@<connection>.service`."
+  [sockets units u]
+  (some (fn [{:keys [unit activates]}]
+          (and (= "active" (get-in units [unit :active]))
+               (if activates
+                 (contains? (set (flatten [activates])) u)
+                 (and (str/starts-with? u (str/replace unit #"\.socket$" "@")) (str/ends-with? u ".service")))))
+        sockets))
+
 (defn unit-checks
   "Compares unit states `before` and `after` a change. `left-stopped` are the
-  units the switch stopped and did not start; `on-demand?` tells whether a
-  live socket can start a unit again."
-  [before after left-stopped on-demand?]
+  units the switch stopped and did not start; a stopped unit that an active
+  socket of `sockets` can start again is not flagged."
+  [before after left-stopped sockets]
   (let [watched (remove #(re-find ignored (key %)) after)
         failed  (fn [units] (set (for [[u s] units :when (= "failed" (:active s))] u)))]
     {:newFailedUnits (sort (set/difference (failed watched) (failed before)))
      :stoppedUnits   (sort (for [[u s] watched
                                  :when (and (left-stopped u) (= "inactive" (:active s))
-                                            (not (#{"not-found" "masked"} (:load s))) (not (on-demand? u)))]
+                                            (not (#{"not-found" "masked"} (:load s)))
+                                            (not (socket-starts? sockets after u)))]
                              u))
      :badLoadStates  (sort (for [[u s] watched
                                  :when (and (#{"bad-setting" "error"} (:load s))
                                             (not= (:load s) (get-in before [u :load])))]
                              u))}))
-
-(defn socket-starts?
-  "Returns whether a socket row of `systemctl list-sockets --output=json`
-  for which `live?` holds activates unit `u`. An Accept=yes socket `foo.socket`
-  starts `foo@<connection>.service`."
-  [sockets live? u]
-  (some (fn [{:keys [unit activates]}]
-          (and (live? unit)
-               (if activates
-                 (contains? (set (flatten [activates])) u)
-                 (and (str/starts-with? u (str/replace unit #"\.socket$" "@")) (str/ends-with? u ".service")))))
-        sockets))
 
 (defn verify-failures
   "Returns a line for each expectation the snapshot `after` does not meet."
@@ -374,17 +374,22 @@
       state)))
 
 (defn- settled-snapshot
-  "Snapshots until units that ran before settle and a running guest answers, up to 90 s."
+  "Snapshots until units that ran before settle and a running guest answers,
+  up to 90 s. A unit seen failed or with a bad unit file in any snapshot
+  keeps that state."
   [conn target out before]
   (let [deadline (+ (remote/now-ms) 90000)]
-    (loop []
-      (let [snap (snapshot conn target out)]
+    (loop [broken {}]
+      (let [snap   (snapshot conn target out)
+            broken (merge (into {} (filter (fn [[_ s]] (or (= "failed" (:active s)) (#{"bad-setting" "error"} (:load s))))
+                                           (:units snap)))
+                          broken)]
         (if (and (< (remote/now-ms) deadline)
                  (or (some #(transitional (get-in snap [:units % :active]))
                            (for [[u s] (:units before) :when (= "running" (:sub s))] u))
                      (and (guest? target) (= "active" (:vm snap)) (nil? (:current snap)))))
-          (do (Thread/sleep 3000) (recur))
-          snap)))))
+          (do (Thread/sleep 3000) (recur broken))
+          (update snap :units merge broken))))))
 
 (defn- shown-units [conn units]
   (when (seq units)
@@ -399,12 +404,11 @@
   (let [host?    (not (guest? target))
         out      (get-in target [:system :out])
         after    (settled-snapshot conn target (when (#{"switch" "boot"} action) out) before)
-        {:keys [started left-stopped]} (if host? (switched-units lines) {:left-stopped #{}})
-        units    (merge (:units after) (shown-units conn (remove (:units after) left-stopped)))
-        sockets  (when (seq left-stopped)
+        stopped  (if host? (left-stopped lines) #{})
+        units    (merge (:units after) (shown-units conn (remove (:units after) stopped)))
+        sockets  (when (seq stopped)
                    (json/parse-string (remote/exec! conn "systemctl list-sockets --all --output=json") true))
-        live?    #(or (started %) (= "active" (get-in units [% :active])))
-        checks   (assoc (unit-checks (:units before) units left-stopped (partial socket-starts? sockets live?))
+        checks   (assoc (unit-checks (:units before) units stopped sockets)
                         :rebootPending (and host? (#{"switch" "boot"} action) (:reboot? after)))
         diff     (if (= action "rollback")
                    (changes conn (get-in before [:runner :toplevel]) (get-in after [:runner :toplevel]))

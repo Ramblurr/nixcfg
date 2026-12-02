@@ -12,17 +12,23 @@
 (def direct ["--direct" "--reason" "swamp is down"])
 
 (defn- world-with
-  "A world where machine `peirce` runs `old` and its target builds `new`."
-  [& {:keys [new-opts target]}]
+  "A world where machine `peirce` runs `old` with `units` and its target builds `new`."
+  [& {:keys [new-opts target units] :or {units world/healthy}}]
   (let [w   (world/create)
         old (world/system! w "old")
         new (apply world/system! w "new" (mapcat identity new-opts))]
-    (world/machine! w "peirce" old)
+    (world/machine! w "peirce" old :units units)
     (world/targets! w [(merge (world/host-target "peirce" new) target)])
     {:w w :old old :new new}))
 
 (defn- labelled? [lines]
   (every? #(re-matches #"[A-Za-z]{1,9} +\S.*" %) lines))
+
+(defn- record-of
+  "Returns the direct record of the run whose output is `out`."
+  [w out]
+  (let [id (some #(second (re-find #"^run +(\S+)$" %)) (str/split-lines out))]
+    (some #(when (= id (:id %)) %) (world/records w))))
 
 (defn- line [lines label] (some #(when (str/starts-with? % (str (format "%-9s" label) " ")) (subs % 10)) lines))
 
@@ -372,7 +378,7 @@
     (is (= 75 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
     (spit (str (fs/path w "release-units")) "")
     (is (= 0 (:exit @first-run)) (:out @first-run))
-    (is (= "succeeded" (:outcome (first (world/records w)))))
+    (is (= "succeeded" (:outcome (record-of w (:out @first-run)))))
     (is (nil? (unit-files w "peirce")))))
 
 (deftest takes-the-baseline-after-the-copy
@@ -402,3 +408,26 @@
       (is (= 1 exit) out)
       (is (= [runner-b runner-a] (map #(str (fs/read-link (fs/path state %))) ["current" "old"])))
       (is (not (fs/exists? (fs/path w "vm-starts")))))))
+
+(deftest keeps-a-failure-seen-while-units-settle
+  (let [running  ["loaded" "active" "running"]
+        settled  (assoc world/healthy "web.service" running "slow.service" running)
+        {:keys [w]} (world-with :units settled
+                                :new-opts {:samples [(assoc settled
+                                                            "web.service" ["loaded" "failed" "failed"]
+                                                            "slow.service" ["loaded" "activating" "start"])]
+                                           :units   settled})
+        {:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)]
+    (is (= 1 exit) (str/join "\n" lines))
+    (is (= "new failed units: web.service" (line lines "error")))))
+
+(deftest needs-a-listening-socket-to-excuse-a-stopped-service
+  (let [{:keys [w]} (world-with :new-opts {:lines ["stopping the following units: cups.service"
+                                                   "starting the following units: cups.socket"]
+                                           :units (assoc world/healthy
+                                                         "cups.service" ["loaded" "inactive" "dead"]
+                                                         "cups.socket" ["loaded" "inactive" "dead"])})]
+    (spit (str (fs/path w "m" "peirce" "sockets.json")) "[{\"unit\":\"cups.socket\",\"activates\":\"cups.service\"}]")
+    (let [{:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)]
+      (is (= 1 exit) (str/join "\n" lines))
+      (is (= "stopped units: cups.service" (line lines "error"))))))

@@ -6,9 +6,7 @@
 (defn- units [m] (update-vals m (fn [[load active sub]] {:load load :active active :sub sub})))
 
 (defn- checks [before after switch-lines sockets]
-  (let [{:keys [started left-stopped]} (engine/switched-units switch-lines)
-        live? #(or (started %) (= "active" (get-in after [% :active])))]
-    (engine/unit-checks before after left-stopped (partial engine/socket-starts? sockets live?))))
+  (engine/unit-checks before after (engine/left-stopped switch-lines) sockets))
 
 (def running ["loaded" "active" "running"])
 
