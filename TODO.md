@@ -2,11 +2,6 @@
 
 - [ ] moot: break-glass agent access. Casey needs a self-contained way to use
   T3, pi, Claude Code and similar tools when ward is down, on witt or quine.
-- [ ] moot: document shell access to the MicroVMs from their hosts, so Casey
-  can troubleshoot when the agents are down.
-- [ ] moot: separate guest MicroVM lifecycles from their hosts (imperative
-  MicroVMs or something like it), for all our MicroVM guests, not only the
-  agents. Document how to deploy a single guest.
 - [ ] moot: deploy bb workers to the wrights instead of T3.
 
 ### Temporary package fixes and pins
