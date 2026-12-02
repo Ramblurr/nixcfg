@@ -27,6 +27,7 @@ pkgs.testers.runNixOSTest {
         networking.useNetworkd = true;
         system.switch.enable = true;
         specialisation.changed.configuration.environment.etc.changed.text = "1";
+        systemd.settings.Manager.DefaultDeviceTimeoutSec = lib.mkForce 90;
         systemd.network = {
           wait-online = {
             anyInterface = false;
