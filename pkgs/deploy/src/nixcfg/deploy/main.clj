@@ -249,11 +249,11 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 
 (defn- swamp-read
   "Returns `(f)`, which reads Swamp, or stops with what Swamp said went wrong, and with `next` when given."
-  [f & [next]]
+  [f & [hint]]
   (try (f)
        (catch clojure.lang.ExceptionInfo e
          (if (:swamp (ex-data e))
-           (apply stop! 1 "swamp" (ex-message e) (when next ["next" next]))
+           (apply stop! 1 "swamp" (ex-message e) (when hint ["next" hint]))
            (throw e)))))
 
 (defn- program
@@ -271,14 +271,14 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 
 (defn- holder-lines
   "Returns, as label and text pairs, the deploy `run` in flight on `machine` and what to do next."
-  [machine run next]
+  [machine run hint]
   ["busy" machine
    "holder" (str (get-in run [:by :label]) " (" (get-in run [:by :actor]) ")")
    "doing" (str (:action run) " " (:target run))
    "revision" (commit-line (:revision run))
    "since" (str (:startedAt run) ", " (:reached run))
    "run" (:id run)
-   "next" next])
+   "next" hint])
 
 (defn- refuse-busy!
   "Refuses before anything is built when the machine of a target of `ts` is held, or, unless `wait?`,
