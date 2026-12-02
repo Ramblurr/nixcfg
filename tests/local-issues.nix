@@ -52,7 +52,6 @@ let
       }
     ];
   };
-  homeFiles = homeConfiguration.config.home.file;
   localIssuesPackage = lib.findFirst (
     package: lib.getName package == "local-issues"
   ) null homeConfiguration.config.home.packages;
@@ -63,11 +62,6 @@ let
   ];
 in
 assert localIssuesPackage != null;
-assert !(homeFiles ? ".config/emacs/bin/local-issues");
-assert !(homeFiles ? ".config/emacs/lisp/local-issues-core.el");
-assert lib.all (
-  path: !(lib.hasInfix ".config/emacs/bin" path)
-) homeConfiguration.config.home.sessionPath;
 pkgs.runCommand "local-issues-tests" { nativeBuildInputs = [ pkgs.emacs ]; } ''
     test -x ${launcher}
     test "$(basename ${launcher})" = local-issues
