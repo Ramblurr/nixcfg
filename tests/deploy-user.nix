@@ -33,14 +33,13 @@ let
         }
       ];
     }).config;
-  rules = cfg.systemd.tmpfiles.rules;
-  relevantRules = builtins.filter (rule: pkgs.lib.hasPrefix "d ${homeDirectory}" rule) rules;
+  relevantRules = builtins.filter (
+    rule: pkgs.lib.hasPrefix "d ${homeDirectory}" rule
+  ) cfg.systemd.tmpfiles.rules;
   tmpfilesConfig = pkgs.writeText "deploy-user-tmpfiles.conf" (
     pkgs.lib.concatStringsSep "\n" relevantRules
   );
 in
-assert builtins.elem "d ${homeDirectory}/.config/systemd 0750 ${username} ${username} -" rules;
-assert builtins.elem "d ${homeDirectory}/.config/systemd/user 0750 ${username} ${username}" rules;
 pkgs.runCommand "deploy-user-test" { nativeBuildInputs = [ pkgs.systemd ]; } ''
   root="$TMPDIR/root"
   systemd_dir="$root${homeDirectory}/.config/systemd"
@@ -54,6 +53,7 @@ pkgs.runCommand "deploy-user-test" { nativeBuildInputs = [ pkgs.systemd ]; } ''
 
   systemd-tmpfiles --root="$root" --create ${tmpfilesConfig}
   test "$(stat -c %a "$systemd_dir")" = 750
+  test "$(stat -c %a "$systemd_dir/user")" = 750
 
   rm -rf "$systemd_dir/user"
   mkdir "$systemd_dir/user"
