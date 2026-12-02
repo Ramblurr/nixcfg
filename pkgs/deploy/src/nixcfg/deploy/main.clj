@@ -199,7 +199,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         rev    (revision nil)
         [host] (targets rev [machine])
         _      (approve! host by)
-        {:keys [record exit]} (engine/collect! host #(if (= % machine) host (first (targets rev [%] true)))
+        {:keys [record exit]} (engine/collect! host #(first (targets (or %2 rev) [%1] true))
                                                read-direct {:say say :save save-direct!})]
     (when record (say-saved (:id record)))
     exit))

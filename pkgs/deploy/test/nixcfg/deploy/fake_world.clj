@@ -41,7 +41,8 @@
                      "case \"$1\" in\n"
                      "eval)\n"
                      "  [ ! -e $W/no-targets ] || { echo \"error: flake 'x' does not provide attribute 'deployTargets'\" >&2; exit 1; }\n"
-                     "  case \"$2\" in *#deployTargets) cat $W/targets/names.json;; *) cat $W/targets/${2##*.}.json;; esac;;\n"
+                     "  d=$W/targets; r=${2#*rev=}; r=${r%%#*}; [ ! -d $W/targets-$r ] || d=$W/targets-$r\n"
+                     "  case \"$2\" in *#deployTargets) cat $d/names.json;; *) cat $d/${2##*.}.json;; esac;;\n"
                      "build)\n"
                      "  [ ! -e $W/build-fails ] || exit 1\n"
                      "  for a; do case $a in *^out) echo \"${a%.drv^out}\";; esac; done;;\n"
@@ -163,11 +164,12 @@
          more))
 
 (defn targets!
-  "Writes the evaluated `targets` the fake nix returns."
-  [w targets]
-  (fs/create-dirs (fs/path w "targets"))
-  (spit (str (fs/path w "targets" "names.json")) (json/generate-string (map :name targets)))
-  (doseq [t targets] (spit (str (fs/path w "targets" (str (:name t) ".json"))) (json/generate-string t))))
+  "Writes the evaluated `targets` the fake nix returns, at commit `sha` if given."
+  [w targets & [sha]]
+  (let [dir (fs/path w (str "targets" (when sha (str "-" sha))))]
+    (fs/create-dirs dir)
+    (spit (str (fs/path dir "names.json")) (json/generate-string (map :name targets)))
+    (doseq [t targets] (spit (str (fs/path dir (str (:name t) ".json"))) (json/generate-string t)))))
 
 (defn unit!
   "Leaves an activation unit on machine `m`: `:running`, `:queued`, or `:done` with `status`."

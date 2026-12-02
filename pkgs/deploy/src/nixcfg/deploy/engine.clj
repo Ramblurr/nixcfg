@@ -446,7 +446,8 @@
 
 (defn collect!
   "Finishes the record of the activation unit left on `host`'s machine, under its activation lock.
-  `target-for` gets a target by name, `record-for` a saved record by run id. Returns `{:record :exit}`."
+  `target-for` gets a target by name at a revision (nil: main), `record-for` a saved record by run id.
+  Returns `{:record :exit}`."
   [host target-for record-for {:keys [say save]}]
   (let [machine (:machine host)
         conn    (remote/connect machine (:ssh host))
@@ -472,12 +473,12 @@
               (say "run" id)
               (if (#{"succeeded" "failed"} (:outcome saved))
                 (do (say "result" (str (:outcome saved) ", as recorded")) (clear nil))
-                (let [found  (try (target-for target-name) (catch Exception _ nil))
-                      target (if (= machine (:machine found)) found host)
+                (let [found  (try (target-for target-name (:revision saved)) (catch Exception _ nil))
+                      target (when (= machine (:machine found)) found)
                       ok?    (succeeded? state)
                       now    (str (java.time.Instant/now))
                       record (-> (or saved
-                                     (assoc (new-record (if (= target found) target {:name target-name :machine machine})
+                                     (assoc (new-record (or target {:name target-name :machine machine})
                                                         action {:id id :by {:actor (actor-of label) :label label} :path path})
                                             :startedAt nil :reached "activate"))
                                  (assoc :unit      (unit-record state)
@@ -486,7 +487,8 @@
                                                        (format "%s ended %s (%s)" unit (state "ActiveState") (state "Result")))
                                         :collected {:by "deploy --direct collect" :at now})
                                  (update :finishedAt #(or % now))
-                                 (assoc-in [:systems :after] (facts-now conn target)))]
+                                 (assoc-in [:systems :after] (some->> target (facts-now conn))))]
+                  (when-not target (say "after" (str "unknown; " target-name " of this run is not on " machine)))
                   (doseq [line (take-last 20 (journal conn (state "InvocationID") {:deadline (+ (remote/now-ms) 10000)}))] (say "log" line))
                   (save record)
                   (say "result" (:outcome record))

@@ -479,14 +479,13 @@
                             ["the target moved" (fn [ts] (map #(cond-> % (= "g" (:name %)) (assoc :machine "mali" :ssh "mali")) ts))]]]
     (testing label
       (let [{:keys [w]} (guest-world)
-            host        (str (fs/read-link (fs/path w "m" "dewey" "run" "current-system")))
             targets     (for [n ["dewey" "g"]] (json/parse-string (slurp (str (fs/path w "targets" (str n ".json")))) true))]
         (world/targets! w (retarget targets))
         (world/unit! w "dewey" "deploy rollback g run r1 by t3 thread-9 via swamp" :done 0)
         (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "dewey"] :env as-agent)]
           (is (= 0 exit) (str/join "\n" lines))
           (is (= {:id "r1" :target "g" :machine "dewey" :kind nil :action "rollback" :outcome "unknown"
-                  :systems {:after {:current host :profile host}}}
+                  :systems {:after nil}}
                  (select-keys (first (world/records w)) [:id :target :machine :kind :action :outcome :systems])))
           (is (nil? (unit-files w "dewey"))))))))
 
@@ -616,3 +615,38 @@
           (is (= 0 exit) (str/join "\n" lines))
           (is (= [finished] (world/records w)))
           (is (nil? (unit-files w "peirce"))))))))
+
+(defn- leave-guest-run!
+  "Leaves guest `g`'s rollback run r1 on `dewey`, deployed at main~1: its unit, and its record as the
+  watcher saved it before it died. At main~1 `g` has the targets `then`; at main it has `now`."
+  [w then now]
+  (let [sha (world/git-rev w "main~1")
+        dir (fs/path w "state" "nixcfg-deploy" "direct")]
+    (world/targets! w then sha)
+    (world/targets! w now)
+    (fs/create-dirs dir)
+    (spit (str (fs/path dir "r1.json"))
+          (json/generate-string {:id "r1" :target "g" :machine "dewey" :kind "guest" :action "rollback"
+                                 :revision {:sha sha} :by {:actor "agent" :label "t3 thread-9"} :path "direct"
+                                 :reached "activate" :outcome nil}))
+    (world/unit! w "dewey" "deploy rollback g run r1 by t3 thread-9 via direct" :done 0)))
+
+(defn- saved-targets [w] (for [n ["dewey" "g"]] (json/parse-string (slurp (str (fs/path w "targets" (str n ".json")))) true)))
+
+(deftest collects-a-guest-run-as-the-revision-it-deployed
+  (let [{:keys [w runner-a runner-b sys-b]} (guest-world)
+        then (saved-targets w)]
+    (leave-guest-run! w then (map #(cond-> % (= "g" (:name %)) (assoc-in [:guest :vsock] "vm-new")) then))
+    (is (= 0 (:exit (world/deploy w ["--direct" "collect" "dewey"] :env as-agent))))
+    (is (= {:kind "guest" :outcome "unknown" :systems {:after {:current sys-b :runner {:current runner-b :old runner-a}}}}
+           (select-keys (first (world/records w)) [:kind :outcome :systems])))))
+
+(deftest collects-a-guest-it-cannot-find-with-its-state-unknown
+  (let [{:keys [w]} (guest-world)
+        host-only (remove #(= "g" (:name %)) (saved-targets w))]
+    (leave-guest-run! w host-only host-only)
+    (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "dewey"] :env as-agent)]
+      (is (= 0 exit) (str/join "\n" lines))
+      (is (= {:kind "guest" :outcome "unknown" :systems {:after nil}}
+             (select-keys (first (world/records w)) [:kind :outcome :systems])))
+      (is (nil? (unit-files w "dewey"))))))
