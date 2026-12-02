@@ -173,17 +173,33 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (spit (str tmp) (json/generate-string record {:pretty true}))
     (fs/move tmp file {:replace-existing true :atomic-move true})))
 
-(defn- read-direct-file
+(defn- direct-record-in
   "Returns the direct record in `file`, or nil when it is not a run record ([[engine/run-record?]])
-  whose id is the file's name. Says so and leaves such a file in place, for a person to look at."
+  whose id is the file's name."
   [file]
   (let [record (try (json/parse-string (slurp (str file)) true) (catch Exception _ nil))]
-    (if (and (engine/run-record? record) (= (str (fs/file-name file)) (str (:id record) ".json")))
-      record
-      (do (say "warning" (str "ignoring direct record " file ": not a run record named for its run id")) nil))))
+    (when (and (engine/run-record? record) (= (str (fs/file-name file)) (str (:id record) ".json")))
+      record)))
+
+(defn- read-direct-file
+  "Returns the direct record in `file`, or nil when [[direct-record-in]] takes none. Says so and leaves
+  such a file in place, for a person to look at."
+  [file]
+  (or (direct-record-in file)
+      (do (say "warning" (str "ignoring direct record " file ": not a run record named for its run id")) nil)))
 
 (defn- read-direct [id]
   (when (fs/exists? (direct-file id)) (read-direct-file (direct-file id))))
+
+(defn- save-collected!
+  "Saves `record` as collect finishes it. Moves a file of its run that is no run record aside first, to
+  `<id>.json.invalid`, for a person to look at; it throws, saving nothing, when that name is taken."
+  [record]
+  (let [file (direct-file (:id record))]
+    (when (and (fs/exists? file) (nil? (direct-record-in file)))
+      (fs/move file (str file ".invalid"))
+      (say "DIRECT" (str "kept the invalid record as " (str/replace (str file ".invalid") (str (fs/home)) "~"))))
+    (save-direct! record)))
 
 (defn- unfinished-direct
   "Returns the direct records of runs on `machine` that have no verdict and were not collected."
@@ -327,7 +343,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         {:keys [records exit]} (engine/collect! host {:target-for #(first (targets %2 [%1] true))
                                                       :record-for read-direct
                                                       :unfinished #(unfinished-direct machine)}
-                                                {:say say :save save-direct!})]
+                                                {:say say :save save-collected!})]
     (doseq [r records] (say-saved (:id r)))
     exit))
 

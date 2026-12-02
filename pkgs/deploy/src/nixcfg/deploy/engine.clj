@@ -429,15 +429,42 @@
    :startedAt (str (java.time.Instant/now)) :finishedAt nil :reached "prepare" :outcome nil
    :systems nil :checks nil :changes [] :unit nil :collected nil :error nil})
 
+(def ^:private run-record-fields
+  "What each field of a run record holds, as the Swamp model's run record schema has it."
+  (let [text?   #(and (string? %) (not (str/blank? %)))
+        nil-or  #(some-fn nil? %)
+        fields  (fn [preds] (fn [m] (and (map? m) (every? (fn [[k ok?]] (ok? (get m k))) preds))))
+        systems (fields {:current (nil-or string?) :profile (nil-or string?) :bootId (nil-or string?)})]
+    {:id         text?
+     :target     #(and (string? %) (re-matches #"[a-z0-9][a-z0-9-]*" %))
+     :machine    #(and (string? %) (re-matches #"[a-z0-9][a-z0-9-]*" %))
+     :kind       (nil-or #{"host" "guest"})
+     :action     #{"switch" "boot" "test" "dry-activate" "install" "rollback"}
+     :revision   (nil-or (fields {:sha #(and (string? %) (re-matches #"[0-9a-f]{40}" %))}))
+     :by         (fields {:actor #{"casey" "agent" "land-queue"} :label text?})
+     :approval   (nil-or (fields {:by #{"casey"} :via text?}))
+     :path       #{"swamp" "direct"}
+     :reason     (nil-or string?)
+     :startedAt  (nil-or string?)
+     :finishedAt (nil-or string?)
+     :reached    #{"prepare" "lock" "activate" "verify" "done"}
+     :outcome    (nil-or #{"succeeded" "failed-before-activation" "failed" "unknown"})
+     :systems    (nil-or (fields {:before (nil-or systems) :after (nil-or systems)}))
+     :checks     (nil-or map?)
+     :changes    #(and (sequential? %) (every? string? %))
+     :unit       (nil-or (fields {:name string? :invocationId (nil-or string?) :result (nil-or string?)
+                                  :exitStatus (nil-or integer?)}))
+     :collected  (nil-or (fields {:by string? :at string?}))
+     :error      (nil-or string?)}))
+
 (defn run-record?
-  "Returns whether `r` has the shape of a run record [[new-record]] starts: every field, the fields
-  that name its run as text, and a revision with a sha when it has one."
+  "Returns whether `r` is a run record in a state the engine writes it in: every field [[new-record]]
+  writes, of the type the Swamp model's run record schema gives it, and either unfinished, with no
+  finish time and no outcome, or finished, with both."
   [r]
   (and (map? r)
-       (every? #(contains? r %) (keys (new-record {} nil {})))
-       (every? #(and (string? (r %)) (not (str/blank? (r %)))) [:id :target :machine :action :path :reached])
-       (string? (get-in r [:by :label]))
-       (or (nil? (:revision r)) (string? (get-in r [:revision :sha])))))
+       (every? (fn [[k ok?]] (and (contains? r k) (ok? (r k)))) run-record-fields)
+       (= (nil? (:finishedAt r)) (nil? (:outcome r)))))
 
 (defn- activate!
   "Starts this run's activation unit, follows it and returns its final state. Sets `activation` to
@@ -668,11 +695,17 @@
       (:kept :foreign) (do (say "collect" (str unit " is still loaded on " machine)) 1)
       (do (say "collect" (str "cannot tell whether " unit " is still loaded on " machine)) 1))))
 
+(defn- unit-agrees?
+  "Returns whether the ended activation unit `state` agrees with verdict `outcome` of its run's saved
+  record: a failed unit only with `failed`, a successful one with the verdict of the run's checks."
+  [state outcome]
+  (if (succeeded? state) (contains? #{"succeeded" "failed"} outcome) (= "failed" outcome)))
+
 (defn- unit-run-record
   "Returns the record of the run `described` by the ended activation unit `state`, with its target as
-  the revision the unit names: a saved record with a verdict as it is, with `:kept? true`, else the
-  saved record or a new one, finished from the unit. A saved record of another deploy than the unit
-  names is not the run's."
+  the revision the unit names: a saved record with a verdict the unit agrees with as it is, with
+  `:kept? true`, else the saved record or a new one, finished from the unit. A saved record of another
+  deploy than the unit names is not the run's."
   [conn state described {:keys [target-for record-for]} {:keys [say record-only?]}]
   (let [{:keys [id action target-name machine sha label path]} described
         saved (let [r (record-for id)]
@@ -681,10 +714,12 @@
                   (do (when r (say "warning" (str "ignoring the saved record of run " id ": it names another deploy than " unit)))
                       nil)))]
     (say "run" id)
-    (if (#{"succeeded" "failed"} (:outcome saved))
+    (if (unit-agrees? state (:outcome saved))
       (do (say "result" (str (:outcome saved) ", as recorded"))
           (assoc saved :kept? true))
-      (let [target (target-on conn target-for target-name sha say)
+      (let [_      (when (#{"succeeded" "failed"} (:outcome saved))
+                     (say "warning" (str "the saved record of run " id " says " (:outcome saved) "; " unit " ended " (state "ActiveState"))))
+            target (target-on conn target-for target-name sha say)
             ok?    (succeeded? state)
             record (finished-unseen conn
                                     (assoc (or saved

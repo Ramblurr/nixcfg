@@ -1281,6 +1281,55 @@
               (is (= text (slurp (str (file w)))))
               (is (= "unknown" (:outcome (json/parse-string (slurp (str (fs/parent (file w)) "/r2.json")) true)))))))))))
 
+(deftest takes-the-verdict-from-the-unit-over-a-seed-it-cannot-trust
+  (let [file      #(fs/path % "state" "nixcfg-deploy" "direct" "r1.json")
+        finished  "2026-12-02T00:00:00Z"
+        succeeded {:name "nixcfg-activate.service" :invocationId "inv-old" :result "success" :exitStatus 0}
+        failed    {:name "nixcfg-activate.service" :invocationId "inv-old" :result "exit-code" :exitStatus 1}
+        leave!    (fn [w fields]
+                    (let [text (json/generate-string (run-record (merge {:id "r1" :target "peirce" :machine "peirce" :action "switch"
+                                                                         :revision {:sha (world/git-rev w "main")} :reached "done"}
+                                                                        fields)))]
+                      (fs/create-dirs (fs/parent (file w)))
+                      (spit (str (file w)) text)
+                      (world/unit! w "peirce" (activation w "switch" "peirce" "r1" :path "direct") :done 1)
+                      text))]
+    (doseq [[label fields invalid?] [["a verdict with no finish time" {:outcome "succeeded" :unit succeeded} true]
+                                     ["an unfinished record with a verdict" {:outcome "failed" :reached "activate"} true]
+                                     ["a finish time of the wrong type" {:outcome "succeeded" :finishedAt 7} true]
+                                     ["no known actor" {:outcome "succeeded" :finishedAt finished :by {:actor "robot" :label "x"}} true]
+                                     ["changes that are not a list" {:outcome "succeeded" :finishedAt finished :changes "hello"} true]
+                                     ["a valid record the unit contradicts" {:outcome "succeeded" :finishedAt finished :unit succeeded} false]]]
+      (testing label
+        (testing "collect --record-only answers the unit's verdict and leaves the file"
+          (let [{:keys [w]} (world-with)
+                text (leave! w fields)
+                [disposition run-id record] (observe w "r1")]
+            (is (= ["failed" "r1" "failed" failed] [disposition run-id (:outcome record) (:unit record)]))
+            (is (string? (:finishedAt record)))
+            (is (= text (slurp (str (file w)))))))
+        (testing "--direct collect saves the unit's verdict before it clears the unit"
+          (let [{:keys [w]} (world-with)
+                text (leave! w fields)
+                {:keys [exit lines]} (world/deploy w ["--direct" "collect" "peirce"] :env as-agent)
+                saved (json/parse-string (slurp (str (file w))) true)]
+            (is (= 0 exit) (str/join "\n" lines))
+            (is (= ["failed" failed] [(:outcome saved) (:unit saved)]))
+            (is (string? (:finishedAt saved)))
+            (is (nil? (unit-files w "peirce")))
+            (if invalid?
+              (is (= text (slurp (str (file w) ".invalid"))) "the invalid record stays for a person to look at")
+              (is (not (fs/exists? (str (file w) ".invalid")))))))))
+    (testing "a valid record the unit agrees with keeps its verdict"
+      (doseq [[outcome status unit] [["succeeded" 0 succeeded] ["failed" 1 failed] ["failed" 0 succeeded]]]
+        (let [{:keys [w]} (world-with)
+              _    (leave! w {:outcome outcome :finishedAt finished :unit unit})
+              _    (world/unit! w "peirce" (activation w "switch" "peirce" "r1" :path "direct") :done status)
+              text (slurp (str (file w)))]
+          (is (= [outcome finished] ((juxt first #(:finishedAt (nth % 2))) (observe w "r1"))))
+          (is (= 0 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
+          (is (= text (slurp (str (file w))))))))))
+
 (deftest collects-for-swamp-through-the-route-and-policy-the-run-recorded
   (let [{:keys [w]} (world-with)]
     (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 0)
