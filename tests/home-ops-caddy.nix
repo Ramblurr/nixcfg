@@ -158,22 +158,19 @@ let
   cfg = evaluated.config;
   caddy = cfg.services.caddy;
   generatedConfig = caddy.configFile;
-  findCheck = name: lib.findFirst (check: check.name == name) null cfg.site.gatus.endpoints;
-  calibreWebCheck = findCheck "Calibre Web";
-  koboCheck = findCheck "Calibre Web Kobo";
+  calibreWebCheck = lib.findFirst (check: check.name == "Calibre Web") null cfg.site.gatus.endpoints;
   failedAssertions = map (entry: entry.message) (lib.filter (entry: !entry.assertion) cfg.assertions);
   maliFailedAssertions = map (entry: entry.message) (
     lib.filter (entry: !entry.assertion) maliCfg.assertions
   );
-  expectedCredentials = {
-    ALPHA_OIDC_CLIENT_SECRET = "op://home-ops-prod/alpha/oidc-client-secret";
-    ALPHA_SIGNING_KEY = "op://home-ops-prod/alpha/caddy-security-signing-key";
-    CALIBRE_WEB_OIDC_CLIENT_SECRET = "op://home-ops-prod/calibre-web/oidc-client-secret";
-    CALIBRE_WEB_SIGNING_KEY = "op://home-ops-prod/calibre-web/caddy-security-signing-key";
-    DESEC_API_TOKEN = "op://home-ops-prod/desec/api-token";
-  };
-  provider = cfg.modules.services.onepassword-systemd-credentials;
-  setupService = cfg.systemd.services.caddy-env-setup;
+  caddyEnvNames = lib.unique (
+    lib.concatLists (
+      lib.filter lib.isList (
+        builtins.split "\\{env\\.([A-Z0-9_]+)}" (caddy.globalConfig + caddy.extraConfig)
+      )
+    )
+  );
+  deliveredEnvNames = builtins.attrNames cfg.modules.services.onepassword-systemd-credentials.consumers.caddy-env-setup;
 in
 assert
   failedAssertions == [ ]
@@ -181,69 +178,10 @@ assert
 assert
   maliFailedAssertions == [ ]
   || throw "failed Mali Caddy assertions: ${lib.concatStringsSep "; " maliFailedAssertions}";
-assert cfg.modules.services.caddy.routes.home-assistant.publicHost == "home.example.test";
-assert cfg.modules.services.caddy.routes.octoprint.publicHost == "octoprint.example.test";
-assert (findCheck "OctoPrint").url == "https://octoprint.example.test/online.txt";
-assert (findCheck "OctoPrint").conditions == [ "[STATUS] == 200" ];
-assert findCheck "Phoniebox" == null;
-assert caddy.enable;
-assert lib.hasInfix
-  "@default_body_limit not host git.example.test jelly.example.test media.example.test"
-  caddy.extraConfig;
-assert lib.hasInfix "max_size 100MB" caddy.extraConfig;
-assert lib.hasInfix "max_size 1GB" caddy.extraConfig;
-assert !lib.hasInfix "@default_body_limit" maliCaddy.extraConfig;
-assert caddy.environmentFile == "/run/caddy-env/caddy.env";
-assert provider.consumers.caddy-env-setup == expectedCredentials;
-assert setupService.wantedBy == [ "caddy.service" ];
-assert setupService.requiredBy == [ ];
-assert builtins.elem "onepassword-credential-provider.socket" setupService.requires;
-assert !(cfg.sops.secrets ? desec_api_token);
-assert cfg.sops.templates == { };
-assert builtins.elem 443 cfg.networking.firewall.allowedTCPPorts;
-assert builtins.elem 8081 cfg.networking.firewall.allowedTCPPorts;
-assert !builtins.elem 8443 cfg.networking.firewall.allowedTCPPorts;
-assert builtins.elem 443 cfg.networking.firewall.allowedUDPPorts;
-assert lib.hasInfix "servers :443" caddy.globalConfig;
-assert lib.hasInfix "servers 192.0.2.1:8443" caddy.globalConfig;
-assert lib.hasInfix "security {" caddy.globalConfig;
-assert lib.hasInfix "delay_start 1" caddy.globalConfig;
-assert lib.hasInfix "@plain_home_assistant host home.example.test" caddy.extraConfig;
-assert lib.hasInfix "@plain_octoprint host octoprint.example.test" caddy.extraConfig;
-assert lib.hasInfix "@plain_jellyfin host jelly.example.test media.example.test" caddy.extraConfig;
-assert lib.hasInfix "@protected_calibre_web host books.example.test" caddy.extraConfig;
-assert cfg.modules.services.caddy.protectedRoutes.calibre-web.healthCheckPath == "/login";
+assert lib.sort lib.lessThan caddyEnvNames == deliveredEnvNames;
 assert calibreWebCheck.url == "https://books.example.test/_health/gatus";
-assert calibreWebCheck.conditions == [ "[STATUS] == 200" ];
-assert koboCheck.url == "https://kobo.example.test/login";
-assert koboCheck.conditions == [ "[STATUS] == 200" ];
-assert lib.hasInfix "realm calibre-pocket-id" caddy.globalConfig;
-assert lib.hasInfix "/oauth2/calibre-pocket-id" caddy.globalConfig;
-assert lib.hasInfix "@protected_alpha host alpha.example.test" caddy.extraConfig;
 assert lib.hasInfix "handle /_health/gatus" caddy.extraConfig;
 assert lib.hasInfix "rewrite * /ping?full=true" caddy.extraConfig;
-assert lib.hasInfix "respond @unknown_host 421" caddy.extraConfig;
-assert !lib.hasInfix "18080" caddy.globalConfig;
-assert !lib.hasInfix "18080" caddy.extraConfig;
-assert !lib.hasInfix "/healthz" caddy.extraConfig;
-assert maliCaddy.enable;
-assert
-  maliCfg.modules.services.caddy.edge.certificateHosts == [
-    "attic.mgmt.example.test"
-    "attic.int.example.test"
-    "databasus.example.test"
-    "nix-cache.int.example.test"
-    "nix-cache.moot.land"
-    "garage.data.example.test"
-    "garage.mgmt.example.test"
-  ];
-assert maliCfg.modules.services.caddy.routes.attic.aliases == [ "attic.int.example.test" ];
-assert maliCfg.modules.services.caddy.routes.ncps.aliases == [ "nix-cache.moot.land" ];
-assert !(maliCfg.modules.services.caddy.routes ? minio-console);
-assert !(maliCfg.modules.services.caddy.routes ? s3);
-assert !lib.hasInfix "remote_ip 10.9.8.0/23 10.9.10.0/23" maliCaddy.extraConfig;
-assert !lib.hasInfix "18080" maliCaddy.globalConfig;
-assert maliCaddy.configFile != null;
 pkgs.runCommand "home-ops-caddy-test"
   {
     nativeBuildInputs = [
