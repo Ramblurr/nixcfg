@@ -6,6 +6,7 @@ pkgs.runCommand "fleet-deploy-cli"
       pkgs.diffutils
       pkgs.git
       pkgs.gnused
+      pkgs.util-linux
     ];
     DEPLOY = "${pkgs.fleet-deploy}/bin/deploy";
   }

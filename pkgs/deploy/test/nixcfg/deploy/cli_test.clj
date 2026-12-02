@@ -320,3 +320,65 @@
         result (finish-within (world/start w (into ["switch" "peirce"] direct) :env as-agent :window-ms 3000) 20000)]
     (is (= 1 (:exit result)) "a failed systemctl show is no answer, so the window runs out")
     (is (= "unknown" (:outcome (first (world/records w)))))))
+
+(defn- unit-files
+  "Returns the description and state of the activation unit on `m`, or nil."
+  [w m]
+  (let [d (fs/path w "m" m "unit")]
+    (when (fs/exists? (fs/path d "state"))
+      (mapv #(str/trim (slurp (str (fs/path d %)))) ["desc" "state"]))))
+
+(deftest takes-no-result-from-another-runs-unit
+  (let [{:keys [w]} (world-with)]
+    (spit (str (fs/path w "submit-peirce")) "steal")
+    (let [{:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)]
+      (is (= 75 exit) (str/join "\n" lines))
+      (is (= "failed-before-activation" (:outcome (first (world/records w)))))
+      (is (= ["deploy switch peirce run other by t3 thread-8 via swamp" "done"] (unit-files w "peirce"))
+          "the other run's unit stays for its owner")
+      (is (not (fs/exists? (fs/path w "activations")))))))
+
+(deftest follows-its-own-unit-after-a-lost-submission-reply
+  (let [{:keys [w]} (world-with)]
+    (spit (str (fs/path w "submit-peirce")) "lose")
+    (is (= 0 (:exit (world/deploy w (into ["switch" "peirce"] direct) :env as-agent))))
+    (is (= "succeeded" (:outcome (first (world/records w)))))
+    (is (nil? (unit-files w "peirce")))))
+
+(deftest collect-leaves-a-successor-alone
+  (let [{:keys [w]} (world-with)]
+    (world/unit! w "peirce" "deploy switch peirce run r1 by t3 thread-9 via swamp" :done 0)
+    (spit (str (fs/path w "m" "peirce" "successor")) "")
+    (is (= 0 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
+    (is (= ["deploy switch peirce run r2 by casey via direct" "activating"] (unit-files w "peirce")))))
+
+(deftest records-a-vanished-unit-as-unknown
+  (doseq [submission [nil "lose"]]
+    (testing (str "submission " (or submission "acknowledged"))
+      (let [{:keys [w]} (world-with :new-opts {:sh "sleep 3; rm -rf $W/m/$MACHINE/unit; kill -9 $$"})]
+        (when submission (spit (str (fs/path w "submit-peirce")) submission))
+        (let [{:keys [exit]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)
+              record (first (world/records w))]
+          (is (= 1 exit))
+          (is (= {:outcome "unknown" :reached "activate"} (select-keys record [:outcome :reached])))
+          (is (str/starts-with? (str (get-in record [:unit :invocationId])) "inv-")))))))
+
+(deftest holds-the-machine-until-the-record-is-written
+  (let [{:keys [w]} (world-with :new-opts {:sh "touch $W/hold-units"})
+        first-run (world/start w (into ["switch" "peirce"] direct) :env as-agent)]
+    (while (and (not (fs/exists? (fs/path w "units-held"))) (.isAlive (:proc first-run))) (Thread/sleep 100))
+    (is (= 75 (:exit (world/deploy w (into ["switch" "peirce"] direct) :env as-agent))))
+    (is (= 75 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
+    (spit (str (fs/path w "release-units")) "")
+    (is (= 0 (:exit @first-run)) (:out @first-run))
+    (is (= "succeeded" (:outcome (first (world/records w)))))
+    (is (nil? (unit-files w "peirce")))))
+
+(deftest takes-the-baseline-after-the-copy
+  (let [{:keys [w]} (world-with)
+        _    (spit (str (fs/path w "hold-copy")) "")
+        boot (world/start w (into ["boot" "peirce"] direct) :env as-agent)]
+    (while (and (not (fs/exists? (fs/path w "copy-held"))) (.isAlive (:proc boot))) (Thread/sleep 100))
+    (is (= 0 (:exit (world/deploy w (into ["switch" "peirce"] direct) :env as-agent))))
+    (spit (str (fs/path w "release-copy")) "")
+    (is (= 0 (:exit @boot)) (:out @boot))))

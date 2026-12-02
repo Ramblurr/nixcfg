@@ -228,13 +228,26 @@
 
 (def ^:private transitional #{"activating" "deactivating" "reloading"})
 
+(def ^:private lease "/run/nixcfg-activate.lease")
+
+(def ^:private lease-age (str "$(( $(date +%s) - $(stat -c %Y " lease " 2>/dev/null || echo 0) ))"))
+
+(def ^:private lock "exec 9>>/run/nixcfg-activate.lock\nflock 9\n")
+
+(defn- if-run
+  "Returns shell text that runs `body` when the Description in `subject` names run `id`."
+  [subject id body]
+  (str "case " subject " in *" (q (str " run " id " by ")) "*) " body ";; esac\n"))
+
 (defn- unit-state
-  "Reads the activation unit's properties and its current run's output lines."
+  "Reads the activation unit's properties, the seconds since its run last
+  answered as `LeaseAge`, and its output lines. The run `owner` renews its lease."
   ([conn] (unit-state conn {}))
-  ([conn opts]
+  ([conn {:keys [owner] :as opts}]
    (let [[props journal] (str/split (remote/exec! conn (str "p=$(systemctl show -p LoadState,ActiveState,Result,ExecMainStatus,"
                                                             "InvocationID,Description,InactiveExitTimestampMonotonic " unit ") || exit 1\n"
-                                                            "printf '%s\\n--journal--\\n' \"$p\"\n"
+                                                            (when owner (if-run "\"$p\"" owner (str "touch " lease)))
+                                                            "printf '%s\\nLeaseAge=%s\\n--journal--\\n' \"$p\" " lease-age "\n"
                                                             "inv=$(printf '%s\\n' \"$p\" | sed -n 's/^InvocationID=//p')\n"
                                                             "[ -z \"$inv\" ] || journalctl --no-pager --quiet --output=cat "
                                                             "_SYSTEMD_INVOCATION_ID=$inv 2>/dev/null || true")
@@ -249,34 +262,60 @@
 
 (defn- started? [state] (not= "0" (state "InactiveExitTimestampMonotonic" "0")))
 
+(defn- run-of [state] (second (re-find #" run (\S+) by " (str (state "Description")))))
+
+(defn- idle-s
+  "Returns how long a run stays silent before its unit counts as abandoned."
+  []
+  (+ 60 (quot remote/reconnect-ms 1000)))
+
+(defn- abandoned? [state] (and (not (running? state)) (>= (parse-long (state "LeaseAge" "0")) (idle-s))))
+
 (defn- unit-record [state]
   {:name unit :invocationId (state "InvocationID") :result (state "Result")
    :exitStatus (some-> (state "ExecMainStatus") parse-long)})
 
-(defn- clear-unit! [conn]
-  (remote/run conn (str "systemctl stop " unit " 2>/dev/null; systemctl reset-failed " unit " 2>/dev/null; true")))
+(defn- clear-unit!
+  "Stops and resets the activation unit if it belongs to run `id`, checked on
+  the machine in the same step. With `abandoned`, only if that run went
+  silent. Returns whether it did."
+  [conn id abandoned]
+  (str/includes? (:out (remote/run conn (str lock (if-run (str "\"$(systemctl show -p Description --value " unit ")\"") id
+                                                          (str (when abandoned (str "[ " lease-age " -ge " (idle-s) " ] || exit 0; "))
+                                                               "systemctl stop " unit "; systemctl reset-failed " unit
+                                                               " 2>/dev/null; rm -f " lease "; echo cleared")))))
+                 "cleared"))
 
 (defn- succeeded? [state] (= ["active" "success" "0"] (map state ["ActiveState" "Result" "ExecMainStatus"])))
 
 (defn- watch!
-  "Follows the activation unit until it ends and returns its final state."
-  [conn {:keys [say interrupts]}]
-  (let [stop? #(>= @interrupts 2)]
-    (loop [shown 0 deadline (+ (remote/now-ms) remote/reconnect-ms)]
-      (let [state (try (unit-state conn {:deadline deadline :give-up? stop?})
-                       (catch clojure.lang.ExceptionInfo _ nil))]
-        (doseq [line (drop shown (:lines state))] (say "log" line))
+  "Follows run `id`'s activation unit until it ends and returns its final
+  state. `acked?` tells that systemd answered the submission; `seen!` gets
+  the unit's state when the run first sees it."
+  [conn id acked? {:keys [say interrupts]} seen!]
+  (let [stop?   #(>= @interrupts 2)
+        machine (:machine conn)]
+    (loop [shown 0 deadline (+ (remote/now-ms) remote/reconnect-ms) seen? false]
+      (let [state (try (unit-state conn {:owner id :deadline deadline :give-up? stop?})
+                       (catch clojure.lang.ExceptionInfo _ nil))
+            mine? (and state (= id (run-of state)))]
+        (when (and mine? (not seen?)) (seen! state))
+        (when mine? (doseq [line (drop shown (:lines state))] (say "log" line)))
         (cond
-          (stop?) (fail "unknown" (str "stopped watching; " unit " may still run on " (:machine conn)))
-          (and (nil? state) (< (remote/now-ms) deadline)) (do (Thread/sleep 2000) (recur shown deadline))
-          (nil? state) (fail "unknown" (str "lost " (:machine conn) " for 120 s; " unit " may still run there"))
-          (= "not-found" (state "LoadState")) (fail "failed-before-activation" (str unit " did not start"))
+          (stop?) (fail "unknown" (str "stopped watching; " unit " may still run on " machine))
+          (nil? state) (if (< (remote/now-ms) deadline)
+                         (do (Thread/sleep 2000) (recur shown deadline seen?))
+                         (fail "unknown" (str "lost " machine "; " unit " may still run there")))
+          (and (not mine?) (not acked?) (not seen?) (run-of state))
+          (fail "failed-before-activation" (str machine " is busy: " (state "Description")) {:exit 75})
+          (not mine?) (fail "unknown" (str unit " of this run is gone from " machine))
           (or (running? state) (not (started? state)))
-          (do (Thread/sleep 2000) (recur (count (:lines state)) (+ (remote/now-ms) remote/reconnect-ms)))
-          :else (let [budget {:deadline (min deadline (+ (remote/now-ms) 10000)) :give-up? stop?}
+          (do (Thread/sleep 2000) (recur (count (:lines state)) (+ (remote/now-ms) remote/reconnect-ms) true))
+          :else (let [budget {:owner id :deadline (min deadline (+ (remote/now-ms) 10000)) :give-up? stop?}
                       final  (try (remote/run conn "journalctl --sync" budget)
                                   (unit-state conn budget)
-                                  (catch clojure.lang.ExceptionInfo _ state))]
+                                  (catch clojure.lang.ExceptionInfo _ state))
+                      final  (if (= id (run-of final)) final state)]
                   (doseq [line (drop (count (:lines state)) (:lines final))] (say "log" line))
                   final))))))
 
@@ -301,28 +340,29 @@
   (cond-> (select-keys snap [:current :profile])
     (:runner snap) (assoc :runner (select-keys (:runner snap) [:current :old]))))
 
-(defn- activate! [conn target action steps extra {:keys [say watching] :as io} update!]
+(defn- activate!
+  "Starts this run's activation unit, follows it and returns its final state."
+  [conn target action steps extra {:keys [say watching] :as io} update!]
   (let [rec   (update! assoc :reached "activate")
         start (remote/now-ms)
-        {:keys [exit err]} (remote/run conn (str "systemd-run --unit=" unit
+        {:keys [exit err]} (remote/run conn (str lock "systemd-run --unit=" unit
                                                  " --property=Type=oneshot --property=RemainAfterExit=yes"
                                                  " --property=StandardOutput=journal --property=StandardError=journal"
                                                  " --setenv=PATH --no-block --description="
                                                  (q (str "deploy " action " " (:name target) " run " (:id rec)
                                                          " by " (get-in rec [:by :label]) " via " (:path rec)))
-                                                 " -- /bin/sh -c " (q (str/replace (unit-script target action steps extra) "$" "$$")))
+                                                 " -- /bin/sh -c " (q (str/replace (unit-script target action steps extra) "$" "$$"))
+                                                 " && touch " lease)
                                        {:once? true})]
     (when-not (#{0 124 255} exit)
       (fail "failed-before-activation" (str "could not start " unit ": " (str/trim err))
             {:exit (if (str/includes? err "already") 75 1)}))
     (reset! watching (:machine conn))
-    (let [state (try (watch! conn io) (finally (reset! watching nil)))]
+    (let [state (try (watch! conn (:id rec) (zero? exit) io #(update! assoc :unit (unit-record %)))
+                     (finally (reset! watching nil)))]
       (update! assoc :unit (unit-record state))
-      (clear-unit! conn)
       (say "activate" (seconds start))
-      (when-not (succeeded? state)
-        (fail "failed" (format "%s ended %s (%s, exit %s)" unit (state "ActiveState") (state "Result") (state "ExecMainStatus"))))
-      (:lines state))))
+      state)))
 
 (defn- settled-snapshot
   "Snapshots until units that ran before settle and a running guest answers, up to 90 s."
@@ -377,6 +417,17 @@
     (when (:rebootPending checks) (say "reboot" "needed for the new kernel"))
     (when (seq failures) (fail "failed" (first failures)))))
 
+(defn- refuse-busy!
+  "Refuses when `machine`'s activation unit is loaded: busy while its run
+  lives, left over once that run went silent."
+  [conn machine]
+  (let [state (unit-state conn)]
+    (when (= "loaded" (state "LoadState"))
+      (let [left? (abandoned? state)]
+        (fail "failed-before-activation"
+              (str machine (if left? " has a leftover activation: " " is busy: ") (state "Description"))
+              {:exit 75 :next (when left? (str "deploy --direct collect " machine))})))))
+
 (defn run-target!
   "Deploys `target` with `action` from built paths, starting from run record
   `record`. Returns `{:record :exit}`."
@@ -384,31 +435,32 @@
   (let [rec     (atom record)
         update! (fn [f & args] (let [r (apply swap! rec f args)] (save r) r))
         conn    (remote/connect (:machine target) (:ssh target))
+        ended   (atom false)
         start   (remote/now-ms)]
     (save record)
     (try
       (let [steps  (plan target action)
-            state  (unit-state conn)
-            _      (when (or (running? state) (started? state))
-                     (fail "failed-before-activation"
-                           (str (:machine target) (if (running? state) " is busy: " " has a leftover activation: ")
-                                (state "Description"))
-                           {:exit 75 :next (when-not (running? state) (str "deploy --direct collect " (:machine target)))}))
-            before (snapshot conn target nil)
-            _      (update! assoc :systems {:before (system-facts before)})
-            extra  {:pin (when (= action "rollback") (rollback-pin target before))}
-            _      (when-let [{:keys [from to]} (:pin extra)]
-                     (say "from" from)
-                     (say "to" (cond-> to (= to (get-in before [:runner :current])) (str " (already current)"))))
+            _      (refuse-busy! conn (:machine target))
+            pin    (when (= action "rollback")
+                     (let [{{:keys [current]} :runner :as early} (snapshot conn target nil)
+                           {:keys [from to] :as pin} (rollback-pin target early)]
+                       (say "from" from)
+                       (say "to" (cond-> to (= to current) (str " (already current)")))
+                       pin))
             copy   (remote/now-ms)
             _      (remote/copy! conn (map :out (remove #{(get-in target [:guest :install])} (artifacts target steps))))
-            extra  (cond-> extra
+            extra  (cond-> {:pin pin}
                      (some #{:install} steps)
                      (assoc :install-script (remote/install-script! conn (get-in target [:guest :install :out]))))
             _      (say "copy" (if (:local? conn) (str "skipped; " (:machine conn) " is this machine") (seconds copy)))
             _      (when (pos? @interrupts) (fail "failed-before-activation" "interrupted"))
-            lines  (activate! conn target action steps extra io update!)]
-        (verify! conn target action before extra lines io update!)
+            before (snapshot conn target nil)
+            _      (update! assoc :systems {:before (system-facts before)})
+            state  (activate! conn target action steps extra io update!)]
+        (reset! ended true)
+        (when-not (succeeded? state)
+          (fail "failed" (format "%s ended %s (%s, exit %s)" unit (state "ActiveState") (state "Result") (state "ExecMainStatus"))))
+        (verify! conn target action before extra (:lines state) io update!)
         (say "result" (str "succeeded in " (seconds start)))
         {:record (update! assoc :outcome "succeeded" :reached "done" :finishedAt (str (java.time.Instant/now))) :exit 0})
       (catch Exception e
@@ -419,7 +471,9 @@
           (say "result" outcome)
           {:record (update! assoc :outcome outcome :error (or (ex-message e) (str e)) :finishedAt (str (java.time.Instant/now)))
            :exit   (or exit 1)}))
-      (finally (remote/close! conn)))))
+      (finally
+        (when @ended (clear-unit! conn (:id @rec) false))
+        (remote/close! conn)))))
 
 (defn collect!
   "Finishes the record of the activation unit a dead run left on `machine`.
@@ -432,8 +486,8 @@
             [_ action target id label path] (re-find #"^deploy (\S+) (\S+) run (\S+) by (.+) via (\S+)$"
                                                      (str (state "Description")))]
         (cond
-          (not (started? state)) (do (say "collect" (str "no leftover activation on " machine)) {:exit 0})
-          (running? state) (do (say "busy" machine) (say "holder" (state "Description")) {:exit 75})
+          (not= "loaded" (state "LoadState")) (do (say "collect" (str "no leftover activation on " machine)) {:exit 0})
+          (not (abandoned? state)) (do (say "busy" machine) (say "holder" (state "Description")) {:exit 75})
           (nil? id) (do (say "refused" (str "not a deploy activation: " (state "Description"))) {:exit 1})
           :else
           (let [now    (remote/exec! conn "printf '%s %s' \"$(readlink -e /run/current-system)\" \"$(readlink -e /nix/var/nix/profiles/system)\"")
@@ -451,7 +505,7 @@
                          (= target machine) (assoc-in [:systems :after] {:current current :profile profile}))]
             (doseq [line (take-last 20 (:lines state))] (say "log" line))
             (save record)
-            (clear-unit! conn)
+            (when-not (clear-unit! conn id true) (say "collect" (str "run " id " answered again; its unit stays")))
             (say "run" id)
             (say "result" (:outcome record))
             {:record record :exit 0})))
