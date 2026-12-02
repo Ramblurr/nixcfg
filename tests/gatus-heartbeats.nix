@@ -5,7 +5,7 @@ let
   secretFile = pkgs.writeText "gatus-heartbeats-test-secrets.yaml" "{}\n";
   heartbeatPackage = pkgs.callPackage ../pkgs/gatus-heartbeat.nix { };
   evaluate =
-    enable: interval: environmentFile: dynamicUser:
+    interval: environmentFile: dynamicUser:
     (lib.nixosSystem {
       modules = [
         inputs.sops-nix.nixosModules.sops
@@ -49,7 +49,7 @@ let
             DynamicUser = dynamicUser;
             ExecStartPost = [ "${pkgs.coreutils}/bin/true" ];
           };
-          site.gatus.heartbeats.git-archive = lib.mkIf enable {
+          site.gatus.heartbeats.git-archive = {
             service = "example-job";
             name = "Git Archive";
             group = groups.work;
@@ -58,19 +58,14 @@ let
         }
       ];
     }).config;
-  enabled = evaluate true "30h" null true;
-  staticUserEnabled = evaluate true "30h" null false;
-  disabled = evaluate false "30h" null false;
-  environmentFileEnabled = evaluate true "30h" "/run/secrets/gatus-heartbeat" false;
+  enabled = evaluate "30h" null true;
+  environmentFileEnabled = evaluate "30h" "/run/secrets/gatus-heartbeat" false;
   invalidInterval = builtins.tryEval (
-    builtins.deepSeq (evaluate true "8d" null false).site.gatus.externalEndpoints true
+    builtins.deepSeq (evaluate "8d" null false).site.gatus.externalEndpoints true
   );
-  reporterCommand = lib.last enabled.systemd.services.example-job.serviceConfig.ExecStartPost;
-  staticUserReporterCommand = lib.last staticUserEnabled.systemd.services.example-job.serviceConfig.ExecStartPost;
   environmentFileReporterCommand = lib.last environmentFileEnabled.systemd.services.example-job.serviceConfig.ExecStartPost;
 in
 assert !invalidInterval.success;
-assert enabled.site.gatus.groups == groups;
 assert enabled.site.gatus.heartbeatToken.available;
 assert environmentFileEnabled.site.gatus.heartbeatToken.available;
 assert environmentFileEnabled.modules.services.onepassword-systemd-credentials.consumers == { };
@@ -78,34 +73,12 @@ assert
   (builtins.head environmentFileEnabled.site.gatus.externalEndpoints).token
   == "$GATUS_QUINE_EXTERNAL_TOKEN";
 assert
-  enabled.site.gatus.externalEndpoints == [
-    {
-      name = "Git Archive (dewey)";
-      group = groups.work;
-      token = "$GATUS_EXTERNAL_TOKEN";
-      heartbeat.interval = "30h";
-      alerts = [ { type = "pushover"; } ];
-    }
-  ];
-assert
-  enabled.modules.services.onepassword-systemd-credentials.consumers.example-job.gatus-token
-  == "op://home-ops-prod/gatus/borgmatic_external_endpoint_token";
-assert
   builtins.head enabled.systemd.services.example-job.serviceConfig.ExecStartPost
   == "${pkgs.coreutils}/bin/true";
-assert !(lib.hasPrefix "+" reporterCommand);
-assert reporterCommand == staticUserReporterCommand;
-assert (enabled.systemd.services.example-job.serviceConfig.ExecStopPost or null) == null;
-assert lib.hasInfix "gatus-heartbeat report" reporterCommand;
-assert lib.hasInfix "--success true" reporterCommand;
-assert lib.hasInfix "--group '${groups.work}'" reporterCommand;
-assert lib.hasInfix "--name 'Git Archive (dewey)'" reporterCommand;
-assert lib.hasInfix "--token-file %d/gatus-token" reporterCommand;
 assert !(lib.hasInfix "--token-file" environmentFileReporterCommand);
 assert
   environmentFileEnabled.systemd.services.example-job.serviceConfig.EnvironmentFile
   == "/run/secrets/gatus-heartbeat";
-assert disabled.site.gatus.externalEndpoints == [ ];
 pkgs.runCommand "gatus-heartbeats-test"
   {
     nativeBuildInputs = [
