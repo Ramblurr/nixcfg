@@ -396,18 +396,23 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (distinct (map #(if (known %) % (evaluated %)) names))))
 
 (defn- pmap!
-  "Returns `(f x)` for each of `xs`, computed in parallel, a few at a time. Waits until every call it
-  started has ended, however it ended, even when one could not start, then throws the first Throwable
-  one threw, as it was thrown."
+  "Returns `(f x)` for each of `xs`, computed in parallel by at most a few threads, ncpu + 2, each taking
+  the next `x` when it is free. Waits until every thread it started has ended, however a call ended, even
+  when one thread could not start, then throws the first Throwable a call threw, as it was thrown."
   [f xs]
-  (let [slots   (java.util.concurrent.Semaphore. (+ 2 (.availableProcessors (Runtime/getRuntime))))
+  (let [xs      (vec xs)
+        taken   (atom -1)
+        results (atom {})
+        work    #(loop []
+                   (let [i (swap! taken inc)]
+                     (when (< i (count xs))
+                       (swap! results assoc i (try (f (xs i)) (catch Throwable e e)))
+                       (recur))))
         started (volatile! [])]
-    (try (doseq [x xs]
-           (vswap! started conj (future (try (.acquire slots)
-                                             (try (f x) (finally (.release slots)))
-                                             (catch Throwable e e)))))
+    (try (dotimes [_ (min (count xs) (+ 2 (.availableProcessors (Runtime/getRuntime))))]
+           (vswap! started conj (future (work))))
          (finally (run! deref @started)))
-    (mapv #(if (instance? Throwable @%) (throw @%) @%) @started)))
+    (mapv #(let [r (@results %)] (if (instance? Throwable r) (throw r) r)) (range (count xs)))))
 
 (defn- say-err
   "Says `text` on stderr, apart from the output a command reads."
