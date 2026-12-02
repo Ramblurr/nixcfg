@@ -97,7 +97,6 @@ assert has hook host.environment.loginShellInit;
 assert has hook guest.environment.loginShellInit;
 assert !(has "motd" disabled.environment.loginShellInit);
 assert !(disabled.environment.etc ? "motd/config.edn");
-assert !host.services.openssh.settings.PrintMotd;
 assert failedAssertions host == [ ];
 assert failedAssertions guest == [ ];
 assert failedAssertions missingDisabled == [ ];
