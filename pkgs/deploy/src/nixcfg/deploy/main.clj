@@ -731,7 +731,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   [args]
   (if-let [command (or (engine-commands (first args))
                        (and (some #(re-matches #"--record-only(=.*)?" %) args) collect-record))]
-    (engine-command command args)
+    (do (swamp/end-on-sigint!) (engine-command command args))
     (let [remind? (atom false)]
       (exit-code
        (try
@@ -740,7 +740,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                opts                (assoc opts :wait? (some? wait) :wait-ms (or wait 1000))
                [command & names]   args]
            (reset! remind? (not (or (:help opts) (nil? command))))
-           (when (waiting-commands command) (swamp/handle-signals! say-err))
+           (if (waiting-commands command) (swamp/handle-signals! say-err) (swamp/end-on-sigint!))
            (cond
              (not @remind?) (do (println usage) 0)
              (= "collect" command) (if (and (:direct opts) (= 1 (count names)))
@@ -763,5 +763,5 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   ;; Accepted gap: a SIGINT that comes while the JVM starts, before this line, goes to babashka's own
   ;; handler. If its callback has not run when the first Swamp run starts, it can still end this command
   ;; with 130 while that run goes on.
-  (when (waiting-commands (first args)) (swamp/handle-signals! say-err))
+  (swamp/note-sigint!)
   (System/exit (run args)))

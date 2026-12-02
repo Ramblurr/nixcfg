@@ -264,7 +264,10 @@
             "release" (release definition input)
             "status"  (status definition))
           (println (str "  Completed   " method " on " definition " succeeded"))
-          (when (pos? @signalled) 1)
+          ;; `fails-after-method`: as Swamp a0b6d948 fails a command whose publish after the method fails.
+          (if (fs/exists? (fs/path (dir definition) "fails-after-method"))
+            (do (binding [*out* *err*] (println "Error: Failed to push data: datastore unreachable")) 1)
+            (when (pos? @signalled) 1))
           (catch clojure.lang.ExceptionInfo e
             (println (str "     Failed   " method " on " definition))
             (binding [*out* *err*] (println (ex-message e)))

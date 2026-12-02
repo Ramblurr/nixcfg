@@ -21,6 +21,13 @@
                   (some #(second (re-matches #"worktree (.+)" %)) lines))))
             (str/split out #"\n\n")))))
 
+(defn- cannot-run-why
+  "Returns why Swamp could not start, from the IOException `e` that starting it threw."
+  [e]
+  (if (re-find #"error=2," (str (ex-message e)))
+    "cannot run swamp: not found"
+    (str "cannot run swamp: " (ex-message e))))
+
 (defn- error-of
   "Returns what Swamp's stderr `err` says went wrong, in one line."
   [err]
@@ -166,12 +173,13 @@
   (atom {:procs #{} :signals #{} :handling? false}))
 
 (defn signals
-  "Returns the signals that reached this command since [[handle-signals!]]: `:int`, `:term`, or none."
+  "Returns the signals that reached this command since [[note-sigint!]] or [[handle-signals!]]: `:int`,
+  `:term`, or none."
   []
   (:signals @foreground))
 
 (defn interrupted?
-  "Returns whether a SIGINT or SIGTERM reached this command since [[handle-signals!]]."
+  "Returns whether a SIGINT or SIGTERM reached this command since [[note-sigint!]] or [[handle-signals!]]."
   []
   (boolean (seq (signals))))
 
@@ -179,6 +187,23 @@
   "Notes `signal` under the lock and returns the state before and after, as `swap-vals!` does."
   [signal]
   (locking foreground (swap-vals! foreground update :signals conj signal)))
+
+(defn note-sigint!
+  "Notes each SIGINT for [[interrupted?]] instead of ending this command, until [[handle-signals!]] takes
+  over or [[end-on-sigint!]] gives back the handler this replaced. Called first in `-main`, so that no
+  SIGINT queues babashka's handler, which ends the command, before the command knows how it takes one."
+  []
+  (let [old (sun.misc.Signal/handle (sun.misc.Signal. "INT")
+                                    (reify sun.misc.SignalHandler (handle [_ _] (on-signal :int))))]
+    (locking foreground (swap! foreground assoc :old-int old))))
+
+(defn end-on-sigint!
+  "Gives back the SIGINT handler [[note-sigint!]] replaced, if it ran, and ends this command with 130
+  when a SIGINT came meanwhile, as that handler would have."
+  []
+  (when-let [old (:old-int @foreground)]
+    (sun.misc.Signal/handle (sun.misc.Signal. "INT") old)
+    (when (interrupted?) (System/exit 130))))
 
 (defn handle-signals!
   "Handles SIGINT and SIGTERM for the rest of this command; a later call does nothing. Neither ends it:
@@ -274,7 +299,7 @@
   Returns `{:exit :disposition :result :error :executing? :launched? :interrupted?}`: Swamp's exit
   code, nil when no run started; the method's disposition line parsed, if it printed one; `succeeded`
   or `failed`, as Swamp's `Completed` or `Failed` line said, if it printed one; what Swamp said went
-  wrong, nil when it exited 0 or said the method succeeded, whatever it exited with then; whether Swamp
+  wrong, nil when it exited 0, or said the method succeeded and a signal came; whether Swamp
   printed its `Executing` line; whether this command started Swamp; and whether a Ctrl-C stopped a
   detached run before Swamp started. Throws, once Swamp has ended, when the method printed more than one
   disposition line, or one that is not JSON."
@@ -295,6 +320,7 @@
     (doseq [f [dir out err started]] (.deleteOnExit (fs/file f)))
     (try
       (let [answers    (atom [])
+            cannot-run (atom nil)
             result     (atom nil)
             executing? (atom false)
             follow     (fn [proc]
@@ -319,18 +345,20 @@
                                              (deliver promised proc)
                                              (follow proc))))]
                 [exit true cut])
-              (let [proc (try (launch! #(start argv)) (catch java.io.IOException _ :cannot-run))]
-                (case proc
-                  nil         [nil false false]
-                  :cannot-run [127 true false]
-                  [(try (follow proc) (finally (ended! proc))) true false])))]
+              (let [proc (try (launch! #(start argv)) (catch java.io.IOException e e))]
+                (cond
+                  (nil? proc)                           [nil false false]
+                  (instance? java.io.IOException proc) (do (reset! cannot-run (cannot-run-why proc)) [127 true false])
+                  :else                                 [(try (follow proc) (finally (ended! proc))) true false])))]
         {:exit         exit
          :disposition  (disposition-of method @answers)
          :result       @result
          :executing?   @executing?
          :launched?    launched?
          :interrupted? (and interrupted? (not (fs/exists? started)))
-         :error        (cond (or (contains? #{nil 0} exit) (= "succeeded" @result)) nil
-                             (= 127 exit) "cannot run swamp: not found"
-                             :else        (error-of (slurp err)))})
+         ;; After a signal Swamp exits 1 even when the method succeeded; without one, its exit decides.
+         :error        (cond (contains? #{nil 0} exit)                         nil
+                             (and (= "succeeded" @result) (seq (signals)))     nil
+                             @cannot-run                                       @cannot-run
+                             :else                                             (error-of (slurp err)))})
       (finally (fs/delete-tree dir)))))

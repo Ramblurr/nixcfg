@@ -6,7 +6,8 @@
    [clojure.string :as str]
    [babashka.classpath :as cp]
    [clojure.test :refer [deftest is testing use-fixtures]]
-   [nixcfg.deploy.fake-world :as world]))
+   [nixcfg.deploy.fake-world :as world]
+   [nixcfg.deploy.swamp :as swamp]))
 
 (use-fixtures :each
   (fn [test]
@@ -2124,6 +2125,21 @@
         {:keys [exit lines]} (world/deploy w ["status"] :env as-agent)]
     (is (= 0 exit) (str/join "\n" lines))
     (is (= ["/dev/null"] (map #(nth % 4) (world/swamp-groups w))) "Swamp reads its input from /dev/null")))
+
+(deftest fails-when-swamp-fails-after-its-method-succeeded
+  (let [{:keys [w]} (swamp-world)]
+    (world/swamp-put! w "t-peirce" "hold.json" unknown-hold)
+    (world/swamp-put! w "t-peirce" "fails-after-method" "")
+    (let [{:keys [exit lines]} (world/deploy w ["release" "t-peirce" "--reason" "checked"] :env as-agent)]
+      (is (= 1 exit) (str/join "\n" lines))
+      (is (= "Failed to push data: datastore unreachable" (line lines "swamp")) (str/join "\n" lines)))))
+
+(deftest says-why-swamp-cannot-start
+  (let [why #(#'swamp/cannot-run-why (java.io.IOException. (str "Cannot run program \"swamp\": " %)))]
+    (is (= "cannot run swamp: not found" (why "error=2, No such file or directory")))
+    (is (= "cannot run swamp: Cannot run program \"swamp\": error=13, Permission denied"
+           (why "error=13, Permission denied"))
+        "a cause other than a missing swamp is said as it is")))
 
 (deftest waits-for-swamp-after-one-sigint
   (doseq [caller [:terminal :agent]]
