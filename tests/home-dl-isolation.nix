@@ -3,6 +3,7 @@
   lib,
   pkgs,
   hosts ? [ "dewey" ],
+  managementInterface ? "mgmt",
 }:
 let
   ipv4 = import ../lib/ipv4.nix { inherit lib; };
@@ -85,31 +86,29 @@ let
               map (command: builtins.match ".*/bin/${pattern}" command) commands
             );
           nsAddress = addressOf namespace.nsAddr;
-          tables = map (match: builtins.elemAt match 1) (
-            builtins.filter (match: cidrContains (builtins.head match) nsAddress) (
-              parsed "ip rule add priority [0-9]+ from ([0-9./]+) table ([0-9]+)"
-            )
-          );
-          routedThrough =
-            table:
-            lib.any (
-              defaultRoute:
-              let
-                gateway = builtins.head defaultRoute;
-                device = builtins.elemAt defaultRoute 1;
-              in
-              lib.any (onLink: cidrContains (builtins.head onLink) gateway) (
-                parsed "ip route replace ([0-9./]+) dev ${lib.escapeRegex device} table ${table}"
-              )
-              && lib.any (nat: cidrContains (builtins.head nat) nsAddress) (
-                parsed "iptables -t nat -A POSTROUTING -s ([0-9./]+) -o ${lib.escapeRegex device} -j MASQUERADE"
-              )
-            ) (parsed "ip route replace default via ([0-9.]+) dev ([^ ]+) table ${table}");
+          inherit (namespace.egress) interface gateway;
+          table = toString namespace.egress.routingTable;
+          covers = pattern: lib.any (match: cidrContains (builtins.head match) nsAddress) (parsed pattern);
         in
         !(
-          parsed "ip netns exec ${lib.escapeRegex name} ip route add default via ${lib.escapeRegex (addressOf namespace.hostAddr)}"
-          != [ ]
-          && lib.any routedThrough tables
+          interface != managementInterface
+          &&
+            parsed "ip netns exec ${lib.escapeRegex name} ip route add default via ${lib.escapeRegex (addressOf namespace.hostAddr)}"
+            != [ ]
+          && covers "ip rule add priority [0-9]+ from ([0-9./]+) table ${table}"
+          && covers "ip route replace ([0-9./]+) dev ${lib.escapeRegex namespace.hostIface}( src [0-9.]+)? table ${table}"
+          &&
+            parsed "ip route replace default via ${lib.escapeRegex gateway} dev ${lib.escapeRegex interface} table ${table}"
+            != [ ]
+          && lib.any (onLink: cidrContains (builtins.head onLink) gateway) (
+            parsed "ip route replace ([0-9./]+) dev ${lib.escapeRegex interface} table ${table}"
+          )
+          && covers "iptables -t nat -A POSTROUTING -s ([0-9./]+) -o ${lib.escapeRegex interface} -j MASQUERADE"
+          && lib.all (
+            command:
+            builtins.match ".* -o ([^ ]+) .*" command == null
+            || builtins.match ".* -o ${lib.escapeRegex interface} .*" command != null
+          ) commands
         )
       ) namespaces
     )
@@ -121,7 +120,7 @@ assert lib.assertMsg (lib.all (
 assert lib.assertMsg (orderingFailures == [ ])
   "Services trusting Caddy's external authentication need a protected route, a private namespace, and must start after nftables: ${toString orderingFailures}";
 assert lib.assertMsg (egressFailures == [ ])
-  "Namespaces with private egress must default through the host veth, source-route their address into a table whose default gateway is on-link, and be masqueraded out that device: ${toString egressFailures}";
+  "Namespaces with private egress must default through the host veth, source-route their address into their table, which routes back through the veth and defaults via their gateway on-link on their egress interface (not ${managementInterface}), and be masqueraded only out that interface: ${toString egressFailures}";
 pkgs.runCommand "home-dl-isolation"
   {
     nativeBuildInputs = [
@@ -136,18 +135,18 @@ pkgs.runCommand "home-dl-isolation"
   ''
     jq -c '.[]' "$forwardDropsPath" | while read -r host; do
       name=$(jq -r .host <<<"$host")
-      grep -v '^include ' "$(jq -r .ruleset <<<"$host")" > "$name.nft"
-      LD_PRELOAD="$lkl" nft -j --echo -f "$name.nft" > "$name.json"
+      grep -vxF 'include "/run/nftables/deletions.nft"' "$(jq -r .ruleset <<<"$host")" > "$name.nft"
+      printf 'include "%s"\nlist ruleset\n' "$PWD/$name.nft" | LD_PRELOAD="$lkl" nft -j -i > "$name.json"
       jq -c '.expected[]' <<<"$host" | while read -r expected; do
         if ! jq -e --argjson want "$expected" '
           def holds($v): if type == "object" and has("set") then .set | any(. == $v) else . == $v end;
-          def iface: .match.left == {meta: {key: "oifname"}} and (.match.right | holds($want.iface));
-          def port: .match.left == {payload: {protocol: "tcp", field: "dport"}} and (.match.right | holds($want.port));
+          def iface: .match.op == "==" and .match.left == {meta: {key: "oifname"}} and (.match.right | holds($want.iface));
+          def port: .match.op == "==" and .match.left == {payload: {protocol: "tcp", field: "dport"}} and (.match.right | holds($want.port));
           def verdict: has("accept") or has("drop") or has("reject") or has("jump") or has("goto") or has("return") or has("vmap");
-          [.nftables[].add] as $added
-          | [$added[].rule | select(. != null)] as $rules
+          [.nftables[]] as $listed
+          | [$listed[].rule | select(. != null)] as $rules
           | any(
-              $added[].chain | select(. != null and .type == "filter" and .hook == "forward" and (.family == "inet" or .family == "ip"));
+              $listed[].chain | select(. != null and .type == "filter" and .hook == "forward" and (.family == "inet" or .family == "ip"));
               . as $chain
               | [$rules[] | select(.family == $chain.family and .table == $chain.table and .chain == $chain.name)] as $chainRules
               | any(range(0; $chainRules | length);
