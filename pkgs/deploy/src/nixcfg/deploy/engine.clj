@@ -324,10 +324,12 @@
    :systems nil :checks nil :changes [] :unit nil :collected nil :error nil})
 
 (defn- activate!
-  "Starts this run's activation unit, follows it and returns its final state."
-  [conn target action steps extra {:keys [say watching] :as io} update!]
+  "Starts this run's activation unit, follows it and returns its final state. Sets `activation` to
+  `:submitted` before it asks systemd to start the unit."
+  [conn target action steps extra {:keys [say watching] :as io} update! activation]
   (let [rec   (update! assoc :reached "activate")
         start (remote/now-ms)
+        _     (reset! activation :submitted)
         {:keys [out err]} (remote/run conn (str lock "systemd-run --unit=" unit
                                                 " --property=Type=oneshot --property=RemainAfterExit=yes"
                                                 " --property=StandardOutput=journal --property=StandardError=journal"
@@ -410,8 +412,8 @@
 
 (defn- deploy-target!
   "Prepares, activates and verifies `target` with `action`. Records progress through `update!` and
-  sets `ended` once the activation unit has ended. Throws why the deploy failed."
-  [conn target action {:keys [say interrupts] :as io} update! ended]
+  moves `activation` on as the unit is submitted and ends. Throws why the deploy failed."
+  [conn target action {:keys [say interrupts] :as io} update! activation]
   (let [machine (:machine conn)
         steps   (plan target action)
         _       (refuse-busy! conn)
@@ -425,27 +427,36 @@
         _       (when (pos? @interrupts) (fail "failed-before-activation" "interrupted"))
         before  (snapshot conn target nil)
         _       (update! assoc :systems {:before (system-facts before)})
-        state   (activate! conn target action steps extra io update!)]
-    (reset! ended true)
+        state   (activate! conn target action steps extra io update! activation)]
+    (reset! activation :ended)
     (when-not (succeeded? state)
       (update! assoc-in [:systems :after] (facts-now conn target))
       (fail "failed" (format "%s ended %s (%s, exit %s)" unit (state "ActiveState") (state "Result") (state "ExecMainStatus"))))
     (verify! conn target action before extra (:lines state) io update!)))
 
+(def ^:private unexplained-outcome
+  "The outcome of a run that failed without naming one, by how far its activation got: `:none`
+  (nothing was submitted), `:submitted` (the unit may run, its end unseen) or `:ended`."
+  {:none "failed-before-activation" :submitted "unknown" :ended "failed"})
+
 (defn run-target!
   "Deploys `target` with `action` from built paths and run `record`. Returns `{:record :exit :saved?}`.
-  Clears the activation unit only if `io` has `:clear?` and `save` took the final record."
+  A progress save that fails is reported and the run goes on; the final save decides `:saved?`.
+  Clears the activation unit only if `io` has `:clear?`, the unit ended and `save` took the final record."
   [target action record {:keys [say save clear?] :as io}]
-  (let [rec     (atom record)
-        update! (fn [f & args] (let [r (apply swap! rec f args)] (save r) r))
-        conn    (remote/connect (:machine target) (:ssh target))
-        machine (:machine conn)
-        ended   (atom false)
-        start   (remote/now-ms)]
+  (let [rec        (atom record)
+        update!    (fn [f & args]
+                     (let [r (apply swap! rec f args)]
+                       (try (save r) (catch Exception e (say "warning" (str "cannot save progress: " e))))
+                       r))
+        conn       (remote/connect (:machine target) (:ssh target))
+        machine    (:machine conn)
+        activation (atom :none)
+        start      (remote/now-ms)]
     (save record)
     (try
       (let [exit   (try
-                     (deploy-target! conn target action io update! ended)
+                     (deploy-target! conn target action io update! activation)
                      (swap! rec assoc :outcome "succeeded" :reached "done")
                      0
                      (catch Exception e
@@ -453,15 +464,14 @@
                              error (or (ex-message e) (str e))]
                          (say "error" error)
                          (when next (say "next" next))
-                         (swap! rec assoc :error error
-                                :outcome (or outcome (if (= "prepare" (:reached @rec)) "failed-before-activation" "failed")))
+                         (swap! rec assoc :error error :outcome (or outcome (unexplained-outcome @activation)))
                          (or exit 1))))
             saved? (try (save (swap! rec assoc :finishedAt (str (java.time.Instant/now)))) true
                         (catch Exception e (say "error" (str "cannot save the run record: " e)) false))]
         (say "result" (str (:outcome @rec) (when (zero? exit) (str " in " (seconds start)))))
-        (cond (and (not saved?) (not= "prepare" (:reached @rec)))
+        (cond (and (not saved?) (not= :none @activation))
               (say "next" (str "deploy --direct collect " machine " once " unit " has ended"))
-              (and saved? @ended clear? (not= :cleared (clear-unit! conn (:id @rec))))
+              (and saved? (= :ended @activation) clear? (not= :cleared (clear-unit! conn (:id @rec))))
               (say "cleanup" (str unit " is still loaded on " machine)))
         {:record @rec :exit (if saved? exit 1) :saved? saved?})
       (finally (remote/close! conn)))))

@@ -29,6 +29,7 @@
                      "case $script in *systemd-run*) mode=$(cat $W/submit-$host 2>/dev/null); rm -f $W/submit-$host;; esac\n"
                      "case $mode in\n"
                      "lose) sh -c \"$script\" >/dev/null 2>&1; exit 255;;\n"
+                     "save-fails) sh -c \"$script\"; s=$?; chmod a-w $W/state/nixcfg-deploy/direct; exit $s;;\n"
                      "steal) d=$W/m/$m/unit; mkdir -p $d; echo inv-other > $d/inv; echo done > $d/state; echo 0 > $d/status\n"
                      "  printf 'deploy switch %s run other by t3 thread-8 via swamp' $m > $d/desc; exit 255;;\n"
                      "esac\n"

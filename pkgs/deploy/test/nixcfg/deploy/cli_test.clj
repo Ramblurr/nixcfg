@@ -710,3 +710,14 @@
       (is (= [runner-b (str runner-a " (already current)")] [(line lines "from") (line lines "to")])))
     (is (= {:current runner-a :old runner-b :toplevel sys-a :running sys-a} (guest-state w state)))
     (is (= ["restart g" "restart g"] (str/split-lines (slurp (str (fs/path w "vm-starts"))))))))
+
+(deftest keeps-watching-when-a-progress-save-fails
+  (let [{:keys [w]} (world-with :new-opts {:sh "sleep 1; chmod u+w $W/state/nixcfg-deploy/direct; sleep 2"})]
+    (spit (str (fs/path w "submit-peirce")) "save-fails")
+    (let [{:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)
+          record (first (world/records w))]
+      (is (= 0 exit) (str/join "\n" lines))
+      (is (str/starts-with? (str (line lines "warning")) "cannot save progress: "))
+      (is (= {:outcome "succeeded" :reached "done"} (select-keys record [:outcome :reached])))
+      (is (= "success" (get-in record [:unit :result])))
+      (is (nil? (unit-files w "peirce"))))))
