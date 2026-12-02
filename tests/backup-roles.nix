@@ -36,13 +36,11 @@ let
   ruleMethod = rule: builtins.elemAt rule (if isLocal rule then 3 else 4);
   listField = field: lib.splitString "," field;
 
-  mgmtHosts = configurations.dewey.config.site.net.mgmt.hosts4;
-  databasusAddress = builtins.head mgmtHosts.mali;
-  outsideAddresses = lib.unique (
-    lib.subtractLists [ databasusAddress ] (
-      lib.concatLists (builtins.attrValues (removeAttrs mgmtHosts [ "mali" ])) ++ [ "203.0.113.1" ]
-    )
-  );
+  databasusAddress = builtins.head configurations.dewey.config.site.net.mgmt.hosts4.mali;
+  nixosDefaultLoopback = [
+    "127.0.0.1/32"
+    "::1/128"
+  ];
   ipv4 = import ../lib/ipv4.nix { inherit lib; };
   containsAddress =
     cidr: address:
@@ -133,10 +131,17 @@ let
                   user = role;
                   from = databasusAddress;
                 };
-                outsideProbes = lib.optionals (!local) (
-                  lib.concatMap (
-                    from: map (database: probe database // { inherit from; }) (lib.subtractLists keywords candidates)
-                  ) outsideAddresses
+                userMatches =
+                  rule:
+                  lib.any (user: user == "all" || user == role || builtins.match "[+@].*" user != null) (
+                    listField (ruleUser rule)
+                  );
+                sources = lib.subtractLists nixosDefaultLoopback (
+                  lib.unique (
+                    map (rule: builtins.elemAt rule 3) (
+                      builtins.filter (rule: !isLocal rule && userMatches rule && ruleMethod rule != "reject") rules
+                    )
+                  )
                 );
               in
               map (database: "${host}/${instanceName}: ${role} cannot reach ${database}") (
@@ -147,9 +152,9 @@ let
                   lib.subtractLists (allowed ++ keywords) candidates
                 )
               )
-              ++ map (probe: "${host}/${instanceName}: ${role} reaches ${probe.database} from ${probe.from}") (
-                builtins.filter (probe: decision rules probe != "reject") outsideProbes
-              );
+              ++
+                lib.optional (!local && sources != [ "${databasusAddress}/32" ])
+                  "${host}/${instanceName}: ${role} is accepted over TCP from ${toString sources}, not only ${databasusAddress}/32";
           in
           map (role: "${host}/${instanceName}: undeclared backup role ${role}") (
             lib.subtractLists (builtins.attrNames roles) discovered
