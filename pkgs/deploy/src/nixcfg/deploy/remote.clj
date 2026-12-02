@@ -61,7 +61,7 @@
   [conn script & {:keys [in deadline once? give-up?] :or {give-up? (constantly false)}}]
   (let [deadline (or deadline (+ (now-ms) reconnect-ms))]
     (loop []
-      (let [until  (if (:local? conn) Long/MAX_VALUE (cond-> (+ (now-ms) 25000) (not once?) (min deadline)))
+      (let [until  (if (:local? conn) Long/MAX_VALUE (min (+ (now-ms) 25000) deadline))
             result (attempt conn script in until give-up?)
             wait   (min 2000 (- deadline (now-ms) 100))]
         (if (and (not once?) (not (:local? conn)) (#{124 255} (:exit result)) (pos? wait) (not (give-up?)))

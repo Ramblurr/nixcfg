@@ -516,3 +516,21 @@
       (is (= 75 exit) out)
       (is (= "failed-before-activation" (:outcome (first (world/records w)))))
       (is (= ["deploy switch peirce run r1 by casey via direct" "activating"] (unit-files w "peirce"))))))
+
+(deftest takes-the-unit-state-without-its-journal
+  (let [{:keys [w]} (world-with :new-opts {:sh "touch $W/m/$MACHINE/journal-hangs"})
+        result (finish-within (world/start w (into ["switch" "peirce"] direct) :env as-agent :window-ms 3000) 30000)]
+    (is (= 0 (:exit result)) (:out result))
+    (is (= "succeeded" (:outcome (first (world/records w)))))))
+
+(deftest gives-up-when-the-unit-state-lacks-a-field
+  (let [{:keys [w]} (world-with :new-opts {:sh "touch $W/m/$MACHINE/show-partial"})
+        result (finish-within (world/start w (into ["switch" "peirce"] direct) :env as-agent :window-ms 3000) 20000)]
+    (is (= 1 (:exit result)) "a state without ActiveState is no answer, so the window runs out")
+    (is (= "unknown" (:outcome (first (world/records w)))))))
+
+(deftest fails-when-the-unit-list-lacks-states
+  (let [{:keys [w]} (world-with :new-opts {:sh "echo '[{\"unit\":\"sshd.service\"}]' > $W/m/$MACHINE/units.json"})
+        {:keys [exit lines]} (world/deploy w (into ["test" "peirce"] direct) :env as-agent)]
+    (is (= 1 exit) (str/join "\n" lines))
+    (is (= "failed" (:outcome (first (world/records w)))))))

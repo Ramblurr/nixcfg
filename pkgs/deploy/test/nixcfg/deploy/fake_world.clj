@@ -64,12 +64,14 @@
         "setsid sh -c '\"$@\" > \"$0/log\" 2>&1; echo $? > \"$0/status\"; echo done > \"$0/state\"' $d \"$@\" >/dev/null 2>&1 </dev/null 9>&- &\n"
         "echo $! > $d/pid\n")
    "remote-bin/journalctl"
-   "[ \"$1\" = --sync ] || cat $W/m/$MACHINE/unit/log 2>/dev/null; true"
+   (str "[ ! -e $W/m/$MACHINE/journal-hangs ] || exec sleep 600\n"
+        "[ \"$1\" = --sync ] || cat $W/m/$MACHINE/unit/log 2>/dev/null; true")
    "remote-bin/systemctl"
    (str "d=$W/m/$MACHINE/unit\n"
         "props() {\n"
-        "  if [ ! -e $d/state ]; then printf 'LoadState=not-found\\nActiveState=inactive\\nResult=success\\nExecMainStatus=0\\nInactiveExitTimestampMonotonic=0\\n'; return; fi\n"
-        "  printf 'Description=%s\\nInvocationID=%s\\nLoadState=loaded\\nInactiveExitTimestampMonotonic=1\\n' \"$(cat $d/desc)\" \"$(cat $d/inv)\"\n"
+        "  if [ ! -e $d/state ]; then printf 'LoadState=not-found\\nActiveState=inactive\\nResult=success\\nExecMainStatus=0\\nDescription=nixcfg-activate.service\\n'; return; fi\n"
+        "  printf 'Description=%s\\nInvocationID=%s\\nLoadState=loaded\\n' \"$(cat $d/desc)\" \"$(cat $d/inv)\"\n"
+        "  [ ! -e $W/m/$MACHINE/show-partial ] || return 0\n"
         "  case \"$(cat $d/state)/$(cat $d/status 2>/dev/null)\" in\n"
         "    activating/*) printf 'ActiveState=activating\\nResult=success\\nExecMainStatus=0\\n';;\n"
         "    done/0) printf 'ActiveState=active\\nResult=success\\nExecMainStatus=0\\n';;\n"

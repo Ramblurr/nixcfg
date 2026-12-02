@@ -131,7 +131,7 @@
 
 (defn- parse-units [text]
   (let [rows (try (json/parse-string text true) (catch Exception _ nil))]
-    (when-not (and (sequential? rows) (every? :unit rows) (seq rows))
+    (when-not (and (sequential? rows) (every? (every-pred :unit :load :active) rows) (seq rows))
       (throw (ex-info "systemctl list-units gave no units" {})))
     (into {} (for [{:keys [unit load active sub]} rows] [unit {:load load :active active :sub sub}]))))
 
@@ -224,21 +224,24 @@
   [subject id body]
   (str "case " subject " in *" (q (str " run " id " by ")) "*) " body ";; esac\n"))
 
+(def ^:private required ["LoadState" "ActiveState" "Result" "ExecMainStatus" "Description"])
+
 (defn- unit-state
-  "Reads the activation unit's properties and its output lines."
+  "Reads the activation unit's properties. Throws when one it needs is missing."
   [conn & {:as opts}]
-  (let [[props journal] (str/split (remote/exec! conn (str "p=$(systemctl show -p LoadState,ActiveState,Result,ExecMainStatus,"
-                                                           "InvocationID,Description " unit ") || exit 1\n"
-                                                           "printf '%s\\n--journal--\\n' \"$p\"\n"
-                                                           "inv=$(printf '%s\\n' \"$p\" | sed -n 's/^InvocationID=//p')\n"
-                                                           "[ -z \"$inv\" ] || journalctl --no-pager --quiet --output=cat "
-                                                           "_SYSTEMD_INVOCATION_ID=$inv 2>/dev/null || true")
-                                                 opts)
-                                   #"--journal--\n?" 2)
-        state (parse-props props)]
-    (when-not (#{"loaded" "not-found"} (state "LoadState"))
+  (let [state (parse-props (remote/exec! conn (str "systemctl show -p " (str/join "," required) ",InvocationID " unit) opts))]
+    (when-not (and (#{"loaded" "not-found"} (state "LoadState")) (every? (comp seq state) required)
+                   (parse-long (state "ExecMainStatus")))
       (throw (ex-info (str "cannot read " unit) {})))
-    (assoc state :lines (if (str/blank? journal) [] (str/split-lines journal)))))
+    state))
+
+(defn- journal
+  "Returns the output lines of unit invocation `inv`, or nil when they cannot be read."
+  [conn inv opts]
+  (when (seq inv)
+    (let [{:keys [exit out]} (remote/run conn (str "journalctl --no-pager --quiet --output=cat _SYSTEMD_INVOCATION_ID=" (q inv))
+                                         (assoc opts :once? true))]
+      (when (zero? exit) (remove str/blank? (str/split-lines out))))))
 
 (defn- running? [state] (contains? transitional (state "ActiveState")))
 
@@ -263,33 +266,33 @@
 (defn- succeeded? [state] (= ["active" "success" "0"] (map state ["ActiveState" "Result" "ExecMainStatus"])))
 
 (defn- watch!
-  "Follows run `id`'s activation unit to its end and returns its final state.
-  `seen!` gets its first state."
+  "Follows run `id`'s activation unit to its end and returns its final state
+  with the output `:lines` it could read. `seen!` gets its first state."
   [conn id {:keys [say interrupts]} seen!]
   (let [stop?   #(>= @interrupts 2)
-        machine (:machine conn)]
-    (loop [shown 0 deadline (+ (remote/now-ms) remote/reconnect-ms) seen? false]
+        machine (:machine conn)
+        log     (fn [lines state ms deadline]
+                  (let [more (drop (count lines) (journal conn (state "InvocationID")
+                                                          {:deadline (min deadline (+ (remote/now-ms) ms)) :give-up? stop?}))]
+                    (doseq [line more] (say "log" line))
+                    (into lines more)))]
+    (loop [lines [] deadline (+ (remote/now-ms) remote/reconnect-ms) seen? false]
       (let [state (try (unit-state conn {:deadline deadline :give-up? stop?})
                        (catch clojure.lang.ExceptionInfo _ nil))
             mine? (and state (= id (run-of state)))]
-        (when mine?
-          (when-not seen? (seen! state))
-          (doseq [line (drop shown (:lines state))] (say "log" line)))
+        (when (and mine? (not seen?)) (seen! state))
         (cond
           (stop?) (fail "unknown" (str "stopped watching; " unit " may still run on " machine))
           (nil? state) (if (< (remote/now-ms) deadline)
-                         (do (Thread/sleep 2000) (recur shown deadline seen?))
+                         (do (Thread/sleep 2000) (recur lines deadline seen?))
                          (fail "unknown" (str "lost " machine "; " unit " may still run there")))
           (not mine?) (fail "unknown" (str unit " of this run is gone from " machine))
           (not (#{"active" "failed"} (state "ActiveState")))
-          (do (Thread/sleep 2000) (recur (count (:lines state)) (+ (remote/now-ms) remote/reconnect-ms) true))
-          :else (let [budget {:deadline (min deadline (+ (remote/now-ms) 10000)) :give-up? stop?}
-                      final  (try (remote/run conn "journalctl --sync" budget)
-                                  (unit-state conn budget)
-                                  (catch clojure.lang.ExceptionInfo _ state))
-                      final  (if (= id (run-of final)) final state)]
-                  (doseq [line (drop (count (:lines state)) (:lines final))] (say "log" line))
-                  final))))))
+          (let [lines (log lines state 5000 deadline)]
+            (Thread/sleep 2000)
+            (recur lines (+ (remote/now-ms) remote/reconnect-ms) true))
+          :else (do (remote/run conn "journalctl --sync" {:deadline (min deadline (+ (remote/now-ms) 5000)) :give-up? stop? :once? true})
+                    (assoc state :lines (log lines state 5000 deadline))))))))
 
 (defn- seconds [start] (format "%.1f s" (/ (- (remote/now-ms) start) 1000.0)))
 
