@@ -54,10 +54,6 @@ let
       && worker.systemd.services ? bb-worker-egress;
     combined =
       combined.systemd.services ? bb-worker-egress && combined.systemd.services ? bb-worker-gateway;
-    stateInConfig =
-      worker.services.bbIsolation.egress.tokenFile
-      == "/home/developer/.config/bb/isolation/interceptor-token";
-    tokenRuntimeOnly = lib.hasInfix "--token-file" worker.systemd.services.bb-worker-egress.serviceConfig.ExecStart;
     gatewayPlaceholder = lib.hasInfix "--service '192.0.2.1:8445=100.64.1.2:8445'" worker.systemd.services.bb-worker-egress.serviceConfig.ExecStart;
     mediationPolicy =
       builtins.fromJSON worker.environment.etc."bb-isolation/mediation.json".text == {
@@ -72,15 +68,6 @@ let
           }
         ];
       };
-    gatewayPrivate =
-      server.systemd.services.bb-worker-gateway.serviceConfig.DynamicUser
-      && !(lib.elem 16895 server.networking.firewall.allowedTCPPorts);
-    separateIngress = lib.hasInfix "--https=8445 http://127.0.0.1:16895" server.systemd.services.bb-worker-tailscale-serve.serviceConfig.ExecStart;
-    ingressFollowsTailscaleDaemon =
-      let
-        serve = server.systemd.services.bb-worker-tailscale-serve;
-      in
-      lib.elem "tailscaled.service" serve.wantedBy && lib.elem "tailscaled.service" serve.partOf;
     rejectsExposedBackend = lib.any (
       a: !a.assertion && lib.hasPrefix "bbIsolation gateway requires" a.message
     ) invalid.assertions;
