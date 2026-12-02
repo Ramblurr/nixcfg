@@ -1066,6 +1066,8 @@
              (select-keys (first (world/records w)) [:id :kind :revision :outcome :systems])))
       (is (nil? (unit-files w "dewey"))))))
 
+(defn- remote-ms [] (quot (System/nanoTime) 1000000))
+
 (deftest takes-no-state-from-a-guest-that-answers-as-another
   (let [{:keys [w runner-a runner-b]} (guest-world)
         sys-h (world/system! w "guest-h")
@@ -1083,6 +1085,13 @@
         (is (= {:current nil :runner {:current runner-b :old runner-a}} (get-in (first (world/records w)) [:systems :after]))))
       (testing "diff cannot read its running system"
         (is (= 1 (:exit (world/deploy w ["diff" "g"] :env as-agent)))))
+      (testing "a rollback restarts g, takes nothing from h and fails at once, saying who answered"
+        (let [start (remote-ms)
+              {:keys [exit lines]} (world/deploy w (into ["rollback" "g"] direct) :env as-agent)]
+          (is (= 1 exit) (str/join "\n" lines))
+          (is (= "vm-g answers as h, not as g" (line lines "error")) (str/join "\n" lines))
+          (is (< (- (remote-ms) start) 30000) "it does not wait for g to answer")
+          (is (= ["restart g"] (str/split-lines (slurp (str (fs/path w "vm-starts"))))))))
       (testing "a hot switch does not switch it"
         (let [{:keys [exit out]} (world/deploy w (into ["test" "g"] direct) :env as-agent)]
           (is (= 1 exit) out))

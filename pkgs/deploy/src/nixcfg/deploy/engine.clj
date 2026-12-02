@@ -74,10 +74,13 @@
        (q (str "[ \"$(cat /proc/sys/kernel/hostname)\" = " (q (:name target)) " ] && " cmd))))
 
 (defn- guest-system-cmd
-  "Returns shell for the VM host that prints the system guest `target` runs, or nothing when the guest
-  does not answer as itself."
+  "Returns shell for the VM host that prints the system guest `target` runs, `answers-as:<host name>`
+  when another guest answers at its address, or nothing when none does."
   [target]
-  (str (guest-cmd target "readlink -e /run/current-system") " 2>/dev/null"))
+  (str "ssh -n -o BatchMode=yes -o ConnectTimeout=5 " (q (str "root@" (get-in target [:guest :vsock]))) " "
+       (q (str "h=$(cat /proc/sys/kernel/hostname); if [ \"$h\" = " (q (:name target)) " ]; "
+               "then readlink -e /run/current-system; else echo \"answers-as:$h\"; fi"))
+       " 2>/dev/null"))
 
 (defn- rollback-script
   "Moves the runner links from `from` to `to` once `to` can boot a system. First saves the pin on the
@@ -162,7 +165,9 @@
                                   "units=$(systemctl list-units --all --output=json) || exit 1\n"
                                   "printf 'units=%s\\n' \"$units\"")))]
     (reduce (fn [snap path] (assoc-in snap path (not-empty (props (str/join "." (map name path))))))
-            {:current (not-empty (props "current")) :vm (not-empty (props "vm"))
+            {:current (when-not (str/starts-with? (str (props "current")) "answers-as:") (not-empty (props "current")))
+             :answers-as (some->> (props "current") (re-matches #"answers-as:(.*)") second)
+             :vm (not-empty (props "vm"))
              :reboot? (contains? props "reboot") :units (parse-units (props "units"))}
             (keys paths))))
 
@@ -461,7 +466,7 @@
         (if (and (< (remote/now-ms) deadline)
                  (or (some #(transitional (get-in snap [:units % :active]))
                            (for [[u s] (:units before) :when (= "running" (:sub s))] u))
-                     (and (guest? target) (= "active" (:vm snap)) (nil? (:current snap)))))
+                     (and (guest? target) (= "active" (:vm snap)) (nil? (:current snap)) (nil? (:answers-as snap)))))
           (do (Thread/sleep 3000) (recur (conj earlier (:units snap))))
           (assoc snap :earlier earlier))))))
 
@@ -492,7 +497,9 @@
         diff     (if (= action "rollback")
                    (changes conn (get-in before [:runner :toplevel]) (get-in after [:runner :toplevel]) false)
                    (when-not (= action "dry-activate") (changes conn (:current before) out false)))
-        failures (concat (verify-failures target action before after (:pin extra))
+        failures (concat (when-let [h (:answers-as after)]
+                           [(str (get-in target [:guest :vsock]) " answers as " h ", not as " (:name target))])
+                         (verify-failures target action before after (:pin extra))
                          (for [[k what] {:newFailedUnits "new failed units" :stoppedUnits "stopped units" :badLoadStates "bad unit files"}
                                :when (seq (checks k))]
                            (str what ": " (str/join ", " (checks k)))))]

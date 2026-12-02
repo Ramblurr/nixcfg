@@ -257,7 +257,7 @@ pkgs.testers.runNixOSTest {
         assert "stopped units: victim.service" in output
         target.succeed("systemctl start victim.service")
 
-    with subtest("a guest rollback restarts onto the pinned runner and a repeat does nothing"):
+    with subtest("a guest rollback restarts onto the pinned runner, a repeat does nothing, and another guest's answer counts for nothing"):
         running = target.succeed("readlink -e /run/current-system").strip()
         target.succeed(
             "mkdir -p /var/lib/microvms/g /root/runner-a/bin /root/runner-b/bin",
@@ -266,6 +266,7 @@ pkgs.testers.runNixOSTest {
             "cd /var/lib/microvms/g && ln -s /root/runner-b current && ln -s /root/runner-a old"
             f" && ln -s {running} toplevel",
             "systemctl start microvm@g.service",
+            "hostname g",
         )
         use_target("g", {
             "schema": 1, "name": "g", "kind": "guest", "machine": "target", "ssh": "target",
@@ -287,5 +288,10 @@ pkgs.testers.runNixOSTest {
         assert "to        /root/runner-a (already current)" in output, output
         assert target.succeed("readlink /var/lib/microvms/g/current").strip() == "/root/runner-a"
         assert target.succeed("systemctl show -p InvocationID --value microvm@g.service") == invocation
+        target.succeed("hostname target")
+        status, output = deploy("rollback g")
+        assert status == 1 and "localhost answers as target, not as g" in output, output
+        assert target.succeed("systemctl show -p InvocationID --value microvm@g.service") != invocation, \
+            "a guest address that answers as another guest says nothing about g, so g restarts"
   '';
 }
