@@ -1989,6 +1989,31 @@
         (is (= 0 exit))
         (is (= ["swamp" "direct" "direct"] (keep #(second (re-matches #"path +(\S+)" %)) lines)))))))
 
+(deftest names-each-machine-it-could-not-import
+  (testing "a collect that fails is a failure, 1"
+    (let [{:keys [w]} (swamp-world)]
+      (leave-direct-run! w "20261201T000000Z-t-peirce-0001")
+      (world/swamp-put! w "t-peirce" "answer" "failed")
+      (let [{:keys [exit lines]} (world/deploy w ["import"] :env as-agent)]
+        (is (= 1 exit) (str/join "\n" lines))
+        (is (= "t-peirce: forced failed" (line lines "failed"))))))
+  (testing "an orphan still running there is deferred, 75"
+    (let [{:keys [w]} (swamp-world)]
+      (leave-direct-run! w "20261201T000000Z-t-peirce-0001")
+      (world/swamp-put! w "t-peirce" "answer" "busy")
+      (let [{:keys [exit lines]} (world/deploy w ["import"] :env as-agent)]
+        (is (= 75 exit) (str/join "\n" lines))
+        (is (= "t-peirce: forced busy" (line lines "deferred"))))))
+  (testing "a machine whose lock stays taken is busy, 75"
+    (let [{:keys [w]} (swamp-world)
+          lock (world/swamp-file w "t-peirce" "lock")]
+      (leave-direct-run! w "20261201T000000Z-t-peirce-0001")
+      (fs/create-dirs lock)
+      (spit (str (fs/path lock "pid")) "4242")
+      (let [{:keys [exit lines]} (world/deploy w ["import"] :env as-agent)]
+        (is (= 75 exit) (str/join "\n" lines))
+        (is (re-find #"^deploy-t-peirce: Lock .* timed out after 1000ms$" (str (line lines "busy"))) (str/join "\n" lines))))))
+
 (deftest shows-status-and-history-of-each-machine
   (let [{:keys [w]} (swamp-world)]
     (world/definitions! w "t-dewey")

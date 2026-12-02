@@ -471,8 +471,9 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     r))
 
 (defn- import!
-  "Imports the waiting direct records into Swamp, through the collect method of each machine they are of.
-  Returns 0 when all are imported, 75 when a machine was busy, 1 when one failed."
+  "Imports the waiting direct records into Swamp, through the collect method of each machine they are of,
+  naming each machine it could not import. Returns 0 when all are imported, 1 when a collect failed, else
+  75 when a machine's lock stayed taken or an orphan still runs there, 2 when one needs Casey."
   [{:keys [wait-ms]}]
   (let [machines (sort (distinct (map :machine (waiting-direct))))]
     (if (empty? machines)
@@ -482,11 +483,14 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                    (for [m machines]
                      (let [_ (say "import" m)
                            {:keys [exit disposition error]} (swamp/run-method! repo m "collect" nil
-                                                                               {:timeout-ms wait-ms :say say :on-line say-line})]
-                       (cond (= "succeeded" (:disposition disposition)) 0
-                             disposition (do (say "deferred" (str m ": " (:reason disposition))) 75)
-                             (= 75 exit) (say-lock-busy repo m error "deploy import")
-                             :else       (do (say "swamp" error) 1)))))]
+                                                                               {:timeout-ms wait-ms :say say :on-line say-line})
+                           answer (:disposition disposition)
+                           why    (str m ": " (or (:reason disposition) answer))]
+                       (cond (= "succeeded" answer)           0
+                             (#{"busy" "needs-casey"} answer) (do (say "deferred" why) (dispositions answer))
+                             disposition                      (do (say "failed" why) 1)
+                             (= 75 exit)                      (say-lock-busy repo m error "deploy import")
+                             :else                            (do (say "swamp" (str m ": " error)) 1)))))]
         (if (some #{1} exits) 1 (apply max exits))))))
 
 (defn- remind-direct!

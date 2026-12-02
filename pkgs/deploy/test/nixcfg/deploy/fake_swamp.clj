@@ -75,10 +75,11 @@
     #(fs/delete-tree lock)))
 
 (defn- answer!
-  "Prints the method's disposition line, and ends the method as Swamp does: failed unless it succeeded."
-  [disposition]
+  "Prints the method's disposition line, and ends the method as Swamp does: failed unless its answer is
+  one of `ok`, by default only `succeeded`."
+  [disposition & [ok]]
   (say (str "disposition " (json/generate-string disposition)))
-  (if (= "succeeded" (:disposition disposition))
+  (if ((or ok #{"succeeded"}) (:disposition disposition))
     (say "deploy succeeded")
     (do (say (str "deploy failed: " (:reason disposition)))
         (throw (ex-info (str "Error: " (or (:reason disposition) (str "answered " (:disposition disposition))) "; log: /x/raw")
@@ -115,11 +116,24 @@
         producer (some #(when (and (#{"switch" "boot" "test" "rollback"} (:action %)) (= to (made %))) %) mine)]
     (when to {:undone undone :to to :revision (:revision producer)})))
 
+(defn- forced
+  "Returns the answer the test set for `definition`'s next deploy or collect, or nil."
+  [definition]
+  (not-empty (str/trim (or (try (slurp (str (fs/path (dir definition) "answer"))) (catch Exception _ nil)) ""))))
+
+(defn- collect
+  "Imports the machine's direct records, as the model's collect does when no orphan waits; or answers
+  what the test forced, which only a failure ends as failed."
+  [definition]
+  (if-let [answer (forced definition)]
+    (answer! {:disposition answer :runId nil :record nil :reason (str "forced " answer)} #{"succeeded" "busy" "needs-casey"})
+    (do (import-direct! definition) (answer! {:disposition "succeeded" :runId nil :record nil}))))
+
 (defn- deploy [definition {:keys [targetJson action revision by approval reason engine]}]
   (let [target (json/parse-string targetJson true)
-        forced (str/trim (or (try (slurp (str (fs/path (dir definition) "answer"))) (catch Exception _ nil)) ""))]
+        forced (forced definition)]
     (import-direct! definition)
-    (when (seq forced) (answer! {:disposition forced :runId nil :record nil :reason (str "forced " forced)}))
+    (when forced (answer! {:disposition forced :runId nil :record nil :reason (str "forced " forced)}))
     (when-let [h (hold definition)]
       (answer! {:disposition "busy" :runId (:run h) :record nil
                 :reason (str (machine-of definition) " is held since " (:since h) " by run " (:run h) ": " (:note h))}))
@@ -186,7 +200,7 @@
         (try
           (case method
             "deploy"  (deploy definition input)
-            "collect" (do (import-direct! definition) (answer! {:disposition "succeeded" :runId nil :record nil}))
+            "collect" (collect definition)
             "release" (release definition input)
             "status"  (status definition))
           (println (str "  Completed   " method " on " definition " succeeded"))
