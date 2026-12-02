@@ -38,7 +38,8 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (def changes #{"switch" "boot" "test" "dry-activate" "install" "rollback"})
 
 (def spec
-  (merge (zipmap [:reason :rev :max-jobs :cores :target-json :action :run-id :by :actor :revision :path] (repeat {}))
+  (merge (zipmap [:reason :rev :max-jobs :cores :target-json :action :run-id :by :actor :revision :path :machine :ssh]
+                 (repeat {}))
          {:direct {:coerce :boolean} :show-trace {:coerce :boolean} :help {:alias :h :coerce :boolean}}))
 
 (defn say [label text]
@@ -139,7 +140,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn- read-direct [id]
   (when (fs/exists? (direct-file id)) (json/parse-string (slurp (direct-file id)) true)))
 
-(defn- io [say save]
+(defn- io [say save clear?]
   (let [interrupts (atom 0) watching (atom nil)]
     (sun.misc.Signal/handle (sun.misc.Signal. "INT")
                             (reify sun.misc.SignalHandler
@@ -148,7 +149,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                                   (cond (and (= 1 n) @watching)
                                         (say "interrupt" (str "activation keeps running on " @watching "; Ctrl-C again to stop watching"))
                                         (and (< 1 n) (not @watching)) (System/exit 130))))))
-    {:say say :save save :interrupts interrupts :watching watching}))
+    {:say say :save save :clear? clear? :interrupts interrupts :watching watching}))
 
 (defn- deploy! [action names {:keys [direct reason rev] :as opts}]
   (when (and (changes action) (not direct))
@@ -169,15 +170,15 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
             opts)
     (if-not (changes action)
       (do (when (= action "diff") (doseq [t ts] (say "target" (:name t)) (engine/diff! t say))) 0)
-      (let [io (io say #(save-direct! %))]
+      (let [io (io say save-direct! true)]
         (reduce (fn [_ [t ok]]
                   (say "target" (str (:name t) (when (engine/guest? t) (str " (guest on " (:machine t) ")"))))
                   (let [id (run-id (:name t))
-                        {:keys [exit]} (engine/run-target! t action (engine/new-record t action {:id id :rev rev :by by :approval ok
-                                                                                                 :path "direct" :reason reason})
-                                                           io)]
+                        {:keys [exit saved?]} (engine/run-target! t action (engine/new-record t action {:id id :rev rev :by by :approval ok
+                                                                                                        :path "direct" :reason reason})
+                                                                  io)]
                     (say "run" id)
-                    (say-saved id)
+                    (when saved? (say-saved id))
                     (if (zero? exit) 0 (reduced exit))))
                 0 (map vector ts approval))))))
 
@@ -190,9 +191,17 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                                                  :rev (some-> revision (json/parse-string true))
                                                  :path (or path "swamp") :reason reason})
         {:keys [record exit]} (engine/run-target! target action record
-                                                  (io (fn [label text] (out {:label label :text text})) (constantly nil)))]
+                                                  (io (fn [label text] (out {:label label :text text})) (constantly nil) false))]
     (out record)
     exit))
+
+(defn- engine-clear
+  "Clears the ended activation unit of a run whose record the Swamp method has stored."
+  [{:keys [machine ssh run-id]}]
+  (when-not (and machine run-id) (stop! 1 "error" "engine-clear needs --machine and --run-id"))
+  (let [result (engine/clear! machine (or ssh machine) run-id)]
+    (println (json/generate-string {:label "cleanup" :text (if result (name result) "no answer")}))
+    (case result (:cleared :absent) 0 :running 75 1)))
 
 (defn- collect [machine]
   (let [by     (who)
@@ -213,6 +222,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
       (cond
         (or (:help opts) (nil? command)) (do (println usage) 0)
         (= "engine" command) (engine-entry opts)
+        (= "engine-clear" command) (engine-clear opts)
         (= "collect" command) (if (and (:direct opts) (= 1 (count names)))
                                 (collect (first names))
                                 (stop! 1 "refused" "use deploy --direct collect <machine>"))

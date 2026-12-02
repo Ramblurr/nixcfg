@@ -273,6 +273,13 @@
       (is (= "unknown" (:outcome (first (world/records w)))))
       (is (= "activating\n" (slurp (str (fs/path w "m" "peirce" "unit" "state"))))))))
 
+(defn- unit-files
+  "Returns the description and state of the activation unit on `m`, or nil."
+  [w m]
+  (let [d (fs/path w "m" m "unit")]
+    (when (fs/exists? (fs/path d "state"))
+      (mapv #(str/trim (slurp (str (fs/path d %)))) ["desc" "state"]))))
+
 (deftest runs-one-target-for-the-swamp-method
   (let [{:keys [w new]} (world-with)
         target (str (fs/path w "targets" "peirce.json"))
@@ -285,7 +292,15 @@
             :outcome "succeeded" :systems {:current new :profile new}}
            (-> (select-keys (last events) [:id :path :by :revision :outcome :systems])
                (update :systems :after))))
-    (is (= [] (world/records w)))))
+    (is (= [] (world/records w)))
+    (testing "the unit stays until the method clears it, by run id"
+      (is (= ["deploy switch peirce run r9 by t3 thread-2 via swamp" "done"] (unit-files w "peirce")))
+      (let [clear #(world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" %])]
+        (is (= 0 (:exit (clear "r8"))))
+        (is (some? (unit-files w "peirce")) "another run's unit stays")
+        (is (= 0 (:exit (clear "r9"))))
+        (is (nil? (unit-files w "peirce")))
+        (is (= 0 (:exit (clear "r9"))) "a repeat finds nothing to clear")))))
 
 (defn- finish-within
   "Waits up to `ms` for the started `proc`. Returns its result, or kills it and returns nil."
@@ -332,13 +347,6 @@
         result (finish-within (world/start w (into ["switch" "peirce"] direct) :env as-agent :window-ms 3000) 20000)]
     (is (= 1 (:exit result)) "a failed systemctl show is no answer, so the window runs out")
     (is (= "unknown" (:outcome (first (world/records w)))))))
-
-(defn- unit-files
-  "Returns the description and state of the activation unit on `m`, or nil."
-  [w m]
-  (let [d (fs/path w "m" m "unit")]
-    (when (fs/exists? (fs/path d "state"))
-      (mapv #(str/trim (slurp (str (fs/path d %)))) ["desc" "state"]))))
 
 (deftest takes-no-result-from-another-runs-unit
   (let [{:keys [w]} (world-with)]
@@ -650,3 +658,17 @@
       (is (= {:kind "guest" :outcome "unknown" :systems {:after nil}}
              (select-keys (first (world/records w)) [:kind :outcome :systems])))
       (is (nil? (unit-files w "dewey"))))))
+
+(deftest keeps-the-unit-when-the-record-cannot-be-saved
+  (let [{:keys [w]} (world-with :new-opts {:sh "echo 'chmod a-w $W/state/nixcfg-deploy/direct' > $W/m/$MACHINE/units-hook"})
+        dir (fs/path w "state" "nixcfg-deploy" "direct")
+        {:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)]
+    (is (= 1 exit) (str/join "\n" lines))
+    (is (= "done" (second (unit-files w "peirce"))))
+    (fs/delete (fs/path w "m" "peirce" "units-hook"))
+    (fs/set-posix-file-permissions dir "rwxr-xr-x")
+    (is (nil? (:outcome (first (world/records w)))))
+    (testing "collect finishes it"
+      (is (= 0 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
+      (is (= "unknown" (:outcome (first (world/records w)))))
+      (is (nil? (unit-files w "peirce"))))))

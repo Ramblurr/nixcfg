@@ -402,47 +402,62 @@
             {:exit 75 :next (when-not (running? state) (str "deploy --direct collect " machine " once that deploy has ended"))}))))
 
 (defn run-target!
-  "Deploys `target` with `action` from built paths and run `record`. Returns `{:record :exit}`."
-  [target action record {:keys [say save interrupts] :as io}]
+  "Deploys `target` with `action` from built paths and run `record`. Returns `{:record :exit :saved?}`.
+  Clears the activation unit only if `io` has `:clear?` and `save` took the final record."
+  [target action record {:keys [say save interrupts clear?] :as io}]
   (let [rec     (atom record)
         update! (fn [f & args] (let [r (apply swap! rec f args)] (save r) r))
         conn    (remote/connect (:machine target) (:ssh target))
+        machine (:machine conn)
         ended   (atom false)
         start   (remote/now-ms)]
     (save record)
     (try
-      (let [steps  (plan target action)
-            _      (refuse-busy! conn (:machine target))
-            pin    (when (= action "rollback") (rollback-pin target (snapshot conn target nil) say))
-            copy   (remote/now-ms)
-            _      (remote/copy! conn (map :out (remove #{(get-in target [:guest :install])} (artifacts target steps))))
-            extra  (cond-> {:pin pin}
-                     (some #{:install} steps)
-                     (assoc :install-script (remote/install-script! conn (get-in target [:guest :install :out]))))
-            _      (say "copy" (if (:local? conn) (str "skipped; " (:machine conn) " is this machine") (seconds copy)))
-            _      (when (pos? @interrupts) (fail "failed-before-activation" "interrupted"))
-            before (snapshot conn target nil)
-            _      (update! assoc :systems {:before (system-facts before)})
-            state  (activate! conn target action steps extra io update!)]
-        (reset! ended true)
-        (when-not (succeeded? state)
-          (update! assoc-in [:systems :after] (facts-now conn target))
-          (fail "failed" (format "%s ended %s (%s, exit %s)" unit (state "ActiveState") (state "Result") (state "ExecMainStatus"))))
-        (verify! conn target action before extra (:lines state) io update!)
-        (say "result" (str "succeeded in " (seconds start)))
-        {:record (update! assoc :outcome "succeeded" :reached "done" :finishedAt (str (java.time.Instant/now))) :exit 0})
-      (catch Exception e
-        (let [{:keys [outcome exit next]} (ex-data e)
-              outcome (or outcome (if (= "prepare" (:reached @rec)) "failed-before-activation" "failed"))
-              error   (or (ex-message e) (str e))]
-          (say "error" error)
-          (when next (say "next" next))
-          (say "result" outcome)
-          {:record (update! assoc :outcome outcome :error error :finishedAt (str (java.time.Instant/now))) :exit (or exit 1)}))
-      (finally
-        (when (and @ended (not= :cleared (clear-unit! conn (:id @rec))))
-          (say "cleanup" (str unit " is still loaded on " (:machine conn))))
-        (remote/close! conn)))))
+      (let [exit   (try
+                     (let [steps  (plan target action)
+                           _      (refuse-busy! conn machine)
+                           pin    (when (= action "rollback") (rollback-pin target (snapshot conn target nil) say))
+                           copy   (remote/now-ms)
+                           _      (remote/copy! conn (map :out (remove #{(get-in target [:guest :install])} (artifacts target steps))))
+                           extra  (cond-> {:pin pin}
+                                    (some #{:install} steps)
+                                    (assoc :install-script (remote/install-script! conn (get-in target [:guest :install :out]))))
+                           _      (say "copy" (if (:local? conn) (str "skipped; " machine " is this machine") (seconds copy)))
+                           _      (when (pos? @interrupts) (fail "failed-before-activation" "interrupted"))
+                           before (snapshot conn target nil)
+                           _      (update! assoc :systems {:before (system-facts before)})
+                           state  (activate! conn target action steps extra io update!)]
+                       (reset! ended true)
+                       (when-not (succeeded? state)
+                         (update! assoc-in [:systems :after] (facts-now conn target))
+                         (fail "failed" (format "%s ended %s (%s, exit %s)" unit (state "ActiveState") (state "Result") (state "ExecMainStatus"))))
+                       (verify! conn target action before extra (:lines state) io update!)
+                       (swap! rec assoc :outcome "succeeded" :reached "done")
+                       0)
+                     (catch Exception e
+                       (let [{:keys [outcome exit next]} (ex-data e)
+                             error (or (ex-message e) (str e))]
+                         (say "error" error)
+                         (when next (say "next" next))
+                         (swap! rec assoc :error error
+                                :outcome (or outcome (if (= "prepare" (:reached @rec)) "failed-before-activation" "failed")))
+                         (or exit 1))))
+            saved? (try (save (swap! rec assoc :finishedAt (str (java.time.Instant/now)))) true
+                        (catch Exception e (say "error" (str "cannot save the run record: " e)) false))]
+        (say "result" (str (:outcome @rec) (when (zero? exit) (str " in " (seconds start)))))
+        (cond (and (not saved?) (not= "prepare" (:reached @rec)))
+              (say "next" (str "deploy --direct collect " machine " once " unit " has ended"))
+              (and saved? @ended clear? (not= :cleared (clear-unit! conn (:id @rec))))
+              (say "cleanup" (str unit " is still loaded on " machine)))
+        {:record @rec :exit (if saved? exit 1) :saved? saved?})
+      (finally (remote/close! conn)))))
+
+(defn clear!
+  "Clears run `id`'s ended activation unit on `machine`, reached through SSH alias `alias`.
+  Returns the result of [[clear-unit!]]."
+  [machine alias id]
+  (let [conn (remote/connect machine alias)]
+    (try (clear-unit! conn id) (finally (remote/close! conn)))))
 
 (defn collect!
   "Finishes the record of the activation unit left on `host`'s machine, under its activation lock.

@@ -95,6 +95,7 @@
         "    if [ \"$4\" = --value ]; then printf '%s\\n' \"$v\"; else printf '%s=%s\\n' \"$k\" \"$v\"; fi;; esac; done;;\n"
         "'list-units '*)\n"
         "  [ ! -e $W/m/$MACHINE/units-fail ] || exit 1\n"
+        "  [ ! -e $W/m/$MACHINE/units-hook ] || sh $W/m/$MACHINE/units-hook\n"
         "  if [ -e $W/hold-units ]; then rm $W/hold-units; touch $W/units-held; while [ ! -e $W/release-units ] && [ -d $W ]; do sleep 0.1; done; fi\n"
         "  q=$(ls $W/m/$MACHINE/units.*.json 2>/dev/null | head -n1)\n"
         "  if [ -n \"$q\" ]; then cat \"$q\"; rm \"$q\"; else cat $W/m/$MACHINE/units.json; fi;;\n"
