@@ -404,6 +404,24 @@
       (is (= ["unknown" "r1" nil 1] (fence w "r1")))
       (is (= [] (fenced-runs w))))))
 
+(deftest matches-the-run-id-exactly
+  (let [desc "deploy switch peirce rev abc run r2 by note about run r1 by Casey via direct"]
+    (testing "engine-clear leaves a unit whose label names the run"
+      (let [{:keys [w]} (world-with)]
+        (world/unit! w "peirce" desc :done 0)
+        (is (= ["cleared" "r1" nil 0] (answer (world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" "r1"]))))
+        (is (= [desc "done"] (unit-files w "peirce")))))
+    (testing "engine-fence takes it as another run's"
+      (let [{:keys [w]} (world-with)]
+        (world/unit! w "peirce" desc :running nil)
+        (is (= ["fenced" "r1" nil 0] (fence w "r1")))
+        (is (= ["r1"] (fenced-runs w)))))
+    (testing "a run id that only starts the unit's"
+      (let [{:keys [w]} (world-with)]
+        (world/unit! w "peirce" (activation w "switch" "peirce" "r10") :done 0)
+        (is (= ["cleared" "r1" nil 0] (answer (world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" "r1"]))))
+        (is (some? (unit-files w "peirce")))))))
+
 (defn- observe [w id & opts]
   (answer (apply world/deploy w ["collect" "peirce" "--record-only" "--run-id" id] :env as-agent opts)))
 

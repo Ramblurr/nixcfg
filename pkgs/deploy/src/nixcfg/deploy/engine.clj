@@ -243,11 +243,16 @@
   (str "deploy " (:action rec) " " (:target rec) " rev " (get-in rec [:revision :sha]) " run " (:id rec)
        " by " (get-in rec [:by :label]) " via " (:path rec)))
 
+(def ^:private description-grammar
+  "The fields of a Description [[description]] writes, as a regex both Java and POSIX ERE read alike.
+  The run id is the fourth group."
+  "^deploy ([^ ]+) ([^ ]+) rev ([^ ]+) run ([^ ]+) by (.+) via ([^ ]+)$")
+
 (defn- described
   "Returns the run an activation unit's `state` describes, as `{:action :target-name :sha :id :label :path}`,
   or nil when its Description is not one [[description]] writes."
   [state]
-  (some->> (re-find #"^deploy (\S+) (\S+) rev (\S+) run (\S+) by (.+) via (\S+)$" (str (state "Description")))
+  (some->> (re-find (re-pattern description-grammar) (str (state "Description")))
            rest
            (zipmap [:action :target-name :sha :id :label :path])))
 
@@ -269,10 +274,8 @@
     (str (when-not locked? lock)
          "props=$(systemctl show -p LoadState,ActiveState,Description " unit ") || exit 1\n"
          "case \"" (prop "LoadState") "\" in not-found) " absent "; exit;; loaded) ;; *) exit 1;; esac\n"
-         "case \"" (prop "Description") "\" in\n"
-         "  *" (q (str " run " id " by ")) "*) ;;\n"
-         "  'deploy '*' rev '*' run '*' by '*' via '*) " foreign "; exit;;\n"
-         "  *) exit 1;;\nesac\n"
+         "run=$(printf '%s\\n' \"$props\" | sed -n 's/^Description=//p' | sed -nE " (q (str "s/" description-grammar "/\\4/p")) ")\n"
+         "case \"$run\" in " (q id) ") ;; '') exit 1;; *) " foreign "; exit;; esac\n"
          "state=" (prop "ActiveState") "\n"
          "case \"$state\" in active|failed) ;; *) " running "; exit;; esac\n"
          ended)))
