@@ -40,9 +40,10 @@ A change takes the Swamp lock of the target's machine, deploy-<machine>, in
 the worktree that has main checked out. A busy or held machine is refused
 before anything is built. Ctrl-C leaves a running deploy or rollback to
 Swamp, which finishes and records it; a second Ctrl-C stops watching. On
-release, import and status, Ctrl-C starts no further Swamp run and waits for
-Swamp, which stops at its next step, or at once on a second Ctrl-C; then
-deploy says whether each run started.
+release, import and status, Ctrl-C or SIGTERM starts no further Swamp run
+and waits for Swamp, which stops at its next step. A second Ctrl-C makes
+Swamp settle pending writes, release its locks and exit. Each SIGTERM goes
+on to Swamp. Then deploy says what each run did.
 
 For the Swamp method, each ending with a JSON disposition line
   engine          Deploy one evaluated target.
@@ -420,14 +421,17 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   (binding [*out* *err*] (say label text)))
 
 (defn- cut-short?
-  "Says with `say`, when a Ctrl-C reached this command and `run` of `method` of `machine` did not end as
-  Swamp tells, whether it started. Returns whether it said so. [[swamp/fate]] tells which."
+  "Says with `say`, when a signal reached this command and Swamp printed no result of `run` of `method`
+  of `machine`, how far it came. Returns whether it said so. [[swamp/fate]] tells which."
   [say method machine run]
   (when (swamp/interrupted?)
-    (case (swamp/fate run)
-      :unstarted (do (say "interrupt" (str method " of " machine " did not start")) true)
-      :unknown   (do (say "interrupt" (str method " of " machine " may have completed; check deploy status " machine)) true)
-      false)))
+    (when-let [text (case (swamp/fate run)
+                      :not-launched "not started (interrupted)"
+                      :unstarted    "did not start"
+                      :unknown      (str "may have completed; check deploy status " machine)
+                      nil)]
+      (say "interrupt" (str method " of " machine " " text))
+      true)))
 
 (defn- status!
   "Says the state of each machine of `names`, or of every machine without any, once every status run has
@@ -436,16 +440,19 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   (let [repo     (swamp-repo)
         machines (if (seq names) (machines-named repo names) (swamp-read #(swamp/machines repo)))
         results  (pmap! (fn [m]
-                          (let [lines  (atom [])
-                                result (swamp/run-method! repo m "status" nil {:timeout-ms 1000 :skip-reports? true
-                                                                                :say say-err
-                                                                                :on-line #(swap! lines conj %)})]
-                            (assoc result :machine m :lines @lines)))
+                          (let [lines (atom [])
+                                run   (try (swamp/run-method! repo m "status" nil {:timeout-ms 1000 :skip-reports? true
+                                                                                   :say say-err
+                                                                                   :on-line #(swap! lines conj %)})
+                                           (catch Exception e
+                                             {:unread (or (some-> (ex-message e) str/split-lines first) (str e))}))]
+                            (assoc run :machine m :lines @lines)))
                         machines)]
-    (reduce (fn [exit {:keys [machine lines error] :as run}]
+    (reduce (fn [exit {:keys [machine lines error unread] :as run}]
               (say "machine" machine)
               (run! say-line lines)
-              (cond (cut-short? say-err "status" machine run) exit
+              (cond unread                                    (do (say "swamp" (str "cannot read what Swamp printed: " unread)) 1)
+                    (cut-short? say-err "status" machine run) exit
                     error                                     (do (say "swamp" error) 1)
                     :else                                     exit))
             0 results)))
@@ -494,7 +501,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         {:keys [exit error] :as run} (swamp/run-method! repo machine "release" {:reason reason :by by}
                                                         {:timeout-ms wait-ms :say say :on-line say-line})]
     (cond (cut-short? say "release" machine run) 130
-          (zero? exit) 0
+          (nil? error) 0
           (= 75 exit)  (say-lock-busy repo machine error (str "deploy release " machine " --reason \"...\""))
           :else        (do (say "swamp" error) 1))))
 
@@ -706,11 +713,18 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                            (= "no-unit" disposition) (assoc :persisted persisted :targetSystem target-system)))))))
 
 (defn- exit-code
-  "Returns the exit code of a command that ended with `exit`: 130 when a Ctrl-C reached it."
+  "Returns the exit code of a command that ended with `exit`: 143 when a SIGTERM reached it, else 130
+  when a SIGINT did."
   [exit]
-  (if (swamp/interrupted?) 130 exit))
+  (cond (:term (swamp/signals)) 143
+        (:int (swamp/signals))  130
+        :else                   exit))
 
 (def ^:private engine-commands {"engine" engine-entry "engine-clear" engine-clear "engine-fence" engine-fence})
+
+(def ^:private waiting-commands
+  "The commands that handle SIGINT and SIGTERM with [[swamp/handle-signals!]]."
+  #{"status" "release" "import"})
 
 (defn run
   "Runs the command line `args` and returns the exit code."
@@ -726,7 +740,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                opts                (assoc opts :wait? (some? wait) :wait-ms (or wait 1000))
                [command & names]   args]
            (reset! remind? (not (or (:help opts) (nil? command))))
-           (when (#{"status" "release" "import"} command) (swamp/handle-ctrl-c! say-err (not (terminal?))))
+           (when (waiting-commands command) (swamp/handle-signals! say-err))
            (cond
              (not @remind?) (do (println usage) 0)
              (= "collect" command) (if (and (:direct opts) (= 1 (count names)))
@@ -746,4 +760,8 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
            (when @remind? (remind-direct!))))))))
 
 (defn -main [& args]
+  ;; Accepted gap: a SIGINT that comes while the JVM starts, before this line, goes to babashka's own
+  ;; handler. If its callback has not run when the first Swamp run starts, it can still end this command
+  ;; with 130 while that run goes on.
+  (when (waiting-commands (first args)) (swamp/handle-signals! say-err))
   (System/exit (run args)))

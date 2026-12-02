@@ -321,8 +321,10 @@
   "Starts the `deploy` command in the world's checkout, or `dir`, without waiting for it, in a
   process group of its own. With `window-ms`, runs it from source with that SSH reconnect window.
   With `tty?`, runs it on a terminal of its own, as a person at a terminal would; `stdin?` keeps
-  its input open, as `:in` of what it returns, for typing at that terminal."
-  [w args & {:keys [env window-ms tty? dir stdin?]}]
+  its input open, as `:in` of what it returns, for typing at that terminal. With `out-file` and
+  `err-file`, its output goes to those files as it comes, not to `:out` and `:err` of its result; with
+  `tty?`, all it prints goes to `out-file`."
+  [w args & {:keys [env window-ms tty? dir stdin? out-file err-file]}]
   (let [argv (concat (if window-ms
                        ["bb" "--config" "/dev/null" "--classpath" classpath "-e"
                         (str "(require 'nixcfg.deploy.main)"
@@ -334,7 +336,9 @@
                                        :env (child-env w env)
                                        :out :string
                                        :err :string}
-                                (not stdin?) (assoc :in ""))
+                                (not stdin?) (assoc :in "")
+                                out-file     (assoc :out :write :out-file (fs/file out-file))
+                                err-file     (assoc :err :write :err-file (fs/file err-file)))
                     "setsid"
                     (if tty?
                       ["script" "-qefc" (str "exec " (str/join " " (map quoted argv))) "/dev/null"]
@@ -358,10 +362,17 @@
   (some? (live-group pid)))
 
 (defn swamp-groups
-  "Returns the process group and pid of each Swamp method run the world's fake Swamp started, as
-  `[definition method pgid pid]`, oldest first."
+  "Returns the process group, pid and standard input of each Swamp method run the world's fake Swamp
+  started, as `[definition method pgid pid stdin]`, oldest first."
   [w]
   (let [f (fs/path w "swamp-groups")]
+    (if (fs/exists? f) (mapv #(str/split % #" ") (str/split-lines (slurp (str f)))) [])))
+
+(defn swamp-signals
+  "Returns the signals each Swamp process of the world's fake Swamp has had, as `[pid signal]`, oldest
+  first."
+  [w]
+  (let [f (fs/path w "swamp-signals")]
     (if (fs/exists? f) (mapv #(str/split % #" ") (str/split-lines (slurp (str f)))) [])))
 
 (defn- world-pids

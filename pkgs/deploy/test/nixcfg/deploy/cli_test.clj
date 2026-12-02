@@ -2060,26 +2060,52 @@
         (is (= 0 exit))
         (is (= ["swamp" "direct" "direct"] (keep #(second (re-matches #"path +(\S+)" %)) lines)))))))
 
+(defn- kill! [signal proc] (p/shell "kill" (str "-" signal) (str (.pid (:proc proc)))))
+
 (def ^:private callers
   "How each kind of caller starts and interrupts a command: at a terminal, with Ctrl-C, which reaches
   Swamp too; as an agent without a terminal, with SIGINT to the command alone."
   {:terminal {:start [:tty? true :stdin? true] :interrupt! ctrl-c}
-   :agent    {:start []                         :interrupt! #(p/shell "kill" "-INT" (str (.pid (:proc %))))}})
+   :agent    {:start []                         :interrupt! (partial kill! "INT")}})
 
-(defn- start-as [caller w args] (apply world/start w args :env as-agent (:start (callers caller))))
+(defn- start-as
+  "Starts the command `args` as `caller` in world `w`, its output going to `$W/cli-out` and `$W/cli-err`
+  as it comes."
+  [caller w args]
+  (apply world/start w args :env as-agent :out-file (fs/path w "cli-out") :err-file (fs/path w "cli-err")
+         (:start (callers caller))))
+
+(defn- printed
+  "Returns what the command [[start-as]] started in world `w` has printed on `stream`, `:out` or `:err`."
+  [w stream]
+  (let [f (fs/path w (str "cli-" (name stream)))]
+    (if (fs/exists? f) (slurp (str f)) "")))
 
 (defn- out-lines
-  "Returns the lines a command printed, on stdout then stderr, without what a terminal adds: the `\\r` of
-  each line end and the `^C` it echoes."
-  [{:keys [out err]}]
-  (str/split-lines (str/replace (str out err) #"\r|\^C" "")))
+  "Returns the lines the command of world `w` printed, on stdout then stderr, without what a terminal
+  adds: the `\\r` of each line end and the `^C` it echoes."
+  [w]
+  (str/split-lines (str/replace (str (printed w :out) (printed w :err)) #"\r|\^C" "")))
+
+(defn- said?
+  "Returns whether the command of world `w` has printed `text`."
+  [w text]
+  (str/includes? (str (printed w :out) (printed w :err)) text))
+
+(defn- signals-to
+  "Returns the signals the Swamp runs of `definition` in world `w` have had, oldest first."
+  [w definition]
+  (let [pids (set (keep (fn [[d _ _ pid]] (when (= definition d) pid)) (world/swamp-groups w)))]
+    (keep (fn [[pid signal]] (when (pids pid) signal)) (world/swamp-signals w))))
 
 (defn- interrupts
   "Returns the text of each `interrupt` line of `lines`, sorted, as stdout and stderr can interleave."
   [lines]
   (sort (keep #(second (re-matches #"interrupt +(.*)" %)) lines)))
 
-(def ^:private waiting "waiting for Swamp to stop; Ctrl-C again stops it at once")
+(def ^:private waiting "waiting for Swamp to end; Ctrl-C again makes it settle pending writes, release its locks and exit")
+
+(def ^:private passed "SIGTERM sent on to Swamp; waiting for it to end")
 
 (defn- swamp-ended-first?
   "Returns whether every Swamp method run of world `w` had ended when the command that started it ended:
@@ -2091,7 +2117,15 @@
 
 (def ^:private unknown-hold {:hold {:reason "unknown" :run "r0" :since "2026-12-02T10:00:00Z" :note "lost t-peirce"}})
 
-(deftest waits-for-swamp-after-a-first-ctrl-c
+(def ^:private released-r0 "t-peirce, held since 2026-12-02T10:00:00Z by run r0")
+
+(deftest gives-swamp-no-input
+  (let [{:keys [w]} (swamp-world)
+        {:keys [exit lines]} (world/deploy w ["status"] :env as-agent)]
+    (is (= 0 exit) (str/join "\n" lines))
+    (is (= ["/dev/null"] (map #(nth % 4) (world/swamp-groups w))) "Swamp reads its input from /dev/null")))
+
+(deftest waits-for-swamp-after-one-sigint
   (doseq [caller [:terminal :agent]]
     (testing (str "at a " (name caller) ", a release waiting for the lock runs once it is free, and the command waits")
       (let [{:keys [w]} (swamp-world)
@@ -2101,24 +2135,49 @@
         (let [proc (start-as caller w ["release" "t-peirce" "--reason" "checked" "--wait" "30s"])]
           (is (wait-for #(seq (world/swamp-groups w))))
           ((:interrupt! (callers caller)) proc)
-          (Thread/sleep 3000)
+          (is (wait-for #(said? w waiting)) "the command took the SIGINT")
+          (when (= :terminal caller)
+            (is (wait-for #(= ["INT"] (signals-to w "deploy-t-peirce"))) "Swamp has the terminal's SIGINT too"))
           (is (.isAlive (:proc proc)) "the command waits while Swamp waits for the lock")
           (when (= :agent caller)
             (is (= (str (.pid (:proc proc))) (nth (first (world/swamp-groups w)) 2)) "Swamp runs in the command's process group"))
           (fs/delete-tree lock)
-          (let [{:keys [exit] :as result} (finish-within proc 20000)
-                lines (out-lines result)]
+          (let [{:keys [exit]} (finish-within proc 20000)
+                lines (out-lines w)]
             (is (swamp-ended-first? w) "no Swamp run is alive as the command ends")
             (is (= 130 exit) (str/join "\n" lines))
-            (is (= "t-peirce, held since 2026-12-02T10:00:00Z by run r0" (line lines "released")) (str/join "\n" lines))
+            (is (= ({:terminal ["INT"] :agent []} caller) (signals-to w "deploy-t-peirce")) "the command sent no SIGINT on to Swamp")
+            (is (= released-r0 (line lines "released")) (str/join "\n" lines))
+            (is (nil? (line lines "swamp")) "the result Swamp printed is the result, though Swamp then exits 1 after a signal")
             (is (= [waiting] (interrupts lines)) (str/join "\n" lines))))
         (is (= {:by {:actor "agent" :label "t3 thread-1"} :reason "checked" :was (:hold unknown-hold)}
                (:released (world/swamp-get w "t-peirce" "hold.json")))
             "Swamp ran the release")))))
 
-(deftest stops-swamp-at-once-on-a-second-ctrl-c
-  (doseq [caller [:terminal :agent]
-          [where setup ready said]
+(deftest passes-a-sigterm-on-to-swamp-once-and-waits
+  (let [{:keys [w]} (swamp-world)]
+    (world/swamp-put! w "t-peirce" "hold.json" unknown-hold)
+    (spit (str (fs/path w "hold-release")) "")
+    (let [proc (start-as :agent w ["release" "t-peirce" "--reason" "checked"])]
+      (is (wait-for #(fs/exists? (fs/path w "release-held"))))
+      (kill! "TERM" proc)
+      (is (wait-for #(= ["TERM"] (signals-to w "deploy-t-peirce"))) "the command sent the SIGTERM on to Swamp")
+      (is (.isAlive (:proc proc)) "the command waits while Swamp's method runs")
+      (spit (str (fs/path w "release-release")) "")
+      (let [{:keys [exit]} (finish-within proc 20000)
+            lines (out-lines w)]
+        (is (swamp-ended-first? w) "no Swamp run is alive as the command ends")
+        (is (= 143 exit) (str/join "\n" lines))
+        (is (= ["TERM"] (signals-to w "deploy-t-peirce")) "Swamp had one SIGTERM")
+        (is (= released-r0 (line lines "released")) (str/join "\n" lines))
+        (is (nil? (line lines "swamp")) (str/join "\n" lines))
+        (is (= [passed] (interrupts lines)) (str/join "\n" lines))))
+    (is (= "checked" (get-in (world/swamp-get w "t-peirce" "hold.json") [:released :reason])))))
+
+(deftest stops-swamp-on-a-second-signal
+  (doseq [[caller signal! said code] [[:terminal ctrl-c [waiting] 130]
+                                      [:agent (partial kill! "TERM") [passed passed] 143]]
+          [where setup ready outcome]
           [["waiting for the lock" #(fs/create-dirs (world/swamp-file % "t-peirce" "lock")) #(seq (world/swamp-groups %))
             "release of t-peirce did not start"]
            ["in its method" #(spit (str (fs/path % "hold-release")) "") #(fs/exists? (fs/path % "release-held"))
@@ -2129,17 +2188,16 @@
         (setup w)
         (let [proc (start-as caller w ["release" "t-peirce" "--reason" "checked" "--wait" "30s"])]
           (is (wait-for #(ready w)))
-          ((:interrupt! (callers caller)) proc)
-          (Thread/sleep 300)
-          ((:interrupt! (callers caller)) proc)
-          (let [{:keys [exit] :as result} (finish-within proc 10000)
-                lines (out-lines result)]
+          (signal! proc)
+          (is (wait-for #(said? w (first said))) "the command took the first signal")
+          (is (wait-for #(= 1 (count (signals-to w "deploy-t-peirce")))) "Swamp has the first signal")
+          (signal! proc)
+          (let [{:keys [exit]} (finish-within proc 10000)
+                lines (out-lines w)]
             (is (swamp-ended-first? w) "no Swamp run is alive as the command ends")
-            (is (= 130 exit) (str/join "\n" lines))
-            (is (= (sort [waiting said]) (interrupts lines)) (str/join "\n" lines))))
-        (fs/delete-tree (world/swamp-file w "t-peirce" "lock"))
-        (spit (str (fs/path w "release-release")) "")
-        (Thread/sleep 2000)
+            (is (= code exit) (str/join "\n" lines))
+            (is (= 2 (count (signals-to w "deploy-t-peirce"))) "Swamp had two signals")
+            (is (= (sort (conj said outcome)) (interrupts lines)) (str/join "\n" lines))))
         (is (= unknown-hold (world/swamp-get w "t-peirce" "hold.json")) "Swamp stopped before it released the hold")))))
 
 (deftest starts-no-swamp-run-after-a-ctrl-c
@@ -2151,52 +2209,97 @@
     (let [proc (start-as :terminal w ["import"])]
       (is (wait-for #(fs/exists? (fs/path w "collect-deploy-t-peirce-held"))))
       (ctrl-c proc)
-      (Thread/sleep 3000)
+      (is (wait-for #(said? w waiting)) "the command took the Ctrl-C")
+      (is (wait-for #(= ["INT"] (signals-to w "deploy-t-peirce"))) "Swamp has it too")
       (spit (str (fs/path w "release-collect-deploy-t-peirce")) "")
-      (let [{:keys [exit] :as result} (finish-within proc 20000)
-            lines (out-lines result)]
+      (let [{:keys [exit]} (finish-within proc 20000)
+            lines (out-lines w)]
         (is (swamp-ended-first? w) "no Swamp run is alive as the command ends")
         (is (= 130 exit) (str/join "\n" lines))
-        (is (= (sort [waiting "import of t-quine did not start"]) (interrupts lines)) (str/join "\n" lines))
+        (is (= (sort [waiting "import of t-quine not started (interrupted)"]) (interrupts lines)) (str/join "\n" lines))
+        (is (nil? (line lines "swamp")) (str/join "\n" lines))
         (is (= "1 run not in Swamp yet" (line lines "direct")) (str/join "\n" lines))))
     (is (= ["deploy-t-peirce"] (map first (world/swamp-groups w))) "the second run never started")
     (is (= ["20261201T000000Z-t-peirce-0001"] (map :id (world/swamp-runs w "t-peirce"))) "the first went on to its end")
     (is (= [] (world/swamp-runs w "t-quine")))))
 
+(def ^:private both ["deploy-t-peirce" "deploy-t-quine"])
+
+(defn- hold-both-statuses!
+  "Makes the status method of t-peirce and t-quine wait, in a [[swamp-world]] `w` with t-quine added."
+  [w]
+  (world/definitions! w "t-quine")
+  (doseq [d both] (spit (str (fs/path w (str "hold-status-" d))) "")))
+
+(defn- both-statuses-held? [w] (every? #(fs/exists? (fs/path w (str "status-" % "-held"))) both))
+
+(defn- release-both-statuses! [w] (doseq [d both] (spit (str (fs/path w (str "release-status-" d))) "")))
+
 (deftest says-what-each-interrupted-status-did-once-swamp-ended
-  (doseq [[n said] [[1 [waiting]]
-                    [2 [waiting "status of t-peirce may have completed; check deploy status t-peirce"
-                        "status of t-quine may have completed; check deploy status t-quine"]]]]
-    (testing (str n " SIGINT to a status of two machines")
+  (doseq [[signals said code] [[["INT"] [waiting] 130]
+                               [["TERM" "TERM"] [passed passed
+                                                 "status of t-peirce may have completed; check deploy status t-peirce"
+                                                 "status of t-quine may have completed; check deploy status t-quine"]
+                                143]]]
+    (testing (str (str/join " then " signals) " to the command alone, during a status of two machines")
       (let [{:keys [w]} (swamp-world)]
-        (world/definitions! w "t-quine")
-        (doseq [d ["deploy-t-peirce" "deploy-t-quine"]] (spit (str (fs/path w (str "hold-status-" d))) ""))
+        (hold-both-statuses! w)
         (let [proc (start-as :agent w ["status"])]
-          (is (wait-for #(every? (fn [d] (fs/exists? (fs/path w (str "status-" d "-held")))) ["deploy-t-peirce" "deploy-t-quine"])))
-          (dotimes [_ n] ((:interrupt! (callers :agent)) proc) (Thread/sleep 300))
-          (Thread/sleep 1000)
-          (doseq [d ["deploy-t-peirce" "deploy-t-quine"]] (spit (str (fs/path w (str "release-status-" d))) ""))
-          (let [{:keys [exit out err]} (finish-within proc 20000)]
+          (is (wait-for #(both-statuses-held? w)))
+          (doseq [[n signal] (map vector (rest (range)) signals)]
+            (kill! signal proc)
+            (is (wait-for (case signal
+                            "INT"  #(said? w waiting)
+                            "TERM" #(every? (fn [d] (= n (count (signals-to w d)))) both)))
+                (str "the command took " signal " " n)))
+          (when (= ["INT"] signals)
+            (is (.isAlive (:proc proc)) "the command waits for both statuses")
+            (release-both-statuses! w))
+          (let [{:keys [exit]} (finish-within proc 20000)
+                out (str/split-lines (printed w :out))]
             (is (swamp-ended-first? w) "no Swamp run is alive as the command ends")
-            (is (= 130 exit) (str out err))
-            (is (= (sort (map #(str "interrupt " %) said)) (sort (str/split-lines (str err))))
-                "one line on stderr for each machine cut short, none merged")
-            (is (= ["machine   t-peirce" "machine   t-quine"] (filter #(str/starts-with? % "machine") (str/split-lines (str out)))))
-            (when (= 1 n)
-              (is (= 2 (count (filter #{"hold      none"} (str/split-lines (str out)))))
-                  "a status that went on to its end is said as usual"))))))))
+            (is (= code exit) (str (printed w :out) (printed w :err)))
+            (is (= (sort (map #(str "interrupt " %) said)) (sort (str/split-lines (printed w :err))))
+                "one line on stderr for each signal and each machine cut short, none merged")
+            (is (= ["machine   t-peirce" "machine   t-quine"] (filter #(str/starts-with? % "machine") out)))
+            (when (= ["INT"] signals)
+              (is (= [] (world/swamp-signals w)) "the command sent no SIGINT on to Swamp")
+              (is (= 2 (count (filter #{"hold      none"} out))) "a status that went on to its end is said as usual"))))))))
+
+(deftest says-each-status-when-swamp-garbles-one
+  (let [{:keys [w]} (swamp-world)]
+    (hold-both-statuses! w)
+    (spit (str (world/swamp-file w "t-peirce" "garbles-on-int")) "")
+    (let [proc (start-as :terminal w ["status"])]
+      (is (wait-for #(both-statuses-held? w)))
+      (ctrl-c proc)
+      (is (wait-for #(said? w waiting)) "the command took the Ctrl-C")
+      (is (wait-for #(every? (fn [d] (= ["INT"] (signals-to w d))) both)) "each Swamp run has it too")
+      (release-both-statuses! w)
+      (let [{:keys [exit]} (finish-within proc 20000)
+            lines (drop-while #(not (str/starts-with? % "machine")) (out-lines w))]
+        (is (swamp-ended-first? w) "no Swamp run is alive as the command ends")
+        (is (= 130 exit) (str/join "\n" lines))
+        (is (= ["machine   t-peirce" "inflight  none" "hold      none"] (take 3 lines)) (str/join "\n" lines))
+        (is (re-matches #"swamp     cannot read what Swamp printed: Unexpected character .*" (nth lines 3 ""))
+            (str/join "\n" lines))
+        (is (= ["machine   t-quine" "inflight  none" "hold      none"] (drop 4 lines))
+            "the other machine's status, which Swamp printed before it exited 1, is said as usual")))))
 
 (deftest says-what-swamp-printed-wrong-only-once-swamp-ended
   (let [{:keys [w]} (swamp-world)]
     (world/swamp-put! w "t-peirce" "hold.json" unknown-hold)
-    (doseq [f ["hold-release" "swamp-garbles-on-int"]] (spit (str (fs/path w f)) ""))
+    (spit (str (fs/path w "hold-release")) "")
+    (spit (str (world/swamp-file w "t-peirce" "garbles-on-int")) "")
     (let [proc (start-as :terminal w ["release" "t-peirce" "--reason" "checked"])]
       (is (wait-for #(fs/exists? (fs/path w "release-held"))))
       (ctrl-c proc)
-      (Thread/sleep 3000)
+      (is (wait-for #(said? w waiting)) "the command took the Ctrl-C")
+      (is (wait-for #(= ["INT"] (signals-to w "deploy-t-peirce"))) "Swamp has printed the garbled line")
       (is (.isAlive (:proc proc)) "the command waits for Swamp before it says what went wrong")
       (spit (str (fs/path w "release-release")) "")
-      (let [{:keys [exit out]} (finish-within proc 20000)]
+      (let [{:keys [exit]} (finish-within proc 20000)
+            out (str/join "\n" (out-lines w))]
         (is (swamp-ended-first? w) "no Swamp run is alive as the command ends")
         (is (= 1 exit) out)
         (is (str/includes? out "Unexpected character") out)))

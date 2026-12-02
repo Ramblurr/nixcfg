@@ -70,21 +70,33 @@
   "Releases the lock this run holds, or nil."
   (atom nil))
 
+(def ^:private running
+  "The definition this run's method is of, once known."
+  (atom nil))
+
+(def ^:private signalled
+  "How many SIGINT, SIGTERM or SIGHUP this run has had."
+  (atom 0))
+
 (defn- stop-as-swamp-does!
   "Handles SIGINT, SIGTERM and SIGHUP as Swamp a0b6d948 does: the first only aborts a signal that neither
-  its lock wait nor the method checks, so the run goes on; a second releases the lock it holds and exits
-  130. When the test made `$W/swamp-garbles-on-int`, the first also prints a disposition line that is not
-  JSON. A SIGHUP, as a terminal sends when the command that started Swamp ends, makes `$W/swamp-hup`."
+  its lock wait nor the method checks, so the run goes on, and the run then exits 1 once it has printed
+  its result; a second releases the lock it holds and exits 130. Says each signal in `$W/swamp-signals`
+  as `<pid> <signal>`, after what it prints for it. When the test made `garbles-on-int` in the run's
+  definition, the first also prints a disposition line that is not JSON. A SIGHUP, as a terminal sends
+  when the command that started Swamp ends, makes `$W/swamp-hup`."
   []
-  (let [n       (atom 0)
-        handler (reify sun.misc.SignalHandler
+  (let [handler (reify sun.misc.SignalHandler
                   (handle [_ signal]
-                    (when (= "HUP" (.getName ^sun.misc.Signal signal)) (spit (str (fs/path w "swamp-hup")) ""))
-                    (when (and (= 1 (swap! n inc)) (fs/exists? (fs/path w "swamp-garbles-on-int")))
-                      (say "disposition {not json}"))
-                    (when (< 1 @n)
-                      (some-> @held-lock (apply []))
-                      (System/exit 130))))]
+                    (let [n    (swap! signalled inc)
+                          name (.getName ^sun.misc.Signal signal)]
+                      (when (= "HUP" name) (spit (str (fs/path w "swamp-hup")) ""))
+                      (when (and (= 1 n) @running (fs/exists? (fs/path (dir @running) "garbles-on-int")))
+                        (say "disposition {not json}"))
+                      (spit (str (fs/path w "swamp-signals")) (str (pid) " " name "\n") :append true)
+                      (when (< 1 n)
+                        (some-> @held-lock (apply []))
+                        (System/exit 130)))))]
     (doseq [signal ["INT" "TERM" "HUP"]]
       (sun.misc.Signal/handle (sun.misc.Signal. signal) handler))))
 
@@ -233,7 +245,9 @@
     (say (str "released  " (machine-of definition) " was not held"))))
 
 (defn- run-method [[definition method & flags]]
-  (spit (str (fs/path w "swamp-groups")) (str definition " " method " " (pgid) " " (pid) "\n") :append true)
+  (reset! running definition)
+  (spit (str (fs/path w "swamp-groups"))
+        (str definition " " method " " (pgid) " " (pid) " " (fs/read-link "/proc/self/fd/0") "\n") :append true)
   (let [input-file (second (drop-while #(not= "--input-file" %) flags))
         _          (hold! "input")
         input      (some-> input-file slurp (json/parse-string true))]
@@ -250,8 +264,9 @@
             "release" (release definition input)
             "status"  (status definition))
           (println (str "  Completed   " method " on " definition " succeeded"))
-          nil
+          (when (pos? @signalled) 1)
           (catch clojure.lang.ExceptionInfo e
+            (println (str "     Failed   " method " on " definition))
             (binding [*out* *err*] (println (ex-message e)))
             (:exit (ex-data e))))
         (finally (when unlock (unlock)))))))
