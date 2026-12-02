@@ -92,7 +92,7 @@
         "  q=$(ls $W/m/$MACHINE/units.*.json 2>/dev/null | head -n1)\n"
         "  if [ -n \"$q\" ]; then cat \"$q\"; rm \"$q\"; else cat $W/m/$MACHINE/units.json; fi;;\n"
         "'list-sockets '*) cat $W/m/$MACHINE/sockets.json 2>/dev/null || echo '[]';;\n"
-        "'stop '*) [ ! -e $d/pid ] || kill -TERM -- -$(cat $d/pid) 2>/dev/null; rm -rf $d;;\n"
+        "'stop '*) [ ! -e $W/m/$MACHINE/stop-fails ] || exit 1; [ ! -e $d/pid ] || kill -TERM -- -$(cat $d/pid) 2>/dev/null; rm -rf $d;;\n"
         "'reset-failed '*) [ \"$(cat $d/state 2>/dev/null)/$(cat $d/status 2>/dev/null)\" = done/0 ] || [ ! -e $d/status ] || rm -rf $d;;\n"
         "'is-active '*) echo active;;\n"
         "'restart '*|'start '*) n=${2#microvm@}; n=${n%.service}; cd $W/microvms/$n;"

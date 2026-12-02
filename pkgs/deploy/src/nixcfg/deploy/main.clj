@@ -98,13 +98,14 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     out))
 
 (defn- targets
-  "Evaluates each named target once at commit `rev` of this checkout."
-  [rev names]
+  "Evaluates each named target once at commit `rev` of this checkout. Refuses
+  an unknown name, or with `skip-unknown?` leaves it out."
+  [rev names & [skip-unknown?]]
   (let [flake (str "git+file://" (git "rev-parse" "--show-toplevel") "?rev=" (:sha rev))
         known (set (json/parse-string (nix-eval flake "deployTargets" "--json" "--apply" "builtins.attrNames")))]
-    (when-let [unknown (seq (remove known names))]
+    (when-let [unknown (and (not skip-unknown?) (seq (remove known names)))]
       (stop! 1 "error" (str "unknown target " (str/join ", " unknown) "; known: " (str/join " " (sort known)))))
-    (pmap #(json/parse-string (nix-eval flake (str "deployTargets." %) "--raw") true) names)))
+    (pmap #(json/parse-string (nix-eval flake (str "deployTargets." %) "--raw") true) (filter known names))))
 
 (defn- build! [paths opts]
   (when (seq paths)
@@ -130,9 +131,9 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn- say-saved [id] (say "DIRECT" (str "saved " (str/replace (direct-file id) (str (fs/home)) "~"))))
 
 (defn save-direct! [record]
+  (fs/create-dirs direct-dir)
   (let [file (direct-file (:id record))
-        tmp  (fs/path direct-dir (str "." (:id record) ".tmp"))]
-    (fs/create-dirs direct-dir)
+        tmp  (fs/create-temp-file {:dir direct-dir :prefix (str "." (:id record) ".") :suffix ".tmp"})]
     (spit (str tmp) (json/generate-string record {:pretty true}))
     (fs/move tmp file {:replace-existing true :atomic-move true})))
 
@@ -199,7 +200,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         rev    (revision nil)
         [host] (targets rev [machine])
         _      (approve! host by)
-        {:keys [record exit]} (engine/collect! host #(if (= % machine) host (first (targets rev [%])))
+        {:keys [record exit]} (engine/collect! host #(if (= % machine) host (first (targets rev [%] true)))
                                                read-direct {:say say :save save-direct!})]
     (when record (say-saved (:id record)))
     exit))

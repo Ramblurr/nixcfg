@@ -4,6 +4,7 @@
   (:require
    [babashka.fs :as fs]
    [babashka.process :as p]
+   [clojure.java.io :as io]
    [clojure.string :as str]))
 
 (def reconnect-ms 120000)
@@ -33,13 +34,15 @@
 
 (defn- ssh-target [conn] (str "root@" (:alias conn)))
 
+(defn- argv [conn script]
+  (if (:local? conn)
+    ["sudo" "bash" "-c" script]
+    (concat ["ssh"] (ssh-opts conn) [(ssh-target conn) "--" (str "bash -c " (quote-arg script))])))
+
 (defn- attempt
   "Runs `script` once. Ends it as stalled (exit 124) at `until` or when `give-up?` holds."
   [conn script in until give-up?]
-  (let [proc (apply p/process {:in in :out :string :err :string}
-                    (if (:local? conn)
-                      ["sudo" "bash" "-c" script]
-                      (concat ["ssh"] (ssh-opts conn) [(ssh-target conn) "--" (str "bash -c " (quote-arg script))])))]
+  (let [proc (apply p/process {:in in :out :string :err :string} (argv conn script))]
     (loop []
       (or (deref proc 100 nil)
           (if (or (give-up?) (>= (now-ms) until))
@@ -64,6 +67,25 @@
         (if (and (not once?) (not (:local? conn)) (#{124 255} (:exit result)) (pos? wait) (not (give-up?)))
           (do (reset-master! conn) (Thread/sleep wait) (recur))
           result)))))
+
+(defn release!
+  "Ends the lock `holder` of [[lock!]]."
+  [holder]
+  (.close (:in holder))
+  (when-not (deref holder 5000 nil) (p/destroy-tree holder)))
+
+(defn lock!
+  "Takes the flock on `file` on the machine without waiting and holds it until
+  [[release!]]. Returns the holder, or nil when another process holds the lock."
+  [conn file]
+  (let [holder (apply p/process {:err :string}
+                      (argv conn (str "exec 9>>" (quote-arg file) " || exit 1\nflock -n 9 || { echo busy; exit 0; }\n"
+                                      "echo held\nexec cat >/dev/null")))
+        line   (deref (future (.readLine (io/reader (:out holder)))) 25000 nil)]
+    (case line
+      "held" holder
+      "busy" nil
+      (do (release! holder) (throw (ex-info (str "cannot take the activation lock on " (:machine conn)) {}))))))
 
 (defn- checked
   "Returns the trimmed stdout of process `result`, or throws `what` failed."
