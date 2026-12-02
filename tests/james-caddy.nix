@@ -134,8 +134,10 @@ pkgs.runCommand "james-caddy-source-test"
   ''
     set -euo pipefail
     refute() {
-      if grep "$@"; then
-        echo "unexpected match: grep $*" >&2
+      status=0
+      grep "$@" || status=$?
+      if [ "$status" -ne 1 ]; then
+        echo "grep $* exited $status, expected 1 (no match in a readable file)" >&2
         exit 1
       fi
     }

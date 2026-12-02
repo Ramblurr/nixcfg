@@ -160,8 +160,10 @@ assert config.boot.kernel.sysctl."net.ipv6.conf.all.forwarding" == 1;
 assert lib.versionAtLeast qbittorrent.package.version "5.2.3";
 pkgs.runCommand "home-dl-qbittorrent" { } ''
   refute() {
-    if grep "$@"; then
-      echo "unexpected match: grep $*" >&2
+    status=0
+    grep "$@" || status=$?
+    if [ "$status" -ne 1 ]; then
+      echo "grep $* exited $status, expected 1 (no match in a readable file)" >&2
       exit 1
     fi
   }
@@ -182,12 +184,15 @@ pkgs.runCommand "home-dl-qbittorrent" { } ''
   grep -F 'natpmpc -g 10.2.0.1 -a 45679 0 tcp 0' mismatch/events
 
   ${runScenario} malformed malformed 0
+  test -s malformed/events
   refute -F -- '-A qbt-pf' malformed/events
 
   ${runScenario} failure failure 0
+  test -s failure/events
   refute -F -- '-A qbt-pf' failure/events
 
   ${runScenario} bad-lifetime bad-lifetime 0
+  test -s bad-lifetime/events
   refute -F -- '-A qbt-pf' bad-lifetime/events
 
   ${runScenario} renew-change renew-change 1
