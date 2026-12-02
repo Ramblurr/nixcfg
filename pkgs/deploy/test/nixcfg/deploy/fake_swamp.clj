@@ -190,8 +190,17 @@
         (say (str "released  " (machine-of definition) ", held since " (:since h) " by run " (:run h))))
     (say (str "released  " (machine-of definition) " was not held"))))
 
+(defn- hold!
+  "Waits, when the test made `$W/hold-<step>`, until it makes `$W/release-<step>`, saying so with `$W/<step>-held`."
+  [step]
+  (when (fs/exists? (fs/path w (str "hold-" step)))
+    (fs/delete (fs/path w (str "hold-" step)))
+    (spit (str (fs/path w (str step "-held"))) "")
+    (while (not (fs/exists? (fs/path w (str "release-" step)))) (Thread/sleep 100))))
+
 (defn- run-method [[definition method & flags]]
   (let [input-file (second (drop-while #(not= "--input-file" %) flags))
+        _          (hold! "input")
         input      (some-> input-file slurp (json/parse-string true))]
     (when-not (fs/exists? (dir definition)) (exit! 1 (str "Error: Behavior not found: " definition)))
     (println (str "   Resolved   " definition " (@ramblurr/fleet-deploy)"))

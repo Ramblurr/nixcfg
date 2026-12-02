@@ -94,6 +94,10 @@
                      "  if [ -e $W/hold-copy ]; then rm $W/hold-copy; touch $W/copy-held; while [ ! -e $W/release-copy ] && [ -d $W ]; do sleep 0.1; done; fi;;\n"
                      "store) [ ! -e $W/diff-fails ] || { echo 'error: path is not valid' >&2; exit 1; }; echo 'hello: 1.0 → 1.1';;\n"
                      "esac")
+   "bin/bash"   (str "case \"$*\" in *'exec \"$@\"'*) if [ -e $W/hold-wrapper ]; then rm $W/hold-wrapper; touch $W/wrapper-held\n"
+                     "  while [ ! -e $W/release-wrapper ]; do sleep 0.1; done; fi;; esac\n"
+                     "IFS=:; for d in $PATH; do [ \"$d\" = $W/bin ] || [ ! -x \"$d/bash\" ] || { b=$d/bash; break; }; done; unset IFS\n"
+                     "exec \"$b\" \"$@\"")
    "remote-bin/mv"
    (str "[ \"$(cat $W/interrupt-at 2>/dev/null)\" != \"$(basename \"$3\")\" ] || { rm $W/interrupt-at; exit 1; }\n"
         "PATH=${PATH#*remote-bin:} exec mv \"$@\"")

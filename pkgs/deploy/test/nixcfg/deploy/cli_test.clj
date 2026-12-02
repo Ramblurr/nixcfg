@@ -1871,6 +1871,56 @@
     (is (wait-for #(nil? (world/swamp-get w "t-peirce" "inflight.json"))))
     (is (= [new new] (systems-of w "t-peirce")))))
 
+(defn- ctrl-c [proc] (doto ^java.io.OutputStream (:in proc) (.write 3) (.flush)))
+
+(deftest leaves-a-deploy-to-swamp-on-ctrl-c-before-swamp-reads-its-input
+  (let [{:keys [w new]} (swamp-world)
+        _    (spit (str (fs/path w "hold-input")) "")
+        proc (world/start w ["switch" "t-peirce"] :env as-agent :tty? true :stdin? true)]
+    (is (wait-for #(fs/exists? (fs/path w "input-held"))))
+    (ctrl-c proc)
+    (Thread/sleep 1500)
+    (is (.isAlive (:proc proc)) "the first Ctrl-C leaves the command watching")
+    (ctrl-c proc)
+    (let [{:keys [exit out]} (finish-within proc 10000)]
+      (is (= 130 exit) out)
+      (is (str/includes? out "interrupt the deploy keeps running under Swamp; Ctrl-C again to stop watching") out))
+    (spit (str (fs/path w "release-input")) "")
+    (is (wait-for #(= ["succeeded"] (map :outcome (world/swamp-runs w "t-peirce"))))
+        "Swamp reads its input after the command ended, then deploys and records the run")
+    (is (= [new new] (systems-of w "t-peirce")))))
+
+(deftest promises-no-deploy-that-a-ctrl-c-stopped-before-swamp
+  (let [{:keys [w old]} (swamp-world)
+        _    (spit (str (fs/path w "hold-wrapper")) "")
+        proc (world/start w ["switch" "t-peirce"] :env as-agent :tty? true :stdin? true)]
+    (is (wait-for #(fs/exists? (fs/path w "wrapper-held"))))
+    (ctrl-c proc)
+    (let [{:keys [exit out]} (finish-within proc 10000)]
+      (is (= 130 exit) out)
+      (is (not (str/includes? out "keeps running")) out)
+      (is (str/includes? out "interrupt Swamp never started; nothing was deployed") out))
+    (spit (str (fs/path w "release-wrapper")) "")
+    (Thread/sleep 2000)
+    (is (empty? (method-calls w)))
+    (is (= [old old] (systems-of w "t-peirce")))))
+
+(deftest keeps-the-input-it-hands-swamp-for-a-day
+  (let [{:keys [w]} (swamp-world)
+        dir   (fs/path w "runtime" "nixcfg-deploy" "swamp-input")
+        stale (fs/path dir "deploy-t-peirce.deploy.stale.json")
+        fresh (fs/path dir "deploy-t-peirce.deploy.fresh.json")]
+    (fs/create-dirs dir)
+    (doseq [f [stale fresh]] (spit (str f) "{}"))
+    (fs/set-last-modified-time stale (java.nio.file.attribute.FileTime/fromMillis (- (System/currentTimeMillis) (* 25 3600 1000))))
+    (fs/set-last-modified-time fresh (java.nio.file.attribute.FileTime/fromMillis (- (System/currentTimeMillis) (* 23 3600 1000))))
+    (is (= 0 (:exit (world/deploy w ["switch" "t-peirce"] :env as-agent))))
+    (let [[call] (method-calls w)
+          input  (second (re-find #"--input-file (\S+)" call))]
+      (is (= "t-peirce" (:target (json/parse-string (slurp input) true))) "the input Swamp read is still there"))
+    (is (not (fs/exists? stale)) "a later run removes an input a day old")
+    (is (fs/exists? fresh))))
+
 (deftest says-what-to-do-when-swamp-is-broken
   (let [{:keys [w]} (swamp-world)]
     (spit (str (fs/path w "swamp-broken")) "")

@@ -101,10 +101,64 @@
   #"^(deploy|collect|release)(: log: .*| succeeded| failed: .*)$")
 
 (def ^:private own-group
-  "Shell that runs its arguments in a process group of their own, in this session, and exits as they do.
-  A Ctrl-C at the terminal reaches the group of the `deploy` command, this shell's, which ignores it, and
-  not Swamp's. Swamp keeps the terminal, which tells an engine Casey is there."
-  "set -m; trap '' INT; (trap - INT; exec \"$@\") & wait $!")
+  "Shell that ignores SIGINT, says so by creating the file `$1`, then runs the rest of its arguments in a
+  process group of its own, in this session, and exits as they do. A Ctrl-C at the terminal reaches the
+  group of the `deploy` command, this shell's, and not Swamp's. Swamp keeps the terminal, which tells an
+  engine Casey is there."
+  "trap '' INT; : > \"$1\"; shift; set -m; (trap - INT; exec \"$@\") & wait $!")
+
+(defn runtime-dir
+  "Returns this user's runtime directory."
+  []
+  (or (not-empty (System/getenv "XDG_RUNTIME_DIR"))
+      (str "/run/user/" (str/trim (:out (p/shell {:out :string} "id" "-u"))))))
+
+(def ^:private input-ttl-ms (* 24 3600 1000))
+
+(defn- input-file!
+  "Writes `input` of `method` of `machine` to a new file and returns it. Swamp opens it some time after it
+  starts, maybe after this command has ended, so no run deletes it; each removes those a day old."
+  [machine method input]
+  (let [dir    (fs/path (runtime-dir) "nixcfg-deploy" "swamp-input")
+        cutoff (- (System/currentTimeMillis) input-ttl-ms)]
+    (fs/create-dirs dir)
+    (doseq [f (fs/list-dir dir)]
+      (try (when (< (.toMillis (fs/last-modified-time f)) cutoff) (fs/delete-if-exists f))
+           (catch java.nio.file.NoSuchFileException _ nil)))
+    (let [file (fs/create-temp-file {:dir dir :prefix (str (definition machine) "." method ".") :suffix ".json"})]
+      (spit (str file) (json/generate-string input))
+      (str file))))
+
+(defn- handed-off?
+  "Waits until the shell of [[own-group]] that `proc` delivers has created `started`, or has ended
+  without it, and returns whether it did."
+  [proc started]
+  (let [proc (deref proc 10000 nil)]
+    (loop []
+      (cond (fs/exists? started)               true
+            (or (nil? proc) (not (p/alive? proc))) (fs/exists? started)
+            :else                              (do (Thread/sleep 10) (recur))))))
+
+(defn- watching
+  "Calls `f` with a promise of the process it starts in [[own-group]] with `started`. A Ctrl-C at the
+  terminal reaches only this command. Once the shell ignores SIGINT, the first says the deploy goes on, and
+  the second ends this command, 130, while Swamp still finishes the deploy and records it. Before that, the
+  Ctrl-C ended the shell, so Swamp never starts, and `f` sees it end. Returns what `f` returns and whether
+  a Ctrl-C stopped it before Swamp started."
+  [say started f]
+  (let [int  (sun.misc.Signal. "INT")
+        proc (promise)
+        n    (atom 0)
+        cut  (atom false)
+        old  (sun.misc.Signal/handle int (reify sun.misc.SignalHandler
+                                           (handle [_ _]
+                                             (if (handed-off? proc started)
+                                               (if (= 1 (swap! n inc))
+                                                 (say "interrupt" "the deploy keeps running under Swamp; Ctrl-C again to stop watching")
+                                                 (System/exit 130))
+                                               (reset! cut true)))))]
+    (try (let [result (f proc)] [result @cut])
+         (finally (sun.misc.Signal/handle int old)))))
 
 (defn- follow!
   "Calls `on-line` with each line written to `file` as it comes, until `proc` has ended and every line is
@@ -123,44 +177,54 @@
 (defn run-method!
   "Runs `method` of `machine`'s definition in `repo` with `input` as data, waiting up to `timeout-ms`
   for the machine's lock. Passes each line the method logs to `on-line`, and says when it holds the lock.
-  Swamp runs in a process group of its own and writes to files, so it finishes the method and records
-  it even when this command ends first. Returns `{:exit :disposition :error}`: Swamp's exit code, the
-  method's disposition line parsed, if it printed one, and what Swamp said went wrong. Throws when the
-  method printed more than one disposition line."
-  [repo machine method input {:keys [timeout-ms skip-reports? say on-line]}]
+  Swamp runs in a process group of its own and writes to files, so it finishes the method and records it
+  even when this command ends first; with `detach?` a Ctrl-C says so.
+  Returns `{:exit :disposition :error :interrupted?}`: Swamp's exit code, the method's disposition line
+  parsed, if it printed one, what Swamp said went wrong, and whether a Ctrl-C stopped a detached run
+  before Swamp started. Throws when the method printed more than one disposition line."
+  [repo machine method input {:keys [timeout-ms skip-reports? detach? say on-line]}]
   (let [dir (fs/create-temp-dir {:prefix "deploy-swamp."})
-        [file out err] (for [n ["input.json" "out" "err"]] (fs/file dir n))]
-    (doseq [f [dir file out err]] (.deleteOnExit (fs/file f)))
-    (try
-      (when input (spit file (json/generate-string input)))
-      (let [proc         (apply p/process {:dir repo
+        [out err started] (for [n ["out" "err" "started"]] (fs/file dir n))
+        argv (concat ["swamp" "behavior" "run" (definition machine) method "--no-color"]
+                     (when input ["--literal-inputs" "--input-file" (input-file! machine method input)])
+                     (when skip-reports? ["--skip-reports"])
+                     ["--repo-dir" repo])
+        start (fn [args] (apply p/process {:dir repo
                                            :env (env {"SWAMP_LOCK_TIMEOUT_MS" (str timeout-ms)})
                                            :in  ""
                                            :out :write :out-file out
                                            :err :write :err-file err}
-                                  "bash" "--noprofile" "--norc" "-c" own-group "bash"
-                                  "swamp" "behavior" "run" (definition machine) method "--no-color"
-                                  (concat (when input ["--literal-inputs" "--input-file" (str file)])
-                                          (when skip-reports? ["--skip-reports"])
-                                          ["--repo-dir" repo]))
-            dispositions (atom [])]
-        (follow! out proc
-                 (fn [line]
-                   (cond
-                     (re-find #"^\s*Executing\s" line)
-                     (when (not= method "status") (say "lock" (str (definition machine) " taken")))
-                     :else
-                     (when-let [text (second (re-matches #" {6,}(\S.*)" line))]
-                       (if-let [answer (second (re-matches #"disposition (\{.*\})\s*" text))]
-                         (swap! dispositions conj (json/parse-string answer true))
-                         (when-not (re-matches chrome text) (on-line text)))))))
-        (let [{:keys [exit]} @proc
-              err            (slurp err)]
-          (when (< 1 (count @dispositions))
-            (throw (ex-info (str "Swamp's " method " method printed " (count @dispositions) " disposition lines; it prints one") {})))
-          {:exit        exit
-           :disposition (first @dispositions)
-           :error       (cond (zero? exit) nil
-                              (= 127 exit) "cannot run swamp: not found"
-                              :else (error-of err))}))
+                                args))]
+    (doseq [f [dir out err started]] (.deleteOnExit (fs/file f)))
+    (try
+      (let [dispositions (atom [])
+            follow       (fn [proc]
+                           (follow! out proc
+                                    (fn [line]
+                                      (cond
+                                        (re-find #"^\s*Executing\s" line)
+                                        (when (not= method "status") (say "lock" (str (definition machine) " taken")))
+                                        :else
+                                        (when-let [text (second (re-matches #" {6,}(\S.*)" line))]
+                                          (if-let [answer (second (re-matches #"disposition (\{.*\})\s*" text))]
+                                            (swap! dispositions conj (json/parse-string answer true))
+                                            (when-not (re-matches chrome text) (on-line text)))))))
+                           @proc)
+            [{:keys [exit]} interrupted?]
+            (if detach?
+              (watching say started
+                        (fn [promised]
+                          (let [proc (start (concat ["bash" "--noprofile" "--norc" "-c" own-group "bash" (str started)] argv))]
+                            (deliver promised proc)
+                            (follow proc))))
+              [(follow (start (concat ["bash" "--noprofile" "--norc" "-c" own-group "bash" (str started)] argv))) false])
+            err (slurp err)]
+        (when (< 1 (count @dispositions))
+          (throw (ex-info (str "Swamp's " method " method printed " (count @dispositions) " disposition lines; it prints one") {})))
+        {:exit         exit
+         :disposition  (first @dispositions)
+         :interrupted? (and interrupted? (not (fs/exists? started)))
+         :error        (cond (zero? exit) nil
+                             (= 127 exit) "cannot run swamp: not found"
+                             :else (error-of err))})
       (finally (fs/delete-tree dir)))))
