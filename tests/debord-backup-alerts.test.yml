@@ -80,6 +80,82 @@ tests:
         alertname: ZreplReplicationStaleCritical
         exp_alerts: []
 
+  - name: a failing Peirce pull alerts while Debord and Dewey stay healthy
+    interval: 1m
+    input_series:
+      - series: 'zrepl_replication_filesystem_errors{job="zrepl_mali", instance="mali:9811", zrepl_job="debord"}'
+        values: '0x1700'
+      - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="debord"}'
+        values: '1+60x1700'
+      - series: 'zrepl_replication_filesystem_errors{job="zrepl_mali", instance="mali:9811", zrepl_job="dewey"}'
+        values: '0x1700'
+      - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="dewey"}'
+        values: '1+60x1700'
+      - series: 'zrepl_replication_filesystem_errors{job="zrepl_mali", instance="mali:9811", zrepl_job="peirce"}'
+        values: '1x1700'
+      - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="peirce"}'
+        values: '1x1700'
+    alert_rule_test:
+      - eval_time: 14h
+        alertname: ZreplReplicationFilesystemErrors
+        exp_alerts:
+          - exp_labels:
+              instance: mali:9811
+              job: zrepl_mali
+              zrepl_job: peirce
+              severity: critical
+            exp_annotations:
+              summary: zrepl job peirce has persistent filesystem errors
+              description: Mali's latest completed peirce pull has reported filesystem errors for two hours.
+      - eval_time: 14h
+        alertname: ZreplReplicationStaleWarning
+        exp_alerts:
+          - exp_labels:
+              instance: mali:9811
+              job: zrepl_mali
+              zrepl_job: peirce
+              severity: warning
+            exp_annotations:
+              summary: zrepl job peirce success is stale
+              description: Mali's last completely successful pull is between twelve and twenty-four hours old.
+      - eval_time: 27h
+        alertname: ZreplReplicationStaleCritical
+        exp_alerts:
+          - exp_labels:
+              instance: mali:9811
+              job: zrepl_mali
+              zrepl_job: peirce
+              severity: critical
+            exp_annotations:
+              summary: zrepl job peirce has no recent success
+              description: Mali's active pull has never completed successfully or its last success is more than twenty-four hours old.
+      - eval_time: 27h
+        alertname: ZreplReplicationMetricsMissing
+        exp_alerts: []
+
+  - name: missing Peirce zrepl metrics alert while Debord and Dewey report
+    interval: 1m
+    input_series:
+      - series: 'zrepl_replication_filesystem_errors{job="zrepl_mali", instance="mali:9811", zrepl_job="debord"}'
+        values: '0x180'
+      - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="debord"}'
+        values: '1+60x180'
+      - series: 'zrepl_replication_filesystem_errors{job="zrepl_mali", instance="mali:9811", zrepl_job="dewey"}'
+        values: '0x180'
+      - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="dewey"}'
+        values: '1+60x180'
+    alert_rule_test:
+      - eval_time: 3h
+        alertname: ZreplReplicationMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              job: zrepl_mali
+              zrepl_job: peirce
+              severity: warning
+            exp_annotations:
+              summary: Expected Mali zrepl active-job metrics are missing
+              description: Mali has not exposed both latest-attempt and last-successful metrics for an expected Debord, Dewey or Peirce pull job for two hours.
+
   - name: a transient zrepl attempt error clears before the persistent threshold
     interval: 1m
     input_series:
