@@ -290,12 +290,16 @@
 
 (defn- quoted [s] (str "'" (str/replace (str s) "'" "'\\''") "'"))
 
+(def ^:private inherited
+  "The only settings a world takes from this process. Anything else could put a command ahead of the
+  world's PATH: a startup file (`BASH_ENV`, `ENV`), a `$SHELL`, an exported Bash function (`BASH_FUNC_*`)."
+  #{"TMPDIR" "TZ" "LANG" "LC_ALL" "TERM"})
+
 (defn- child-env
-  "Returns the environment of a command started in world `w`: this process's, without shell startup
-  files, so that no shell of the world reads one, with the world's PATH, home and state, then `env`.
-  `W` marks every process of the world."
+  "Returns the environment of a command started in world `w`: the [[inherited]] settings of this
+  process, the world's PATH, home and state, then `env`. `W` marks every process of the world."
   [w env]
-  (merge (dissoc (into {} (System/getenv)) "BASH_ENV" "ENV")
+  (merge (select-keys (into {} (System/getenv)) inherited)
          {"W"                 w
           "PATH"              (world-path w)
           "SHELL"             "/bin/sh"
@@ -337,9 +341,12 @@
 (defn- proc-file [pid file]
   (try (String. (java.nio.file.Files/readAllBytes (fs/path "/proc" pid file))) (catch Exception _ nil)))
 
-(defn- group-of [pid]
+(defn- live-group
+  "Returns the process group of `pid`, or nil when it is gone or a zombie, which runs nothing more."
+  [pid]
   (when-let [stat (proc-file pid "stat")]
-    (nth (str/split (subs stat (+ 2 (str/last-index-of stat ")"))) #" ") 2)))
+    (let [[state _ group] (str/split (subs stat (+ 2 (str/last-index-of stat ")"))) #" ")]
+      (when-not (= "Z" state) group))))
 
 (defn- world-pids
   "Returns the live processes of world `w`: those in a process group a command of it started, and any
@@ -348,37 +355,48 @@
   (let [groups (get @worlds w #{})
         marker (str "W=" w)]
     (for [d     (fs/list-dir "/proc")
-          :let  [pid (str (fs/file-name d))]
-          :when (and (re-matches #"\d+" pid)
-                     (or (groups (group-of pid))
+          :let  [pid (str (fs/file-name d))
+                 group (when (re-matches #"\d+" pid) (live-group pid))]
+          :when (and group
+                     (or (groups group)
                          (some #{marker} (some-> (proc-file pid "environ") (str/split #"\u0000")))))]
       pid)))
 
-(defn- gone-within? [w ms]
+(defn- gone-within?
+  "Returns whether world `w` has had no live process for 200 ms in a row within `ms`, so that one
+  started again just after another ended still counts."
+  [w ms]
   (let [deadline (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (cond (empty? (world-pids w)) true
-            (< (System/currentTimeMillis) deadline) (do (Thread/sleep 50) (recur))
-            :else false))))
+    (loop [quiet-since nil]
+      (let [now   (System/currentTimeMillis)
+            quiet (when (empty? (world-pids w)) (or quiet-since now))]
+        (cond (and quiet (<= 200 (- now quiet))) true
+              (< now deadline)                   (do (Thread/sleep 50) (recur quiet))
+              :else                              false)))))
 
 (defn end!
   "Ends world `w`: waits up to 5 s for its processes to end, then stops what is left, its process
-  groups and every other process of it, first with TERM, then KILL. A guard log read after this has
-  every call a process of the world made."
+  groups and every other process of it, first with TERM, then KILL. Throws when a process of it is
+  still alive after that, since a guard log read then may miss a call it makes later. A guard log read
+  after this returns has every call a process of the world made."
   [w]
-  (when-not (gone-within? w 5000)
-    (doseq [signal ["TERM" "KILL"]
-            :let   [pids (world-pids w)]
-            :while (seq pids)]
-      (apply p/shell {:continue true :out :string :err :string} "kill" "-s" signal "--"
-             (concat pids (map #(str "-" %) (get @worlds w))))
-      (gone-within? w 2000)))
-  (swap! worlds dissoc w))
+  (let [gone? (or (gone-within? w 5000)
+                  (some (fn [signal]
+                          (when-let [pids (seq (world-pids w))]
+                            (apply p/shell {:continue true :out :string :err :string} "kill" "-s" signal "--"
+                                   (concat pids (map #(str "-" %) (get @worlds w))))
+                            (gone-within? w 2000)))
+                        ["TERM" "KILL"]))
+        left  (when-not gone? (world-pids w))]
+    (swap! worlds dissoc w)
+    (when (seq left)
+      (throw (ex-info (str "processes of world " w " outlived its end: " (str/join " " left)) {:pids left})))))
 
 (defn end-all!
-  "Ends every world not yet ended."
+  "Ends every world not yet ended. Throws, once all are tried, when a process of one outlived its end."
   []
-  (run! end! (keys @worlds)))
+  (let [errors (doall (keep #(try (end! %) nil (catch clojure.lang.ExceptionInfo e (ex-message e))) (keys @worlds)))]
+    (when (seq errors) (throw (ex-info (str/join "\n" errors) {})))))
 
 (defn deploy
   "Runs the `deploy` command in the world's checkout. Returns `{:exit :out :err :lines}`."

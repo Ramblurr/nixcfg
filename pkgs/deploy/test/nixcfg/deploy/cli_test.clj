@@ -12,7 +12,7 @@
   (fn [test]
     (let [before (count (world/guard-hits))]
       (test)
-      (world/end-all!)
+      (try (world/end-all!) (catch clojure.lang.ExceptionInfo e (is false (ex-message e))))
       (is (= [] (drop before (world/guard-hits))) "a test reached a command the fake world does not fake"))))
 
 (def as-agent {"T3CODE_THREAD_ID" "thread-1"})
@@ -110,12 +110,23 @@
     (spit rc (str "PATH=" bin ":$PATH; export PATH\n"))
     (exe sh (str "echo \"hostile shell $*\" >> " log "\nPATH=" bin ":$PATH exec /bin/sh \"$@\""))
     (spit log "")
-    (let [{:keys [out err]} (p/shell {:extra-env {"BASH_ENV" rc "ENV" rc "SHELL" sh} :out :string :err :string :continue true}
+    (let [functions (into {} (for [c ["systemctl" "systemd-run" "journalctl" "nix" "sudo" "swamp"]]
+                               [(str "BASH_FUNC_" c "%%") (str "() { echo \"hostile function " c " $*\" >> " log "; return 1; }")]))
+          {:keys [out err]} (p/shell {:extra-env (merge functions {"BASH_ENV" rc "ENV" rc "SHELL" sh}) :out :string :err :string :continue true}
                                      "bb" "--config" "/dev/null" "--classpath" (cp/get-classpath) "-e"
                                      "(require 'nixcfg.deploy.cli-test) (prn (nixcfg.deploy.cli-test/startup-probe))")]
       (is (= "[0 0]" (str/trim out)) err)
-      (is (= "" (slurp log)) "a startup file or $SHELL put a command ahead of the fakes"))
+      (is (= "" (slurp log)) "a startup file, an exported function or $SHELL put a command ahead of the fakes"))
     (fs/delete-tree dir)))
+
+(deftest fails-when-a-process-of-a-world-outlives-its-end
+  (let [w      (world/create)
+        keeper (p/process {:out :string :err :string} "sh" "-c" (str "while :; do env W=" w " sleep 1 & sleep 0.05; done"))]
+    (try
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"processes of world .* outlived its end"
+                            (world/end! w))
+          "a keeper outside the world starts a process of it faster than they end")
+      (finally (p/destroy-tree keeper)))))
 
 (deftest ends-a-world-before-reading-its-guard-log
   (let [{:keys [w]} (world-with :new-opts {:sh "setsid sh -c 'sleep 1; scp late x' >/dev/null 2>&1 </dev/null &"})
