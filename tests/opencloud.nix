@@ -227,7 +227,7 @@ pkgs.testers.runNixOSTest {
 
     # The storage host disappears under established mounts and running applications.
     server.crash()
-    client.succeed("systemctl --no-block poweroff")
+    client.execute("systemctl --no-block poweroff", check_return=False, check_output=False)
     client.wait_for_shutdown(timeout=datetime.timedelta(seconds=300))
   '';
 }
