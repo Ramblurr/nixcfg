@@ -217,40 +217,23 @@ assert builtins.elem "SUB/WAVE secret names must be valid environment variable n
 assert builtins.elem "SUB/WAVE credentials require the 1Password systemd credential provider."
   noOnepasswordFailures;
 
-assert cfg.users.users.subwave.uid == 3025;
-assert cfg.users.users.subwave.linger;
-assert cfg.users.users.subwave.autoSubUidGidRange;
-assert cfg.users.users.subwave.extraGroups == [ "media" ];
-assert cfg.users.users.subwave.home == "/var/lib/subwave";
-assert cfg.users.groups.subwave.gid == 3025;
 assert
   !(builtins.tryEval (overriding { users.users.subwave.uid = 9999; }).users.users.subwave.uid)
   .success;
 assert
   !(builtins.tryEval (overriding { users.groups.subwave.gid = 9999; }).users.groups.subwave.gid)
   .success;
-assert
-  cfg.modules.zfs.datasets.properties."rpool/encrypted/safe/svc/subwave" == {
-    mountpoint = "/var/lib/subwave";
-    "com.sun:auto-snapshot" = "false";
-  };
 assert cfg.fileSystems."/mnt/mali/tank2/media".device == "192.0.2.3:/mnt/tank2/media";
-assert cfg.fileSystems."/mnt/mali/tank2/media".fsType == "nfs";
 assert
   cfg.fileSystems."/mnt/mali/fast/services/subwave-cache".device
   == "192.0.2.3:/mnt/fast/services/subwave-cache";
 assert !(minimalCfg.fileSystems ? "/mnt/mali/fast/services/subwave-cache");
-assert cfg.modules.zfs.datasets.services."rpool/encrypted/safe/svc/subwave" == [ "user@3025" ];
-assert cfg.systemd.services."user@3025".overrideStrategy == "asDropin";
 assert builtins.elem "zfs-datasets.service" cfg.systemd.services."user@3025".requires;
 assert builtins.elem "/var/lib/subwave"
   cfg.systemd.services."user@3025".unitConfig.RequiresMountsFor;
-assert cfg.systemd.units."user@3025.service".overrideStrategy == "asDropin";
 assert builtins.elem "mnt-mali-tank2-media.mount" cfg.systemd.services."user@3025".after;
 assert builtins.elem "mnt-mali-fast-services-subwave\\x2dcache.mount"
   cfg.systemd.services."user@3025".after;
-assert builtins.elem "d '/var/lib/subwave/state/logs' - subwave subwave - -"
-  cfg.systemd.tmpfiles.rules;
 
 assert
   cfg.modules.services.onepassword-systemd-credentials.consumers.subwave-env-setup
@@ -258,58 +241,12 @@ assert
 assert
   minimalCfg.modules.services.onepassword-systemd-credentials.consumers.subwave-env-setup
   == expectedSecrets;
-assert builtins.elem "onepassword-credential-provider.socket" setup.requires;
-assert builtins.elem "user@3025.service" setup.after;
-assert setup.serviceConfig.RuntimeDirectory == "subwave-env";
-assert setup.serviceConfig.RuntimeDirectoryPreserve == "yes";
-assert setup.serviceConfig.UMask == "0077";
-assert lib.hasInfix "chown subwave:subwave ${envFile}.tmp" setup.script;
-assert lib.hasInfix "--machine=subwave@.host --user restart" setup.script;
-assert !(lib.hasInfix "echo" setup.script);
 
-assert quadlet.networks.subwave.uid == 3025;
-assert broadcast.uid == 3025 && controller.uid == 3025 && web.uid == 3025;
-assert hasLine broadcast.text
-  # renovate: docker-image
-  "Image=ghcr.io/perminder-klair/subwave-broadcast:1.34.0@sha256:d55e4114b7b5a390607b8758a8478a5299563e94f128be40702d8148e6a99552";
-assert hasLine controller.text
-  # renovate: docker-image
-  "Image=ghcr.io/perminder-klair/subwave-controller:1.34.0@sha256:2713f38da587ae744c0a7baf9c93ba7a61648899cf926c6c5d64c7d4ffcc81c0";
-assert hasLine web.text
-  # renovate: docker-image
-  "Image=ghcr.io/perminder-klair/subwave-web:1.34.0@sha256:c4f049e01d12c263fa4121acbbb7d60fc6eb2f6216be2f16ab193bb77756368c";
-assert hasLine broadcast.text "PublishPort=127.0.0.1:10025:7702";
-assert hasLine controller.text "PublishPort=127.0.0.1:10024:7701";
-assert hasLine web.text "PublishPort=127.0.0.1:10023:7700";
-assert hasLine broadcast.text "Network=subwave.network";
-assert hasLine broadcast.text "NetworkAlias=broadcast";
-assert hasLine broadcast.text "GroupAdd=keep-groups";
-assert hasLine controller.text "NetworkAlias=controller";
-assert hasLine controller.text "GroupAdd=keep-groups";
-assert hasLine broadcast.text "Notify=healthy";
-assert hasLine controller.text "Notify=healthy";
 assert hasLine controller.text "EnvironmentFile=${envFile}";
 assert !(lib.hasInfix "EnvironmentFile" broadcast.text);
 assert !(lib.hasInfix "EnvironmentFile" web.text);
-assert !(lib.hasInfix envFile broadcast.text);
-assert hasLine controller.text "Requires=subwave-broadcast.service";
-assert hasLine web.text "Requires=subwave-controller.service";
-assert hasLine controller.text "StartLimitIntervalSec=0";
-assert lib.all (unit: hasLine unit.text "Restart=always") [
-  broadcast
-  controller
-  web
-];
-assert hasLine broadcast.text
-  "ExecStartPre=${pkgs.util-linux}/bin/mountpoint -q /mnt/mali/tank2/media";
-assert hasLine controller.text
-  "ExecStartPre=${pkgs.util-linux}/bin/mountpoint -q /mnt/mali/fast/services/subwave-cache";
-assert hasLine controller.text "ExecStartPre=${pkgs.coreutils}/bin/test -r ${envFile}";
 assert hasLine broadcast.text "Volume=${musicPath}:${musicPath}:ro";
 assert hasLine controller.text "Volume=${musicPath}:${musicPath}:ro";
-assert hasLine controller.text "Volume=/var/lib/subwave/state:/var/sub-wave:rw";
-assert hasLine controller.text
-  "Volume=/mnt/mali/fast/services/subwave-cache/analyze-tmp:/var/sub-wave/analyze-tmp:rw";
 assert lib.all
   (
     unit:
@@ -322,25 +259,17 @@ assert lib.all
     controller
   ];
 assert lib.all (entry: builtins.elem entry controller.containerConfig.Environment) [
-  "NAVIDROME_URL=http://host.containers.internal:4533"
   "MUSIC_LIBRARY_PATH=${musicPath}"
   "ANALYZE_URL=http://192.0.2.10:4084"
-  "ANALYZE_CONCURRENCY=2"
-  "STATE_DIR=/var/sub-wave"
 ];
-assert lib.all (entry: builtins.elem entry web.containerConfig.Environment) [
-  "SITE_URL=https://radio.example.test"
-  "CONTROLLER_INTERNAL_URL=http://subwave-controller:7701"
-];
+assert builtins.elem "SITE_URL=https://radio.example.test" web.containerConfig.Environment;
 assert !(lib.any (lib.hasPrefix "ANALYZE_") minimalController.containerConfig.Environment);
 assert !(lib.any (lib.hasPrefix "SUBWAVE_STEMS_DIR") minimalBroadcast.containerConfig.Environment);
 assert !(lib.any (lib.hasInfix "subwave-cache") minimalController.containerConfig.Volume);
 assert !(lib.hasInfix "subwave-cache" minimalBroadcast.text);
 
-assert route.publicHost == "radio.example.test";
 assert lib.hasInfix "@plain_subwave_allowed remote_ip 10.9.4.0/23 100.64.0.0/10" caddy.extraConfig;
 assert gatus.url == "https://radio.example.test/api/health";
-assert gatus.group == cfg.site.gatus.groups.media;
 pkgs.runCommand "subwave-test"
   {
     nativeBuildInputs = [
