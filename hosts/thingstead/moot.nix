@@ -53,13 +53,7 @@ in
     );
   };
 
-  modules.microvm-host.selfDeployedGuests = [ "outstead" ];
-  microvm.vms =
-    lib.genAttrs (lib.subtractLists config.modules.microvm-host.selfDeployedGuests steads)
-      (_: {
-        autostart = true;
-        restartIfChanged = true;
-      });
+  modules.microvm-host.selfDeployedGuests = steads;
 
   modules.services.onepassword-systemd-credentials = {
     enable = true;
