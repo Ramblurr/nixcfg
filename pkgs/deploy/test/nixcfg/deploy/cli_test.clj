@@ -1218,6 +1218,37 @@
       (world/deploy w ["--direct" "collect" "peirce"] :env as-agent)
       (is (= "unknown" (:outcome (second (world/records w))))))))
 
+(deftest ignores-an-invalid-direct-record-and-leaves-it
+  (let [main   #(world/git-rev % "main")
+        seed   (fn [w] {:id "r1" :target "peirce" :machine "peirce" :kind "host" :action "switch" :revision {:sha (main w)}
+                        :by {:actor "agent" :label "t3 thread-9"} :path "direct" :reached "verify" :outcome "succeeded"
+                        :finishedAt "2026-12-02T00:00:00Z"})
+        file   #(fs/path % "state" "nixcfg-deploy" "direct" "r1.json")
+        leave! (fn [w text] (fs/create-dirs (fs/parent (file w))) (spit (str (file w)) text))]
+    (doseq [[label text invalid?] [["not JSON" (constantly "{\"id\": \"r1\",") true]
+                                   ["not an object" (constantly "[\"r1\"]") true]
+                                   ["another run's id" #(json/generate-string (assoc (seed %) :id "r9")) true]
+                                   ["another deploy of the run" #(json/generate-string (assoc (seed %) :target "dewey")) false]]]
+      (testing label
+        (testing "with the run's unit loaded, collect --record-only takes the run from the unit"
+          (let [{:keys [w]} (world-with)
+                text (text w)]
+            (leave! w text)
+            (world/unit! w "peirce" (activation w "switch" "peirce" "r1" :path "direct") :done 0)
+            (is (= ["unknown" "r1" "unknown" "peirce"] ((juxt first second #(:outcome (nth % 2)) #(:target (nth % 2))) (observe w "r1"))))
+            (is (= text (slurp (str (file w)))) "the file stays for a person to look at")))
+        (when invalid?
+          (testing "--direct collect collects the other runs and leaves the file"
+            (let [{:keys [w]} (world-with)
+                  text (text w)]
+              (leave! w text)
+              (leave-direct-record! w "r2" "peirce" "peirce")
+              (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "peirce"] :env as-agent)]
+                (is (= 0 exit) (str/join "\n" lines))
+                (is (some #(str/starts-with? % "warning   ignoring direct record ") lines) (str/join "\n" lines)))
+              (is (= text (slurp (str (file w)))))
+              (is (= "unknown" (:outcome (json/parse-string (slurp (str (fs/parent (file w)) "/r2.json")) true)))))))))))
+
 (deftest collects-nothing-for-casey-unattended
   (let [{:keys [w]} (world-with :target {:approval "casey"})
         desc (activation w "switch" "peirce" "r1")]

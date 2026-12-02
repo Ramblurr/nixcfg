@@ -170,15 +170,24 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (spit (str tmp) (json/generate-string record {:pretty true}))
     (fs/move tmp file {:replace-existing true :atomic-move true})))
 
+(defn- read-direct-file
+  "Returns the direct record in `file`, or nil when it is not a JSON object whose id is the file's
+  name. Says so and leaves such a file in place, for a person to look at."
+  [file]
+  (let [record (try (json/parse-string (slurp (str file)) true) (catch Exception _ nil))]
+    (if (and (map? record) (= (str (fs/file-name file)) (str (:id record) ".json")))
+      record
+      (do (say "warning" (str "ignoring direct record " file ": not a run record named for its run id")) nil))))
+
 (defn- read-direct [id]
-  (when (fs/exists? (direct-file id)) (json/parse-string (slurp (direct-file id)) true)))
+  (when (fs/exists? (direct-file id)) (read-direct-file (direct-file id))))
 
 (defn- unfinished-direct
   "Returns the direct records of runs on `machine` that have no verdict and were not collected."
   [machine]
   (for [f (when (fs/exists? direct-dir) (sort (map str (fs/glob direct-dir "*.json"))))
-        :let [r (json/parse-string (slurp f) true)]
-        :when (and (= machine (:machine r)) (contains? #{nil "unknown"} (:outcome r)) (nil? (:collected r)))]
+        :let [r (read-direct-file f)]
+        :when (and r (= machine (:machine r)) (contains? #{nil "unknown"} (:outcome r)) (nil? (:collected r)))]
     r))
 
 (defn- make-io [say save clear?]

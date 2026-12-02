@@ -661,10 +661,15 @@
 (defn- unit-run-record
   "Returns the record of the run `described` by the ended activation unit `state`, with its target as
   the revision the unit names: a saved record with a verdict as it is, with `:kept? true`, else the
-  saved record or a new one, finished from the unit."
+  saved record or a new one, finished from the unit. A saved record of another deploy than the unit
+  names is not the run's."
   [conn state described {:keys [target-for record-for]} {:keys [say record-only?]}]
   (let [{:keys [id action target-name machine sha label path]} described
-        saved (record-for id)]
+        saved (let [r (record-for id)]
+                (if (= [target-name machine action] ((juxt :target :machine :action) r))
+                  r
+                  (do (when r (say "warning" (str "ignoring the saved record of run " id ": it names another deploy than " unit)))
+                      nil)))]
     (say "run" id)
     (if (#{"succeeded" "failed"} (:outcome saved))
       (do (say "result" (str (:outcome saved) ", as recorded"))
