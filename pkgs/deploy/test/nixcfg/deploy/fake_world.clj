@@ -6,9 +6,44 @@
    [babashka.fs :as fs]
    [babashka.process :as p]
    [cheshire.core :as json]
+   [clojure.java.io :as io]
    [clojure.string :as str]))
 
-(def local-host "quine")
+(def local-host "t-quine")
+
+(def guard-bin
+  "The directory of guards: each stands in for a command a test must never run for real, logs the call
+  to `$DEPLOY_TEST_GUARD` and exits 255. It is in the source tree, so it outlives every world."
+  (str (fs/parent (fs/path (.getPath (io/resource "guard-bin/guard"))))))
+
+(def guard-log
+  "Where the guards log a call that reached them, for this test run."
+  (str (fs/create-temp-file {:prefix "deploy-guard." :suffix ".log"})))
+
+(defn guard-hits
+  "Returns the calls that reached a guard in this test run."
+  []
+  (remove str/blank? (str/split-lines (slurp guard-log))))
+
+(def ^:private real-bin
+  "A directory of links to the commands on this process's PATH, without any a guard stands in for:
+  a world reaches the real ones only through it, so no real SSH, Nix or Swamp is on a world's PATH."
+  (delay
+    (let [dir     (fs/create-temp-dir {:prefix "deploy-real-bin."})
+          guarded (set (map (comp str fs/file-name) (fs/list-dir guard-bin)))]
+      (.addShutdownHook (Runtime/getRuntime) (Thread. #(fs/delete-tree dir)))
+      (doseq [d     (distinct (str/split (System/getenv "PATH") #":"))
+              :when (and (seq d) (fs/directory? d))
+              f     (fs/list-dir d)
+              :let  [n (str (fs/file-name f))]
+              :when (and (not (guarded n)) (fs/executable? f) (not (fs/exists? (fs/path dir n) {:nofollow-links true})))]
+        (fs/create-sym-link (fs/path dir n) f))
+      (str dir))))
+
+(defn world-path
+  "Returns the PATH of world `w`: its fakes, then the guards, then [[real-bin]]."
+  [w]
+  (str w "/bin:" guard-bin ":" @real-bin))
 
 (def ^:private rewrite
   "Maps a machine's paths into its directory `$W/m/$m`, undoing the map of the machine a script came through."
@@ -125,6 +160,10 @@
         " ln -sfn \"$(readlink current)\" booted; ln -sfn \"$(readlink toplevel)\" $W/m/vm-$n/run/current-system;"
         " echo \"$1 $n\" >> $W/vm-starts;;\n"
         "esac")})
+
+(def ^:private classpath
+  "This test run's classpath, absolute."
+  (str/join ":" (map #(str (fs/absolutize %)) (cp/split-classpath (cp/get-classpath)))))
 
 (defn- write-script! [file body]
   (fs/create-dirs (fs/parent file))
@@ -248,7 +287,7 @@
   runs it on a terminal of its own, as a person at a terminal would."
   [w args & {:keys [env window-ms tty?]}]
   (let [argv (concat (if window-ms
-                       ["bb" "--config" "/dev/null" "--classpath" (str/join ":" (map #(str (fs/absolutize %)) (cp/split-classpath (cp/get-classpath)))) "-e"
+                       ["bb" "--config" "/dev/null" "--classpath" classpath "-e"
                         (str "(require 'nixcfg.deploy.main)"
                              "(alter-var-root #'nixcfg.deploy.remote/reconnect-ms (constantly " window-ms "))"
                              "(apply nixcfg.deploy.main/-main *command-line-args*)")]
@@ -256,7 +295,8 @@
                      args)]
     (apply p/process {:dir       (str (fs/path w "repo"))
                       :extra-env (merge {"W"                w
-                                         "PATH"             (str w "/bin:" (System/getenv "PATH"))
+                                         "PATH"             (world-path w)
+                                         "DEPLOY_TEST_GUARD" guard-log
                                          "XDG_STATE_HOME"   (str w "/state")
                                          "XDG_RUNTIME_DIR"  (str w "/runtime")
                                          "T3CODE_THREAD_ID" ""
@@ -282,3 +322,4 @@
     (if (fs/exists? dir)
       (vec (for [f (sort (map str (fs/glob dir "*.json")))] (json/parse-string (slurp f) true)))
       [])))
+

@@ -13,8 +13,10 @@ pkgs.runCommand "fleet-deploy-cli"
   ''
     export HOME="$TMPDIR"
     bb --config /dev/null --classpath ${../pkgs/deploy/src}:${../pkgs/deploy/test} -e "
-      (require 'clojure.test 'nixcfg.deploy.cli-test 'nixcfg.deploy.engine-test)
-      (let [r (clojure.test/run-tests 'nixcfg.deploy.cli-test 'nixcfg.deploy.engine-test)]
-        (System/exit (+ (:fail r) (:error r))))"
+      (require 'clojure.test 'nixcfg.deploy.cli-test 'nixcfg.deploy.engine-test 'nixcfg.deploy.fake-world)
+      (let [r    (clojure.test/run-tests 'nixcfg.deploy.cli-test 'nixcfg.deploy.engine-test)
+            hits (nixcfg.deploy.fake-world/guard-hits)]
+        (run! println hits)
+        (System/exit (+ (:fail r) (:error r) (count hits))))"
     touch "$out"
   ''

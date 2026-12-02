@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stands in for a command a test must never run for real. The fake world puts this directory on PATH
+# after its fakes and before every real directory, so a call its fakes miss ends here.
+msg="real $(basename "$0") reached from a test: $*"
+[ -z "$DEPLOY_TEST_GUARD" ] || printf '%s\n' "$msg" >> "$DEPLOY_TEST_GUARD"
+printf '%s\n' "$msg" >&2
+exit 255
