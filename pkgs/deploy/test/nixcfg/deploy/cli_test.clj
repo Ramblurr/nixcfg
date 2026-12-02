@@ -117,17 +117,19 @@
       (is (= "peirce is busy: deploy switch peirce run r1 by casey via swamp" (line lines "error")))
       (is (not (fs/exists? (fs/path w "activations")))))))
 
-(deftest refuses-a-leftover-activation-and-collects-it
+(deftest refuses-a-finished-activation-of-another-run-until-it-is-collected
   (let [{:keys [w old]} (world-with)]
     (world/unit! w "peirce" "deploy switch peirce run r1 by t3 thread-9 via swamp" :done 0)
     (let [{:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)]
       (is (= 75 exit))
-      (is (= "deploy --direct collect peirce" (line lines "next"))))
+      (is (= "peirce is busy: deploy switch peirce run r1 by t3 thread-9 via swamp" (line lines "error")))
+      (is (= "deploy --direct collect peirce once that deploy has ended" (line lines "next"))))
     (testing "collect needs --direct"
       (is (= 1 (:exit (world/deploy w ["collect" "peirce"] :env as-agent)))))
     (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "peirce"] :env as-agent)
           collected (some #(when (= "r1" (:id %)) %) (world/records w))]
       (is (= 0 exit))
+      (is (= "do not collect while the deploy that started this activation may still run" (line lines "warning")))
       (is (= "unknown" (line lines "result")))
       (is (= {:id "r1" :target "peirce" :machine "peirce" :action "switch" :by {:actor "agent" :label "t3 thread-9"}
               :path "swamp" :outcome "unknown" :systems {:after {:current old :profile old}}}
@@ -376,7 +378,6 @@
         first-run (world/start w (into ["switch" "peirce"] direct) :env as-agent)]
     (while (and (not (fs/exists? (fs/path w "units-held"))) (.isAlive (:proc first-run))) (Thread/sleep 100))
     (is (= 75 (:exit (world/deploy w (into ["switch" "peirce"] direct) :env as-agent))))
-    (is (= 75 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
     (spit (str (fs/path w "release-units")) "")
     (is (= 0 (:exit @first-run)) (:out @first-run))
     (is (= "succeeded" (:outcome (record-of w (:out @first-run)))))

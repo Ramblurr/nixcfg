@@ -194,9 +194,8 @@ pkgs.testers.runNixOSTest {
         target.succeed("touch /run/release")
         target.wait_until_succeeds("systemctl show -p SubState nixcfg-activate.service | grep -q exited", timeout=60)
         killed = records()[-1]
-        status, output = deploy("collect target")
-        assert status == 75, output
-        target.succeed("touch -d '-1 hour' /run/nixcfg-activate.lease")
+        status, output = deploy("test target")
+        assert status == 75 and "deploy --direct collect target" in output, output
         status, output = deploy("collect target")
         assert status == 0, output
         record = records()[-1]

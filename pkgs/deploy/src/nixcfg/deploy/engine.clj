@@ -215,10 +215,6 @@
 
 (def ^:private transitional #{"activating" "deactivating" "reloading"})
 
-(def ^:private lease "/run/nixcfg-activate.lease")
-
-(def ^:private lease-age (str "$(( $(date +%s) - $(stat -c %Y " lease " 2>/dev/null || echo 0) ))"))
-
 (def ^:private lock "exec 9>>/run/nixcfg-activate.lock\nflock 9\n")
 
 (defn- if-run
@@ -227,13 +223,11 @@
   (str "case " subject " in *" (q (str " run " id " by ")) "*) " body ";; esac\n"))
 
 (defn- unit-state
-  "Reads the activation unit's properties, its output lines, and the seconds
-  since its run last answered (`LeaseAge`). Run `owner` renews its lease."
-  [conn & {:keys [owner] :as opts}]
+  "Reads the activation unit's properties and its output lines."
+  [conn & {:as opts}]
   (let [[props journal] (str/split (remote/exec! conn (str "p=$(systemctl show -p LoadState,ActiveState,Result,ExecMainStatus,"
                                                            "InvocationID,Description " unit ") || exit 1\n"
-                                                           (when owner (if-run "\"$p\"" owner (str "touch " lease)))
-                                                           "printf '%s\\nLeaseAge=%s\\n--journal--\\n' \"$p\" " lease-age "\n"
+                                                           "printf '%s\\n--journal--\\n' \"$p\"\n"
                                                            "inv=$(printf '%s\\n' \"$p\" | sed -n 's/^InvocationID=//p')\n"
                                                            "[ -z \"$inv\" ] || journalctl --no-pager --quiet --output=cat "
                                                            "_SYSTEMD_INVOCATION_ID=$inv 2>/dev/null || true")
@@ -248,22 +242,17 @@
 
 (defn- run-of [state] (second (re-find #" run (\S+) by " (str (state "Description")))))
 
-(defn- idle-s [] (+ 60 (quot remote/reconnect-ms 1000)))
-
-(defn- abandoned? [state] (and (not (running? state)) (>= (parse-long (state "LeaseAge" "0")) (idle-s))))
-
 (defn- unit-record [state]
   {:name unit :invocationId (state "InvocationID") :result (state "Result")
    :exitStatus (some-> (state "ExecMainStatus") parse-long)})
 
 (defn- clear-unit!
   "Stops and resets the activation unit in one step on the machine if it is
-  run `id`'s, and with `abandoned` only if that run went silent. Returns whether it did."
-  [conn id abandoned]
+  run `id`'s. Returns whether it did."
+  [conn id]
   (str/includes? (:out (remote/run conn (str lock (if-run (str "\"$(systemctl show -p Description --value " unit ")\"") id
-                                                          (str (when abandoned (str "[ " lease-age " -ge " (idle-s) " ] || exit 0; "))
-                                                               "systemctl stop " unit "; systemctl reset-failed " unit
-                                                               " 2>/dev/null; rm -f " lease "; echo cleared")))))
+                                                          (str "systemctl stop " unit "; systemctl reset-failed " unit
+                                                               " 2>/dev/null; echo cleared")))))
                  "cleared"))
 
 (defn- succeeded? [state] (= ["active" "success" "0"] (map state ["ActiveState" "Result" "ExecMainStatus"])))
@@ -275,7 +264,7 @@
   (let [stop?   #(>= @interrupts 2)
         machine (:machine conn)]
     (loop [shown 0 deadline (+ (remote/now-ms) remote/reconnect-ms) seen? false]
-      (let [state (try (unit-state conn {:owner id :deadline deadline :give-up? stop?})
+      (let [state (try (unit-state conn {:deadline deadline :give-up? stop?})
                        (catch clojure.lang.ExceptionInfo _ nil))
             mine? (and state (= id (run-of state)))]
         (when mine?
@@ -291,7 +280,7 @@
           (not mine?) (fail "unknown" (str unit " of this run is gone from " machine))
           (not (#{"active" "failed"} (state "ActiveState")))
           (do (Thread/sleep 2000) (recur (count (:lines state)) (+ (remote/now-ms) remote/reconnect-ms) true))
-          :else (let [budget {:owner id :deadline (min deadline (+ (remote/now-ms) 10000)) :give-up? stop?}
+          :else (let [budget {:deadline (min deadline (+ (remote/now-ms) 10000)) :give-up? stop?}
                       final  (try (remote/run conn "journalctl --sync" budget)
                                   (unit-state conn budget)
                                   (catch clojure.lang.ExceptionInfo _ state))
@@ -349,8 +338,7 @@
                                                  " --setenv=PATH --no-block --description="
                                                  (q (str "deploy " action " " (:name target) " run " (:id rec)
                                                          " by " (get-in rec [:by :label]) " via " (:path rec)))
-                                                 " -- /bin/sh -c " (q (str/replace (unit-script target action steps extra) "$" "$$"))
-                                                 " && touch " lease)
+                                                 " -- /bin/sh -c " (q (str/replace (unit-script target action steps extra) "$" "$$")))
                                        {:once? true})]
     (when-not (#{0 124 255} exit)
       (fail "failed-before-activation" (str "could not start " unit ": " (str/trim err))
@@ -418,14 +406,12 @@
     (when (seq failures) (fail "failed" (first failures)))))
 
 (defn- refuse-busy!
-  "Refuses a loaded activation unit: busy while its run lives, left over after."
+  "Refuses a machine whose activation unit is loaded: another run holds it."
   [conn machine]
   (let [state (unit-state conn)]
     (when (= "loaded" (state "LoadState"))
-      (let [left? (abandoned? state)]
-        (fail "failed-before-activation"
-              (str machine (if left? " has a leftover activation: " " is busy: ") (state "Description"))
-              {:exit 75 :next (when left? (str "deploy --direct collect " machine))})))))
+      (fail "failed-before-activation" (str machine " is busy: " (state "Description"))
+            {:exit 75 :next (when-not (running? state) (str "deploy --direct collect " machine " once that deploy has ended"))}))))
 
 (defn run-target!
   "Deploys `target` with `action` from built paths and run `record`. Returns `{:record :exit}`."
@@ -471,7 +457,7 @@
           {:record (update! assoc :outcome outcome :error (or (ex-message e) (str e)) :finishedAt (str (java.time.Instant/now)))
            :exit   (or exit 1)}))
       (finally
-        (when @ended (clear-unit! conn (:id @rec) false))
+        (when @ended (clear-unit! conn (:id @rec)))
         (remote/close! conn)))))
 
 (defn collect!
@@ -482,12 +468,13 @@
   (let [machine (:machine host)
         conn    (remote/connect machine (:ssh host))]
     (try
+      (say "warning" "do not collect while the deploy that started this activation may still run")
       (let [state (unit-state conn)
             [_ action target-name id label path] (re-find #"^deploy (\S+) (\S+) run (\S+) by (.+) via (\S+)$"
                                                           (str (state "Description")))]
         (cond
           (not= "loaded" (state "LoadState")) (do (say "collect" (str "no leftover activation on " machine)) {:exit 0})
-          (not (abandoned? state)) (do (say "busy" machine) (say "holder" (state "Description")) {:exit 75})
+          (running? state) (do (say "busy" machine) (say "holder" (state "Description")) {:exit 75})
           (nil? id) (do (say "refused" (str "not a deploy activation: " (state "Description"))) {:exit 1})
           :else
           (let [target (target-for target-name)
@@ -505,7 +492,7 @@
                            (assoc-in [:systems :after] (facts-now conn target)))]
             (doseq [line (take-last 20 (:lines state))] (say "log" line))
             (save record)
-            (when-not (clear-unit! conn id true) (say "collect" (str "run " id " answered again; its unit stays")))
+            (when-not (clear-unit! conn id) (say "collect" (str "run " id " answered again; its unit stays")))
             (say "run" id)
             (say "result" (:outcome record))
             {:record record :exit 0})))
