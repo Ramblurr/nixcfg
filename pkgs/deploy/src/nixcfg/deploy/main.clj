@@ -42,9 +42,24 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                  (repeat {}))
          {:direct {:coerce :boolean} :show-trace {:coerce :boolean} :help {:alias :h :coerce :boolean}}))
 
+(def ^:dynamic *json-events*
+  "True in an engine command, whose output is JSON lines for the Swamp method."
+  false)
+
 (defn say [label text]
-  (println (str (format "%-9s" label) " " text))
+  (println (if *json-events* (json/generate-string {:label label :text text}) (str (format "%-9s" label) " " text)))
   (flush))
+
+(def dispositions
+  "The exit code of each answer an engine command ends with."
+  {"succeeded" 0 "cleared" 0 "fenced" 0 "no-unit" 0 "failed" 1 "unknown" 1 "needs-casey" 2 "busy" 75})
+
+(defn- answer
+  "Prints an engine command's last line, its `disposition` of run `run-id` with run `record`, and
+  returns `exit`, by default the disposition's."
+  [disposition run-id record & [exit]]
+  (println (json/generate-string {:disposition disposition :runId run-id :record record}))
+  (or exit (dispositions disposition)))
 
 (defn- stop! [exit & lines]
   (doseq [[label text] (partition 2 lines)] (say label text))
@@ -191,30 +206,31 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                 0 (map vector ts approval)))
       (do (when (= action "diff") (doseq [t ts] (say "target" (:name t)) (engine/diff! t say))) 0))))
 
+(def ^:private outcome-dispositions
+  {"succeeded" "succeeded" "failed" "failed" "failed-before-activation" "failed" "unknown" "unknown"})
+
 (defn- engine-entry
-  "Runs one target for the Swamp method. Prints JSON lines: events, the run record each time it is
-  saved, and the final run record last."
+  "Runs one target for the Swamp method. Prints JSON lines: events, `{progress}` with the run record
+  each time it is saved, and the disposition with the final record last."
   [{:keys [target-json action run-id by actor revision path reason]}]
   (when-not (:sha (some-> revision (json/parse-string true)))
     (stop! 1 "error" "engine needs --revision with the deployed commit's sha"))
   (let [target (json/parse-string (slurp target-json) true)
-        out    #(println (json/generate-string %))
         record (engine/new-record target action {:id run-id :by {:actor (or actor "agent") :label by}
                                                  :rev (json/parse-string revision true)
                                                  :path (or path "swamp") :reason reason})
         {:keys [record exit]} (engine/run-target! target action record
-                                                  (make-io (fn [label text] (out {:label label :text text})) out false))]
-    (out record)
-    exit))
+                                                  (make-io say #(println (json/generate-string {:progress %})) false))]
+    (answer (if (= 75 exit) "busy" (outcome-dispositions (:outcome record))) run-id record exit)))
 
 (defn- engine-clear
-  "Clears the ended activation unit of a run whose record the Swamp method has stored. Exits 0 when
-  no unit of that run is left: cleared, none loaded, or another run's."
+  "Clears the ended activation unit of a run whose record the Swamp method has stored. Answers
+  `cleared` when no unit of that run is left: cleared, none loaded, or another run's."
   [{:keys [machine ssh run-id]}]
   (when-not (and machine run-id) (stop! 1 "error" "engine-clear needs --machine and --run-id"))
   (let [result (engine/clear! machine (or ssh machine) run-id)]
-    (println (json/generate-string {:label "cleanup" :text (if result (name result) "unknown")}))
-    (case result (:cleared :absent :foreign) 0 :running 75 1)))
+    (say "cleanup" (if result (name result) "unknown"))
+    (answer (case result (:cleared :absent :foreign) "cleared" :running "busy" :kept "failed" "unknown") run-id nil)))
 
 (defn- collect [machine]
   (let [by     (who)
@@ -228,25 +244,40 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (doseq [r records] (say-saved (:id r)))
     exit))
 
+(defn- engine-command
+  "Runs engine command `command` with the options of `args`, for the Swamp method: its events print
+  as JSON lines, and it returns the exit code of the disposition it answers. One that throws, or
+  whose `args` do not parse, answers `failed`."
+  [command args]
+  (binding [*json-events* true]
+    (let [{:keys [opts] :as parsed} (try (cli/parse-args args {:spec spec :restrict (keys spec)})
+                                         (catch Exception e {:error e}))]
+      (try (if-let [e (:error parsed)] (throw e) (command opts))
+           (catch Exception e
+             (when-not (:said (ex-data e)) (say "error" (or (ex-message e) (str e))))
+             (answer "failed" (:run-id opts) nil))))))
+
+(def ^:private engine-commands {"engine" engine-entry "engine-clear" engine-clear})
+
 (defn run
   "Runs the command line `args` and returns the exit code."
   [args]
-  (try
-    (let [{:keys [args opts]} (cli/parse-args args {:spec spec :restrict (keys spec)})
-          [command & names] args]
-      (cond
-        (or (:help opts) (nil? command)) (do (println usage) 0)
-        (= "engine" command) (engine-entry opts)
-        (= "engine-clear" command) (engine-clear opts)
-        (= "collect" command) (if (and (:direct opts) (= 1 (count names)))
-                                (collect (first names))
-                                (stop! 1 "refused" "use deploy --direct collect <machine>"))
-        (not (or (changes command) (#{"diff" "build"} command))) (stop! 1 "error" (str "unknown command " command))
-        (empty? names) (stop! 1 "error" (str command " needs a target"))
-        :else (deploy! command names opts)))
-    (catch clojure.lang.ExceptionInfo e
-      (when-not (:said (ex-data e)) (say "error" (ex-message e)))
-      (:exit (ex-data e) 1))))
+  (if-let [command (engine-commands (first args))]
+    (engine-command command (rest args))
+    (try
+      (let [{:keys [args opts]} (cli/parse-args args {:spec spec :restrict (keys spec)})
+            [command & names] args]
+        (cond
+          (or (:help opts) (nil? command)) (do (println usage) 0)
+          (= "collect" command) (if (and (:direct opts) (= 1 (count names)))
+                                  (collect (first names))
+                                  (stop! 1 "refused" "use deploy --direct collect <machine>"))
+          (not (or (changes command) (#{"diff" "build"} command))) (stop! 1 "error" (str "unknown command " command))
+          (empty? names) (stop! 1 "error" (str command " needs a target"))
+          :else (deploy! command names opts)))
+      (catch clojure.lang.ExceptionInfo e
+        (when-not (:said (ex-data e)) (say "error" (ex-message e)))
+        (:exit (ex-data e) 1)))))
 
 (defn -main [& args]
   (System/exit (run args)))

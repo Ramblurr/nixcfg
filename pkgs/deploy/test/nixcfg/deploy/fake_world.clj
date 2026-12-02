@@ -216,33 +216,39 @@
 
 (defn log-lines [w] (remove str/blank? (str/split-lines (slurp (str (fs/path w "log"))))))
 
+(defn- quoted [s] (str "'" (str/replace (str s) "'" "'\\''") "'"))
+
 (defn start
   "Starts the `deploy` command in the world's checkout without waiting for it.
-  With `window-ms`, runs it from source with that SSH reconnect window."
-  [w args & {:keys [env window-ms]}]
-  (apply p/process {:dir       (str (fs/path w "repo"))
-                    :extra-env (merge {"W"                w
-                                       "PATH"             (str w "/bin:" (System/getenv "PATH"))
-                                       "XDG_STATE_HOME"   (str w "/state")
-                                       "T3CODE_THREAD_ID" ""
-                                       "DEPLOY_BY"        ""}
-                                      env)
-                    :in        ""
-                    :out       :string
-                    :err       :string}
-         (concat (if window-ms
-                   ["bb" "--config" "/dev/null" "--classpath" (str/join ":" (map #(str (fs/absolutize %)) (cp/split-classpath (cp/get-classpath)))) "-e"
-                    (str "(require 'nixcfg.deploy.main)"
-                         "(alter-var-root #'nixcfg.deploy.remote/reconnect-ms (constantly " window-ms "))"
-                         "(apply nixcfg.deploy.main/-main *command-line-args*)")]
-                   [(System/getenv "DEPLOY")])
-                 args)))
+  With `window-ms`, runs it from source with that SSH reconnect window. With `tty?`,
+  runs it on a terminal of its own, as a person at a terminal would."
+  [w args & {:keys [env window-ms tty?]}]
+  (let [argv (concat (if window-ms
+                       ["bb" "--config" "/dev/null" "--classpath" (str/join ":" (map #(str (fs/absolutize %)) (cp/split-classpath (cp/get-classpath)))) "-e"
+                        (str "(require 'nixcfg.deploy.main)"
+                             "(alter-var-root #'nixcfg.deploy.remote/reconnect-ms (constantly " window-ms "))"
+                             "(apply nixcfg.deploy.main/-main *command-line-args*)")]
+                       [(System/getenv "DEPLOY")])
+                     args)]
+    (apply p/process {:dir       (str (fs/path w "repo"))
+                      :extra-env (merge {"W"                w
+                                         "PATH"             (str w "/bin:" (System/getenv "PATH"))
+                                         "XDG_STATE_HOME"   (str w "/state")
+                                         "T3CODE_THREAD_ID" ""
+                                         "DEPLOY_BY"        ""}
+                                        env)
+                      :in        ""
+                      :out       :string
+                      :err       :string}
+           (if tty?
+             ["script" "-qefc" (str/join " " (map quoted argv)) "/dev/null"]
+             argv))))
 
 (defn deploy
   "Runs the `deploy` command in the world's checkout. Returns `{:exit :out :err :lines}`."
   [w args & opts]
   (let [{:keys [exit out err]} @(apply start w args opts)]
-    {:exit exit :out out :err err :lines (str/split-lines out)}))
+    {:exit exit :out out :err err :lines (str/split-lines (str/replace out "\r" ""))}))
 
 (defn records
   "Returns the direct run records the world's deploys saved, oldest first."

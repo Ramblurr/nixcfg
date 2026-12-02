@@ -291,30 +291,79 @@
     (when (fs/exists? (fs/path d "state"))
       (mapv #(str/trim (slurp (str (fs/path d %)))) ["desc" "state"]))))
 
+(def ^:private disposition-exits
+  {"succeeded" 0 "cleared" 0 "fenced" 0 "no-unit" 0 "failed" 1 "unknown" 1 "needs-casey" 2 "busy" 75})
+
+(defn- answer
+  "Returns the disposition that engine command result `r` ends with, as `[disposition runId record exit]`,
+  after checking that every line before it is an event or a progress record."
+  [{:keys [exit lines] :as r}]
+  (let [[last-line & earlier] (reverse (map #(try (json/parse-string % true) (catch Exception _ %)) lines))]
+    (is (every? #(or (= #{:label :text} (set (keys %))) (= #{:progress} (set (keys %)))) earlier) (:out r))
+    (is (= #{:disposition :runId :record} (set (keys last-line))) (:out r))
+    (is (contains? disposition-exits (:disposition last-line)))
+    [(:disposition last-line) (:runId last-line) (:record last-line) exit]))
+
+(defn- engine
+  "Runs the engine entry for target `name` with run id `id`, as the Swamp method does."
+  [w name id & opts]
+  (apply world/deploy w ["engine" "--target-json" (str (fs/path w "targets" (str name ".json"))) "--action" "switch"
+                         "--run-id" id "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"]
+         opts))
+
 (deftest runs-one-target-for-the-swamp-method
   (let [{:keys [w new]} (world-with)
-        target (str (fs/path w "targets" "peirce.json"))
-        {:keys [exit lines]} (world/deploy w ["engine" "--target-json" target "--action" "switch" "--run-id" "r9"
-                                              "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"])
-        events (map #(json/parse-string % true) lines)]
-    (is (= 0 exit))
-    (is (every? #(or (:id %) (= #{:label :text} (set (keys %)))) events))
+        {:keys [lines] :as result} (engine w "peirce" "r9")
+        [disposition run-id record exit] (answer result)]
+    (is (= ["succeeded" "r9" 0] [disposition run-id exit]))
     (is (some #(and (= "activate" (:reached %)) (get-in % [:unit :invocationId]) (get-in % [:systems :before :current]))
-              (filter :id (butlast events)))
+              (keep (comp :progress #(json/parse-string % true)) lines))
         "it prints the record each time it would save progress")
     (is (= {:id "r9" :path "swamp" :by {:actor "agent" :label "t3 thread-2"} :revision {:sha "abc"}
             :outcome "succeeded" :systems {:current new :profile new}}
-           (-> (select-keys (last events) [:id :path :by :revision :outcome :systems])
+           (-> (select-keys record [:id :path :by :revision :outcome :systems])
                (update :systems :after))))
     (is (= [] (world/records w)))
     (testing "the unit stays until the method clears it, by run id"
       (is (= ["deploy switch peirce rev abc run r9 by t3 thread-2 via swamp" "done"] (unit-files w "peirce")))
-      (let [clear #(world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" %])]
-        (is (= 0 (:exit (clear "r8"))))
+      (let [clear #(answer (world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" %]))]
+        (is (= ["cleared" "r8" nil 0] (clear "r8")))
         (is (some? (unit-files w "peirce")) "another run's unit stays")
-        (is (= 0 (:exit (clear "r9"))))
+        (is (= ["cleared" "r9" nil 0] (clear "r9")))
         (is (nil? (unit-files w "peirce")))
-        (is (= 0 (:exit (clear "r9"))) "a repeat finds nothing to clear")))))
+        (is (= ["cleared" "r9" nil 0] (clear "r9")) "a repeat finds nothing to clear")))))
+
+(deftest ends-every-engine-command-with-its-disposition
+  (testing "a busy machine"
+    (let [{:keys [w]} (world-with)]
+      (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :running nil)
+      (let [[disposition run-id record exit] (answer (engine w "peirce" "r2"))]
+        (is (= ["busy" "r2" 75 "failed-before-activation"] [disposition run-id exit (:outcome record)])))
+      (is (= ["busy" "r1" nil 75] (answer (world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" "r1"]))))))
+  (testing "an activation that fails"
+    (let [{:keys [w]} (world-with :new-opts {:exit 42})
+          [disposition _ record exit] (answer (engine w "peirce" "r3"))]
+      (is (= ["failed" 1 "failed"] [disposition exit (:outcome record)]))))
+  (testing "a failure before activation"
+    (let [{:keys [w]} (world-with)]
+      (spit (str (fs/path w "copy-fails")) "")
+      (let [[disposition _ record exit] (answer (engine w "peirce" "r4"))]
+        (is (= ["failed" 1 "failed-before-activation"] [disposition exit (:outcome record)])))))
+  (testing "a refusal before any record"
+    (let [{:keys [w]} (world-with)]
+      (is (= ["failed" "r5" nil 1]
+             (answer (world/deploy w ["engine" "--target-json" "/nonexistent.json" "--action" "switch" "--run-id" "r5"
+                                      "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"]))))
+      (is (= ["failed" "r5" nil 1]
+             (answer (world/deploy w ["engine" "--target-json" (str (fs/path w "targets" "peirce.json")) "--action" "switch"
+                                      "--run-id" "r5" "--by" "t3 thread-2"]))))
+      (is (= ["failed" nil nil 1] (answer (world/deploy w ["engine-clear" "--machine" "peirce"]))))
+      (is (= ["failed" nil nil 1] (answer (world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" "r5" "--bogus" "x"]))))))
+  (testing "a unit state it cannot read"
+    (let [{:keys [w]} (world-with)]
+      (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 0)
+      (spit (str (fs/path w "m" "peirce" "show-fails")) "")
+      (is (= ["unknown" "r1" nil 1] (answer (world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" "r1"])))))))
 
 (defn- finish-within
   "Waits up to `ms` for the started `proc`. Returns its result, or kills it and returns nil."
