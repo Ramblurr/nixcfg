@@ -50,6 +50,9 @@
                      "  if [ -e $W/hold-copy ]; then rm $W/hold-copy; touch $W/copy-held; while [ ! -e $W/release-copy ] && [ -d $W ]; do sleep 0.1; done; fi;;\n"
                      "store) [ ! -e $W/diff-fails ] || { echo 'error: path is not valid' >&2; exit 1; }; echo 'hello: 1.0 → 1.1';;\n"
                      "esac")
+   "remote-bin/mv"
+   (str "[ \"$(cat $W/interrupt-at 2>/dev/null)\" != \"$(basename \"$3\")\" ] || { rm $W/interrupt-at; exit 1; }\n"
+        "PATH=${PATH#*remote-bin:} exec mv \"$@\"")
    "remote-bin/nix-env"
    "ln -sfn \"$4\" \"$2\""
    "remote-bin/systemd-run"
@@ -103,7 +106,8 @@
         "'stop '*) [ ! -e $W/m/$MACHINE/stop-fails ] || exit 1; [ ! -e $d/pid ] || kill -TERM -- -$(cat $d/pid) 2>/dev/null; rm -rf $d;;\n"
         "'reset-failed '*) [ \"$(cat $d/state 2>/dev/null)/$(cat $d/status 2>/dev/null)\" = done/0 ] || [ ! -e $d/status ] || rm -rf $d;;\n"
         "'is-active '*) echo active;;\n"
-        "'restart '*|'start '*) n=${2#microvm@}; n=${n%.service}; cd $W/microvms/$n;"
+        "'restart '*|'start '*) [ \"$(cat $W/interrupt-at 2>/dev/null)\" != restart ] || { rm $W/interrupt-at; exit 1; }\n"
+        "  n=${2#microvm@}; n=${n%.service}; cd $W/microvms/$n;"
         " ln -sfn \"$(readlink current)\" booted; ln -sfn \"$(readlink toplevel)\" $W/m/vm-$n/run/current-system;"
         " echo \"$1 $n\" >> $W/vm-starts;;\n"
         "esac")})

@@ -71,24 +71,26 @@
        " readlink -e /run/current-system 2>/dev/null"))
 
 (defn- rollback-script
-  "Moves the runner links from `from` to `to` once `to` can boot a system. Restarts the
-  guest unless `to` was already current and is the runner its service last started."
+  "Moves the runner links from `from` to `to` once `to` can boot a system. First saves the pin on the
+  VM host, so that a retry resumes this move. Restarts the guest unless its service is active, booted
+  `to`, and the guest runs the system `to` boots."
   [target {:keys [from to]}]
-  (str "cd " (q (state-dir target)) "\n"
-       "sys=$(grep -o -m1 'init=/[^ ]*/init' " (q (str to "/bin/microvm-run")) " | sed 's,^init=,,; s,/init$,,')\n"
-       "[ -n \"$sys\" ] && [ -e \"$sys\" ] || { echo " (q (str "the old runner " to " has no system to boot")) " >&2; exit 1; }\n"
-       "swap() { ln -sfnT \"$1\" \"$2.new\"; mv -Tf \"$2.new\" \"$2\"; }\n"
-       "cur=$(readlink current)\n"
-       "if [ \"$cur\" = " (q from) " ]; then\n"
-       "  [ \"$(readlink old)\" = " (q to) " ] || { echo 'the old runner changed since the plan' >&2; exit 1; }\n"
-       "  swap " (q to) " current\n"
-       "  swap " (q from) " old\n"
-       "  ln -sfnT " (q from) " rollback-from\n"
-       "elif [ \"$cur\" != " (q to) " ]; then\n"
-       "  echo \"the current runner is $cur, not the planned one\" >&2; exit 1\n"
-       "fi\n"
-       "swap \"$sys\" toplevel\n"
-       "[ \"$cur\" = " (q to) " ] && [ \"$(readlink booted)\" = " (q to) " ] || systemctl restart " (guest-service target)))
+  (let [service (guest-service target)]
+    (str "cd " (q (state-dir target)) "\n"
+         "sys=$(grep -o -m1 'init=/[^ ]*/init' " (q (str to "/bin/microvm-run")) " | sed 's,^init=,,; s,/init$,,')\n"
+         "[ -n \"$sys\" ] && [ -e \"$sys\" ] || { echo " (q (str "the old runner " to " has no system to boot")) " >&2; exit 1; }\n"
+         "case \"$(readlink current) $(readlink old)\" in\n"
+         "  " (str/join "|" (map q [(str from " " to) (str to " " to) (str to " " from)])) ") ;;\n"
+         "  *) echo 'the runners changed since the plan' >&2; exit 1;;\n"
+         "esac\n"
+         "printf '%s\\n' " (q (str from " " to)) " > rollback-pin.new\n"
+         "mv -Tf rollback-pin.new rollback-pin\n"
+         "swap() { ln -sfnT \"$1\" \"$2.new\"; mv -Tf \"$2.new\" \"$2\"; }\n"
+         "swap " (q to) " current\n"
+         "swap " (q from) " old\n"
+         "swap \"$sys\" toplevel\n"
+         "[ \"$(systemctl is-active " service ")\" = active ] && [ \"$(readlink booted)\" = " (q to) " ]"
+         " && [ \"$(" (guest-system-cmd target) ")\" = \"$sys\" ] || systemctl restart " service)))
 
 (defn unit-script
   "Returns the shell script the activation unit runs for `steps`."
@@ -103,7 +105,7 @@
                              :hot-switch              (str (q (str (get-in target [:guest :switch :out]) "/bin/microvm-switch"))
                                                            " " (q (str "root@" (get-in target [:guest :vsock]))) " " action)
                              :install                 (str "bash -e <<'NIXCFG_INSTALL'\n" install-script "\nNIXCFG_INSTALL\n"
-                                                           "rm -f " (q (str (state-dir target) "/rollback-from")))
+                                                           "rm -f " (q (str (state-dir target) "/rollback-pin")))
                              :start                   (str "systemctl start " (guest-service target))
                              :restart                 (str "[ \"$(" (guest-system-cmd target) ")\" = " (q out)
                                                            " ] || systemctl restart " (guest-service target))
@@ -126,8 +128,9 @@
   whether booting `out` needs a reboot. Throws when the units cannot be read."
   [conn target out]
   (let [paths (if (guest? target)
-                (into {} (for [l ["current" "old" "toplevel" "rollback-from"]]
-                           [[:runner (keyword l)] (str "readlink " (q (str (state-dir target) "/" l)))]))
+                (into {[:runner :pin] (str "cat " (q (str (state-dir target) "/rollback-pin")) " 2>/dev/null")}
+                      (for [l ["current" "old" "toplevel"]]
+                        [[:runner (keyword l)] (str "readlink " (q (str (state-dir target) "/" l)))]))
                 {[:current] "readlink -e /run/current-system" [:profile] "readlink -e /nix/var/nix/profiles/system"})
         props (parse-props
                (remote/exec! conn
@@ -280,10 +283,13 @@
 (defn- seconds [start] (format "%.1f s" (/ (- (remote/now-ms) start) 1000.0)))
 
 (defn- rollback-pin
-  "Pins a guest rollback to exact runners and says them. A repeat keeps the last rollback's pin, never rolling forward."
-  [target {{:keys [current old] from :rollback-from} :runner} say]
-  (let [{:keys [to] :as pin} (cond (and from (= from old)) {:from old :to current}
-                                   old                     {:from current :to old}
+  "Pins a guest rollback to exact runners and says them. The pin saved on the VM host holds while the
+  runner links are as it left them before, during or after its move, so a retry resumes that move
+  and a repeat never rolls forward."
+  [target {{:keys [current old pin]} :runner} say]
+  (let [[from to] (some-> pin (str/split #" "))
+        {:keys [to] :as pin} (cond (and to (#{[from to] [to to] [to from]} [current old])) {:from from :to to}
+                                   old {:from current :to old}
                                    :else (fail "failed-before-activation" (str (:name target) " has no old runner to roll back to")))]
     (say "from" (:from pin))
     (say "to" (cond-> to (= to current) (str " (already current)")))

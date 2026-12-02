@@ -206,7 +206,8 @@
 (defn- guest-world
   "A world where guest `g` runs system b on VM host `dewey`, with runner b
   current and runner a old. `booted` names the runner its service last started.
-  With `same-system?`, runner a boots system b too, with less memory."
+  With `same-system?`, runner a boots system b too, with less memory. Its hot
+  switch activates system b in the guest."
   [& {:keys [booted same-system?] :or {booted "runner-b"}}]
   (let [w     (world/create)
         host  (world/system! w "host")
@@ -222,12 +223,15 @@
     (doseq [[link to] [["current" "runner-b"] ["old" "runner-a"] ["booted" booted]]]
       (fs/create-sym-link (fs/path state link) (fs/path w to)))
     (fs/create-sym-link (fs/path state "toplevel") sys-b)
+    (fs/create-dirs (fs/path w "switch" "bin"))
+    (spit (str (fs/path w "switch" "bin" "microvm-switch")) (str "#!/bin/sh\nexec ssh -n \"$1\" " sys-b "/bin/switch-to-configuration \"$2\"\n"))
+    (fs/set-posix-file-permissions (fs/path w "switch" "bin" "microvm-switch") "rwxr-xr-x")
     (world/targets! w [(world/host-target "dewey" host)
                        {:schema 1 :name "g" :kind "guest" :machine "dewey" :ssh "dewey" :approval "agent"
                         :activation "microvm-hot" :program nil
                         :system {:out sys-b :drv (str sys-b ".drv")}
                         :guest {:vsock "vm-g" :stateDir (str (fs/path w "microvms"))
-                                :switch {:out "/x/switch" :drv "/x/switch.drv"}
+                                :switch {:out (str (fs/path w "switch")) :drv (str (fs/path w "switch.drv"))}
                                 :install {:out "/x/install" :drv "/x/install.drv"}}}])
     {:w w :state state :runner-a (str (fs/path w "runner-a")) :runner-b (str (fs/path w "runner-b"))
      :sys-a sys-a :sys-b sys-b}))
@@ -672,3 +676,37 @@
       (is (= 0 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
       (is (= "unknown" (:outcome (first (world/records w)))))
       (is (nil? (unit-files w "peirce"))))))
+
+(defn- guest-state
+  "Returns the runner links of guest `g` and the system it runs."
+  [w state]
+  {:current  (str (fs/read-link (fs/path state "current")))
+   :old      (str (fs/read-link (fs/path state "old")))
+   :toplevel (str (fs/read-link (fs/path state "toplevel")))
+   :running  (str (fs/read-link (fs/path w "m" "vm-g" "run" "current-system")))})
+
+(deftest resumes-an-interrupted-guest-rollback
+  (doseq [boundary ["rollback-pin" "current" "old" "toplevel" "restart"]]
+    (testing (str "interrupted at " boundary)
+      (let [{:keys [w state runner-a runner-b sys-a]} (guest-world :booted "runner-a")
+            rollback #(world/deploy w (into ["rollback" "g"] direct) :env as-agent)]
+        (spit (str (fs/path w "interrupt-at")) boundary)
+        (is (= 1 (:exit (rollback))))
+        (let [{:keys [exit lines]} (rollback)]
+          (is (= 0 exit) (str/join "\n" lines))
+          (is (= runner-b (line lines "from")))
+          (is (str/starts-with? (line lines "to") runner-a)))
+        (is (= {:current runner-a :old runner-b :toplevel sys-a :running sys-a} (guest-state w state)))))))
+
+(deftest rolls-a-guest-back-again-after-a-test-switch
+  (let [{:keys [w state runner-a runner-b sys-a sys-b]} (guest-world)
+        rollback #(world/deploy w (into ["rollback" "g"] direct) :env as-agent)]
+    (is (= 0 (:exit (rollback))))
+    (let [{:keys [exit out]} (world/deploy w (into ["test" "g"] direct) :env as-agent)]
+      (is (= 0 exit) out))
+    (is (= sys-b (:running (guest-state w state))))
+    (let [{:keys [exit lines]} (rollback)]
+      (is (= 0 exit) (str/join "\n" lines))
+      (is (= [runner-b (str runner-a " (already current)")] [(line lines "from") (line lines "to")])))
+    (is (= {:current runner-a :old runner-b :toplevel sys-a :running sys-a} (guest-state w state)))
+    (is (= ["restart g" "restart g"] (str/split-lines (slurp (str (fs/path w "vm-starts"))))))))
