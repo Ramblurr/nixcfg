@@ -249,16 +249,22 @@
 
 (defn- clear-unit!
   "Stops and resets the activation unit if it is run `id`'s and has ended, in one step on the machine.
-  Returns `:cleared`, `:running` if it has not ended, `:kept` if it stays loaded, `:absent` if no unit
-  of run `id` is loaded, or nil without an answer. `locked?`: the caller holds the activation lock."
+  Answers only from a unit state it read: `:cleared`, `:kept` if it stays loaded, `:running` if it has
+  not ended, `:absent` if no unit is loaded, `:foreign` if another run's is. Returns nil when it cannot
+  tell. `locked?`: the caller holds the activation lock."
   [conn id & [locked?]]
-  (let [show #(str "\"$(systemctl show -p " % " --value " unit ")\"")
-        out  (:out (remote/run conn (str (when-not locked? lock) "case " (show "Description") " in *" (q (str " run " id " by ")) "*)\n"
-                                         "  case " (show "ActiveState") " in active|failed) ;; *) echo running; exit;; esac\n"
-                                         "  systemctl stop " unit "; systemctl reset-failed " unit " 2>/dev/null\n"
-                                         "  [ " (show "LoadState") " = not-found ] && echo cleared || echo kept;;\n"
-                                         "*) echo absent;;\nesac")))]
-    (some #(when (str/includes? out (name %)) %) [:cleared :running :kept :absent])))
+  (let [prop #(str "$(printf '%s\\n' \"$props\" | sed -n 's/^" % "=//p')")
+        out  (:out (remote/run conn (str (when-not locked? lock)
+                                         "props=$(systemctl show -p LoadState,ActiveState,Description " unit ") || exit 1\n"
+                                         "case \"" (prop "LoadState") "\" in not-found) echo absent; exit;; loaded) ;; *) exit 1;; esac\n"
+                                         "case \"" (prop "Description") "\" in\n"
+                                         "  *" (q (str " run " id " by ")) "*) ;;\n"
+                                         "  'deploy '*' rev '*' run '*' by '*' via '*) echo foreign; exit;;\n"
+                                         "  *) exit 1;;\nesac\n"
+                                         "case \"" (prop "ActiveState") "\" in active|failed) ;; *) echo running; exit;; esac\n"
+                                         "systemctl stop " unit "; systemctl reset-failed " unit " 2>/dev/null\n"
+                                         "[ \"$(systemctl show -p LoadState --value " unit ")\" = not-found ] && echo cleared || echo kept")))]
+    ({"cleared" :cleared "kept" :kept "running" :running "absent" :absent "foreign" :foreign} (str/trim out))))
 
 (defn- succeeded? [state] (= ["active" "success" "0"] (map state ["ActiveState" "Result" "ExecMainStatus"])))
 
@@ -484,7 +490,7 @@
         (say "result" (str (:outcome @rec) (when (zero? exit) (str " in " (seconds start)))))
         (cond (and (not saved?) (not= :none @activation))
               (say "next" (str "deploy --direct collect " machine " once " unit " has ended"))
-              (and saved? (= :ended @activation) clear? (not= :cleared (clear-unit! conn (:id @rec))))
+              (and saved? (= :ended @activation) clear? (not (#{:cleared :absent} (clear-unit! conn (:id @rec)))))
               (say "cleanup" (str unit " is still loaded on " machine)))
         {:record @rec :exit (if saved? exit 1) :saved? saved?})
       (finally (remote/close! conn)))))
@@ -521,9 +527,10 @@
   [conn id record say]
   (let [machine (:machine conn)]
     (case (clear-unit! conn id true)
-      :cleared {:record record :exit 0}
+      (:cleared :absent) {:record record :exit 0}
       :running (do (say "busy" (str machine " started " unit " again")) {:record record :exit 75})
-      (do (say "collect" (str unit " is still loaded on " machine)) {:record record :exit 1}))))
+      (:kept :foreign) (do (say "collect" (str unit " is still loaded on " machine)) {:record record :exit 1})
+      (do (say "collect" (str "cannot tell whether " unit " is still loaded on " machine)) {:record record :exit 1}))))
 
 (defn- collect-run!
   "Finishes the run `described` by the ended activation unit `state`, with its target as the

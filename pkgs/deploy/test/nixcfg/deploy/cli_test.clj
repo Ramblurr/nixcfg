@@ -745,3 +745,22 @@
               :systems {:after {:current sys-b :runner {:current runner-b :old runner-a}}}}
              (select-keys (first (world/records w)) [:id :kind :revision :outcome :systems])))
       (is (nil? (unit-files w "dewey"))))))
+
+(deftest clears-nothing-when-it-cannot-read-the-unit
+  (doseq [fault ["show-fails" "show-empty"]]
+    (testing fault
+      (let [{:keys [w]} (world-with)
+            desc (activation w "switch" "peirce" "r1")]
+        (world/unit! w "peirce" desc :done 0)
+        (spit (str (fs/path w "m" "peirce" fault)) "")
+        (is (= 1 (:exit (world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" "r1"]))))
+        (is (= [desc "done"] (unit-files w "peirce")))))))
+
+(deftest collects-a-unit-it-cleared-before-the-reply-was-lost
+  (let [{:keys [w]} (world-with)]
+    (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 0)
+    (spit (str (fs/path w "clear-peirce")) "lose")
+    (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "peirce"] :env as-agent)]
+      (is (= 0 exit) (str/join "\n" lines))
+      (is (= "unknown" (:outcome (first (world/records w)))))
+      (is (nil? (unit-files w "peirce"))))))

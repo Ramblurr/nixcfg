@@ -199,12 +199,13 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     exit))
 
 (defn- engine-clear
-  "Clears the ended activation unit of a run whose record the Swamp method has stored."
+  "Clears the ended activation unit of a run whose record the Swamp method has stored. Exits 0 when
+  no unit of that run is left: cleared, none loaded, or another run's."
   [{:keys [machine ssh run-id]}]
   (when-not (and machine run-id) (stop! 1 "error" "engine-clear needs --machine and --run-id"))
   (let [result (engine/clear! machine (or ssh machine) run-id)]
-    (println (json/generate-string {:label "cleanup" :text (if result (name result) "no answer")}))
-    (case result (:cleared :absent) 0 :running 75 1)))
+    (println (json/generate-string {:label "cleanup" :text (if result (name result) "unknown")}))
+    (case result (:cleared :absent :foreign) 0 :running 75 1)))
 
 (defn- collect [machine]
   (let [by     (who)
