@@ -32,9 +32,11 @@ For the Swamp method, each ending with a JSON disposition line
   engine-fence    Refuse a run any later activation, unless it has one already.
   collect M --record-only    Read a leftover activation without clearing it. With no
                              activation, --target T --revision SHA tells what T runs
-                             and whether M shows T's system (persisted).
-On a target that needs Casey (engine-clear and engine-fence: --approval casey),
-each answers needs-casey without a terminal and connects to nothing.
+                             and whether M shows T's system (persisted). --ssh ALIAS
+                             [--approval casey] route it as the run recorded.
+On a target that needs Casey, each answers needs-casey without a terminal and
+connects to nothing. engine-clear, engine-fence, and collect with --ssh, learn
+that from --approval casey.
 
 Options
   --direct        Deploy without Swamp: no Swamp lock, no Swamp record.
@@ -359,17 +361,19 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   Answers the record of the unit's run, `busy` while it runs, or with no unit, `no-unit` for run
   `--run-id`. Given the run's `--target` and `--revision` (a sha), that answer has what the target runs
   now as the record's systems after, its system as `targetSystem`, and whether the machine shows it as
-  `persisted`; each is null when unknown, and all are without `--target`. Writes no direct record. Refuses `--direct`, and `--record-only` other than true, so
-  that no spelling of it can clear a unit."
-  [{[command machine & more] :args {:keys [run-id record-only direct target] sha :revision :as opts} :opts}]
+  `persisted`; each is null when unknown, and all are without `--target`. With `--ssh`, reaches M
+  through that alias under the run's `--approval`, as engine-clear and engine-fence do, whatever main
+  now says of M; else as main has M. Writes no direct record. Refuses `--direct`, and `--record-only`
+  other than true, so that no spelling of it can clear a unit."
+  [{[command machine & more] :args {:keys [run-id record-only direct target ssh approval] sha :revision :as opts} :opts}]
   (when-not (and (= "collect" command) (true? record-only) (not direct) machine (empty? more))
-    (stop! 1 "error" "use deploy collect <machine> --record-only [--run-id ID [--target T --revision SHA]], without --direct"))
+    (stop! 1 "error" "use deploy collect <machine> --record-only [--run-id ID [--target T --revision SHA]] [--ssh ALIAS [--approval casey]], without --direct"))
   (when (contains? opts :run-id) (need! "collect --record-only" opts :run-id))
   (when (or target sha)
     (need! "collect --record-only" opts :run-id :target :revision)
     (when-not (re-matches #"[0-9a-f]{7,40}" sha)
       (stop! 1 "error" "collect --record-only needs --revision as a commit sha")))
-  (let [[host] (targets (revision nil) [machine])]
+  (let [host (if ssh {:machine machine :ssh ssh :approval approval} (first (targets (revision nil) [machine])))]
     (or (unattended-casey (:approval host) machine run-id)
         (let [{:keys [disposition run-id record boot-id persisted target-system]}
               (engine/collect! host {:target-for #(first (targets %2 [%1] true)) :record-for read-direct}

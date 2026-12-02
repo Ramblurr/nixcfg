@@ -1249,6 +1249,18 @@
               (is (= text (slurp (str (file w)))))
               (is (= "unknown" (:outcome (json/parse-string (slurp (str (fs/parent (file w)) "/r2.json")) true)))))))))))
 
+(deftest collects-for-swamp-through-the-route-and-policy-the-run-recorded
+  (let [{:keys [w]} (world-with)]
+    (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 0)
+    (world/targets! w [])
+    (testing "a machine main no longer names, reached through the run's SSH alias"
+      (is (= ["unknown" "r1" 1] (map (vec (observe w "r1" "--ssh" "peirce-lan")) [0 1 3])))
+      (is (some #(str/starts-with? % "ssh peirce-lan ") (world/log-lines w))))
+    (testing "the run's Casey policy, unattended"
+      (spit (str (fs/path w "log")) "")
+      (is (= ["needs-casey" "r1" nil 2] (observe w "r1" "--ssh" "peirce-lan" "--approval" "casey")))
+      (is (empty? (world/log-lines w))))))
+
 (deftest collects-nothing-for-casey-unattended
   (let [{:keys [w]} (world-with :target {:approval "casey"})
         desc (activation w "switch" "peirce" "r1")]
