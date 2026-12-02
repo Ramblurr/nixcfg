@@ -74,11 +74,12 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   {"succeeded" 0 "cleared" 0 "fenced" 0 "no-unit" 0 "failed" 1 "unknown" 1 "needs-casey" 2 "busy" 75})
 
 (defn- answer
-  "Prints an engine command's last line, its `disposition` of run `run-id` with run `record` and the
-  `:facts` of the machine, and returns `exit`, by default the disposition's."
+  "Returns an engine command's answer: as `:line`, its `disposition` of run `run-id` with run `record`
+  and the `:facts` of the machine, and as `:exit`, `exit`, by default the disposition's.
+  [[engine-command]] prints it as the command's last line."
   [disposition run-id record & {:keys [exit facts]}]
-  (println (json/generate-string (merge {:disposition disposition :runId run-id :record record} facts)))
-  (or exit (dispositions disposition)))
+  {:line (merge {:disposition disposition :runId run-id :record record} facts)
+   :exit (or exit (dispositions disposition))})
 
 (defn- stop! [exit & lines]
   (doseq [[label text] (partition 2 lines)] (say label text))
@@ -269,21 +270,24 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (str (fs/path runtime "nixcfg-deploy" (str "engine-" id ".pid")))))
 
 (defn- with-pid-file
-  "Calls `f` with this process's pid in run `id`'s [[engine-pid-file]], and removes the file when `f`
-  returns or the process ends. A pid file it cannot write is a warning: the fence still holds the run."
+  "Calls `f` with this process's pid in run `id`'s [[engine-pid-file]], and removes the file it wrote
+  when `f` returns or the process ends. A pid file it cannot write is a warning, as the fence still holds
+  the run, and one it cannot remove is a warning on stderr: neither changes what `f` returns."
   [id f]
   (let [file   (engine-pid-file id)
-        remove #(fs/delete-if-exists file)
-        hook   (Thread. ^Runnable remove)]
-    (try
-      (fs/create-dirs (fs/parent file))
-      (let [tmp (fs/create-temp-file {:dir (fs/parent file) :prefix (str ".engine-" id ".") :suffix ".tmp"})]
-        (spit (str tmp) (str (.pid (java.lang.ProcessHandle/current)) "\n"))
-        (fs/move tmp file {:replace-existing true :atomic-move true}))
-      (.addShutdownHook (Runtime/getRuntime) hook)
-      (catch Exception e (say "warning" (str "cannot write the engine pid file " file ": " (ex-message e)))))
+        remove #(try (fs/delete-if-exists file)
+                     (catch Exception e
+                       (binding [*out* *err*] (println "warning: cannot remove the engine pid file" file (ex-message e)))))
+        wrote? (try
+                 (fs/create-dirs (fs/parent file))
+                 (let [tmp (fs/create-temp-file {:dir (fs/parent file) :prefix (str ".engine-" id ".") :suffix ".tmp"})]
+                   (spit (str tmp) (str (.pid (java.lang.ProcessHandle/current)) "\n"))
+                   (fs/move tmp file {:replace-existing true :atomic-move true}))
+                 (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable remove))
+                 true
+                 (catch Exception e (say "warning" (str "cannot write the engine pid file " file ": " (ex-message e))) false))]
     (try (f)
-         (finally (remove)))))
+         (finally (when wrote? (remove))))))
 
 (defn- engine-entry
   "Runs one target for the Swamp method. Prints JSON lines: events, `{progress}` with the run record
@@ -329,16 +333,18 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 
 (defn- engine-command
   "Runs engine command `command` with `args` parsed, for the Swamp method: its events print as JSON
-  lines, and it returns the exit code of the disposition it answers. One that throws, or whose `args`
-  do not parse, answers `failed`, with its run id only when [[run-id?]] takes it."
+  lines, then the one [[answer]] it returns, last, and it returns that answer's exit code. One that
+  throws, or whose `args` do not parse, answers `failed`, with its run id only when [[run-id?]] takes it."
   [command args]
   (binding [*json-events* true]
     (let [{:keys [opts] :as parsed} (try (cli/parse-args args {:spec spec :restrict (keys spec)})
-                                         (catch Exception e {:error e}))]
-      (try (if-let [e (:error parsed)] (throw e) (command parsed))
-           (catch Exception e
-             (when-not (:said (ex-data e)) (say "error" (or (ex-message e) (str e))))
-             (answer "failed" (when (run-id? (:run-id opts)) (:run-id opts)) nil))))))
+                                         (catch Exception e {:error e}))
+          {:keys [line exit]} (try (if-let [e (:error parsed)] (throw e) (command parsed))
+                                   (catch Exception e
+                                     (when-not (:said (ex-data e)) (say "error" (or (ex-message e) (str e))))
+                                     (answer "failed" (when (run-id? (:run-id opts)) (:run-id opts)) nil)))]
+      (println (json/generate-string line))
+      exit)))
 
 (defn- engine-fence
   "Refuses run `run-id` any later submission on the machine, so that the Swamp method may record it as

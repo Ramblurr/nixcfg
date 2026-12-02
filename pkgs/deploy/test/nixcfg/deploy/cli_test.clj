@@ -414,6 +414,31 @@
       (is (= 0 (:exit @proc)) (:out @proc))
       (is (not (fs/exists? file))))))
 
+(defn- dispositions [out]
+  (filter #(:disposition (try (json/parse-string % true) (catch Exception _ nil))) (str/split-lines out)))
+
+(deftest answers-once-whatever-becomes-of-its-pid-file
+  (testing "a refused run whose pid file cannot be written"
+    (let [{:keys [w]} (world-with :target {:approval "casey"})
+          runtime     (fs/path w "runtime-is-a-file")
+          _           (spit (str runtime) "")
+          {:keys [out] :as result} (engine w "peirce" "r1" :env {"XDG_RUNTIME_DIR" (str runtime)})]
+      (is (= 1 (count (dispositions out))) out)
+      (is (= ["needs-casey" "r1" nil 2] (answer result)))))
+  (testing "a completed run whose pid file cannot be removed"
+    (let [{:keys [w]} (world-with)
+          _    (spit (str (fs/path w "hold-copy")) "")
+          proc (world/start w ["engine" "--target-json" (str (fs/path w "targets" "peirce.json")) "--action" "switch"
+                               "--run-id" "r2" "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"])]
+      (while (and (not (fs/exists? (fs/path w "copy-held"))) (.isAlive (:proc proc))) (Thread/sleep 100))
+      (fs/delete (pid-file w "r2"))
+      (fs/create-dirs (fs/path (pid-file w "r2") "in-the-way"))
+      (spit (str (fs/path w "release-copy")) "")
+      (let [{:keys [exit out err]} @proc]
+        (is (= 1 (count (dispositions out))) out)
+        (is (= ["succeeded" "r2" 0] ((juxt first second last) (answer {:exit exit :out out :lines (str/split-lines out)}))))
+        (is (str/includes? err "cannot remove the engine pid file") err)))))
+
 (deftest reads-the-fence-under-the-submission-lock
   (let [{:keys [w]} (world-with)
         lock    (fs/path w "m" "peirce" "run" "nixcfg-activate.lock")
