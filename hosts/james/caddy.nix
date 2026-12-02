@@ -111,15 +111,14 @@ let
         respond 404
       }
     '') ingressRoutes.t3HookHosts}
+    @hook_upgrade expression `{http.request.header.Upgrade} != "" || {http.request.header.Connection}.matches("(?i)upgrade")`
     ${lib.concatMapAttrsStringSep "\n" (name: upstream: ''
-      handle_path /swamp/${name}/* {
-        @swamp_github_hook path /github
-        handle @swamp_github_hook {
-          respond @hook_not_post 405
-          rewrite * /hooks/github
-          reverse_proxy https://${upstream}
-        }
-        respond 404
+      @swamp_${name}_github expression `{http.request.orig_uri} == "/swamp/${name}/github"`
+      handle @swamp_${name}_github {
+        respond @hook_upgrade 400
+        respond @hook_not_post 405
+        rewrite * /hooks/github
+        reverse_proxy https://${upstream}
       }
     '') ingressRoutes.swampHookHosts}
     handle {

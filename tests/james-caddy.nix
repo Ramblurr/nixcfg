@@ -204,25 +204,10 @@ pkgs.runCommand "james-caddy-source-test"
                 | select(.upstreams == [{dial: "quine.tailnet.example.test:8443"}]
                   and .transport.tls == {})]
               != []))
-        and ([$site | .. | objects | select(.match // [] | any(.path == ["/swamp/quine/*"]))] as $swamp
-          | ($swamp | length) == 1
-          and ($swamp[0] as $hook
-            | [$hook | .. | objects | .handler? // empty]
-              == ["subroute", "rewrite", "subroute", "rewrite", "static_response", "reverse_proxy", "static_response"]
-            and [$hook | .. | objects | .path? // empty] == [["/github"], ["/swamp/quine/*"]]
-            and [$hook | .. | objects | select(.handler == "static_response") | .status_code]
-              == [405, 404]
-            and [$hook | .. | objects | select(.handler == "rewrite") | .strip_path_prefix // .uri]
-              == ["/swamp/quine", "/hooks/github"]
-            and [$hook | .. | objects | select(.handle? | arrays | any(.status_code == 405))]
-              == [{
-                handle: [{handler: "static_response", status_code: 405}],
-                match: [{not: [{method: ["POST"]}]}]
-              }]
-            and [$hook | .. | objects | select(.handler == "reverse_proxy")
-                | select(.upstreams == [{dial: "quine.tailnet.example.test:8446"}]
-                  and .transport.tls == {})]
-              != [])))
+        # tests/swamp-hooks-ingress.nix sends requests through this route.
+        and [$site | .. | objects | select(.handler == "reverse_proxy")
+            | select(.upstreams == [{dial: "quine.tailnet.example.test:8446"}] and .transport.tls == {})]
+          != [])
     ' "$TMPDIR/caddy.json"
     jq -e '
       .logging.logs as $logs
