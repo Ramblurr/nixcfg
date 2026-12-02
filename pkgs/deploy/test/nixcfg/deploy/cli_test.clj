@@ -333,6 +333,77 @@
         (is (nil? (unit-files w "peirce")))
         (is (= ["cleared" "r9" nil 0] (clear "r9")) "a repeat finds nothing to clear")))))
 
+(defn- fence [w id & opts]
+  (answer (apply world/deploy w ["engine-fence" "--machine" "peirce" "--run-id" id] opts)))
+
+(defn- fenced-runs [w]
+  (let [f (fs/path w "m" "peirce" "run" "nixcfg-activate.fence")]
+    (if (fs/exists? f) (str/split-lines (slurp (str f))) [])))
+
+(deftest never-submits-a-fenced-run
+  (let [{:keys [w]} (world-with)]
+    (is (= ["fenced" "r5" nil 0] (fence w "r5")))
+    (is (= ["fenced" "r5" nil 0] (fence w "r5")) "a repeat changes nothing")
+    (is (= ["r5"] (fenced-runs w)))
+    (let [[disposition run-id record exit] (answer (engine w "peirce" "r5"))]
+      (is (= ["fenced" "r5" 1 "failed-before-activation"] [disposition run-id exit (:outcome record)])))
+    (is (nil? (unit-files w "peirce")))
+    (is (not (fs/exists? (fs/path w "activations"))))
+    (testing "another run submits"
+      (is (= ["succeeded" 0] ((juxt first last) (answer (engine w "peirce" "r6"))))))))
+
+(deftest fences-a-run-already-past-its-checks
+  (let [{:keys [w]} (world-with)
+        _    (spit (str (fs/path w "hold-copy")) "")
+        proc (world/start w ["engine" "--target-json" (str (fs/path w "targets" "peirce.json")) "--action" "switch"
+                             "--run-id" "r7" "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"])]
+    (while (and (not (fs/exists? (fs/path w "copy-held"))) (.isAlive (:proc proc))) (Thread/sleep 100))
+    (is (= ["fenced" "r7" nil 0] (fence w "r7")) "no unit of r7 exists yet")
+    (spit (str (fs/path w "release-copy")) "")
+    (let [{:keys [exit out]} @proc
+          [disposition _ record] (answer {:exit exit :out out :lines (str/split-lines out)})]
+      (is (= ["fenced" 1 "failed-before-activation"] [disposition exit (:outcome record)]) out))
+    (is (nil? (unit-files w "peirce")))
+    (is (not (fs/exists? (fs/path w "activations"))))))
+
+(deftest reads-the-fence-under-the-submission-lock
+  (let [{:keys [w]} (world-with)
+        lock    (fs/path w "m" "peirce" "run" "nixcfg-activate.lock")
+        holder  (p/process "flock" (str lock) "sh" "-c" (str "while [ ! -e " w "/release-lock ]; do sleep 0.1; done"))
+        proc    (world/start w ["engine" "--target-json" (str (fs/path w "targets" "peirce.json")) "--action" "switch"
+                                "--run-id" "r8" "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"])
+        submit? #(some (fn [l] (str/includes? l "systemd-run")) (world/log-lines w))]
+    (while (and (not (submit?)) (.isAlive (:proc proc))) (Thread/sleep 100))
+    (Thread/sleep 1000)
+    (spit (str (fs/path w "m" "peirce" "run" "nixcfg-activate.fence")) "r8\n")
+    (spit (str (fs/path w "release-lock")) "")
+    @holder
+    (let [{:keys [exit out]} @proc]
+      (is (= ["fenced" 1] [(first (answer {:exit exit :out out :lines (str/split-lines out)})) exit]) out))
+    (is (nil? (unit-files w "peirce")) "the fence written while the submission waited for the lock holds")))
+
+(deftest fences-no-run-whose-unit-exists
+  (doseq [[label state status expected] [["running" :running nil ["busy" "r1" nil 75]]
+                                         ["ended" :done 0 ["unknown" "r1" nil 1]]
+                                         ["failed" :done 3 ["failed" "r1" nil 1]]]]
+    (testing label
+      (let [{:keys [w]} (world-with)
+            desc (activation w "switch" "peirce" "r1")]
+        (world/unit! w "peirce" desc state status)
+        (is (= expected (fence w "r1")))
+        (is (= [] (fenced-runs w)))
+        (is (= desc (first (unit-files w "peirce"))) "the unit stays"))))
+  (testing "another run's unit"
+    (let [{:keys [w]} (world-with)]
+      (world/unit! w "peirce" (activation w "switch" "peirce" "r2") :running nil)
+      (is (= ["fenced" "r1" nil 0] (fence w "r1")))
+      (is (= ["r1"] (fenced-runs w)))))
+  (testing "a unit state it cannot read"
+    (let [{:keys [w]} (world-with)]
+      (spit (str (fs/path w "m" "peirce" "show-fails")) "")
+      (is (= ["unknown" "r1" nil 1] (fence w "r1")))
+      (is (= [] (fenced-runs w))))))
+
 (deftest ends-every-engine-command-with-its-disposition
   (testing "a busy machine"
     (let [{:keys [w]} (world-with)]

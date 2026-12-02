@@ -219,9 +219,9 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         record (engine/new-record target action {:id run-id :by {:actor (or actor "agent") :label by}
                                                  :rev (json/parse-string revision true)
                                                  :path (or path "swamp") :reason reason})
-        {:keys [record exit]} (engine/run-target! target action record
-                                                  (make-io say #(println (json/generate-string {:progress %})) false))]
-    (answer (if (= 75 exit) "busy" (outcome-dispositions (:outcome record))) run-id record exit)))
+        {:keys [record exit disposition]} (engine/run-target! target action record
+                                                              (make-io say #(println (json/generate-string {:progress %})) false))]
+    (answer (or disposition (if (= 75 exit) "busy" (outcome-dispositions (:outcome record)))) run-id record exit)))
 
 (defn- engine-clear
   "Clears the ended activation unit of a run whose record the Swamp method has stored. Answers
@@ -257,7 +257,21 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
              (when-not (:said (ex-data e)) (say "error" (or (ex-message e) (str e))))
              (answer "failed" (:run-id opts) nil))))))
 
-(def ^:private engine-commands {"engine" engine-entry "engine-clear" engine-clear})
+(defn- engine-fence
+  "Refuses run `run-id` any later submission on the machine, so that the Swamp method may record it as
+  never activated. Answers `fenced`, or with a unit of the run there, `busy` while it runs, else the
+  unit's verdict for the caller to collect."
+  [{:keys [machine ssh run-id]}]
+  (when-not (and machine run-id) (stop! 1 "error" "engine-fence needs --machine and --run-id"))
+  (let [result (engine/fence! machine (or ssh machine) run-id)]
+    (say "fence" (case result
+                   :fenced "no activation of this run can start now"
+                   :running "the run's activation is running"
+                   (:ended-active :ended-failed) "the run's activation has ended; collect it"
+                   "cannot tell whether the run has an activation"))
+    (answer (case result :fenced "fenced" :running "busy" :ended-failed "failed" "unknown") run-id nil)))
+
+(def ^:private engine-commands {"engine" engine-entry "engine-clear" engine-clear "engine-fence" engine-fence})
 
 (defn run
   "Runs the command line `args` and returns the exit code."

@@ -203,6 +203,29 @@ pkgs.testers.runNixOSTest {
         assert_no_unit(target)
         target.succeed("rm /run/release")
 
+    with subtest("a fenced run cannot start an activation"):
+        def answer(output):
+            return json.loads(output.strip().splitlines()[-1])
+        engine = ("cd /root && PATH=${fakeNix}/bin:$PATH deploy engine --target-json /root/targets/target.json"
+                  " --action test --by vm --revision '{\"sha\":\"abc\"}' --run-id")
+        status, output = deployer.execute("deploy engine-fence --machine target --run-id vm-fenced")
+        assert (status, answer(output)["disposition"]) == (0, "fenced"), output
+        assert target.succeed("cat /run/nixcfg-activate.fence").split() == ["vm-fenced"]
+        status, output = deployer.execute(f"{engine} vm-fenced")
+        assert (status, answer(output)["disposition"]) == (1, "fenced"), output
+        assert_no_unit(target)
+        deployer.succeed(f"({engine} vm-held > /tmp/held.log 2>&1; echo $? > /tmp/held.exit) > /dev/null 2>&1 < /dev/null &")
+        target.wait_until_succeeds("systemctl show -p ActiveState --value nixcfg-activate.service | grep -qx activating", timeout=120)
+        status, output = deployer.execute("deploy engine-fence --machine target --run-id vm-held")
+        assert (status, answer(output)["disposition"]) == (75, "busy"), output
+        assert "vm-held" not in target.succeed("cat /run/nixcfg-activate.fence").split()
+        target.succeed("touch /run/release")
+        deployer.wait_until_succeeds("test -e /tmp/held.exit", timeout=120)
+        assert answer(deployer.succeed("cat /tmp/held.log"))["disposition"] == "succeeded", deployer.succeed("cat /tmp/held.log")
+        assert answer(deployer.succeed("deploy engine-clear --machine target --run-id vm-held"))["disposition"] == "cleared"
+        assert_no_unit(target)
+        target.succeed("rm /run/release")
+
     with subtest("local activation runs in the activation unit"):
         use_target("deployer", json.loads('${builtins.toJSON (target "deployer" systems.local)}'))
         status, output = deploy("test deployer")

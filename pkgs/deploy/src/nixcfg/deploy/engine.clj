@@ -205,6 +205,15 @@
 
 (def ^:private lock (str "{ exec 9>>" lock-file " && flock -w 10 9; } || { echo lock-failed; exit 1; }\n"))
 
+(def ^:private fence-file
+  "The runs refused a submission on the machine, one id per line. Written and read under the activation lock."
+  "/run/nixcfg-activate.fence")
+
+(defn- fenced-script
+  "Returns shell that, under the activation lock, says `fenced` and exits if run `id` is fenced."
+  [id]
+  (str "! grep -qxF " (q id) " " fence-file " 2>/dev/null || { echo fenced; exit 0; }\n"))
+
 (defn- unit-state
   "Reads the activation unit's properties. Throws when one it needs is missing."
   [conn & {:as opts}]
@@ -247,23 +256,35 @@
 
 (defn- ended? [state] (#{"active" "failed"} (state "ActiveState")))
 
+(defn- on-unit-of
+  "Returns shell that reads the activation unit once and runs the shell of `cases` for what it is to
+  run `id`: `:absent` (no unit loaded), `:foreign` (another run's), `:running`, or `:ended` (with its
+  ActiveState in $state). Any other unit, or a failed read, exits 1 having run none. Takes the
+  activation lock first unless `locked?`."
+  [id locked? {:keys [absent foreign running ended]}]
+  (let [prop #(str "$(printf '%s\\n' \"$props\" | sed -n 's/^" % "=//p')")]
+    (str (when-not locked? lock)
+         "props=$(systemctl show -p LoadState,ActiveState,Description " unit ") || exit 1\n"
+         "case \"" (prop "LoadState") "\" in not-found) " absent "; exit;; loaded) ;; *) exit 1;; esac\n"
+         "case \"" (prop "Description") "\" in\n"
+         "  *" (q (str " run " id " by ")) "*) ;;\n"
+         "  'deploy '*' rev '*' run '*' by '*' via '*) " foreign "; exit;;\n"
+         "  *) exit 1;;\nesac\n"
+         "state=" (prop "ActiveState") "\n"
+         "case \"$state\" in active|failed) ;; *) " running "; exit;; esac\n"
+         ended)))
+
 (defn- clear-unit!
   "Stops and resets the activation unit if it is run `id`'s and has ended, in one step on the machine.
   Answers only from a unit state it read: `:cleared`, `:kept` if it stays loaded, `:running` if it has
   not ended, `:absent` if no unit is loaded, `:foreign` if another run's is. Returns nil when it cannot
   tell. `locked?`: the caller holds the activation lock."
   [conn id & [locked?]]
-  (let [prop #(str "$(printf '%s\\n' \"$props\" | sed -n 's/^" % "=//p')")
-        out  (:out (remote/run conn (str (when-not locked? lock)
-                                         "props=$(systemctl show -p LoadState,ActiveState,Description " unit ") || exit 1\n"
-                                         "case \"" (prop "LoadState") "\" in not-found) echo absent; exit;; loaded) ;; *) exit 1;; esac\n"
-                                         "case \"" (prop "Description") "\" in\n"
-                                         "  *" (q (str " run " id " by ")) "*) ;;\n"
-                                         "  'deploy '*' rev '*' run '*' by '*' via '*) echo foreign; exit;;\n"
-                                         "  *) exit 1;;\nesac\n"
-                                         "case \"" (prop "ActiveState") "\" in active|failed) ;; *) echo running; exit;; esac\n"
-                                         "systemctl stop " unit "; systemctl reset-failed " unit " 2>/dev/null\n"
-                                         "[ \"$(systemctl show -p LoadState --value " unit ")\" = not-found ] && echo cleared || echo kept")))]
+  (let [out (:out (remote/run conn (on-unit-of id locked?
+                                               {:absent "echo absent" :foreign "echo foreign" :running "echo running"
+                                                :ended  (str "systemctl stop " unit "; systemctl reset-failed " unit " 2>/dev/null\n"
+                                                             "[ \"$(systemctl show -p LoadState --value " unit ")\" = not-found ]"
+                                                             " && echo cleared || echo kept")})))]
     ({"cleared" :cleared "kept" :kept "running" :running "absent" :absent "foreign" :foreign} (str/trim out))))
 
 (defn- succeeded? [state] (= ["active" "success" "0"] (map state ["ActiveState" "Result" "ExecMainStatus"])))
@@ -352,7 +373,7 @@
   (let [rec   (update! assoc :reached "activate")
         start (remote/now-ms)
         _     (reset! activation :submitted)
-        {:keys [out err]} (remote/run conn (str lock "systemd-run --unit=" unit
+        {:keys [out err]} (remote/run conn (str lock (fenced-script (:id rec)) "systemd-run --unit=" unit
                                                 " --property=Type=oneshot --property=RemainAfterExit=yes"
                                                 " --property=StandardOutput=journal --property=StandardError=journal"
                                                 " --setenv=PATH --no-block --description=" (q (description rec))
@@ -361,6 +382,9 @@
                                       {:once? true})]
     (cond (str/includes? out "lock-failed")
           (fail "failed-before-activation" (str "cannot take the activation lock on " (:machine conn)))
+          (= "fenced" (str/trim out))
+          (fail "failed-before-activation" (str "run " (:id rec) " is fenced on " (:machine conn) "; it may not start an activation")
+                {:disposition "fenced"})
           (and (re-find #"submitted=[1-9]" out) (str/includes? err "already"))
           (fail "failed-before-activation" (str (:machine conn) " is busy: " (str/trim err)) {:exit 75}))
     (reset! watching (:machine conn))
@@ -466,7 +490,8 @@
   {:none "failed-before-activation" :submitted "unknown" :ended "failed"})
 
 (defn run-target!
-  "Deploys `target` with `action` from built paths and run `record`. Returns `{:record :exit :saved?}`.
+  "Deploys `target` with `action` from built paths and run `record`. Returns `{:record :exit :saved?}`,
+  with `:disposition` `fenced` when the machine refused the run a submission.
   A progress save that fails is reported and the run goes on; the final save decides `:saved?`.
   Clears the activation unit only if `io` has `:clear?`, the unit ended and `save` took the final record."
   [target action record {:keys [say save clear?] :as io}]
@@ -481,17 +506,18 @@
         start      (remote/now-ms)]
     (save record)
     (try
-      (let [exit   (try
+      (let [ended  (try
                      (deploy-target! conn target action io update! activation)
                      (swap! rec assoc :outcome "succeeded" :reached "done")
-                     0
+                     {:exit 0}
                      (catch Exception e
-                       (let [{:keys [outcome exit next]} (ex-data e)
+                       (let [{:keys [outcome exit next disposition]} (ex-data e)
                              error (or (ex-message e) (str e))]
                          (say "error" error)
                          (when next (say "next" next))
                          (swap! rec assoc :error error :outcome (or outcome (unexplained-outcome @activation)))
-                         (or exit 1))))
+                         {:exit (or exit 1) :disposition disposition})))
+            exit   (:exit ended)
             saved? (try (save (swap! rec assoc :finishedAt (str (java.time.Instant/now)))) true
                         (catch Exception e (say "error" (str "cannot save the run record: " e)) false))]
         (say "result" (str (:outcome @rec) (when (zero? exit) (str " in " (seconds start)))))
@@ -499,7 +525,7 @@
               (say "next" (str "deploy --direct collect " machine " once " unit " has ended"))
               (and saved? (= :ended @activation) clear? (not (#{:cleared :absent} (clear-unit! conn (:id @rec)))))
               (say "cleanup" (str unit " is still loaded on " machine)))
-        {:record @rec :exit (if saved? exit 1) :saved? saved?})
+        {:record @rec :exit (if saved? exit 1) :saved? saved? :disposition (:disposition ended)})
       (finally (remote/close! conn)))))
 
 (defn clear!
@@ -508,6 +534,20 @@
   [machine alias id]
   (let [conn (remote/connect machine alias)]
     (try (clear-unit! conn id) (finally (remote/close! conn)))))
+
+(defn fence!
+  "Refuses run `id` any later submission on `machine`, reached through SSH alias `alias`, unless a
+  unit of the run exists. Returns `:fenced`, or for the run's unit `:running` or `:ended-active` or
+  `:ended-failed`; nil when it cannot tell."
+  [machine alias id]
+  (let [conn  (remote/connect machine alias)
+        write (str "grep -qxF " (q id) " " fence-file " 2>/dev/null || printf '%s\\n' " (q id) " >> " fence-file
+                   " || exit 1; echo fenced")]
+    (try
+      (let [out (:out (remote/run conn (on-unit-of id false {:absent write :foreign write :running "echo running"
+                                                             :ended "echo \"ended-$state\""})))]
+        ({"fenced" :fenced "running" :running "ended-active" :ended-active "ended-failed" :ended-failed} (str/trim out)))
+      (finally (remote/close! conn)))))
 
 (defn- finished-unseen
   "Returns `rec` as collect finishes it with `outcome` and `error`. Its systems after are those
