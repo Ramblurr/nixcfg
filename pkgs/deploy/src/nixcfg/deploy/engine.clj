@@ -276,9 +276,10 @@
 
 (defn- description
   "Returns the Description of run record `rec`'s activation unit, which names what it deploys:
-  `deploy <action> <target> rev <sha> run <id> by <label> via <path>`."
+  `deploy <action> <target> rev <sha> run <id> by <label> via <path>`, with `-` for a run of no known
+  revision, a host rollback to a system no stored run produced."
   [rec]
-  (str "deploy " (:action rec) " " (:target rec) " rev " (get-in rec [:revision :sha]) " run " (:id rec)
+  (str "deploy " (:action rec) " " (:target rec) " rev " (or (get-in rec [:revision :sha]) "-") " run " (:id rec)
        " by " (get-in rec [:by :label]) " via " (:path rec)))
 
 (def ^:private description-grammar
@@ -290,9 +291,10 @@
   "Returns the run an activation unit's `state` describes, as `{:action :target-name :sha :id :label :path}`,
   or nil when its Description is not one [[description]] writes."
   [state]
-  (some->> (re-find (re-pattern description-grammar) (str (state "Description")))
-           rest
-           (zipmap [:action :target-name :sha :id :label :path])))
+  (some-> (some->> (re-find (re-pattern description-grammar) (str (state "Description")))
+                   rest
+                   (zipmap [:action :target-name :sha :id :label :path]))
+          (update :sha #(when-not (= "-" %) %))))
 
 (defn- run-of [state] (:id (described state)))
 
@@ -590,7 +592,8 @@
 
 (defn- deploy-target!
   "Prepares, activates and verifies `target` with `action`. Records progress through `update!` and
-  moves `activation` on as the unit is submitted and ends. Throws why the deploy failed."
+  moves `activation` on as the unit is submitted and ends. A host rollback to the system the host
+  already runs and boots activates nothing. Throws why the deploy failed."
   [conn target action {:keys [say interrupts] :as io} update! activation]
   (let [machine (:machine conn)
         steps   (plan target action)
@@ -605,13 +608,16 @@
         _       (say "copy" (if (:local? conn) (str "skipped; " machine " is this machine") (seconds copy)))
         _       (when (pos? @interrupts) (fail "failed-before-activation" "interrupted"))
         before  (snapshot conn target nil)
-        _       (update! assoc :systems {:before (facts-before before)})
-        state   (activate! conn target action steps extra io update! activation)]
-    (reset! activation :ended)
-    (when-not (succeeded? state)
-      (update! assoc-in [:systems :after] (facts-now conn target))
-      (fail "failed" (format "%s ended %s (%s, exit %s)" unit (state "ActiveState") (state "Result") (state "ExecMainStatus"))))
-    (verify! conn target action before extra (:lines state) io update!)))
+        _       (update! assoc :systems {:before (facts-before before)})]
+    (if (and (:rollback target) (= [(get-in target [:system :out])] (distinct ((juxt :current :profile) before))))
+      (do (update! assoc-in [:systems :after] (system-facts before))
+          (say "activate" (str "skipped; " machine " already runs and boots " (get-in target [:system :out]))))
+      (let [state (activate! conn target action steps extra io update! activation)]
+        (reset! activation :ended)
+        (when-not (succeeded? state)
+          (update! assoc-in [:systems :after] (facts-now conn target))
+          (fail "failed" (format "%s ended %s (%s, exit %s)" unit (state "ActiveState") (state "Result") (state "ExecMainStatus"))))
+        (verify! conn target action before extra (:lines state) io update!)))))
 
 (def ^:private unexplained-outcome
   "The outcome of a run that failed without naming one, by how far its activation got: `:none`
@@ -704,10 +710,10 @@
   Otherwise says the run's systems after are unknown and returns nil."
   [conn target-for target-name sha say]
   (let [machine (:machine conn)
-        found   (try (target-for target-name {:sha sha}) (catch Exception _ nil))]
-    (if (= machine (:machine found))
-      found
-      (do (say "after" (str "unknown; " target-name " of this run is not on " machine)) nil))))
+        found   (when sha (try (target-for target-name {:sha sha}) (catch Exception _ nil)))]
+    (cond (= machine (:machine found)) found
+          sha  (do (say "after" (str "unknown; " target-name " of this run is not on " machine)) nil)
+          :else (do (say "after" "unknown; the run names no revision") nil))))
 
 (defn- clear-collected!
   "Clears run `id`'s ended activation unit for collect, which holds the activation lock.
@@ -770,7 +776,7 @@
             record (finished-unseen conn
                                     (assoc (or (some->> saved (progress-of state))
                                                (assoc (new-record (or target {:name target-name :machine machine}) action
-                                                                  {:id id :rev {:sha sha} :path path
+                                                                  {:id id :rev (when sha {:sha sha}) :path path
                                                                    :by {:actor (actor-of label) :label label}})
                                                       :startedAt nil :reached "activate"))
                                            :unit (unit-record state))

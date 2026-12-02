@@ -96,6 +96,25 @@
     @proc
     @last))
 
+(defn- commit-line [revision]
+  (cond (:short revision) (str/join " " ((juxt :short :date :subject) revision))
+        (:sha revision)   (str (:sha revision) " (date and subject not recorded)")
+        :else             "unknown"))
+
+(defn- host-rollback
+  "Returns where a rollback of host `target` goes, as the model picks it under the lock from every stored
+  run: `:undone`, the newest succeeded switch, boot or test, `:to`, the system before it, and `:revision`,
+  that of the newest succeeded run that left the host on `:to`. Nil without such a change."
+  [definition target]
+  (let [mine     (->> (runs definition)
+                      (filter #(and (= target (:target %)) (= "succeeded" (:outcome %))))
+                      (sort-by (juxt :startedAt :id) #(compare %2 %1)))
+        undone   (some #(when (#{"switch" "boot" "test"} (:action %)) %) mine)
+        to       (get-in undone [:systems :before :current])
+        made     #(get-in % [:systems :after (if (= "boot" (:action %)) :profile :current)])
+        producer (some #(when (and (#{"switch" "boot" "test" "rollback"} (:action %)) (= to (made %))) %) mine)]
+    (when to {:undone undone :to to :revision (:revision producer)})))
+
 (defn- deploy [definition {:keys [targetJson action revision by approval reason engine]}]
   (let [target (json/parse-string targetJson true)
         forced (str/trim (or (try (slurp (str (fs/path (dir definition) "answer"))) (catch Exception _ nil)) ""))]
@@ -107,15 +126,29 @@
     (when (and (= "casey" (:approval target)) (nil? approval))
       (answer! {:disposition "needs-casey" :runId nil :record nil :reason (str (:name target) " needs Casey's approval")}))
     (log! (str "swamp-engine " engine))
-    (let [id   (str (.format (.withZone (java.time.format.DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'") java.time.ZoneOffset/UTC)
-                             (java.time.Instant/now))
-                    "-" (:name target) "-" (format "%04x" (rand-int 0x10000)))
-          file (str (fs/path (dir definition) (str id ".target.json")))]
+    (let [back     (when (and (= "rollback" action) (= "host" (:kind target)))
+                     (or (host-rollback definition (:name target))
+                         (answer! {:disposition "failed" :runId nil :record nil
+                                   :reason (str "no succeeded switch, boot or test of " (:name target)
+                                                " with the system before it in its history")})))
+          rollback (when back {:of (get-in back [:undone :id]) :to (:to back)})
+          revision (if back (:revision back) revision)
+          id       (str (.format (.withZone (java.time.format.DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'") java.time.ZoneOffset/UTC)
+                                 (java.time.Instant/now))
+                        "-" (:name target) "-" (format "%04x" (rand-int 0x10000)))
+          file     (str (fs/path (dir definition) (str id ".target.json")))]
+      (when back
+        (say (str "undo      run " (get-in back [:undone :id]) ", " (get-in back [:undone :action]) " at "
+                  (commit-line (get-in back [:undone :revision]))))
+        (say (str "to        " (:to back))))
       (write-json! (fs/path (dir definition) "inflight.json")
-                   {:run {:id id :target (:name target) :machine (:machine target) :action action :revision revision
-                          :by by :startedAt "2026-12-02T12:00:00Z" :reached "lock"}})
+                   {:run (cond-> {:id id :target (:name target) :machine (:machine target) :action action :revision revision
+                                  :by by :startedAt "2026-12-02T12:00:00Z" :reached "lock"}
+                           rollback (assoc :rollback rollback))})
       (say (str "run       " id))
-      (spit file targetJson)
+      (spit file (if back
+                   (json/generate-string (assoc target :system {:out (:to back) :drv nil} :rollback rollback))
+                   targetJson))
       (let [answer (engine-lines engine (concat ["engine" "--target-json" file "--action" action "--run-id" id
                                                  "--by" (:label by) "--actor" (:actor by) "--revision" (json/generate-string revision)
                                                  "--path" "swamp"]

@@ -25,7 +25,8 @@ Commands
   install         Guests: install the runner on the VM host and start the guest.
   rollback        A guest: restart onto the old runner. A host: switch to the
                   system it ran before its newest succeeded switch, boot or
-                  test in the history. A repeat does nothing.
+                  test, as its Swamp history has it when the lock is taken.
+                  A repeat does nothing.
   diff            Build, copy and compare with the running system.
   build           Build only.
   status [T...]   Each machine's deploy in flight, hold, last runs and direct
@@ -329,27 +330,6 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                       (say "next" (str "if Swamp is broken: " again " --direct --reason \"...\""))
                       1))))
 
-(def ^:private undoable
-  "The actions of a run a host rollback undoes: those that change its system."
-  #{"switch" "boot" "test"})
-
-(defn- rollback-target
-  "Returns host `target` set to roll back to the system its machine ran before the newest succeeded run
-  of it that changed its system, as the Swamp history has it. A guest rolls back on its own runners. A
-  repeat finds the same run, as a rollback is not one it undoes, so it never rolls forward."
-  [repo target]
-  (if (engine/guest? target)
-    target
-    (let [run (some #(when (and (= (:name target) (:target %)) (= "succeeded" (:outcome %)) (undoable (:action %))) %)
-                    (swamp-read #(swamp/runs repo (:machine target))))
-          to  (get-in run [:systems :before :current])]
-      (when-not to
-        (stop! 1 "refused" (str "no succeeded switch, boot or test of " (:name target)
-                                " with the system before it in its history")))
-      (say "undo" (str "run " (:id run) ", " (:action run) " at " (commit-line (:revision run))))
-      (say "to" to)
-      (assoc target :system {:out to :drv nil} :rollback {:of (:id run) :to to}))))
-
 (defn- deploy! [action names {:keys [direct reason rev wait-ms wait?] :as opts}]
   (when (and direct (changes action) (str/blank? reason))
     (stop! 1 "refused" "--direct needs --reason \"...\""))
@@ -361,14 +341,15 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         rev      (revision rev)
         _        (say "revision" (commit-line rev))
         ts       (targets rev (distinct names))
-        ts       (if (and swamp? (= "rollback" action)) (mapv #(rollback-target repo %) ts) ts)
-        steps    (when (changes action) (mapv #(engine/plan % action) ts))
+        ;; The machine's Swamp definition picks a host rollback's system, under its lock.
+        back?    #(and swamp? (= "rollback" action) (not (engine/guest? %)))
+        steps    (when (changes action) (mapv #(when-not (back? %) (engine/plan % action)) ts))
         _        (when swamp? (refuse-busy! repo ts again wait?))
         approval (when by (mapv #(approve! % by) ts))]
     (when (and (changes action) direct)
       (say "DIRECT" "no Swamp lock, no Swamp record")
       (say "DIRECT" "the activation unit on each machine still guards it"))
-    (build! (distinct (mapcat (fn [t s] (map :drv (if s (engine/artifacts t s) [(:system t)])))
+    (build! (distinct (mapcat (fn [t s] (map :drv (cond (back? t) [] s (engine/artifacts t s) :else [(:system t)])))
                               ts (or steps (repeat nil))))
             opts)
     (cond
@@ -575,18 +556,21 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   [{{:keys [target-json action run-id by actor revision path reason] :as opts} :opts}]
   (need! "engine" opts :target-json :action :run-id :by :revision)
   (when-not (changes action) (stop! 1 "error" (str "engine cannot " action)))
-  (when-not (:sha (try (json/parse-string revision true) (catch Exception _ nil)))
-    (stop! 1 "error" "engine needs --revision with the deployed commit's sha"))
-  (with-pid-file run-id
-    (fn []
-      (let [target (json/parse-string (slurp target-json) true)]
-        (or (unattended-casey (:approval target) (:name target) run-id)
-            (let [record (engine/new-record target action {:id run-id :by {:actor (or actor "agent") :label (engine/by-label by)}
-                                                           :rev (json/parse-string revision true)
-                                                           :path (or path "swamp") :reason reason})
-                  {:keys [record exit disposition]} (engine/run-target! target action record
-                                                                        (make-io say #(println (json/generate-string {:progress %})) false))]
-              (answer (or disposition (if (= 75 exit) "busy" (outcome-dispositions (:outcome record)))) run-id record :exit exit)))))))
+  (let [rev (try (json/parse-string revision true) (catch Exception _ ::unread))]
+    (when-not (or (:sha rev) (nil? rev))
+      (stop! 1 "error" "engine needs --revision with the deployed commit's sha, or null for a host rollback"))
+    (with-pid-file run-id
+      (fn []
+        (let [target (json/parse-string (slurp target-json) true)]
+          (when-not (or rev (:rollback target))
+            (stop! 1 "error" "engine needs --revision with the deployed commit's sha"))
+          (or (unattended-casey (:approval target) (:name target) run-id)
+              (let [record (engine/new-record target action {:id run-id :by {:actor (or actor "agent") :label (engine/by-label by)}
+                                                             :rev rev
+                                                             :path (or path "swamp") :reason reason})
+                    {:keys [record exit disposition]} (engine/run-target! target action record
+                                                                          (make-io say #(println (json/generate-string {:progress %})) false))]
+                (answer (or disposition (if (= 75 exit) "busy" (outcome-dispositions (:outcome record)))) run-id record :exit exit))))))))
 
 (defn- engine-clear
   "Clears the ended activation unit of a run whose record the Swamp method has stored. Answers

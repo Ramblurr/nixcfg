@@ -613,6 +613,14 @@
     (testing "the unit of another run is reported as that run's"
       (is (= ["unknown" "r1"] (take 2 (observe w "r2")))))))
 
+(deftest collects-a-run-of-no-known-revision
+  (let [{:keys [w]} (world-with)]
+    (world/unit! w "t-peirce" "deploy rollback t-peirce rev - run r1 by t3 thread-9 via swamp" :done 0)
+    (let [[disposition run-id record] (answer (world/deploy w ["collect" "t-peirce" "--record-only" "--run-id" "r1"] :env as-agent))]
+      (is (= ["unknown" "r1"] [disposition run-id]))
+      (is (= {:action "rollback" :revision nil} (select-keys record [:action :revision]))))
+    (is (not-any? #(str/includes? % "?rev=-") (world/log-lines w)) "no target is looked up at no revision")))
+
 (deftest collects-a-failed-or-running-unit-for-swamp
   (let [{:keys [w]} (world-with)]
     (world/unit! w "t-peirce" (activation w "switch" "t-peirce" "r1") :done 3)
@@ -727,6 +735,8 @@
                    "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"]
                   ["engine" "--target-json" (str (fs/path w "targets" "t-peirce.json")) "--action" "switch" "--run-id" "r2"
                    "--revision" "{\"sha\":\"abc\"}"]
+                  ["engine" "--target-json" (str (fs/path w "targets" "t-peirce.json")) "--action" "switch" "--run-id" "r2"
+                   "--by" "t3 thread-2" "--revision" "null"]
                   ["collect" "t-peirce" "--record-only" "--run-id"]
                   ["collect" "t-peirce" "--record-only" "--run-id" "r2" "--target" "t-peirce"]
                   ["collect" "t-peirce" "--record-only" "--run-id" "r2" "--target" "t-peirce" "--revision" "main"]
@@ -1823,11 +1833,17 @@
       (is (= "this checkout cannot deploy (no deployTargets output)" (line lines "error")))
       (is (empty? (method-calls w))))))
 
+(defn- rev-of
+  "Returns a revision whose sha is `c` repeated."
+  [c]
+  {:sha (apply str (repeat 40 c)) :short (apply str (repeat 8 c)) :date "2026-12-01" :subject (str "change " c)})
+
 (defn- history-run
-  "Returns a stored run of `target` on t-peirce, from system `from` to `to`."
-  [id target action outcome from to]
+  "Returns a stored run of `target` on t-peirce, from system `from` to `to`, at revision `rev`, by default
+  [[rev-of]] `a`."
+  [id target action outcome from to & {:keys [rev] :or {rev (rev-of "a")}}]
   {:id id :target target :machine "t-peirce" :kind (if (= "t-peirce" target) "host" "guest") :action action
-   :revision {:sha (apply str (repeat 40 "a")) :short "aaaaaaaa" :date "2026-12-01" :subject "change"}
+   :revision rev
    :by {:actor "casey" :label "casey"} :approval nil :path "swamp" :reason nil
    :startedAt "2026-12-01T00:00:00Z" :finishedAt "2026-12-01T00:01:00Z" :reached "done" :outcome outcome
    :systems {:before {:current from :profile from} :after {:current to :profile to}}
@@ -1838,27 +1854,37 @@
         mid (world/system! w "mid")]
     (relink! w "t-peirce" new)
     (world/swamp-put! w "t-peirce" "runs.json"
-                      [(history-run "20261201T100000Z-t-peirce-0001" "t-peirce" "switch" "succeeded" old mid)
-                       (history-run "20261201T110000Z-t-peirce-0002" "t-peirce" "switch" "succeeded" mid new)
+                      [(history-run "20261201T100000Z-t-peirce-0001" "t-peirce" "switch" "succeeded" old mid :rev (rev-of "1"))
+                       (history-run "20261201T110000Z-t-peirce-0002" "t-peirce" "switch" "succeeded" mid new :rev (rev-of "2"))
                        (history-run "20261201T120000Z-t-peirce-0003" "t-peirce" "switch" "failed" new "/nix/store/broken")
                        (history-run "20261201T130000Z-t-peirce-0004" "t-peirce" "dry-activate" "succeeded" new new)
                        (history-run "20261201T140000Z-g-0005" "g" "switch" "succeeded" "/nix/store/g1" "/nix/store/g2")])
     (let [{:keys [exit lines]} (world/deploy w ["rollback" "t-peirce"] :env as-agent)
           stored (last (world/swamp-runs w "t-peirce"))]
       (is (= 0 exit) (str/join "\n" lines))
-      (is (= "run 20261201T110000Z-t-peirce-0002, switch at aaaaaaaa 2026-12-01 change" (line lines "undo")))
+      (is (= "run 20261201T110000Z-t-peirce-0002, switch at 22222222 2026-12-01 change 2" (line lines "undo")))
       (is (= mid (line lines "to")))
-      (is (= {:action "rollback" :outcome "succeeded" :rollback {:of "20261201T110000Z-t-peirce-0002" :to mid}}
-             (select-keys stored [:action :outcome :rollback])))
+      (is (= {:action "rollback" :outcome "succeeded" :rollback {:of "20261201T110000Z-t-peirce-0002" :to mid}
+              :revision (rev-of "1")}
+             (select-keys stored [:action :outcome :rollback :revision]))
+          "the revision is that of the run that produced the system, neither main's nor the undone run's")
       (is (= [mid mid] (systems-of w "t-peirce")))
-      (is (= "t-peirce switch mid" (last (str/split-lines (slurp (str (fs/path w "activations")))))))
+      (is (= ["t-peirce switch mid"] (str/split-lines (slurp (str (fs/path w "activations"))))))
       (is (not (built? w)) "a rollback builds nothing")
-      (is (not-any? #(str/starts-with? % "nix copy") (world/log-lines w)) "nor copies"))
-    (testing "a repeat goes to the same system, never forward"
-      (let [{:keys [exit lines]} (world/deploy w ["rollback" "t-peirce"] :env as-agent)]
-        (is (= 0 exit))
+      (is (not-any? #(str/starts-with? % "nix copy") (world/log-lines w)) "nor copies")
+      (is (not-any? #(str/starts-with? % "swamp report get") (world/log-lines w))
+          "the CLI asks for a rollback; the machine's definition picks the system under its lock"))
+    (testing "a repeat goes to the same system, never forward, and activates nothing"
+      (let [{:keys [exit lines]} (world/deploy w ["rollback" "t-peirce"] :env as-agent)
+            stored (last (world/swamp-runs w "t-peirce"))]
+        (is (= 0 exit) (str/join "\n" lines))
         (is (= mid (line lines "to")))
-        (is (= [mid mid] (systems-of w "t-peirce")))))
+        (is (= (str "skipped; t-peirce already runs and boots " mid) (line lines "activate")))
+        (is (= [mid mid] (systems-of w "t-peirce")))
+        (is (= ["t-peirce switch mid"] (str/split-lines (slurp (str (fs/path w "activations"))))))
+        (is (= {:outcome "succeeded" :rollback {:of "20261201T110000Z-t-peirce-0002" :to mid}}
+               (select-keys stored [:outcome :rollback]))
+            "the attempt is still recorded")))
     (testing "the history says what it rolled back to"
       (let [{:keys [lines]} (world/deploy w ["history" "t-peirce" "-n" "1"] :env as-agent)]
         (is (= "rollback" (line lines "action")))
@@ -1869,8 +1895,16 @@
     (let [{:keys [w]} (swamp-world)
           {:keys [exit lines]} (world/deploy w ["rollback" "t-peirce"] :env as-agent)]
       (is (= 1 exit))
-      (is (= "no succeeded switch, boot or test of t-peirce with the system before it in its history" (line lines "refused")))
-      (is (empty? (method-calls w)))))
+      (is (= "no succeeded switch, boot or test of t-peirce with the system before it in its history" (line lines "error")))
+      (is (not (built? w)))
+      (is (not (fs/exists? (fs/path w "activations"))))))
+  (testing "with no stored run that produced the system, the record claims no revision"
+    (let [{:keys [w old new]} (swamp-world)]
+      (relink! w "t-peirce" new)
+      (world/swamp-put! w "t-peirce" "runs.json" [(history-run "20261201T100000Z-t-peirce-0001" "t-peirce" "switch" "succeeded" old new)])
+      (is (= 0 (:exit (world/deploy w ["rollback" "t-peirce"] :env as-agent))))
+      (is (= {:revision nil :rollback {:of "20261201T100000Z-t-peirce-0001" :to old}}
+             (select-keys (last (world/swamp-runs w "t-peirce")) [:revision :rollback])))))
   (testing "to a system the machine no longer has"
     (let [{:keys [w old]} (swamp-world)]
       (world/swamp-put! w "t-peirce" "runs.json" [(history-run "20261201T100000Z-t-peirce-0001" "t-peirce" "switch" "succeeded"
@@ -1938,6 +1972,6 @@
         (is (= ["20261201T110000Z-t-peirce-0002" "20261201T100000Z-t-dewey-0001"]
                (keep #(second (re-matches #"run +(\S+)" %)) lines)))
         (is (= ["run       20261201T110000Z-t-peirce-0002" "target    t-peirce" "action    switch" "outcome   failed"
-                "commit    aaaaaaaa 2026-12-01 change" "by        casey" "path      swamp" "started   2026-12-01T00:00:00Z" ""]
+                "commit    aaaaaaaa 2026-12-01 change a" "by        casey" "path      swamp" "started   2026-12-01T00:00:00Z" ""]
                (take 9 lines))))
       (is (= 1 (count (filter #(str/starts-with? % "run ") (:lines (world/deploy w ["history" "-n" "1"] :env as-agent)))))))))
