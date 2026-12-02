@@ -416,10 +416,18 @@
             (some nil? (if (guest? target) (when (= "active" (:vm snap)) [(:current snap)]) seen)) nil
             :else false))))
 
+(defn by-label
+  "Returns `label` as a deployer label, trimmed. A deploy records labels in this form and refuses one
+  that is empty in it. A label read back, whatever an older deploy wrote, stays as it is and names its
+  actor in this form."
+  [label]
+  (str/trim label))
+
 (defn actor-of
   "Returns the kind of deployer a `by` label names."
   [label]
-  (cond (= label "casey") "casey" (str/starts-with? label "land-queue") "land-queue" :else "agent"))
+  (let [label (by-label label)]
+    (cond (= label "casey") "casey" (str/starts-with? label "land-queue") "land-queue" :else "agent")))
 
 (defn new-record
   "Returns the run record of a deploy of `target` with `action` that starts now."
@@ -441,7 +449,7 @@
      :kind       (nil-or #{"host" "guest"})
      :action     #{"switch" "boot" "test" "dry-activate" "install" "rollback"}
      :revision   (nil-or (fields {:sha #(and (string? %) (re-matches #"[0-9a-f]{40}" %))}))
-     :by         (fields {:actor #{"casey" "agent" "land-queue"} :label text?})
+     :by         (fields {:actor #{"casey" "agent" "land-queue"} :label #(and (string? %) (seq %))})
      :approval   (nil-or (fields {:by #{"casey"} :via text?}))
      :path       #{"swamp" "direct"}
      :reason     (nil-or string?)

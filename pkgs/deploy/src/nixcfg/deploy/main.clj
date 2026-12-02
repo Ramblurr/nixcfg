@@ -91,13 +91,15 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn- terminal? [] (zero? (:exit (p/shell {:in :inherit :continue true} "test" "-t" "0"))))
 
 (defn- who
-  "Works out who is deploying from the environment, or refuses."
+  "Works out who is deploying from the environment, or refuses. An empty DEPLOY_BY is unset; one that
+  is empty as an [[engine/by-label]] is refused."
   []
   (let [by     (System/getenv "DEPLOY_BY")
         thread (System/getenv "T3CODE_THREAD_ID")]
     (cond
-      (seq by)     {:actor (engine/actor-of by) :label by}
-      (seq thread) {:actor "agent" :label (str "t3 " thread)}
+      (and (seq by) (str/blank? by)) (stop! 1 "refused" "DEPLOY_BY is blank; set it to who is deploying")
+      (seq by)     {:actor (engine/actor-of by) :label (engine/by-label by)}
+      (seq thread) {:actor "agent" :label (engine/by-label (str "t3 " thread))}
       (terminal?)  {:actor "casey" :label "casey"}
       :else        (stop! 1 "refused" "cannot tell who is deploying; set DEPLOY_BY"))))
 
@@ -318,7 +320,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (fn []
       (let [target (json/parse-string (slurp target-json) true)]
         (or (unattended-casey (:approval target) (:name target) run-id)
-            (let [record (engine/new-record target action {:id run-id :by {:actor (or actor "agent") :label by}
+            (let [record (engine/new-record target action {:id run-id :by {:actor (or actor "agent") :label (engine/by-label by)}
                                                            :rev (json/parse-string revision true)
                                                            :path (or path "swamp") :reason reason})
                   {:keys [record exit disposition]} (engine/run-target! target action record

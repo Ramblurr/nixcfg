@@ -1385,6 +1385,51 @@
         (is (= text (slurp (str (file w)))))
         (is (nil? (unit-files w "peirce")))))))
 
+(deftest normalises-the-deployer-label-the-same-way-when-written-and-read
+  (testing "a deployer label that is blank once trimmed is refused before anything is built or run"
+    (let [{:keys [w]} (world-with)
+          {:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env {"DEPLOY_BY" " \t"})]
+      (is (= {:exit 1 :lines ["refused   DEPLOY_BY is blank; set it to who is deploying"]} {:exit exit :lines lines}))
+      (is (empty? (world/log-lines w)))
+      (is (empty? (world/records w)))))
+  (testing "a deployer label is recorded trimmed, and collect keeps the record it wrote"
+    (let [{:keys [w]} (world-with)
+          stop-fails (fs/path w "m" "peirce" "stop-fails")]
+      (spit (str stop-fails) "")
+      (is (= 0 (:exit (world/deploy w (into ["switch" "peirce"] direct) :env {"DEPLOY_BY" "  casey "}))))
+      (fs/delete stop-fails)
+      (let [[written] (world/records w)]
+        (is (= {:actor "casey" :label "casey"} (:by written)))
+        (is (= ["succeeded" written] ((juxt first #(nth % 2)) (observe w (:id written)))))
+        (is (= 0 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
+        (is (= [written] (world/records w))))))
+  (testing "the engine records the label the Swamp method gives it trimmed, and refuses a blank one"
+    (let [{:keys [w]} (world-with)
+          engine #(world/deploy w ["engine" "--target-json" (str (fs/path w "targets" "peirce.json")) "--action" "test"
+                                   "--run-id" "r1" "--by" % "--actor" "land-queue" "--revision" "{\"sha\":\"abc\"}"])]
+      (is (= "failed" (first (answer (engine " ")))))
+      (is (empty? (world/log-lines w)))
+      (is (= ["succeeded" {:actor "land-queue" :label "land-queue run-7"}]
+             ((juxt first #(:by (nth % 2))) (answer (engine " land-queue run-7 ")))))))
+  (testing "a record written before with a label of blanks is read through the same normalisation"
+    (let [{:keys [w]} (world-with)
+          seed (run-record {:id "r1" :target "peirce" :machine "peirce" :action "switch"
+                            :revision {:sha (world/git-rev w "main")} :by {:actor "agent" :label " "}
+                            :reached "done" :outcome "succeeded" :finishedAt "2026-12-02T00:00:00Z"
+                            :unit {:name "nixcfg-activate.service" :invocationId "inv-old" :result "success" :exitStatus 0}})
+          dir  (fs/path w "state" "nixcfg-deploy" "direct")]
+      (fs/create-dirs dir)
+      (spit (str (fs/path dir "r1.json")) (json/generate-string seed))
+      (world/unit! w "peirce" (activation w "switch" "peirce" "r1" :by " " :path "direct") :done 0)
+      (let [[disposition _ record] (observe w "r1")]
+        (is (= ["succeeded" seed] [disposition record])))
+      (is (= 0 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
+      (is (= [seed] (world/records w)) "collect keeps the record as it is"))
+    (testing "and so is the label of a unit with no record"
+      (let [{:keys [w]} (world-with)]
+        (world/unit! w "peirce" (activation w "switch" "peirce" "r1" :by "  land-queue x ") :done 0)
+        (is (= {:actor "land-queue" :label "  land-queue x "} (:by (nth (observe w "r1") 2))))))))
+
 (deftest collects-for-swamp-through-the-route-and-policy-the-run-recorded
   (let [{:keys [w]} (world-with)]
     (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 0)
