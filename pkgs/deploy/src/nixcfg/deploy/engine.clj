@@ -550,12 +550,12 @@
       (finally (remote/close! conn)))))
 
 (defn- finished-unseen
-  "Returns `rec` as collect finishes it with `outcome` and `error`. Its systems after are those
-  `target` runs now, or unknown without `target`."
-  [conn rec target outcome error]
+  "Returns `rec` as collect finishes it with `outcome` and `error`, collected `by` that command. Its
+  systems after are those `target` runs now, or unknown without `target`."
+  [conn rec target outcome error by]
   (let [now (str (java.time.Instant/now))]
     (-> rec
-        (assoc :outcome outcome :error error :collected {:by "deploy --direct collect" :at now})
+        (assoc :outcome outcome :error error :collected {:by by :at now})
         (update :finishedAt #(or % now))
         (assoc-in [:systems :after] (some->> target (facts-now conn))))))
 
@@ -580,17 +580,17 @@
       (:kept :foreign) (do (say "collect" (str unit " is still loaded on " machine)) 1)
       (do (say "collect" (str "cannot tell whether " unit " is still loaded on " machine)) 1))))
 
-(defn- collect-run!
-  "Finishes the run `described` by the ended activation unit `state`, with its target as the
-  revision the unit names: the saved record, or a new one. A saved record with a verdict keeps
-  it, and only its unit is cleared. Returns `{:records :exit}`."
-  [conn state described {:keys [target-for record-for]} {:keys [say save]}]
+(defn- unit-run-record
+  "Returns the record of the run `described` by the ended activation unit `state`, with its target as
+  the revision the unit names: a saved record with a verdict as it is, with `:kept? true`, else the
+  saved record or a new one, finished from the unit."
+  [conn state described {:keys [target-for record-for]} {:keys [say record-only?]}]
   (let [{:keys [id action target-name machine sha label path]} described
         saved (record-for id)]
     (say "run" id)
     (if (#{"succeeded" "failed"} (:outcome saved))
       (do (say "result" (str (:outcome saved) ", as recorded"))
-          {:records [] :exit (clear-collected! conn id say)})
+          (assoc saved :kept? true))
       (let [target (target-on conn target-for target-name sha say)
             ok?    (succeeded? state)
             record (finished-unseen conn
@@ -603,12 +603,12 @@
                                     target
                                     (if ok? "unknown" "failed")
                                     (if ok? "activation finished; the run ended before its checks"
-                                        (format "%s ended %s (%s)" unit (state "ActiveState") (state "Result"))))]
+                                        (format "%s ended %s (%s)" unit (state "ActiveState") (state "Result")))
+                                    (if record-only? "deploy collect --record-only" "deploy --direct collect"))]
         (doseq [line (take-last 20 (journal conn (state "InvocationID") {:deadline (+ (remote/now-ms) 10000)}))]
           (say "log" line))
-        (save record)
         (say "result" (:outcome record))
-        {:records [record] :exit (clear-collected! conn id say)}))))
+        record))))
 
 (defn- collect-unseen!
   "Finishes the saved runs on the machine that no activation unit is left for, as after a reboot
@@ -620,7 +620,8 @@
      :records (mapv (fn [{:keys [id target revision error] :as saved}]
                       (say "run" id)
                       (let [record (finished-unseen conn saved (target-on conn target-for target (:sha revision) say) "unknown"
-                                                    (or error (str "no activation of the run is loaded on " machine)))]
+                                                    (or error (str "no activation of the run is loaded on " machine))
+                                                    "deploy --direct collect")]
                         (save record)
                         (say "result" "unknown")
                         record))
@@ -631,22 +632,35 @@
   the run of a leftover activation unit, or without one, the `unfinished` runs. `store` has
   `target-for` (a target by name at a revision), `record-for` (a saved record by run id) and
   `unfinished` (the saved records of the machine's runs without a verdict, not yet collected).
-  Returns `{:records :exit}`."
-  [host {:keys [unfinished] :as store} {:keys [say] :as io}]
+  With `record-only?` in `io` it saves nothing and leaves the unit loaded, and with no unit
+  answers for run `run-id` with what the machine runs. Returns `{:disposition :run-id :record}`,
+  and the `records` it saved and the `exit` code of a collect that is not record only."
+  [host {:keys [unfinished] :as store} {:keys [say save record-only? run-id] :as io}]
   (let [machine (:machine host)
         conn    (remote/connect machine (:ssh host))
         release (atom nil)]
     (say "warning" "do not collect while the deploy that started this activation may still run")
     (try
       (if-not (reset! release (remote/lock! conn lock-file))
-        (do (say "busy" (str machine " is starting or clearing an activation")) {:exit 75})
+        (do (say "busy" (str machine " is starting or clearing an activation")) {:disposition "busy" :exit 75})
         (let [state (unit-state conn)
               run   (described state)]
           (cond
-            (not= "loaded" (state "LoadState")) (collect-unseen! conn (unfinished) (:target-for store) io)
-            (not (ended? state)) (do (say "busy" (str machine " has not finished " (state "Description"))) {:exit 75})
-            (nil? run) (do (say "refused" (str "not a deploy activation: " (state "Description"))) {:exit 1})
-            :else (collect-run! conn state (assoc run :machine machine) store io))))
+            (and (not= "loaded" (state "LoadState")) record-only?)
+            (do (say "collect" (str "no leftover activation on " machine))
+                {:disposition "no-unit" :run-id run-id :record {:id run-id :machine machine :systems {:after (facts-now conn host)}}})
+            (not= "loaded" (state "LoadState"))
+            (assoc (collect-unseen! conn (unfinished) (:target-for store) io) :disposition "no-unit")
+            (not (ended? state))
+            (do (say "busy" (str machine " has not finished " (state "Description"))) {:disposition "busy" :run-id (:id run) :exit 75})
+            (nil? run)
+            (do (say "refused" (str "not a deploy activation: " (state "Description"))) {:disposition "failed" :exit 1})
+            :else
+            (let [{:keys [kept?] :as record} (unit-run-record conn state (assoc run :machine machine) store io)
+                  record (dissoc record :kept?)]
+              (when-not (or kept? record-only?) (save record))
+              (cond-> {:disposition (:outcome record) :run-id (:id run) :record record}
+                (not record-only?) (assoc :records (if kept? [] [record]) :exit (clear-collected! conn (:id run) say)))))))
       (finally
         (when-let [r @release] (r))
         (remote/close! conn)))))

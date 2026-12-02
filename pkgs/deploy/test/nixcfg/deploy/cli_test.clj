@@ -404,6 +404,44 @@
       (is (= ["unknown" "r1" nil 1] (fence w "r1")))
       (is (= [] (fenced-runs w))))))
 
+(defn- observe [w id & opts]
+  (answer (apply world/deploy w ["collect" "peirce" "--record-only" "--run-id" id] :env as-agent opts)))
+
+(deftest collects-a-record-for-swamp-and-leaves-the-unit
+  (let [{:keys [w old]} (world-with)
+        desc (activation w "switch" "peirce" "r1")]
+    (world/unit! w "peirce" desc :done 0)
+    (let [[disposition run-id record exit] (observe w "r1")]
+      (is (= ["unknown" "r1" 1] [disposition run-id exit]))
+      (is (= {:id "r1" :target "peirce" :machine "peirce" :action "switch" :revision {:sha (world/git-rev w "main")}
+              :by {:actor "agent" :label "t3 thread-9"} :path "swamp" :outcome "unknown"
+              :unit {:name "nixcfg-activate.service" :invocationId "inv-old" :result "success" :exitStatus 0}
+              :systems {:after {:current old :profile old}}}
+             (select-keys record [:id :target :machine :action :revision :by :path :outcome :unit :systems]))))
+    (is (= [desc "done"] (unit-files w "peirce")) "the unit stays loaded")
+    (is (= [] (world/records w)) "it writes no direct record")
+    (testing "a repeat sees the same unit"
+      (is (= ["unknown" "r1"] (take 2 (observe w "r1")))))
+    (testing "the unit of another run is reported as that run's"
+      (is (= ["unknown" "r1"] (take 2 (observe w "r2")))))))
+
+(deftest collects-a-failed-or-running-unit-for-swamp
+  (let [{:keys [w]} (world-with)]
+    (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 3)
+    (let [[disposition _ record] (observe w "r1")]
+      (is (= ["failed" "failed"] [disposition (:outcome record)])))
+    (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :running nil)
+    (fs/delete (fs/path w "m" "peirce" "unit" "status"))
+    (is (= ["busy" "r1" nil 75] (observe w "r1")))
+    (is (some? (unit-files w "peirce")))))
+
+(deftest collects-no-unit-for-swamp-with-what-the-machine-runs
+  (let [{:keys [w old]} (world-with)
+        [disposition run-id record exit] (observe w "r1")]
+    (is (= ["no-unit" "r1" 0] [disposition run-id exit]))
+    (is (= {:current old :profile old} (get-in record [:systems :after])))
+    (is (= [] (world/records w)))))
+
 (deftest ends-every-engine-command-with-its-disposition
   (testing "a busy machine"
     (let [{:keys [w]} (world-with)]
