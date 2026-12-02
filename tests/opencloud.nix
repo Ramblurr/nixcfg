@@ -228,6 +228,8 @@ pkgs.testers.runNixOSTest {
     # The storage host disappears under established mounts and running applications.
     server.crash()
     client.execute("systemctl --no-block poweroff", check_return=False, check_output=False)
-    client.wait_for_shutdown(timeout=datetime.timedelta(seconds=300))
+    event = client.wait_for_qmp_event(lambda event: event["event"] == "SHUTDOWN", timeout=datetime.timedelta(seconds=300))
+    assert event["data"]["reason"] == "guest-shutdown", event
+    client.wait_for_shutdown(timeout=datetime.timedelta(seconds=60))
   '';
 }
