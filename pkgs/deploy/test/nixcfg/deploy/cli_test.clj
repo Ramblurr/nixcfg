@@ -101,7 +101,7 @@
     (is (= "failed" (line lines "result")))
     (is (= {:reached "activate" :outcome "failed"
             :unit    {:name "nixcfg-activate.service" :result "exit-code" :exitStatus 42}
-            :systems {:before {:current old :profile old} :after {:current new :profile new}}}
+            :systems {:before {:current old :profile old :bootId "boot-peirce"} :after {:current new :profile new}}}
            (-> (select-keys record [:reached :outcome :unit :systems])
                (update :unit dissoc :invocationId))))))
 
@@ -300,7 +300,7 @@
   [{:keys [exit lines] :as r}]
   (let [[last-line & earlier] (reverse (map #(try (json/parse-string % true) (catch Exception _ %)) lines))]
     (is (every? #(or (= #{:label :text} (set (keys %))) (= #{:progress} (set (keys %)))) earlier) (:out r))
-    (is (= #{:disposition :runId :record} (set (keys last-line))) (:out r))
+    (is (#{#{:disposition :runId :record} #{:disposition :runId :record :bootId}} (set (keys last-line))) (:out r))
     (is (contains? disposition-exits (:disposition last-line)))
     [(:disposition last-line) (:runId last-line) (:record last-line) exit]))
 
@@ -441,6 +441,23 @@
     (is (= ["no-unit" "r1" 0] [disposition run-id exit]))
     (is (= {:current old :profile old} (get-in record [:systems :after])))
     (is (= [] (world/records w)))))
+
+(defn- boot-id-in [{:keys [lines]}] (:bootId (json/parse-string (last lines) true)))
+
+(deftest tells-the-machine-boot-id
+  (let [{:keys [w]} (world-with)
+        result   (engine w "peirce" "r9")
+        progress (keep (comp :progress #(json/parse-string % true)) (:lines result))]
+    (testing "the engine records it in the snapshot before submission"
+      (is (= "boot-peirce" (get-in (first (filter #(= "activate" (:reached %)) progress)) [:systems :before :bootId])))
+      (is (= "boot-peirce" (get-in (nth (answer result) 2) [:systems :before :bootId])) "the final record keeps it"))
+    (spit (str (fs/path w "m" "peirce" "boot_id")) "boot-peirce-2\n")
+    (testing "engine-fence and collect --record-only answer with the current one"
+      (is (= "boot-peirce-2" (boot-id-in (world/deploy w ["engine-fence" "--machine" "peirce" "--run-id" "r9"]))))
+      (is (= "boot-peirce-2" (boot-id-in (world/deploy w ["collect" "peirce" "--record-only" "--run-id" "r9"] :env as-agent))))
+      (world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" "r9"])
+      (is (= "boot-peirce-2" (boot-id-in (world/deploy w ["collect" "peirce" "--record-only" "--run-id" "r9"] :env as-agent))))
+      (is (= "boot-peirce-2" (boot-id-in (world/deploy w ["engine-fence" "--machine" "peirce" "--run-id" "r9"])))))))
 
 (deftest leaves-a-casey-target-alone-unattended
   (let [{:keys [w]} (world-with :target {:approval "casey"})

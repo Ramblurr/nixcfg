@@ -12,7 +12,7 @@
 
 (def ^:private rewrite
   (str "sed \"s#$W/m/[^/]*/run/#/run/#g; s#$W/m/[^/]*/profiles/#/nix/var/nix/profiles/#g;"
-       " s#/run/#$W/m/$m/run/#g; s#/nix/var/nix/profiles/#$W/m/$m/profiles/#g\""))
+       " s#/run/#$W/m/$m/run/#g; s#/nix/var/nix/profiles/#$W/m/$m/profiles/#g; s#/proc/sys/kernel/random/boot_id#$W/m/$m/boot_id#g\""))
 
 (def ^:private scripts
   {"bin/uname"  (str "echo " local-host)
@@ -159,9 +159,11 @@
     (str dir)))
 
 (defn machine!
-  "Creates machine `m` running `system`, with `units` or [[healthy]] ones."
+  "Creates machine `m` running `system`, with `units` or [[healthy]] ones, booted as `boot-<m>`."
   [w m system & {:keys [units] :or {units healthy}}]
   (let [dir (fs/path w "m" m)]
+    (fs/create-dirs dir)
+    (spit (str (fs/path dir "boot_id")) (str "boot-" m "\n"))
     (fs/create-dirs (fs/path dir "run"))
     (fs/create-dirs (fs/path dir "profiles"))
     (doseq [link ["run/current-system" "run/booted-system" "profiles/system"]]

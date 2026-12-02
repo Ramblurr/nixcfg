@@ -208,8 +208,9 @@ pkgs.testers.runNixOSTest {
             return json.loads(output.strip().splitlines()[-1])
         engine = ("cd /root && PATH=${fakeNix}/bin:$PATH deploy engine --target-json /root/targets/target.json"
                   " --action test --by vm --revision '{\"sha\":\"abc\"}' --run-id")
+        boot = target.succeed("cat /proc/sys/kernel/random/boot_id").strip()
         status, output = deployer.execute("deploy engine-fence --machine target --run-id vm-fenced")
-        assert (status, answer(output)["disposition"]) == (0, "fenced"), output
+        assert (status, answer(output)["disposition"], answer(output)["bootId"]) == (0, "fenced", boot), output
         assert target.succeed("cat /run/nixcfg-activate.fence").split() == ["vm-fenced"]
         status, output = deployer.execute(f"{engine} vm-fenced")
         assert (status, answer(output)["disposition"]) == (1, "fenced"), output
@@ -221,7 +222,8 @@ pkgs.testers.runNixOSTest {
         assert "vm-held" not in target.succeed("cat /run/nixcfg-activate.fence").split()
         target.succeed("touch /run/release")
         deployer.wait_until_succeeds("test -e /tmp/held.exit", timeout=120)
-        assert answer(deployer.succeed("cat /tmp/held.log"))["disposition"] == "succeeded", deployer.succeed("cat /tmp/held.log")
+        held = answer(deployer.succeed("cat /tmp/held.log"))
+        assert (held["disposition"], held["record"]["systems"]["before"]["bootId"]) == ("succeeded", boot), held
         assert answer(deployer.succeed("deploy engine-clear --machine target --run-id vm-held"))["disposition"] == "cleared"
         assert_no_unit(target)
         target.succeed("rm /run/release")

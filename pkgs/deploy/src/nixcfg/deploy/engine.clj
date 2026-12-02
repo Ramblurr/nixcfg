@@ -123,6 +123,8 @@
       (throw (ex-info "systemctl list-units gave no units" {})))
     (into {} (for [{:keys [unit load active sub]} rows] [unit {:load load :active active :sub sub}]))))
 
+(def ^:private boot-id-file "/proc/sys/kernel/random/boot_id")
+
 (defn snapshot
   "Reads the systems and units of `target`'s machine. With `out`, also reads
   whether booting `out` needs a reboot. Throws when the units cannot be read."
@@ -132,6 +134,7 @@
                       (for [l ["current" "old" "toplevel"]]
                         [[:runner (keyword l)] (str "readlink " (q (str (state-dir target) "/" l)))]))
                 {[:current] "readlink -e /run/current-system" [:profile] "readlink -e /nix/var/nix/profiles/system"})
+        paths (assoc paths [:boot-id] (str "cat " boot-id-file))
         props (parse-props
                (remote/exec! conn
                              (str (str/join (for [[path cmd] paths]
@@ -351,6 +354,12 @@
   (cond-> (select-keys snap [:current :profile])
     (:runner snap) (assoc :runner (select-keys (:runner snap) [:current :old]))))
 
+(defn- facts-before
+  "Returns the facts of the snapshot taken right before submission, with the machine's boot id, so
+  that a reboot since then can be told."
+  [snap]
+  (assoc (system-facts snap) :bootId (:boot-id snap)))
+
 (defn- facts-now [conn target] (try (system-facts (snapshot conn target nil)) (catch Exception _ nil)))
 
 (defn actor-of
@@ -440,7 +449,7 @@
                                :when (seq (checks k))]
                            (str what ": " (str/join ", " (checks k)))))]
     (update! assoc :checks checks :changes (vec diff)
-             :systems {:before (system-facts before) :after (system-facts after)})
+             :systems {:before (facts-before before) :after (system-facts after)})
     (doseq [f failures] (say "verify" f))
     (when (empty? failures)
       (say "verify" (str (str/join ", " (map (comp path-names first) (get-in expectations [(if host? :host :guest) action])))
@@ -476,7 +485,7 @@
         _       (say "copy" (if (:local? conn) (str "skipped; " machine " is this machine") (seconds copy)))
         _       (when (pos? @interrupts) (fail "failed-before-activation" "interrupted"))
         before  (snapshot conn target nil)
-        _       (update! assoc :systems {:before (system-facts before)})
+        _       (update! assoc :systems {:before (facts-before before)})
         state   (activate! conn target action steps extra io update! activation)]
     (reset! activation :ended)
     (when-not (succeeded? state)
@@ -535,18 +544,28 @@
   (let [conn (remote/connect machine alias)]
     (try (clear-unit! conn id) (finally (remote/close! conn)))))
 
+(defn- boot-id
+  "Returns shell that prints the machine's boot id as `boot=<id>`."
+  []
+  (str "printf 'boot=%s\\n' \"$(cat " boot-id-file ")\"\n"))
+
+(defn- boot-id-in [out] (some #(not-empty (second (re-matches #"boot=(.*)" %))) (str/split-lines out)))
+
 (defn fence!
   "Refuses run `id` any later submission on `machine`, reached through SSH alias `alias`, unless a
-  unit of the run exists. Returns `:fenced`, or for the run's unit `:running` or `:ended-active` or
-  `:ended-failed`; nil when it cannot tell."
+  unit of the run exists. Returns `{:result :boot-id}`: the machine's current boot id, and `:fenced`,
+  or for the run's unit `:running` or `:ended-active` or `:ended-failed`; nil when it cannot tell."
   [machine alias id]
   (let [conn  (remote/connect machine alias)
         write (str "grep -qxF " (q id) " " fence-file " 2>/dev/null || printf '%s\\n' " (q id) " >> " fence-file
                    " || exit 1; echo fenced")]
     (try
-      (let [out (:out (remote/run conn (on-unit-of id false {:absent write :foreign write :running "echo running"
-                                                             :ended "echo \"ended-$state\""})))]
-        ({"fenced" :fenced "running" :running "ended-active" :ended-active "ended-failed" :ended-failed} (str/trim out)))
+      (let [out (:out (remote/run conn (str lock (boot-id)
+                                            (on-unit-of id true {:absent write :foreign write :running "echo running"
+                                                                 :ended "echo \"ended-$state\""}))))]
+        {:result  ({"fenced" :fenced "running" :running "ended-active" :ended-active "ended-failed" :ended-failed}
+                   (last (str/split-lines (str/trim out))))
+         :boot-id (boot-id-in out)})
       (finally (remote/close! conn)))))
 
 (defn- finished-unseen
@@ -634,7 +653,7 @@
   `unfinished` (the saved records of the machine's runs without a verdict, not yet collected).
   With `record-only?` in `io` it saves nothing and leaves the unit loaded, and with no unit
   answers for run `run-id` with what the machine runs. Returns `{:disposition :run-id :record}`,
-  and the `records` it saved and the `exit` code of a collect that is not record only."
+  with the machine's `boot-id` when record only, else the `records` it saved and the `exit` code."
   [host {:keys [unfinished] :as store} {:keys [say save record-only? run-id] :as io}]
   (let [machine (:machine host)
         conn    (remote/connect machine (:ssh host))
@@ -644,23 +663,25 @@
       (if-not (reset! release (remote/lock! conn lock-file))
         (do (say "busy" (str machine " is starting or clearing an activation")) {:disposition "busy" :exit 75})
         (let [state (unit-state conn)
-              run   (described state)]
-          (cond
-            (and (not= "loaded" (state "LoadState")) record-only?)
-            (do (say "collect" (str "no leftover activation on " machine))
-                {:disposition "no-unit" :run-id run-id :record {:id run-id :machine machine :systems {:after (facts-now conn host)}}})
-            (not= "loaded" (state "LoadState"))
-            (assoc (collect-unseen! conn (unfinished) (:target-for store) io) :disposition "no-unit")
-            (not (ended? state))
-            (do (say "busy" (str machine " has not finished " (state "Description"))) {:disposition "busy" :run-id (:id run) :exit 75})
-            (nil? run)
-            (do (say "refused" (str "not a deploy activation: " (state "Description"))) {:disposition "failed" :exit 1})
-            :else
-            (let [{:keys [kept?] :as record} (unit-run-record conn state (assoc run :machine machine) store io)
-                  record (dissoc record :kept?)]
-              (when-not (or kept? record-only?) (save record))
-              (cond-> {:disposition (:outcome record) :run-id (:id run) :record record}
-                (not record-only?) (assoc :records (if kept? [] [record]) :exit (clear-collected! conn (:id run) say)))))))
+              run   (described state)
+              boot  (when record-only? (boot-id-in (:out (remote/run conn (boot-id)))))]
+          (cond-> (cond
+                    (and (not= "loaded" (state "LoadState")) record-only?)
+                    (do (say "collect" (str "no leftover activation on " machine))
+                        {:disposition "no-unit" :run-id run-id :record {:id run-id :machine machine :systems {:after (facts-now conn host)}}})
+                    (not= "loaded" (state "LoadState"))
+                    (assoc (collect-unseen! conn (unfinished) (:target-for store) io) :disposition "no-unit")
+                    (not (ended? state))
+                    (do (say "busy" (str machine " has not finished " (state "Description"))) {:disposition "busy" :run-id (:id run) :exit 75})
+                    (nil? run)
+                    (do (say "refused" (str "not a deploy activation: " (state "Description"))) {:disposition "failed" :exit 1})
+                    :else
+                    (let [{:keys [kept?] :as record} (unit-run-record conn state (assoc run :machine machine) store io)
+                          record (dissoc record :kept?)]
+                      (when-not (or kept? record-only?) (save record))
+                      (cond-> {:disposition (:outcome record) :run-id (:id run) :record record}
+                        (not record-only?) (assoc :records (if kept? [] [record]) :exit (clear-collected! conn (:id run) say)))))
+            record-only? (assoc :boot-id boot))))
       (finally
         (when-let [r @release] (r))
         (remote/close! conn)))))
