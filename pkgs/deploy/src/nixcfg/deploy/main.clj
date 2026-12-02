@@ -184,7 +184,8 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
       (do (when (= action "diff") (doseq [t ts] (say "target" (:name t)) (engine/diff! t say))) 0))))
 
 (defn- engine-entry
-  "Runs one target for the Swamp method: JSON events, then the run record."
+  "Runs one target for the Swamp method. Prints JSON lines: events, the run record each time it is
+  saved, and the final run record last."
   [{:keys [target-json action run-id by actor revision path reason]}]
   (when-not (:sha (some-> revision (json/parse-string true)))
     (stop! 1 "error" "engine needs --revision with the deployed commit's sha"))
@@ -194,7 +195,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                                                  :rev (json/parse-string revision true)
                                                  :path (or path "swamp") :reason reason})
         {:keys [record exit]} (engine/run-target! target action record
-                                                  (make-io (fn [label text] (out {:label label :text text})) (constantly nil) false))]
+                                                  (make-io (fn [label text] (out {:label label :text text})) out false))]
     (out record)
     exit))
 

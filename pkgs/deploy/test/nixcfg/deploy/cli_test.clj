@@ -298,7 +298,10 @@
                                               "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"])
         events (map #(json/parse-string % true) lines)]
     (is (= 0 exit))
-    (is (every? #(= #{:label :text} (set (keys %))) (butlast events)))
+    (is (every? #(or (:id %) (= #{:label :text} (set (keys %)))) events))
+    (is (some #(and (= "activate" (:reached %)) (get-in % [:unit :invocationId]) (get-in % [:systems :before :current]))
+              (filter :id (butlast events)))
+        "it prints the record each time it would save progress")
     (is (= {:id "r9" :path "swamp" :by {:actor "agent" :label "t3 thread-2"} :revision {:sha "abc"}
             :outcome "succeeded" :systems {:current new :profile new}}
            (-> (select-keys (last events) [:id :path :by :revision :outcome :systems])
@@ -771,3 +774,4 @@
       (is (= 0 exit) (str/join "\n" lines))
       (is (= "unknown" (:outcome (first (world/records w)))))
       (is (nil? (unit-files w "peirce"))))))
+
