@@ -979,6 +979,22 @@
         (is (= 1 (:exit (world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" "r1"]))))
         (is (= [desc "done"] (unit-files w "peirce")))))))
 
+(deftest answers-unknown-when-it-cannot-read-the-unit-after-stopping-it
+  (doseq [fault ["show-fails-after-stop" "show-empty-after-stop"]]
+    (testing fault
+      (let [{:keys [w]} (world-with)]
+        (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 0)
+        (spit (str (fs/path w "m" "peirce" fault)) "")
+        (is (= ["unknown" "r1" nil 1] (answer (world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" "r1"]))))
+        (is (nil? (unit-files w "peirce")) "it did clear the unit, so it may not say kept")))
+    (testing (str fault " in collect")
+      (let [{:keys [w]} (world-with)]
+        (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 0)
+        (spit (str (fs/path w "m" "peirce" fault)) "")
+        (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "peirce"] :env as-agent)]
+          (is (= 1 exit))
+          (is (= "cannot tell whether nixcfg-activate.service is still loaded on peirce" (line lines "collect"))))))))
+
 (deftest collects-a-unit-it-cleared-before-the-reply-was-lost
   (let [{:keys [w]} (world-with)]
     (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 0)

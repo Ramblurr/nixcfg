@@ -282,15 +282,16 @@
 
 (defn- clear-unit!
   "Stops and resets the activation unit if it is run `id`'s and has ended, in one step on the machine.
-  Answers only from a unit state it read: `:cleared`, `:kept` if it stays loaded, `:running` if it has
-  not ended, `:absent` if no unit is loaded, `:foreign` if another run's is. Returns nil when it cannot
-  tell. `locked?`: the caller holds the activation lock."
+  Answers only from a unit state it read: `:cleared`, `:kept` if it reads as still loaded, `:running`
+  if it has not ended, `:absent` if no unit is loaded, `:foreign` if another run's is. Returns nil when
+  it cannot tell, also after a stop whose result it cannot read. `locked?`: the caller holds the
+  activation lock."
   [conn id & [locked?]]
   (let [out (:out (remote/run conn (on-unit-of id locked?
                                                {:absent "echo absent" :foreign "echo foreign" :running "echo running"
                                                 :ended  (str "systemctl stop " unit "; systemctl reset-failed " unit " 2>/dev/null\n"
-                                                             "[ \"$(systemctl show -p LoadState --value " unit ")\" = not-found ]"
-                                                             " && echo cleared || echo kept")})))]
+                                                             "load=$(systemctl show -p LoadState --value " unit ") || exit 1\n"
+                                                             "case \"$load\" in not-found) echo cleared;; loaded) echo kept;; *) exit 1;; esac")})))]
     ({"cleared" :cleared "kept" :kept "running" :running "absent" :absent "foreign" :foreign} (str/trim out))))
 
 (defn- succeeded? [state] (= ["active" "success" "0"] (map state ["ActiveState" "Result" "ExecMainStatus"])))
