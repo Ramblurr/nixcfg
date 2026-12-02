@@ -1,6 +1,7 @@
 (ns nixcfg.deploy.swamp
   "Runs the `@ramblurr/fleet-deploy` Swamp model for the `deploy` command: one `deploy-<machine>`
-  definition per machine, run locally in the worktree that has `main` checked out."
+  definition per machine, run locally in the worktree that has `main` checked out, named to Swamp
+  with `--repo-dir` whatever the environment says."
   (:require
    [babashka.fs :as fs]
    [babashka.process :as p]
@@ -29,6 +30,18 @@
       (some->> (str/split-lines (str err)) (remove str/blank?) last str/trim)
       "no output"))
 
+(def ^:private kept
+  "The `SWAMP_*` settings Swamp keeps: where its own home and configuration are."
+  #{"SWAMP_HOME" "SWAMP_CONFIG_DIR"})
+
+(defn- env
+  "Returns the environment Swamp runs in: this process's without any `SWAMP_*` setting but [[kept]], as
+  one could send it to another repository, server or lock, and without shell startup files, then `extra`."
+  [extra]
+  (merge (into {} (remove (fn [[k]] (or (#{"BASH_ENV" "ENV"} k) (and (str/starts-with? k "SWAMP_") (not (kept k))))))
+               (System/getenv))
+         extra))
+
 (defn- swamp
   "Starts `swamp` with `args` through `start`, or throws a Swamp error when it cannot start."
   [start & args]
@@ -40,8 +53,8 @@
   "Runs read-only Swamp command `args` in `repo` and returns its JSON output, nil when it found
   nothing. Throws what Swamp says on any other failure."
   [repo & args]
-  (let [{:keys [exit out err]} (apply swamp (partial p/shell {:dir repo :out :string :err :string :continue true})
-                                      (concat args ["--json"]))]
+  (let [{:keys [exit out err]} (apply swamp (partial p/shell {:dir repo :env (env {}) :out :string :err :string :continue true})
+                                      (concat args ["--repo-dir" repo "--json"]))]
     (cond (zero? exit) (json/parse-string out true)
           (str/includes? err "not_found") nil
           :else (throw (ex-info (error-of err) {:swamp true})))))
@@ -91,14 +104,15 @@
   (let [file (when input (fs/create-temp-file {:prefix "deploy-input." :suffix ".json"}))]
     (try
       (when file (spit (str file) (json/generate-string input)))
-      (let [proc        (apply swamp (partial p/process {:dir       repo
-                                                          :extra-env {"SWAMP_LOCK_TIMEOUT_MS" (str timeout-ms)}
-                                                          :in        ""
-                                                          :out       :stream
-                                                          :err       :string})
+      (let [proc        (apply swamp (partial p/process {:dir repo
+                                                          :env (env {"SWAMP_LOCK_TIMEOUT_MS" (str timeout-ms)})
+                                                          :in  ""
+                                                          :out :stream
+                                                          :err :string})
                                "behavior" "run" (definition machine) method "--no-color"
                                (concat (when file ["--literal-inputs" "--input-file" (str file)])
-                                       (when skip-reports? ["--skip-reports"])))
+                                       (when skip-reports? ["--skip-reports"])
+                                       ["--repo-dir" repo]))
             disposition (atom nil)]
         (doseq [line (line-seq (io/reader (:out proc)))]
           (cond

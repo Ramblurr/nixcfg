@@ -1701,7 +1701,8 @@
     (testing "Swamp runs in the worktree that has main, waits 1 s for the lock, and runs this program as the engine"
       (let [[call] (method-calls w)]
         (is (str/starts-with? call "swamp behavior run deploy-t-peirce deploy --no-color --literal-inputs --input-file "))
-        (is (str/ends-with? call (str "cwd=" w "/repo lock-timeout=1000"))))
+        (is (str/includes? call (str " cwd=" w "/repo repo=" w "/repo ")))
+        (is (str/ends-with? call " lock-timeout=1000")))
       (is (some #{(str "swamp-engine " (System/getenv "DEPLOY"))} (world/log-lines w))))))
 
 (deftest runs-swamp-where-main-is-checked-out
@@ -1718,6 +1719,25 @@
       (is (= {:exit 1 :lines ["error     no worktree of this checkout has main checked out; Swamp runs there"]}
              (select-keys (world/deploy w ["switch" "t-peirce"] :env as-agent) [:exit :lines])))
       (is (empty? (world/log-lines w))))))
+
+(deftest runs-swamp-in-main-whatever-the-environment-says
+  (let [{:keys [w]} (swamp-world)
+        side (str w "/side")
+        env  (merge as-agent {"SWAMP_REPO_DIR" side "SWAMP_SERVE_URL" "http://127.0.0.1:9" "SWAMP_LOCK_TIMEOUT_MS" "999999"
+                              "SWAMP_LOCK_HOLDER_TOKENS" "t" "SWAMP_HOME" (str w "/swamp-home")
+                              "SWAMP_CONFIG_DIR" (str w "/swamp-config")})]
+    (p/shell {:dir (str w "/repo") :out :string :err :string} "git" "worktree" "add" "-q" side "side")
+    (doseq [args [["switch" "t-peirce"] ["status"] ["history"] ["release" "t-peirce" "--reason" "checked"]]]
+      (let [{:keys [exit lines]} (world/deploy w args :env env :dir side)]
+        (is (= 0 exit) (str args "\n" (str/join "\n" lines)))))
+    (let [calls (filter #(str/starts-with? % "swamp ") (world/log-lines w))]
+      (is (= 7 (count calls)) "a read and a deploy, two reads each of status and history, and a release")
+      (doseq [c calls]
+        (testing c
+          (is (str/includes? c (str " repo=" w "/repo ")) "Swamp works in main's worktree, named explicitly")
+          (if (str/starts-with? c "swamp behavior run ")
+            (is (str/ends-with? c " env=SWAMP_CONFIG_DIR,SWAMP_HOME,SWAMP_LOCK_TIMEOUT_MS lock-timeout=1000"))
+            (is (str/ends-with? c " env=SWAMP_CONFIG_DIR,SWAMP_HOME lock-timeout="))))))))
 
 (deftest refuses-a-busy-machine-before-building
   (let [{:keys [w]} (swamp-world)]

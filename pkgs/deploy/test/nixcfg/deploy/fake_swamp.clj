@@ -198,9 +198,7 @@
 
 (defn- definitions [] (when (fs/exists? (fs/path w "swamp")) (sort (map (comp str fs/file-name) (fs/list-dir (fs/path w "swamp"))))))
 
-(defn -main [& args]
-  (log! (str "swamp " (str/join " " args) " cwd=" (System/getProperty "user.dir")
-             " lock-timeout=" (System/getenv "SWAMP_LOCK_TIMEOUT_MS")))
+(defn- dispatch [args]
   (when (fs/exists? (fs/path w "swamp-broken")) (exit! 1 "Error: failed to load extension @ramblurr/fleet-deploy"))
   (let [[group command & more] args]
     (case [group command]
@@ -218,3 +216,18 @@
                                 (exit! 1 "{\"error\": \"Data not found\", \"code\": \"not_found\"}")))
       (exit! 2 (str "fake swamp cannot " group " " command)))
     (System/exit 0)))
+
+(defn- repo-dir
+  "Returns the repository Swamp works in, as it resolves it: `--repo-dir`, else `SWAMP_REPO_DIR`, else the cwd.
+  Returns `args` without `--repo-dir` with it."
+  [args]
+  (let [[before [_ dir & after]] (split-with #(not= "--repo-dir" %) args)]
+    [(or dir (not-empty (System/getenv "SWAMP_REPO_DIR")) (System/getProperty "user.dir")) (concat before after)]))
+
+(defn -main [& args]
+  (let [[repo args] (repo-dir args)]
+    (log! (str "swamp " (str/join " " args) " cwd=" (System/getProperty "user.dir") " repo=" repo
+               " env=" (str/join "," (sort (filter #(str/starts-with? % "SWAMP_") (keys (System/getenv)))))
+               " lock-timeout=" (System/getenv "SWAMP_LOCK_TIMEOUT_MS")))
+    (when-not (fs/exists? (fs/path repo ".swamp.yaml")) (exit! 1 (str "Error: not a swamp repository: " repo)))
+    (dispatch args)))
