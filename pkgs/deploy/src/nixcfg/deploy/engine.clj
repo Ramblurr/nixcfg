@@ -174,7 +174,7 @@
   [before after left-stopped sockets & [earlier]]
   (let [watch  #(remove (fn [[u]] (re-find ignored u)) %)
         seen   (mapcat watch (cons after earlier))
-        failed  (fn [units] (set (for [[u s] units :when (= "failed" (:active s))] u)))]
+        failed (fn [units] (set (for [[u s] units :when (= "failed" (:active s))] u)))]
     {:newFailedUnits (sort (set/difference (failed seen) (failed before)))
      :stoppedUnits   (sort (for [[u s] (watch after)
                                  :when (and (left-stopped u) (= "inactive" (:active s))
@@ -255,9 +255,9 @@
   (let [stop?    #(>= @interrupts 2)
         machine  (:machine conn)
         start-by (+ (remote/now-ms) remote/reconnect-ms)
-        log     (fn [lines state ms deadline]
+        log     (fn [lines state deadline]
                   (let [more (drop (count lines) (journal conn (state "InvocationID")
-                                                          {:deadline (min deadline (+ (remote/now-ms) ms)) :give-up? stop?}))]
+                                                          {:deadline (min deadline (+ (remote/now-ms) 5000)) :give-up? stop?}))]
                     (doseq [line more] (say "log" line))
                     (into lines more)))]
     (loop [lines [] deadline start-by seen? false]
@@ -271,12 +271,12 @@
                          (do (Thread/sleep 2000) (recur lines deadline seen?))
                          (fail "unknown" (str "lost " machine "; " unit " may still run there")))
           (not mine?) (fail "unknown" (str unit " of this run is gone from " machine))
-          (running? state) (let [lines (log lines state 5000 deadline)]
+          (running? state) (let [lines (log lines state deadline)]
                              (Thread/sleep 2000)
                              (recur lines (+ (remote/now-ms) remote/reconnect-ms) true))
           (ended? state)
           (do (remote/run conn "journalctl --sync" {:deadline (min deadline (+ (remote/now-ms) 5000)) :give-up? stop? :once? true})
-              (assoc state :lines (log lines state 5000 deadline)))
+              (assoc state :lines (log lines state deadline)))
           (< (remote/now-ms) start-by) (do (Thread/sleep 2000) (recur lines (+ (remote/now-ms) remote/reconnect-ms) true))
           :else (fail "unknown" (str unit " is loaded on " machine " but has not started")))))))
 
@@ -380,7 +380,7 @@
         sockets  (when (seq stopped)
                    (json/parse-string (remote/exec! conn "systemctl list-sockets --all --output=json") true))
         checks   (assoc (unit-checks (:units before) units stopped sockets (:earlier after))
-                        :rebootPending (and host? (#{"switch" "boot"} action) (:reboot? after)))
+                        :rebootPending (boolean (and host? (#{"switch" "boot"} action) (:reboot? after))))
         diff     (if (= action "rollback")
                    (changes conn (get-in before [:runner :toplevel]) (get-in after [:runner :toplevel]) false)
                    (when-not (= action "dry-activate") (changes conn (:current before) out false)))
@@ -388,10 +388,10 @@
                          (for [[k what] {:newFailedUnits "new failed units" :stoppedUnits "stopped units" :badLoadStates "bad unit files"}
                                :when (seq (checks k))]
                            (str what ": " (str/join ", " (checks k)))))]
-    (update! assoc :checks (update checks :rebootPending boolean) :changes (vec diff)
+    (update! assoc :checks checks :changes (vec diff)
              :systems {:before (system-facts before) :after (system-facts after)})
     (doseq [f failures] (say "verify" f))
-    (when-not (seq failures)
+    (when (empty? failures)
       (say "verify" (str (str/join ", " (map (comp path-names first) (get-in expectations [(if host? :host :guest) action])))
                          " as expected"))
       (say "verify" "no new failed, stopped or broken units"))
@@ -401,8 +401,9 @@
 
 (defn- refuse-busy!
   "Refuses a machine whose activation unit is loaded: another run holds it."
-  [conn machine]
-  (let [state (unit-state conn)]
+  [conn]
+  (let [state   (unit-state conn)
+        machine (:machine conn)]
     (when (= "loaded" (state "LoadState"))
       (fail "failed-before-activation" (str machine " is busy: " (state "Description"))
             {:exit 75 :next (when-not (running? state) (str "deploy --direct collect " machine " once that deploy has ended"))}))))
@@ -413,7 +414,7 @@
   [conn target action {:keys [say interrupts] :as io} update! ended]
   (let [machine (:machine conn)
         steps   (plan target action)
-        _       (refuse-busy! conn machine)
+        _       (refuse-busy! conn)
         pin     (when (= action "rollback") (rollback-pin target (snapshot conn target nil) say))
         copy    (remote/now-ms)
         _       (remote/copy! conn (map :out (remove #{(get-in target [:guest :install])} (artifacts target steps))))

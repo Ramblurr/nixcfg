@@ -58,7 +58,8 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn- who
   "Works out who is deploying from the environment, or refuses."
   []
-  (let [by (System/getenv "DEPLOY_BY") thread (System/getenv "T3CODE_THREAD_ID")]
+  (let [by     (System/getenv "DEPLOY_BY")
+        thread (System/getenv "T3CODE_THREAD_ID")]
     (cond
       (seq by)     {:actor (engine/actor-of by) :label by}
       (seq thread) {:actor "agent" :label (str "t3 " thread)}
@@ -140,7 +141,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn- read-direct [id]
   (when (fs/exists? (direct-file id)) (json/parse-string (slurp (direct-file id)) true)))
 
-(defn- io [say save clear?]
+(defn- make-io [say save clear?]
   (let [interrupts (atom 0) watching (atom nil)]
     (sun.misc.Signal/handle (sun.misc.Signal. "INT")
                             (reify sun.misc.SignalHandler
@@ -160,17 +161,16 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         rev      (revision rev)
         _        (say "revision" (str/join " " ((juxt :short :date :subject) rev)))
         ts       (targets rev (distinct names))
-        steps    (when (changes action) (doall (map #(engine/plan % action) ts)))
-        approval (when by (doall (map #(approve! % by) ts)))]
+        steps    (when (changes action) (mapv #(engine/plan % action) ts))
+        approval (when by (mapv #(approve! % by) ts))]
     (when (changes action)
       (say "DIRECT" "no Swamp lock, no Swamp record")
       (say "DIRECT" "the activation unit on each machine still guards it"))
     (build! (distinct (mapcat (fn [t s] (map :drv (if s (engine/artifacts t s) [(:system t)])))
                               ts (or steps (repeat nil))))
             opts)
-    (if-not (changes action)
-      (do (when (= action "diff") (doseq [t ts] (say "target" (:name t)) (engine/diff! t say))) 0)
-      (let [io (io say save-direct! true)]
+    (if (changes action)
+      (let [io (make-io say save-direct! true)]
         (reduce (fn [_ [t ok]]
                   (say "target" (str (:name t) (when (engine/guest? t) (str " (guest on " (:machine t) ")"))))
                   (let [id (run-id (:name t))
@@ -180,7 +180,8 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                     (say "run" id)
                     (when saved? (say-saved id))
                     (if (zero? exit) 0 (reduced exit))))
-                0 (map vector ts approval))))))
+                0 (map vector ts approval)))
+      (do (when (= action "diff") (doseq [t ts] (say "target" (:name t)) (engine/diff! t say))) 0))))
 
 (defn- engine-entry
   "Runs one target for the Swamp method: JSON events, then the run record."
@@ -191,7 +192,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                                                  :rev (some-> revision (json/parse-string true))
                                                  :path (or path "swamp") :reason reason})
         {:keys [record exit]} (engine/run-target! target action record
-                                                  (io (fn [label text] (out {:label label :text text})) (constantly nil) false))]
+                                                  (make-io (fn [label text] (out {:label label :text text})) (constantly nil) false))]
     (out record)
     exit))
 
