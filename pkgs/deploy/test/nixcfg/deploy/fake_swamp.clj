@@ -58,6 +58,12 @@
     (fs/create-dirs (fs/path (direct-dir) "imported"))
     (fs/move f (fs/path (direct-dir) "imported" (fs/file-name f)) {:replace-existing true})))
 
+(defn- pgid
+  "Returns this process's process group id."
+  []
+  (let [s (String. (java.nio.file.Files/readAllBytes (fs/path "/proc/self/stat")))]
+    (nth (str/split (str/trim (subs s (inc (str/last-index-of s ")")))) #" ") 2)))
+
 (def ^:private held-lock
   "Releases the lock this run holds, or nil."
   (atom nil))
@@ -65,12 +71,16 @@
 (defn- stop-as-swamp-does!
   "Handles SIGINT, SIGTERM and SIGHUP as Swamp a0b6d948 does: the first only aborts a signal that neither
   its lock wait nor the method checks, so the run goes on; a second releases the lock it holds and exits
-  130."
+  130. When the test made `$W/swamp-garbles-on-int`, the first also prints a disposition line that is not
+  JSON; with `$W/swamp-ends-on-int`, Swamp ends on the first, as one whose method ended meanwhile does."
   []
   (let [n       (atom 0)
         handler (reify sun.misc.SignalHandler
                   (handle [_ _]
-                    (when (< 1 (swap! n inc))
+                    (when (= 1 (swap! n inc))
+                      (when (fs/exists? (fs/path w "swamp-garbles-on-int")) (say "disposition {not json}"))
+                      (when (fs/exists? (fs/path w "swamp-ends-on-int")) (System/exit 130)))
+                    (when (< 1 @n)
                       (some-> @held-lock (apply []))
                       (System/exit 130))))]
     (doseq [signal ["INT" "TERM" "HUP"]]
@@ -204,6 +214,7 @@
     (while (not (fs/exists? (fs/path w (str "release-" step)))) (Thread/sleep 100))))
 
 (defn- status [definition]
+  (hold! (str "status-" definition))
   (let [{:keys [run]} (read-json (fs/path (dir definition) "inflight.json"))
         h             (hold definition)]
     (say (if run (str "inflight  " (:id run) " " (:action run) " " (:target run) " by " (get-in run [:by :label])) "inflight  none"))
@@ -218,7 +229,17 @@
         (say (str "released  " (machine-of definition) ", held since " (:since h) " by run " (:run h))))
     (say (str "released  " (machine-of definition) " was not held"))))
 
+(defn- straggle!
+  "Starts, when the test made `$W/swamp-straggles`, a child in Swamp's process group that ignores SIGINT
+  and outlives Swamp, saying its pid in `$W/straggler`."
+  []
+  (when (fs/exists? (fs/path w "swamp-straggles"))
+    (let [proc (p/process {:out :discard :err :discard} "bash" "--noprofile" "--norc" "-c" "trap '' INT; exec sleep 120")]
+      (spit (str (fs/path w "straggler")) (str (.pid (:proc proc)))))))
+
 (defn- run-method [[definition method & flags]]
+  (spit (str (fs/path w "swamp-groups")) (str definition " " method " " (pgid) "\n") :append true)
+  (straggle!)
   (let [input-file (second (drop-while #(not= "--input-file" %) flags))
         _          (hold! "input")
         input      (some-> input-file slurp (json/parse-string true))]

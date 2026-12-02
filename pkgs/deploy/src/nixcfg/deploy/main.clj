@@ -392,16 +392,30 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                     (into {} (map (juxt :name :machine)) (targets (revision nil) (distinct others))))]
     (distinct (map #(if (known %) % (evaluated %)) names))))
 
-(defn- status! [names]
+(defn- pmap!
+  "Returns `(f x)` for each of `xs`, computed in parallel. Once every call has ended, throws the first
+  exception one of them threw, as it was thrown."
+  [f xs]
+  (mapv #(if (instance? Throwable %) (throw %) %) (vec (pmap #(try (f %) (catch Exception e e)) xs))))
+
+(defn- say-err
+  "Says `text` on stderr, apart from the output a command reads."
+  [label text]
+  (binding [*out* *err*] (say label text)))
+
+(defn- status!
+  "Says the state of each machine of `names`, or of every machine without any. Waits until every status
+  run has ended before it throws."
+  [names]
   (let [repo     (swamp-repo)
         machines (if (seq names) (machines-named repo names) (swamp-read #(swamp/machines repo)))
-        results  (pmap (fn [m]
-                         (let [lines  (atom [])
-                               result (swamp/run-method! repo m "status" nil {:timeout-ms 1000 :skip-reports? true
-                                                                               :say (constantly nil)
-                                                                               :on-line #(swap! lines conj %)})]
-                           (assoc result :machine m :lines @lines)))
-                       machines)]
+        results  (pmap! (fn [m]
+                          (let [lines  (atom [])
+                                result (swamp/run-method! repo m "status" nil {:timeout-ms 1000 :skip-reports? true
+                                                                                :say say-err
+                                                                                :on-line #(swap! lines conj %)})]
+                            (assoc result :machine m :lines @lines)))
+                        machines)]
     (reduce (fn [exit {:keys [machine lines error]}]
               (say "machine" machine)
               (run! say-line lines)
@@ -423,12 +437,6 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (:reason r)    (conj ["reason" (:reason r)])
     (:error r)     (conj ["error" (:error r)])
     (:collected r) (conj ["collected" (str "by " (get-in r [:collected :by]) " at " (get-in r [:collected :at]))])))
-
-(defn- pmap!
-  "Returns `(f x)` for each of `xs`, computed in parallel. Throws the first exception one of them threw, as
-  it was thrown."
-  [f xs]
-  (mapv #(if (instance? Throwable %) (throw %) %) (pmap #(try (f %) (catch Exception e e)) xs)))
 
 (defn- history!
   "Says the newest `n` runs of target `name`, or of every machine without one."
