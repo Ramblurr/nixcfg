@@ -58,14 +58,41 @@ let
       );
       vlanNetworks =
         vlan: builtins.attrNames (lib.filterAttrs (_: net: net.vlan or null == vlan) guest.site.net);
+      macvtapInterfaces = builtins.filter (
+        interface: interface.type == "macvtap"
+      ) guest.microvm.interfaces;
+      vlanNetworksOf = interface: vlanNetworks (hostVlans.${interface.macvtap.link} or null);
       misnamed = builtins.filter (
         interface:
         let
-          mac = lib.toLower interface.mac;
-          networks = vlanNetworks (hostVlans.${interface.macvtap.link} or null);
+          networks = vlanNetworksOf interface;
         in
-        builtins.length networks != 1 || namesFor mac != networks
-      ) (builtins.filter (interface: interface.type == "macvtap") guest.microvm.interfaces);
+        builtins.length networks != 1 || namesFor (lib.toLower interface.mac) != networks
+      ) macvtapInterfaces;
+      ipv4AddressesFor =
+        mac:
+        builtins.filter (address: builtins.match "[0-9.]+/[0-9]+" address != null) (
+          lib.concatLists (
+            lib.mapAttrsToList (_: network: network.address or [ ]) (
+              lib.filterAttrs (
+                _: network: lib.toLower (network.matchConfig.MACAddress or "") == mac
+              ) guest.systemd.network.networks
+            )
+          )
+        );
+      misaddressed = builtins.filter (
+        interface:
+        let
+          networks = vlanNetworksOf interface;
+          net = guest.site.net.${builtins.head networks};
+        in
+        builtins.length networks == 1
+        &&
+          ipv4AddressesFor (lib.toLower interface.mac)
+          != map (address: "${address}/${toString net.subnet4Len}") (
+            net.hosts4.${guest.networking.hostName} or [ ]
+          )
+      ) macvtapInterfaces;
       nftablesNames =
         lib.concatMap
           (
@@ -109,7 +136,11 @@ let
     ++ map (
       interface:
       "${guestName}: ${interface.id} on ${interface.macvtap.link} is not named after that VLAN's site network"
-    ) misnamed;
+    ) misnamed
+    ++ map (
+      interface:
+      "${guestName}: ${interface.id} on ${interface.macvtap.link} is not addressed with the guest's address on that VLAN's site network"
+    ) misaddressed;
   interfaceFailures = lib.concatMap interfaceNameFailures placements;
 in
 assert lib.assertMsg (lib.all placementUsesSecretAwareOutput placements)
@@ -119,5 +150,5 @@ assert lib.assertMsg (lib.all placementHasMacvtapParents placements)
 assert lib.assertMsg (lib.all placementHasMootNode placements)
   "Every Moot VM guest must have a tailnet node record on its host";
 assert lib.assertMsg (interfaceFailures == [ ])
-  "Every guest interface must be renamed by a link that matches its MAC before 99-default.link, to the site network of its host VLAN parent, which its firewall and NAT use: ${lib.concatStringsSep "; " interfaceFailures}";
+  "Every guest interface must be renamed by a link that matches its MAC before 99-default.link, to the site network of its host VLAN parent, and addressed on that network, which its firewall and NAT use: ${lib.concatStringsSep "; " interfaceFailures}";
 pkgs.runCommand "check-guest-host-wiring" { } "touch $out"
