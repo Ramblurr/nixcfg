@@ -135,8 +135,10 @@
                 (nth (str/split (subs stat (+ 2 (str/last-index-of stat ")"))) #" ") 2))]
     (spit log "")
     (let [proc (world/start w (into ["switch" "t-peirce"] direct) :env (assoc as-agent "DEPLOY_TEST_GUARD" log))]
-      (is (not= (pgid (.pid (java.lang.ProcessHandle/current))) (pgid (.pid (:proc proc))))
-          "a world runs in a process group of its own")
+      (is (loop [n 100]
+            (or (not= (pgid (.pid (java.lang.ProcessHandle/current))) (pgid (.pid (:proc proc))))
+                (when (pos? n) (Thread/sleep 20) (recur (dec n)))))
+          "a world runs in a process group of its own, once setsid has made it")
       (is (= 0 (:exit @proc))))
     (world/end! w)
     (is (= ["real scp reached from a test: late x"] (str/split-lines (slurp log)))
