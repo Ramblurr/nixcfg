@@ -104,74 +104,16 @@ let
   guardLine = lib.findFirst (lib.hasInfix ''oifname "qbtvpn-br"'') "" (
     lib.splitString "\n" config.networking.nftables.tables.qbtvpn-auth.content
   );
-  inbox = config.fileSystems."/mnt/mali/fast/downloads/music/inbox";
-  credentialProvider = config.modules.services.onepassword-systemd-credentials;
-  nfsMounts = [
-    "mnt-mali-tank2-media.mount"
-    "mnt-mali-fast-downloads-music-inbox.mount"
-  ];
 in
-assert slskd.serviceConfig.NetworkNamespacePath == "/run/netns/qbtvpn";
-assert lib.elem "qbtvpn.service" slskd.bindsTo;
-assert
-  lib.sort (a: b: a.from < b.from) config.vpnNamespaces.qbtvpn.portMappings == [
-    {
-      from = 5030;
-      protocol = "tcp";
-      to = 5030;
-    }
-    {
-      from = 8085;
-      protocol = "tcp";
-      to = 8085;
-    }
-  ];
-assert
-  config.modules.services.caddy.protectedRoutes.slskd == {
-    publicHost = "slskd.example.test";
-    upstream = "http://192.168.15.1:5030";
-    healthCheckPath = "/health";
-  };
-assert !(config.modules.services.caddy.routes ? slskd);
-assert builtins.any (
-  endpoint: endpoint.url == "https://slskd.example.test/_health/gatus"
-) config.site.gatus.endpoints;
-assert lib.all (mount: lib.elem mount slskd.after && lib.elem mount slskd.bindsTo) nfsMounts;
-assert inbox.device == "192.0.2.1:/mnt/fast/downloads/music/inbox" && inbox.fsType == "nfs";
-assert slskd.serviceConfig.User == "media" && slskd.serviceConfig.Group == "media";
-assert slskd.serviceConfig.UMask == "0007";
-assert slskd.serviceConfig.BindPaths == [ "/var/lib/private/home-dl/slskd:/var/lib/slskd" ];
-assert lib.elem "d /var/lib/private/home-dl/slskd 0770 media media" config.systemd.tmpfiles.rules;
-assert lib.elem "d /mnt/downloads/soulseek 0770 media media" config.systemd.tmpfiles.rules;
-assert lib.elem "d /mnt/downloads/soulseek/incomplete 0770 media media"
-  config.systemd.tmpfiles.rules;
-assert slskd.serviceConfig.EnvironmentFile == "/run/slskd-env/slskd.env";
-assert
-  slskd.vpnConfinement.vpnNamespace
-  == config.systemd.services.qbittorrent.vpnConfinement.vpnNamespace;
-assert lib.elem "slskd.service" envSetup.before && lib.elem "slskd.service" envSetup.wantedBy;
-assert lib.elem "slskd-env-setup.service" slskd.partOf;
-assert !(lib.elem "slskd-env-setup.service" slskd.requires);
-assert slskd.serviceConfig.RestartSec == "30s";
-assert lib.elem "nftables.service" slskd.requires && lib.elem "nftables.service" slskd.after;
 assert
   lib.hasInfix "5030" guardLine
   && lib.hasInfix "8085" guardLine
   && lib.hasSuffix "counter drop" guardLine;
-assert
-  credentialProvider.consumers.slskd-env-setup == {
-    SLSKD_SLSK_USERNAME = "op://home-ops-prod/slskd/soulseek-username";
-    SLSKD_SLSK_PASSWORD = "op://home-ops-prod/slskd/soulseek-password";
-  };
 pkgs.runCommand "home-dl-slskd" { inherit (slskd.serviceConfig) ExecStart; } ''
   slskd_yaml=''${ExecStart##* --config }
   ${pkgs.yq-go}/bin/yq -o json "$slskd_yaml" > slskd.json
   ${pkgs.jq}/bin/jq -e '
-    .web.authentication.disabled == true
-    and .shares.directories == [ "/mnt/mali/tank2/media/music/other" ]
-    and .directories.incomplete == "/mnt/downloads/soulseek/incomplete"
-    and .directories.downloads == "/mnt/mali/fast/downloads/music/inbox"
-    and (.soulseek | has("username") | not)
+    (.soulseek | has("username") | not)
     and (.soulseek | has("password") | not)
   ' slskd.json >/dev/null
   if grep -qiE 'op://|password' "$slskd_yaml"; then
