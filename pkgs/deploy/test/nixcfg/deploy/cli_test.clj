@@ -599,3 +599,20 @@
     (spit (str (fs/path w "release-units")) "")
     (is (= 75 (:exit @proc)) (:out @proc))
     (is (= ["deploy switch peirce run r1 by t3 thread-9 via swamp" "activating"] (unit-files w "peirce")))))
+
+(deftest collect-keeps-the-verdict-of-a-finished-run
+  (doseq [[label opts outcome] [["a run that succeeded" {} "succeeded"]
+                                ["a run whose checks failed"
+                                 {:units (assoc world/healthy "user@3007.service" ["bad-setting" "active" "running"])} "failed"]]]
+    (testing label
+      (let [{:keys [w]} (world-with :new-opts opts)
+            stop-fails  (fs/path w "m" "peirce" "stop-fails")]
+        (spit (str stop-fails) "")
+        (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)
+        (fs/delete stop-fails)
+        (let [[finished] (world/records w)
+              {:keys [exit lines]} (world/deploy w ["--direct" "collect" "peirce"] :env as-agent)]
+          (is (= outcome (:outcome finished)))
+          (is (= 0 exit) (str/join "\n" lines))
+          (is (= [finished] (world/records w)))
+          (is (nil? (unit-files w "peirce"))))))))

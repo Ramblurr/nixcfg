@@ -463,29 +463,34 @@
             (not (ended? state)) (do (say "busy" (str machine " has not finished " (state "Description"))) {:exit 75})
             (nil? id) (do (say "refused" (str "not a deploy activation: " (state "Description"))) {:exit 1})
             :else
-            (let [found  (try (target-for target-name) (catch Exception _ nil))
-                  target (if (= machine (:machine found)) found host)
-                  ok?    (succeeded? state)
-                  now    (str (java.time.Instant/now))
-                  record (-> (or (record-for id)
-                                 (assoc (new-record (if (= target found) target {:name target-name :machine machine})
-                                                    action {:id id :by {:actor (actor-of label) :label label} :path path})
-                                        :startedAt nil :reached "activate"))
-                             (assoc :unit      (unit-record state)
-                                    :outcome   (if ok? "unknown" "failed")
-                                    :error     (if ok? "activation finished; the run ended before its checks"
-                                                   (format "%s ended %s (%s)" unit (state "ActiveState") (state "Result")))
-                                    :collected {:by "deploy --direct collect" :at now})
-                             (update :finishedAt #(or % now))
-                             (assoc-in [:systems :after] (facts-now conn target)))]
-              (doseq [line (take-last 20 (journal conn (state "InvocationID") {:deadline (+ (remote/now-ms) 10000)}))] (say "log" line))
-              (save record)
+            (let [saved (record-for id)
+                  clear (fn [record]
+                          (case (clear-unit! conn id true)
+                            :cleared {:record record :exit 0}
+                            :running (do (say "busy" (str machine " started " unit " again")) {:record record :exit 75})
+                            (do (say "collect" (str unit " is still loaded on " machine)) {:record record :exit 1})))]
               (say "run" id)
-              (say "result" (:outcome record))
-              (case (clear-unit! conn id true)
-                :cleared {:record record :exit 0}
-                :running (do (say "busy" (str machine " started " unit " again")) {:record record :exit 75})
-                (do (say "collect" (str unit " is still loaded on " machine)) {:record record :exit 1}))))))
+              (if (#{"succeeded" "failed"} (:outcome saved))
+                (do (say "result" (str (:outcome saved) ", as recorded")) (clear nil))
+                (let [found  (try (target-for target-name) (catch Exception _ nil))
+                      target (if (= machine (:machine found)) found host)
+                      ok?    (succeeded? state)
+                      now    (str (java.time.Instant/now))
+                      record (-> (or saved
+                                     (assoc (new-record (if (= target found) target {:name target-name :machine machine})
+                                                        action {:id id :by {:actor (actor-of label) :label label} :path path})
+                                            :startedAt nil :reached "activate"))
+                                 (assoc :unit      (unit-record state)
+                                        :outcome   (if ok? "unknown" "failed")
+                                        :error     (if ok? "activation finished; the run ended before its checks"
+                                                       (format "%s ended %s (%s)" unit (state "ActiveState") (state "Result")))
+                                        :collected {:by "deploy --direct collect" :at now})
+                                 (update :finishedAt #(or % now))
+                                 (assoc-in [:systems :after] (facts-now conn target)))]
+                  (doseq [line (take-last 20 (journal conn (state "InvocationID") {:deadline (+ (remote/now-ms) 10000)}))] (say "log" line))
+                  (save record)
+                  (say "result" (:outcome record))
+                  (clear record)))))))
       (finally
         (when-let [r @release] (r))
         (remote/close! conn)))))
