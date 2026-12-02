@@ -39,19 +39,15 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 
 (def spec
   (merge (zipmap [:reason :rev :max-jobs :cores :target-json :action :run-id :by :actor :revision :path] (repeat {}))
-         {:direct     {:coerce :boolean}
-          :show-trace {:coerce :boolean}
-          :help       {:alias :h :coerce :boolean}}))
+         {:direct {:coerce :boolean} :show-trace {:coerce :boolean} :help {:alias :h :coerce :boolean}}))
 
 (defn say [label text]
   (println (str (format "%-9s" label) " " text))
   (flush))
 
-(defn- stop!
-  ([exit label text] (stop! exit [[label text]]))
-  ([exit lines]
-   (doseq [[label text] lines] (say label text))
-   (throw (ex-info "stop" {:exit exit :said true}))))
+(defn- stop! [exit & lines]
+  (doseq [[label text] (partition 2 lines)] (say label text))
+  (throw (ex-info "stop" {:exit exit :said true})))
 
 (defn- sh [& args]
   (apply p/shell {:out :string :err :string :continue true} args))
@@ -72,7 +68,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   (when (= "casey" (:approval target))
     (let [n (:name target)]
       (when-not (and (= "casey" (:actor by)) (terminal?))
-        (stop! 2 [["refused" (str n " needs Casey")] ["next" (str "ask Casey to run this deploy of " n)]]))
+        (stop! 2 "refused" (str n " needs Casey") "next" (str "ask Casey to run this deploy of " n)))
       (print (format "%-9s %s needs Casey. Type %s to continue: " "approval" n n))
       (flush)
       (when-not (= n (some-> (read-line) str/trim))
@@ -141,8 +137,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (fs/move tmp file {:replace-existing true :atomic-move true})))
 
 (defn- read-direct [id]
-  (let [file (direct-file id)]
-    (when (fs/exists? file) (json/parse-string (slurp file) true))))
+  (when (fs/exists? (direct-file id)) (json/parse-string (slurp (direct-file id)) true)))
 
 (defn- io [say save]
   (let [interrupts (atom 0) watching (atom nil)]

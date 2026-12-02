@@ -23,11 +23,8 @@
   [machine alias]
   (let [local? (= machine (str/trim (:out (p/shell {:out :string} "uname" "-n"))))
         base   (if (fs/writable? "/dev/shm") "/dev/shm" (str (fs/temp-dir)))]
-    {:machine     machine
-     :alias       alias
-     :local?      local?
-     :control-dir (when-not local?
-                    (str (fs/create-temp-dir {:dir base :prefix "nixcfg-deploy."})))}))
+    {:machine machine :alias alias :local? local?
+     :control-dir (when-not local? (str (fs/create-temp-dir {:dir base :prefix "nixcfg-deploy."})))}))
 
 (defn ssh-opts [{:keys [control-dir]}]
   ["-o" "ConnectTimeout=5" "-o" "ServerAliveInterval=5" "-o" "ServerAliveCountMax=2"
@@ -58,16 +55,15 @@
   Over SSH an attempt ends after 25 s, and a failed or stalled attempt (exit
   255 or 124) is tried again. Nothing runs past `deadline` ([[now-ms]], default
   120 s from now) or after `give-up?` holds. `once?` makes one attempt only."
-  ([conn script] (run conn script {}))
-  ([conn script {:keys [in deadline once? give-up?] :or {give-up? (constantly false)}}]
-   (let [deadline (or deadline (+ (now-ms) reconnect-ms))]
-     (loop []
-       (let [until  (if (:local? conn) Long/MAX_VALUE (cond-> (+ (now-ms) 25000) (not once?) (min deadline)))
-             result (attempt conn script in until give-up?)
-             wait   (min 2000 (- deadline (now-ms) 100))]
-         (if (and (not once?) (not (:local? conn)) (#{124 255} (:exit result)) (pos? wait) (not (give-up?)))
-           (do (reset-master! conn) (Thread/sleep wait) (recur))
-           result))))))
+  [conn script & {:keys [in deadline once? give-up?] :or {give-up? (constantly false)}}]
+  (let [deadline (or deadline (+ (now-ms) reconnect-ms))]
+    (loop []
+      (let [until  (if (:local? conn) Long/MAX_VALUE (cond-> (+ (now-ms) 25000) (not once?) (min deadline)))
+            result (attempt conn script in until give-up?)
+            wait   (min 2000 (- deadline (now-ms) 100))]
+        (if (and (not once?) (not (:local? conn)) (#{124 255} (:exit result)) (pos? wait) (not (give-up?)))
+          (do (reset-master! conn) (Thread/sleep wait) (recur))
+          result)))))
 
 (defn- checked
   "Returns the trimmed stdout of process `result`, or throws `what` failed."
@@ -78,8 +74,8 @@
 
 (defn exec!
   "Runs `script` like [[run]] and returns its trimmed stdout. Throws when it fails."
-  ([conn script] (exec! conn script {}))
-  ([conn script opts] (checked (run conn script opts) (str "on " (:machine conn)))))
+  [conn script & {:as opts}]
+  (checked (run conn script opts) (str "on " (:machine conn))))
 
 (defn copy!
   "Copies store `paths` to the machine. Does nothing for this host."
@@ -91,9 +87,8 @@
              (str "copy to " (:machine conn) " failed"))))
 
 (defn- shim! [dir cmd body]
-  (let [file (fs/path dir cmd)]
-    (spit (str file) (str "#!/bin/sh\n" body "\n"))
-    (fs/set-posix-file-permissions file "rwxr-xr-x")))
+  (spit (str (fs/path dir cmd)) (str "#!/bin/sh\n" body "\n"))
+  (fs/set-posix-file-permissions (fs/path dir cmd) "rwxr-xr-x"))
 
 (defn install-script!
   "Runs the guest `installer` here and returns the script it would run on the
@@ -107,8 +102,7 @@
                             "exec " (quote-arg real-ssh) " \"$@\""))
       (when (:local? conn)
         (shim! dir "nix" (str "[ \"$1\" = copy ] && exit 0\nexec " (quote-arg (str (fs/which "nix"))) " \"$@\"")))
-      (checked (p/shell {:extra-env {"PATH"        (str dir ":" (System/getenv "PATH"))
-                                     "NIX_SSHOPTS" (str/join " " (ssh-opts conn))}
+      (checked (p/shell {:extra-env {"PATH" (str dir ":" (System/getenv "PATH")) "NIX_SSHOPTS" (str/join " " (ssh-opts conn))}
                          :out :string :err :string :continue true}
                         (str installer "/bin/microvm-install-on-host") (ssh-target conn))
                "preparing the runner install failed")

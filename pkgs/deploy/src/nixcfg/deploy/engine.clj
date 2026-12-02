@@ -1,7 +1,6 @@
 (ns nixcfg.deploy.engine
-  "Deploys one evaluated target from built paths: prepare, activate in the
-  machine's `nixcfg-activate.service`, verify. Reports through the `io`
-  callbacks `:say` (label, text) and `:save` (run record)."
+  "Deploys one evaluated target from built paths: prepare, activate in the machine's
+  `nixcfg-activate.service`, verify. Reports through `io` `:say` and `:save`."
   (:require
    [cheshire.core :as json]
    [clojure.set :as set]
@@ -12,24 +11,12 @@
 
 (def plans
   "Steps of the activation unit, by target activation and action."
-  {["nixos" "switch"]             [:profile :switch-to-configuration]
-   ["nixos" "boot"]               [:profile :switch-to-configuration]
-   ["nixos" "test"]               [:switch-to-configuration]
-   ["nixos" "dry-activate"]       [:switch-to-configuration]
-   ["program" "switch"]           [:program]
-   ["program" "boot"]             [:program]
-   ["program" "test"]             [:program]
-   ["program" "dry-activate"]     [:program]
-   ["microvm-hot" "switch"]       [:hot-switch :install]
-   ["microvm-hot" "boot"]         [:hot-switch :install]
-   ["microvm-hot" "test"]         [:hot-switch]
-   ["microvm-hot" "dry-activate"] [:hot-switch]
-   ["microvm-hot" "install"]      [:install :start]
-   ["microvm-hot" "rollback"]     [:rollback]
-   ["microvm-restart" "switch"]   [:install :restart]
-   ["microvm-restart" "boot"]     [:install]
-   ["microvm-restart" "install"]  [:install :start]
-   ["microvm-restart" "rollback"] [:rollback]})
+  {"nixos"           {"switch" [:profile :switch-to-configuration] "boot" [:profile :switch-to-configuration]
+                      "test"   [:switch-to-configuration]          "dry-activate" [:switch-to-configuration]}
+   "program"         (zipmap ["switch" "boot" "test" "dry-activate"] (repeat [:program]))
+   "microvm-hot"     {"switch" [:hot-switch :install] "boot" [:hot-switch :install] "test" [:hot-switch]
+                      "dry-activate" [:hot-switch] "install" [:install :start] "rollback" [:rollback]}
+   "microvm-restart" {"switch" [:install :restart] "boot" [:install] "install" [:install :start] "rollback" [:rollback]}})
 
 (def refusals
   {"microvm-restart/test"         "it has no hot switch; it runs a new system only after a restart"
@@ -69,7 +56,7 @@
 (defn plan
   "Returns the activation steps for `action` on `target`, or throws why not."
   [{:keys [name activation]} action]
-  (or (plans [activation action])
+  (or (get-in plans [activation action])
       (fail "failed-before-activation"
             (str name " cannot " action ": "
                  (or (refusals (str activation "/" action)) (refusals action))))))
@@ -77,12 +64,9 @@
 (defn artifacts
   "Returns the `{:out :drv}` paths the activation `steps` of `target` need built."
   [target steps]
-  (distinct (keep {:profile                 (:system target)
-                   :switch-to-configuration (:system target)
-                   :program                 (:system target)
-                   :hot-switch              (get-in target [:guest :switch])
-                   :install                 (get-in target [:guest :install])}
-                  steps)))
+  (let [paths {:profile [:system] :switch-to-configuration [:system] :program [:system]
+               :hot-switch [:guest :switch] :install [:guest :install]}]
+    (distinct (keep #(some->> (paths %) (get-in target)) steps))))
 
 (defn- state-dir [{:keys [guest name]}] (str (:stateDir guest) "/" name))
 
@@ -97,23 +81,19 @@
   boot a system, and restarts the guest unless it already runs that system."
   [target {:keys [from to]}]
   (str "cd " (q (state-dir target)) "\n"
-       "sys=$(grep -o -m1 'init=/[^ ]*/init' " (q (str to "/bin/microvm-run")) " || true)\n"
-       "sys=${sys#init=}\n"
-       "sys=${sys%/init}\n"
+       "sys=$(grep -o -m1 'init=/[^ ]*/init' " (q (str to "/bin/microvm-run")) " | sed 's,^init=,,; s,/init$,,')\n"
        "[ -n \"$sys\" ] && [ -e \"$sys\" ] || { echo " (q (str "the old runner " to " has no system to boot")) " >&2; exit 1; }\n"
+       "swap() { ln -sfnT \"$1\" \"$2.new\"; mv -Tf \"$2.new\" \"$2\"; }\n"
        "cur=$(readlink current)\n"
        "if [ \"$cur\" = " (q from) " ]; then\n"
        "  [ \"$(readlink old)\" = " (q to) " ] || { echo 'the old runner changed since the plan' >&2; exit 1; }\n"
-       "  ln -sfnT " (q to) " current.new\n"
-       "  mv -Tf current.new current\n"
-       "  ln -sfnT " (q from) " old.new\n"
-       "  mv -Tf old.new old\n"
+       "  swap " (q to) " current\n"
+       "  swap " (q from) " old\n"
        "  ln -sfnT " (q from) " rollback-from\n"
        "elif [ \"$cur\" != " (q to) " ]; then\n"
        "  echo \"the current runner is $cur, not the planned one\" >&2; exit 1\n"
        "fi\n"
-       "ln -sfnT \"$sys\" toplevel.new\n"
-       "mv -Tf toplevel.new toplevel\n"
+       "swap \"$sys\" toplevel\n"
        "[ \"$(" (guest-system-cmd target) ")\" = \"$sys\" ] || systemctl restart " (guest-service target)))
 
 (defn unit-script
@@ -165,8 +145,7 @@
                              (str (str/join (for [[path cmd] paths]
                                               (str "printf '" (str/join "." (map name path)) "=%s\\n' \"$(" cmd ")\"\n")))
                                   (when (guest? target)
-                                    (str "vm=$(systemctl is-active " (guest-service target) ")\n"
-                                         "printf 'vm=%s\\n' \"$vm\"\n"
+                                    (str "vm=$(systemctl is-active " (guest-service target) "); printf 'vm=%s\\n' \"$vm\"\n"
                                          "[ \"$vm\" != active ] || printf 'current=%s\\n' \"$(" (guest-system-cmd target) ")\"\n"))
                                   (when out
                                     (str "for f in kernel initrd kernel-params; do cmp -s /run/booted-system/$f "
@@ -205,9 +184,8 @@
         sockets))
 
 (defn unit-checks
-  "Compares unit states `before` and `after` a change. `left-stopped` are the
-  units the switch stopped and did not start; a stopped unit that an active
-  socket of `sockets` can start again is not flagged."
+  "Compares unit states `before` and `after` a change. A unit of `left-stopped`
+  that an active socket of `sockets` can start again is not flagged."
   [before after left-stopped sockets]
   (let [watched (remove #(re-find ignored (key %)) after)
         failed  (fn [units] (set (for [[u s] units :when (= "failed" (:active s))] u)))]
@@ -249,34 +227,28 @@
   (str "case " subject " in *" (q (str " run " id " by ")) "*) " body ";; esac\n"))
 
 (defn- unit-state
-  "Reads the activation unit's properties, the seconds since its run last
-  answered as `LeaseAge`, and its output lines. The run `owner` renews its lease."
-  ([conn] (unit-state conn {}))
-  ([conn {:keys [owner] :as opts}]
-   (let [[props journal] (str/split (remote/exec! conn (str "p=$(systemctl show -p LoadState,ActiveState,Result,ExecMainStatus,"
-                                                            "InvocationID,Description,InactiveExitTimestampMonotonic " unit ") || exit 1\n"
-                                                            (when owner (if-run "\"$p\"" owner (str "touch " lease)))
-                                                            "printf '%s\\nLeaseAge=%s\\n--journal--\\n' \"$p\" " lease-age "\n"
-                                                            "inv=$(printf '%s\\n' \"$p\" | sed -n 's/^InvocationID=//p')\n"
-                                                            "[ -z \"$inv\" ] || journalctl --no-pager --quiet --output=cat "
-                                                            "_SYSTEMD_INVOCATION_ID=$inv 2>/dev/null || true")
-                                                  opts)
-                                    #"--journal--\n?" 2)
-         state (parse-props props)]
-     (when-not (#{"loaded" "not-found"} (state "LoadState"))
-       (throw (ex-info (str "cannot read " unit) {})))
-     (assoc state :lines (if (str/blank? journal) [] (str/split-lines journal))))))
+  "Reads the activation unit's properties, its output lines, and the seconds
+  since its run last answered (`LeaseAge`). Run `owner` renews its lease."
+  [conn & {:keys [owner] :as opts}]
+  (let [[props journal] (str/split (remote/exec! conn (str "p=$(systemctl show -p LoadState,ActiveState,Result,ExecMainStatus,"
+                                                           "InvocationID,Description " unit ") || exit 1\n"
+                                                           (when owner (if-run "\"$p\"" owner (str "touch " lease)))
+                                                           "printf '%s\\nLeaseAge=%s\\n--journal--\\n' \"$p\" " lease-age "\n"
+                                                           "inv=$(printf '%s\\n' \"$p\" | sed -n 's/^InvocationID=//p')\n"
+                                                           "[ -z \"$inv\" ] || journalctl --no-pager --quiet --output=cat "
+                                                           "_SYSTEMD_INVOCATION_ID=$inv 2>/dev/null || true")
+                                                 opts)
+                                   #"--journal--\n?" 2)
+        state (parse-props props)]
+    (when-not (#{"loaded" "not-found"} (state "LoadState"))
+      (throw (ex-info (str "cannot read " unit) {})))
+    (assoc state :lines (if (str/blank? journal) [] (str/split-lines journal)))))
 
 (defn- running? [state] (contains? transitional (state "ActiveState")))
 
-(defn- started? [state] (not= "0" (state "InactiveExitTimestampMonotonic" "0")))
-
 (defn- run-of [state] (second (re-find #" run (\S+) by " (str (state "Description")))))
 
-(defn- idle-s
-  "Returns how long a run stays silent before its unit counts as abandoned."
-  []
-  (+ 60 (quot remote/reconnect-ms 1000)))
+(defn- idle-s [] (+ 60 (quot remote/reconnect-ms 1000)))
 
 (defn- abandoned? [state] (and (not (running? state)) (>= (parse-long (state "LeaseAge" "0")) (idle-s))))
 
@@ -285,9 +257,8 @@
    :exitStatus (some-> (state "ExecMainStatus") parse-long)})
 
 (defn- clear-unit!
-  "Stops and resets the activation unit if it belongs to run `id`, checked on
-  the machine in the same step. With `abandoned`, only if that run went
-  silent. Returns whether it did."
+  "Stops and resets the activation unit in one step on the machine if it is
+  run `id`'s, and with `abandoned` only if that run went silent. Returns whether it did."
   [conn id abandoned]
   (str/includes? (:out (remote/run conn (str lock (if-run (str "\"$(systemctl show -p Description --value " unit ")\"") id
                                                           (str (when abandoned (str "[ " lease-age " -ge " (idle-s) " ] || exit 0; "))
@@ -298,9 +269,8 @@
 (defn- succeeded? [state] (= ["active" "success" "0"] (map state ["ActiveState" "Result" "ExecMainStatus"])))
 
 (defn- watch!
-  "Follows run `id`'s activation unit until it ends and returns its final
-  state. `acked?` tells that systemd answered the submission; `seen!` gets
-  the unit's state when the run first sees it."
+  "Follows run `id`'s activation unit to its end and returns its final state.
+  `acked?` tells that systemd answered the submission; `seen!` gets its first state."
   [conn id acked? {:keys [say interrupts]} seen!]
   (let [stop?   #(>= @interrupts 2)
         machine (:machine conn)]
@@ -308,8 +278,9 @@
       (let [state (try (unit-state conn {:owner id :deadline deadline :give-up? stop?})
                        (catch clojure.lang.ExceptionInfo _ nil))
             mine? (and state (= id (run-of state)))]
-        (when (and mine? (not seen?)) (seen! state))
-        (when mine? (doseq [line (drop shown (:lines state))] (say "log" line)))
+        (when mine?
+          (when-not seen? (seen! state))
+          (doseq [line (drop shown (:lines state))] (say "log" line)))
         (cond
           (stop?) (fail "unknown" (str "stopped watching; " unit " may still run on " machine))
           (nil? state) (if (< (remote/now-ms) deadline)
@@ -318,7 +289,7 @@
           (and (not mine?) (not acked?) (not seen?) (run-of state))
           (fail "failed-before-activation" (str machine " is busy: " (state "Description")) {:exit 75})
           (not mine?) (fail "unknown" (str unit " of this run is gone from " machine))
-          (or (running? state) (not (started? state)))
+          (not (#{"active" "failed"} (state "ActiveState")))
           (do (Thread/sleep 2000) (recur (count (:lines state)) (+ (remote/now-ms) remote/reconnect-ms) true))
           :else (let [budget {:owner id :deadline (min deadline (+ (remote/now-ms) 10000)) :give-up? stop?}
                       final  (try (remote/run conn "journalctl --sync" budget)
@@ -338,21 +309,21 @@
         old                     {:from current :to old}
         :else (fail "failed-before-activation" (str (:name target) " has no old runner to roll back to"))))
 
-(defn- changes [conn from to]
+(defn- changes
+  "Returns the version lines of the closure diff from `from` to `to`. When the
+  diff fails, throws if `strict?`, else returns `[\"unavailable\"]`."
+  [conn from to strict?]
   (when (and from to (not= from to))
-    (let [{:keys [exit out]} (remote/run conn (str "nix store diff-closures " (q from) " " (q to)))]
-      (if (zero? exit)
-        (vec (filter #(str/includes? % "→") (str/split-lines out)))
-        ["unavailable"]))))
+    (let [{:keys [exit out err]} (remote/run conn (str "nix store diff-closures " (q from) " " (q to)))]
+      (cond (zero? exit) (vec (filter #(str/includes? % "→") (str/split-lines out)))
+            strict?      (fail "failed" (str "nix store diff-closures failed: " (last (str/split-lines (str/trim err)))))
+            :else        ["unavailable"]))))
 
 (defn- system-facts [snap]
   (cond-> (select-keys snap [:current :profile])
     (:runner snap) (assoc :runner (select-keys (:runner snap) [:current :old]))))
 
-(defn- facts-now
-  "Returns the system facts of `target`'s machine, or nil when they cannot be read."
-  [conn target]
-  (try (system-facts (snapshot conn target nil)) (catch Exception _ nil)))
+(defn- facts-now [conn target] (try (system-facts (snapshot conn target nil)) (catch Exception _ nil)))
 
 (defn actor-of
   "Returns the kind of deployer a `by` label names."
@@ -392,9 +363,8 @@
       state)))
 
 (defn- settled-snapshot
-  "Snapshots until units that ran before settle and a running guest answers,
-  up to 90 s. A unit seen failed or with a bad unit file in any snapshot
-  keeps that state."
+  "Snapshots until units that ran before settle and a running guest answers, up to
+  90 s. A unit seen failed or with a bad unit file in any snapshot keeps that state."
   [conn target out before]
   (let [deadline (+ (remote/now-ms) 90000)]
     (loop [broken {}]
@@ -429,11 +399,10 @@
         checks   (assoc (unit-checks (:units before) units stopped sockets)
                         :rebootPending (and host? (#{"switch" "boot"} action) (:reboot? after)))
         diff     (if (= action "rollback")
-                   (changes conn (get-in before [:runner :toplevel]) (get-in after [:runner :toplevel]))
-                   (when-not (= action "dry-activate") (changes conn (:current before) out)))
+                   (changes conn (get-in before [:runner :toplevel]) (get-in after [:runner :toplevel]) false)
+                   (when-not (= action "dry-activate") (changes conn (:current before) out false)))
         failures (concat (verify-failures target action before after (:pin extra))
-                         (for [[k what] [[:newFailedUnits "new failed units"] [:stoppedUnits "stopped units"]
-                                         [:badLoadStates "bad unit files"]]
+                         (for [[k what] {:newFailedUnits "new failed units" :stoppedUnits "stopped units" :badLoadStates "bad unit files"}
                                :when (seq (checks k))]
                            (str what ": " (str/join ", " (checks k)))))]
     (update! assoc :checks (update checks :rebootPending boolean) :changes (vec diff)
@@ -449,8 +418,7 @@
     (when (seq failures) (fail "failed" (first failures)))))
 
 (defn- refuse-busy!
-  "Refuses when `machine`'s activation unit is loaded: busy while its run
-  lives, left over once that run went silent."
+  "Refuses a loaded activation unit: busy while its run lives, left over after."
   [conn machine]
   (let [state (unit-state conn)]
     (when (= "loaded" (state "LoadState"))
@@ -460,8 +428,7 @@
               {:exit 75 :next (when left? (str "deploy --direct collect " machine))})))))
 
 (defn run-target!
-  "Deploys `target` with `action` from built paths, starting from run record
-  `record`. Returns `{:record :exit}`."
+  "Deploys `target` with `action` from built paths and run `record`. Returns `{:record :exit}`."
   [target action record {:keys [say save interrupts] :as io}]
   (let [rec     (atom record)
         update! (fn [f & args] (let [r (apply swap! rec f args)] (save r) r))
@@ -508,10 +475,9 @@
         (remote/close! conn)))))
 
 (defn collect!
-  "Finishes the record of the activation unit a dead run left on the machine
-  of host target `host`. `target-for` returns the target a Description names,
-  and `record-for` the run's saved record or nil. Returns `{:record :exit}`,
-  with a nil record when nothing is left."
+  "Finishes the record of the activation unit a dead run left on the machine of
+  `host`. `target-for` returns a target by name, `record-for` a saved record by
+  run id or nil. Returns `{:record :exit}`."
   [host target-for record-for {:keys [say save]}]
   (let [machine (:machine host)
         conn    (remote/connect machine (:ssh host))]
@@ -556,8 +522,5 @@
       (let [running (or (:current (snapshot conn target nil))
                         (fail "failed" (str "cannot read the running system of " (:name target))))]
         (say "running" running)
-        (doseq [line (or (seq (filter #(str/includes? % "→")
-                                      (str/split-lines (remote/exec! conn (str "nix store diff-closures " (q running) " " (q out))))))
-                         ["none"])]
-          (say "changes" line)))
+        (doseq [line (or (seq (changes conn running out true)) ["none"])] (say "changes" line)))
       (finally (remote/close! conn)))))
