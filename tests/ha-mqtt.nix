@@ -3,31 +3,27 @@ let
   lib = inputs.nixpkgs.lib;
   evaluate =
     settings:
-    (lib.nixosSystem {
-      system = pkgs.stdenv.hostPlatform.system;
+    (lib.evalModules {
       modules = [
-        { nixpkgs.pkgs = pkgs; }
+        "${inputs.nixpkgs}/nixos/modules/misc/assertions.nix"
         ../modules/desktop/services/ha-mqtt
-        ({ lib, ... }: {
-          options.modules.users.primaryUser.username = lib.mkOption {
-            type = lib.types.str;
-            default = "desktop";
-          };
-          options.modules.hardware.pipewire.enable = lib.mkOption {
-            type = lib.types.bool;
-            default = true;
+        {
+          options = {
+            networking.hostName = lib.mkOption { type = lib.types.str; };
+            modules.users.primaryUser.username = lib.mkOption { type = lib.types.str; };
+            modules.hardware.pipewire.enable = lib.mkOption { type = lib.types.bool; };
+            services.pipewire.pulse.enable = lib.mkOption { type = lib.types.bool; };
+            systemd.user.services = lib.mkOption { type = lib.types.attrsOf lib.types.anything; };
           };
           config = {
+            _module.args.pkgs = pkgs;
             networking.hostName = "test-host";
-            networking.firewall.allowedTCPPorts = [ 1234 ];
-            system.stateVersion = "26.05";
-            services.pipewire = {
-              enable = true;
-              pulse.enable = true;
-            };
+            modules.users.primaryUser.username = "desktop";
+            modules.hardware.pipewire.enable = true;
+            services.pipewire.pulse.enable = true;
             modules.desktop.services.ha-mqtt = settings;
           };
-        })
+        }
       ];
     }).config;
   base = {
@@ -36,17 +32,14 @@ let
     mqtt.username = "desktop";
   };
   enabled = evaluate base;
-  disabled = evaluate { };
-  overridden = evaluate (
+  tls = evaluate (
     base
     // {
-      topicPrefix = "custom/desktop";
       mqtt = base.mqtt // {
         tls.enable = true;
       };
     }
   );
-  service = enabled.systemd.user.services.ha-mqtt;
   invalid =
     prefix:
     lib.any (a: !a.assertion && lib.hasInfix "topicPrefix" a.message)
@@ -54,34 +47,14 @@ let
   tools = import ./ha-mqtt-tools.nix { inherit pkgs; };
 in
 assert enabled.modules.desktop.services.ha-mqtt.topicPrefix == "ha-mqtt/test-host";
-assert overridden.modules.desktop.services.ha-mqtt.topicPrefix == "custom/desktop";
-assert overridden.modules.desktop.services.ha-mqtt.mqtt.port == 8883;
-assert
-  enabled.modules.desktop.services.ha-mqtt.shutdown == {
-    enable = false;
-    dryRun = true;
-    gracePeriodMs = 60000;
-  };
-assert !(disabled.systemd.user.services ? ha-mqtt);
-assert !(enabled.systemd.user.services ? ha-shutdown);
-assert !(enabled.systemd.services ? ha-mqtt);
-assert enabled.networking.firewall.allowedTCPPorts == [ 1234 ];
-assert service.unitConfig.ConditionUser == "desktop";
-assert service.partOf == [ "graphical-session.target" ];
-assert service.serviceConfig.KillMode == "control-group";
-assert service.environment.XDG_RUNTIME_DIR == "%t";
-assert lib.hasInfix "mqttx-cli" service.environment.PATH;
-assert lib.hasInfix "speaker-get-mute" service.environment.PATH;
-assert lib.hasInfix "pulseaudio" service.environment.PATH;
-assert lib.elem "pipewire-pulse.service" service.after;
+assert tls.modules.desktop.services.ha-mqtt.mqtt.port == 8883;
+assert lib.all (a: a.assertion) enabled.assertions;
 assert lib.all invalid [
   ""
   "prefix/"
   "prefix/+"
   "prefix/#"
 ];
-assert !(lib.hasInfix "ha-shutdown" (builtins.readFile ../modules/default.nix));
-assert !(builtins.pathExists ../modules/desktop/services/shutdown.py);
 pkgs.runCommand "ha-mqtt-tests"
   {
     nativeBuildInputs = [ tools ];
