@@ -73,6 +73,7 @@ pkgs.testers.runNixOSTest {
         ];
       };
       boot.loader.systemd-boot.enable = true;
+      boot.loader.timeout = 0;
       boot.initrd.systemd.enable = true;
       boot.initrd.systemd.tpm2.enable = true;
       boot.initrd.availableKernelModules = [ "tpm_tis" ];
