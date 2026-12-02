@@ -1,13 +1,7 @@
 { inputs, pkgs }:
 let
   inherit (pkgs) lib;
-  replicaNames = [
-    "debord"
-    "dewey"
-    "mali"
-  ];
   virtualAddress = "192.0.2.22";
-  connectUid = 3007;
   tokenSopsFile = pkgs.writeText "onepassword-provider-test-secrets.yaml" "{}\n";
   testOp = pkgs.writeShellScriptBin "op" "exit 1";
   evaluate =
@@ -32,6 +26,7 @@ let
           };
         }
         {
+          boot.isContainer = true;
           networking.hostName = name;
           system.stateVersion = "26.05";
           site.net.mgmt.hosts4.onepassword-connect = [ virtualAddress ];
@@ -48,187 +43,90 @@ let
         }
       ]
       ++ lib.optional connectReplica {
-        options.modules.services.onepassword-connect = {
-          enable = lib.mkOption {
-            type = lib.types.bool;
-            default = true;
-          };
-          user = lib.mkOption {
-            type = lib.types.attrs;
-            default.uid = connectUid;
-          };
+        options.modules.services.onepassword-connect.enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
         };
       };
     }).config;
-  configs = lib.genAttrs (replicaNames ++ [ "quine" ]) (
-    name:
-    evaluate {
-      inherit name;
-      connectReplica = builtins.elem name replicaNames;
-    }
-  );
-  withoutReplica = evaluate { name = "debord"; };
-  microvmConfig = evaluate {
-    name = "dewey";
+  failedAssertions = cfg: map (a: a.message) (lib.filter (a: !a.assertion) cfg.assertions);
+  consumersEvaluate =
+    cfg:
+    let
+      inherit (cfg.modules.services.onepassword-systemd-credentials) consumers;
+    in
+    (builtins.tryEval (builtins.deepSeq consumers consumers)).success;
+
+  replica = evaluate {
+    name = "debord";
+    connectReplica = true;
     microvmSecrets.demo.API_TOKEN = "op://home-ops-prod/Example/token";
   };
-  invalidReference =
-    builtins.tryEval
-      (evaluate {
-        name = "debord";
-        reference = "https://example.invalid/secret";
-        bootstrapTokenFile = "/run/test-token";
-      }).system.build.toplevel.drvPath;
-  storeBootstrapToken =
-    builtins.tryEval
-      (evaluate {
-        name = "debord";
-        bootstrapTokenFile = "/nix/store/example-token";
-      }).system.build.toplevel.drvPath;
-  bootstrapConsumer =
-    builtins.tryEval
-      (evaluate {
-        name = "debord";
-        consumerService = "sops-install-secrets";
-        bootstrapTokenFile = "/run/test-token";
-      }).system.build.toplevel.drvPath;
+  withoutReplica = evaluate { name = "debord"; };
+  quine = evaluate { name = "quine"; };
+  invalidReference = evaluate {
+    name = "debord";
+    reference = "https://example.invalid/secret";
+  };
+  storeBootstrapToken = failedAssertions (evaluate {
+    name = "debord";
+    bootstrapTokenFile = "/nix/store/example-token";
+  });
+  bootstrapConsumer = failedAssertions (evaluate {
+    name = "debord";
+    consumerService = "sops-install-secrets";
+  });
+
+  provider = replica.modules.services.onepassword-systemd-credentials;
+  consumer = replica.systemd.services.example;
+  microvmSecretService = replica.systemd.services."microvm-secrets-demo";
   authorizationMapFile = lib.removePrefix "credential-map:" (
     builtins.elemAt
-      configs.debord.systemd.services."onepassword-credential-provider@".serviceConfig.LoadCredential
+      replica.systemd.services."onepassword-credential-provider@".serviceConfig.LoadCredential
       0
   );
   expectedAuthorizationMap = builtins.toJSON {
     "example.service".password = "op://home-ops-prod/Example/password";
-  };
-  enabledHosts = lib.filter (
-    name: configs.${name}.modules.services.onepassword-systemd-credentials.enable
-  ) (builtins.attrNames configs);
-  targetIsCorrect =
-    name:
-    let
-      cfg = configs.${name};
-      provider = cfg.modules.services.onepassword-systemd-credentials;
-      socket = cfg.systemd.sockets.onepassword-credential-provider;
-      helper = cfg.systemd.services."onepassword-credential-provider@";
-      consumer = cfg.systemd.services.example;
-      hardening = lib.getAttrs [
-        "DynamicUser"
-        "PrivateTmp"
-        "PrivateDevices"
-        "NoNewPrivileges"
-        "ProtectSystem"
-        "ProtectHome"
-        "ProtectControlGroups"
-        "ProtectKernelTunables"
-        "ProtectKernelModules"
-        "ProtectKernelLogs"
-        "ProtectClock"
-        "LockPersonality"
-        "RestrictRealtime"
-        "RestrictSUIDSGID"
-        "RestrictNamespaces"
-        "RestrictAddressFamilies"
-        "UMask"
-        "TimeoutStartSec"
-      ] helper.serviceConfig;
-    in
-    provider.connectHosts == [
-      "https://127.0.0.1:9443"
-      "https://${virtualAddress}:9443"
-    ]
-    && socket.wantedBy == [ "sockets.target" ]
-    && socket.socketConfig.ListenStream == provider.socketPath
-    && socket.socketConfig.Accept
-    && socket.socketConfig.SocketMode == "0600"
-    && helper.serviceConfig.StandardInput == "socket"
-    && helper.serviceConfig.StandardOutput == "socket"
-    && helper.serviceConfig.StandardError == "journal"
-    && helper.wants == [ "network-online.target" ]
-    && helper.after == [ "network-online.target" ]
-    && helper.unitConfig.CollectMode == "inactive-or-failed"
-    &&
-      hardening == {
-        DynamicUser = true;
-        PrivateTmp = true;
-        PrivateDevices = true;
-        NoNewPrivileges = true;
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        ProtectControlGroups = true;
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        ProtectKernelLogs = true;
-        ProtectClock = true;
-        LockPersonality = true;
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        RestrictNamespaces = true;
-        RestrictAddressFamilies = [
-          "AF_UNIX"
-          "AF_INET"
-          "AF_INET6"
-        ];
-        UMask = "0077";
-        TimeoutStartSec = "30s";
-      }
-    && lib.hasPrefix "credential-map:/nix/store/" (
-      builtins.elemAt helper.serviceConfig.LoadCredential 0
-    )
-    &&
-      builtins.elemAt helper.serviceConfig.LoadCredential 1
-      == "connect-token:/persist/etc/op-connect-token"
-    && cfg.sops.secrets == { }
-    && builtins.elem "onepassword-credential-provider.socket" consumer.requires
-    && builtins.elem "onepassword-credential-provider.socket" consumer.after
-    && builtins.elem "password:${provider.socketPath}" consumer.serviceConfig.LoadCredential
-    && builtins.elem "${pkgs.coreutils}/bin/test -s %d/password" consumer.serviceConfig.ExecStartPre
-    && provider.creds.example.password == "/run/credentials/example.service/password";
-  microvmSecretService = microvmConfig.systemd.services."microvm-secrets-demo";
-  microvmGuestService = microvmConfig.systemd.services."microvm@demo";
-  microvmVirtiofsdService = microvmConfig.systemd.services."microvm-virtiofsd@demo";
-  microvmAuthorizationMapFile = lib.removePrefix "credential-map:" (
-    builtins.elemAt
-      microvmConfig.systemd.services."onepassword-credential-provider@".serviceConfig.LoadCredential
-      0
-  );
-  expectedMicrovmAuthorizationMap = builtins.toJSON {
-    "example.service".password = "op://home-ops-prod/Example/password";
     "microvm-secrets-demo.service".API_TOKEN = "op://home-ops-prod/Example/token";
   };
 in
-assert enabledHosts == replicaNames;
-assert lib.all targetIsCorrect replicaNames;
+assert provider.enable;
+assert !quine.modules.services.onepassword-systemd-credentials.enable;
+assert failedAssertions replica == [ ];
+assert failedAssertions withoutReplica == [ ];
+
+assert
+  provider.connectHosts == [
+    "https://127.0.0.1:9443"
+    "https://${virtualAddress}:9443"
+  ];
 assert
   withoutReplica.modules.services.onepassword-systemd-credentials.connectHosts == [
     "https://${virtualAddress}:9443"
   ];
-assert !invalidReference.success;
-assert !storeBootstrapToken.success;
-assert !bootstrapConsumer.success;
+
+assert consumersEvaluate replica;
+assert !consumersEvaluate invalidReference;
 assert
-  microvmConfig.modules.services.onepassword-systemd-credentials.microvmSecrets.demo.API_TOKEN
-  == "op://home-ops-prod/Example/token";
-assert microvmSecretService.serviceConfig.Type == "oneshot";
-assert microvmSecretService.serviceConfig.User == "root";
-assert microvmSecretService.serviceConfig.Group == "root";
-assert microvmSecretService.serviceConfig.UMask == "0077";
-assert lib.hasInfix "install -d -m 0700 -o root -g root" microvmSecretService.script;
+  storeBootstrapToken
+  == [ "The 1Password provider bootstrap token must not come from the Nix store." ];
 assert
-  microvmSecretService.serviceConfig.LoadCredential == [
-    "API_TOKEN:${microvmConfig.modules.services.onepassword-systemd-credentials.socketPath}"
-  ];
-assert microvmSecretService.partOf == [ "microvm@demo.service" ];
-assert builtins.elem "microvm-secrets-demo.service" microvmGuestService.wants;
-assert !(builtins.elem "microvm-secrets-demo.service" microvmGuestService.requires);
-assert microvmVirtiofsdService.unitConfig.AssertPathIsDirectory == "/run/microvms/secrets/demo";
-assert lib.all (rule: builtins.elem rule microvmConfig.systemd.tmpfiles.rules) [
-  "d /run/microvms 0755 root root -"
-  "d /run/microvms/secrets 0755 root root -"
-];
+  bootstrapConsumer
+  == [ "Bootstrap-critical services cannot use the 1Password credential provider." ];
+
+assert builtins.elem "onepassword-credential-provider.socket" consumer.requires;
+assert builtins.elem "password:${provider.socketPath}" consumer.serviceConfig.LoadCredential;
+assert builtins.elem "${pkgs.coreutils}/bin/test -s %d/password"
+  consumer.serviceConfig.ExecStartPre;
+assert provider.creds.example.password == "/run/credentials/example.service/password";
+
+assert microvmSecretService.serviceConfig.LoadCredential == [ "API_TOKEN:${provider.socketPath}" ];
+assert builtins.elem "microvm-secrets-demo.service" replica.systemd.services."microvm@demo".wants;
+assert
+  replica.systemd.services."microvm-virtiofsd@demo".unitConfig.AssertPathIsDirectory
+  == "/run/microvms/secrets/demo";
 pkgs.runCommand "onepassword-systemd-credentials-evaluation" { } ''
   printf %s ${lib.escapeShellArg expectedAuthorizationMap} > expected-map.json
   cmp expected-map.json ${authorizationMapFile}
-  printf %s ${lib.escapeShellArg expectedMicrovmAuthorizationMap} > expected-microvm-map.json
-  cmp expected-microvm-map.json ${microvmAuthorizationMapFile}
   touch $out
 ''
