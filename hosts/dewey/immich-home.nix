@@ -10,11 +10,7 @@ let
   connectTls = import ../../configs/home-ops/onepassword-connect-tls.nix;
 in
 {
-  # The private wrapper supplies the evaluated, secret-aware guest configuration.
-  microvm.vms.immich-home = {
-    autostart = true;
-    restartIfChanged = true;
-  };
+  modules.microvm-host.selfDeployedGuests = [ "immich-home" ];
   modules.services.onepassword-systemd-credentials.microvmSecrets.immich-home = {
     "immich-ml-ca.pem" = "${credentials.ca}/ca-certificate";
     "immich-ml-api-client.pem" = "${credentials.apiClient}/certificate";

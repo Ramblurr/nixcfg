@@ -1,7 +1,6 @@
 {
   config,
   lib,
-  nodes,
   ...
 }:
 let
@@ -13,9 +12,9 @@ in
 {
   # The existing VM disk keeps its numeric owner across impermanent-root boots.
   users.users.microvm.uid = 995;
-  microvm.vms.opencloud-home.evaluatedConfig = nodes.opencloud-home;
 
   modules = {
+    microvm-host.selfDeployedGuests = [ "opencloud-home" ];
     zfs.datasets.properties.${dataset}.mountpoint = stateDir;
     services = {
       onepassword-systemd-credentials.microvmSecrets.opencloud-home = {

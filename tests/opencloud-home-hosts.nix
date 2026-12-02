@@ -9,7 +9,7 @@
 let
   d = dewey.config;
   m = mali.config;
-  guest = d.microvm.vms.opencloud-home.evaluatedConfig.config;
+  guest = d.modules.microvm-host.guests.opencloud-home;
   secretService = d.systemd.services."microvm-secrets-opencloud-home";
   stateDataset = "rpool/encrypted/safe/vms/opencloud-home";
   hasSelection =
@@ -17,7 +17,7 @@ let
 in
 assert pkgs.lib.all (assertion: assertion.assertion) d.assertions;
 assert pkgs.lib.all (assertion: assertion.assertion) m.assertions;
-assert d.microvm.vms.opencloud-home.evaluatedConfig.config.networking.hostName == "opencloud-home";
+assert guest.networking.hostName == "opencloud-home";
 assert d.modules.zfs.datasets.properties.${stateDataset}.mountpoint == "/var/lib/opencloud-home-vm";
 assert builtins.elem "/var/lib/opencloud-home-vm"
   d.systemd.services."microvm@opencloud-home".unitConfig.AssertPathIsMountPoint;
@@ -57,7 +57,7 @@ assert builtins.all
 assert
   !(d.modules.services.caddy.routes.opencloud-home-office.staticResponses ? "/hosting/discovery");
 assert
-  d.microvm.vms.opencloud-home.evaluatedConfig.config.modules.services.opencloud.instances.home.office.domain
+  guest.modules.services.opencloud.instances.home.office.domain
   == d.modules.services.caddy.routes.opencloud-home-office.publicHost;
 assert d.modules.services.caddy.routes.opencloud-home.requestBodyMaxSize == null;
 assert !d.modules.services.caddy.routes.opencloud-home.directWan;
