@@ -170,8 +170,9 @@ in
     systemd.services."user@${toString cfg.user.uid}" = {
       restartIfChanged = false;
       serviceConfig.LogFilterPatterns = [
-        "~^Flow [0-9]+ \\(TCP connection \\(spliced\\)\\): shutdown\\(\\) on HOST$"
-        "~^: Transport endpoint is not connected$"
+        "~^Flow [0-9]+ \\(TCP connection \\(spliced\\)\\): (shutdown\\(\\) on HOST|ERROR on epoll_ctl\\(\\)|Splicing to HOST socket)$"
+        "~^: (Transport endpoint is not connected|No such file or directory|Broken pipe|Connection reset by peer)$"
+        "~^\\((suppressing further|suppressed [0-9]+) similar messages\\)$"
       ];
     };
 
