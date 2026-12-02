@@ -80,7 +80,7 @@
    "bin/sudo"   (str "echo \"sudo $*\" >> $W/log\n"
                      "m=" local-host "\n"
                      "export MACHINE=$m PATH=$W/remote-bin:$PATH\n"
-                     "exec bash -c \"$(printf '%s' \"$3\" | " rewrite ")\"")
+                     "exec bash --noprofile --norc -c \"$(printf '%s' \"$3\" | " rewrite ")\"")
    "bin/nix"    (str "echo \"nix $*\" >> $W/log\n"
                      "case \"$1\" in\n"
                      "eval)\n"
@@ -256,6 +256,10 @@
     (spit (str (fs/path d "state")) (case state :running "activating" :queued "queued" "done"))
     (when status (spit (str (fs/path d "status")) (str status)))))
 
+(def ^:private worlds
+  "The worlds created and not yet ended, each with the process groups of the commands started in it."
+  (atom {}))
+
 (defn create
   "Creates a fake world and returns its directory. The checkout `repo` has a
   `main` with two commits and a branch `side` with one more."
@@ -275,6 +279,7 @@
     (git "checkout" "-q" "-b" "side")
     (git "commit" "-q" "--allow-empty" "-m" "three")
     (git "checkout" "-q" "main")
+    (swap! worlds assoc w #{})
     w))
 
 (defn git-rev [w ref] (str/trim (:out (sh! (fs/path w "repo") "git" "rev-parse" ref))))
@@ -283,33 +288,95 @@
 
 (defn- quoted [s] (str "'" (str/replace (str s) "'" "'\\''") "'"))
 
+(defn- child-env
+  "Returns the environment of a command started in world `w`: this process's, without shell startup
+  files, so that no shell of the world reads one, with the world's PATH, home and state, then `env`.
+  `W` marks every process of the world."
+  [w env]
+  (merge (dissoc (into {} (System/getenv)) "BASH_ENV" "ENV")
+         {"W"                 w
+          "PATH"              (world-path w)
+          "SHELL"             "/bin/sh"
+          "HOME"              (str w "/home")
+          "XDG_CONFIG_HOME"   (str w "/config")
+          "XDG_CACHE_HOME"    (str w "/cache")
+          "DEPLOY_TEST_GUARD" guard-log
+          "XDG_STATE_HOME"    (str w "/state")
+          "XDG_RUNTIME_DIR"   (str w "/runtime")
+          "T3CODE_THREAD_ID"  ""
+          "DEPLOY_BY"         ""}
+         env))
+
 (defn start
-  "Starts the `deploy` command in the world's checkout, or `dir`, without waiting for it.
-  With `window-ms`, runs it from source with that SSH reconnect window. With `tty?`,
-  runs it on a terminal of its own, as a person at a terminal would."
-  [w args & {:keys [env window-ms tty? dir]}]
+  "Starts the `deploy` command in the world's checkout, or `dir`, without waiting for it, in a
+  process group of its own. With `window-ms`, runs it from source with that SSH reconnect window.
+  With `tty?`, runs it on a terminal of its own, as a person at a terminal would; `stdin?` keeps
+  its input open, as `:in` of what it returns, for typing at that terminal."
+  [w args & {:keys [env window-ms tty? dir stdin?]}]
   (let [argv (concat (if window-ms
                        ["bb" "--config" "/dev/null" "--classpath" classpath "-e"
                         (str "(require 'nixcfg.deploy.main)"
                              "(alter-var-root #'nixcfg.deploy.remote/reconnect-ms (constantly " window-ms "))"
                              "(apply nixcfg.deploy.main/-main *command-line-args*)")]
                        [(System/getenv "DEPLOY")])
-                     args)]
-    (apply p/process {:dir       (or dir (str (fs/path w "repo")))
-                      :extra-env (merge {"W"                w
-                                         "PATH"             (world-path w)
-                                         "DEPLOY_TEST_GUARD" guard-log
-                                         "XDG_STATE_HOME"   (str w "/state")
-                                         "XDG_RUNTIME_DIR"  (str w "/runtime")
-                                         "T3CODE_THREAD_ID" ""
-                                         "DEPLOY_BY"        ""}
-                                        env)
-                      :in        ""
-                      :out       :string
-                      :err       :string}
-           (if tty?
-             ["script" "-qefc" (str/join " " (map quoted argv)) "/dev/null"]
-             argv))))
+                     args)
+        proc (apply p/process (cond-> {:dir (or dir (str (fs/path w "repo")))
+                                       :env (child-env w env)
+                                       :out :string
+                                       :err :string}
+                                (not stdin?) (assoc :in ""))
+                    "setsid"
+                    (if tty?
+                      ["script" "-qefc" (str "exec " (str/join " " (map quoted argv))) "/dev/null"]
+                      argv))]
+    (swap! worlds update w (fnil conj #{}) (str (.pid (:proc proc))))
+    proc))
+
+(defn- proc-file [pid file]
+  (try (String. (java.nio.file.Files/readAllBytes (fs/path "/proc" pid file))) (catch Exception _ nil)))
+
+(defn- group-of [pid]
+  (when-let [stat (proc-file pid "stat")]
+    (nth (str/split (subs stat (+ 2 (str/last-index-of stat ")"))) #" ") 2)))
+
+(defn- world-pids
+  "Returns the live processes of world `w`: those in a process group a command of it started, and any
+  other that carries its `W`, as one that made a session of its own does, an activation unit's."
+  [w]
+  (let [groups (get @worlds w #{})
+        marker (str "W=" w)]
+    (for [d     (fs/list-dir "/proc")
+          :let  [pid (str (fs/file-name d))]
+          :when (and (re-matches #"\d+" pid)
+                     (or (groups (group-of pid))
+                         (some #{marker} (some-> (proc-file pid "environ") (str/split #"\u0000")))))]
+      pid)))
+
+(defn- gone-within? [w ms]
+  (let [deadline (+ (System/currentTimeMillis) ms)]
+    (loop []
+      (cond (empty? (world-pids w)) true
+            (< (System/currentTimeMillis) deadline) (do (Thread/sleep 50) (recur))
+            :else false))))
+
+(defn end!
+  "Ends world `w`: waits up to 5 s for its processes to end, then stops what is left, its process
+  groups and every other process of it, first with TERM, then KILL. A guard log read after this has
+  every call a process of the world made."
+  [w]
+  (when-not (gone-within? w 5000)
+    (doseq [signal ["TERM" "KILL"]
+            :let   [pids (world-pids w)]
+            :while (seq pids)]
+      (apply p/shell {:continue true :out :string :err :string} "kill" "-s" signal "--"
+             (concat pids (map #(str "-" %) (get @worlds w))))
+      (gone-within? w 2000)))
+  (swap! worlds dissoc w))
+
+(defn end-all!
+  "Ends every world not yet ended."
+  []
+  (run! end! (keys @worlds)))
 
 (defn deploy
   "Runs the `deploy` command in the world's checkout. Returns `{:exit :out :err :lines}`."

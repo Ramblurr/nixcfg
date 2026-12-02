@@ -15,8 +15,9 @@ pkgs.runCommand "fleet-deploy-cli"
     bb --config /dev/null --classpath ${../pkgs/deploy/src}:${../pkgs/deploy/test} -e "
       (require 'clojure.test 'nixcfg.deploy.cli-test 'nixcfg.deploy.engine-test 'nixcfg.deploy.fake-world)
       (let [r    (clojure.test/run-tests 'nixcfg.deploy.cli-test 'nixcfg.deploy.engine-test)
+            _    (nixcfg.deploy.fake-world/end-all!)
             hits (nixcfg.deploy.fake-world/guard-hits)]
         (run! println hits)
-        (System/exit (+ (:fail r) (:error r) (count hits))))"
+        (System/exit (if (and (zero? (:fail r)) (zero? (:error r)) (empty? hits)) 0 1)))"
     touch "$out"
   ''

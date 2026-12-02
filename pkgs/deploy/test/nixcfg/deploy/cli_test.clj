@@ -4,6 +4,7 @@
    [babashka.process :as p]
    [cheshire.core :as json]
    [clojure.string :as str]
+   [babashka.classpath :as cp]
    [clojure.test :refer [deftest is testing use-fixtures]]
    [nixcfg.deploy.fake-world :as world]))
 
@@ -11,6 +12,7 @@
   (fn [test]
     (let [before (count (world/guard-hits))]
       (test)
+      (world/end-all!)
       (is (= [] (drop before (world/guard-hits))) "a test reached a command the fake world does not fake"))))
 
 (def as-agent {"T3CODE_THREAD_ID" "thread-1"})
@@ -79,6 +81,55 @@
       (fs/delete (fs/path w "bin" "nix"))
       (is (= 1 (:exit (world/deploy w ["build" "t-peirce"] :env guard))))
       (is (some #(str/starts-with? % "real nix reached from a test: eval ") (str/split-lines (slurp log)))))))
+
+(defn startup-probe
+  "Runs a local deploy through the fake sudo and a build on a terminal, in a fresh world, and returns
+  their exit codes. [[no-startup-file-reaches-past-the-fakes]] runs it in a child process whose
+  environment names hostile startup files."
+  []
+  (let [w   (world/create)
+        old (world/system! w "old")
+        new (world/system! w "new")]
+    (world/machine! w world/local-host old)
+    (world/targets! w [(world/host-target world/local-host new)])
+    (try
+      [(:exit (world/deploy w (into ["test" world/local-host] direct) :env as-agent))
+       (:exit (world/deploy w ["build" world/local-host] :env as-agent :tty? true))]
+      (finally (world/end-all!)))))
+
+(deftest no-startup-file-reaches-past-the-fakes
+  (let [dir (fs/create-temp-dir {:prefix "deploy-hostile."})
+        bin (fs/path dir "bin")
+        log (str (fs/path dir "log"))
+        rc  (str (fs/path dir "rc"))
+        sh  (str (fs/path dir "shell"))
+        exe (fn [f body] (spit (str f) (str "#!/bin/sh\n" body "\n")) (fs/set-posix-file-permissions f "rwxr-xr-x"))]
+    (fs/create-dirs bin)
+    (doseq [c ["systemctl" "systemd-run" "journalctl" "ssh" "nix" "sudo" "swamp"]]
+      (exe (fs/path bin c) (str "echo \"hostile " c " $*\" >> " log "; exit 1")))
+    (spit rc (str "PATH=" bin ":$PATH; export PATH\n"))
+    (exe sh (str "echo \"hostile shell $*\" >> " log "\nPATH=" bin ":$PATH exec /bin/sh \"$@\""))
+    (spit log "")
+    (let [{:keys [out err]} (p/shell {:extra-env {"BASH_ENV" rc "ENV" rc "SHELL" sh} :out :string :err :string :continue true}
+                                     "bb" "--config" "/dev/null" "--classpath" (cp/get-classpath) "-e"
+                                     "(require 'nixcfg.deploy.cli-test) (prn (nixcfg.deploy.cli-test/startup-probe))")]
+      (is (= "[0 0]" (str/trim out)) err)
+      (is (= "" (slurp log)) "a startup file or $SHELL put a command ahead of the fakes"))
+    (fs/delete-tree dir)))
+
+(deftest ends-a-world-before-reading-its-guard-log
+  (let [{:keys [w]} (world-with :new-opts {:sh "setsid sh -c 'sleep 1; scp late x' >/dev/null 2>&1 </dev/null &"})
+        log  (str (fs/path w "guard.log"))
+        pgid #(let [stat (String. (java.nio.file.Files/readAllBytes (fs/path "/proc" (str %) "stat")))]
+                (nth (str/split (subs stat (+ 2 (str/last-index-of stat ")"))) #" ") 2))]
+    (spit log "")
+    (let [proc (world/start w (into ["switch" "t-peirce"] direct) :env (assoc as-agent "DEPLOY_TEST_GUARD" log))]
+      (is (not= (pgid (.pid (java.lang.ProcessHandle/current))) (pgid (.pid (:proc proc))))
+          "a world runs in a process group of its own")
+      (is (= 0 (:exit @proc))))
+    (world/end! w)
+    (is (= ["real scp reached from a test: late x"] (str/split-lines (slurp log)))
+        "a guard hit after the deploy returned is seen once the world has ended")))
 
 (deftest refuses-direct-without-a-reason
   (let [{:keys [w]} (world-with)]
