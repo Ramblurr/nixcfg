@@ -510,7 +510,7 @@
                                     :collected {:by "deploy --direct collect" :at now})
                              (update :finishedAt #(or % now))
                              (assoc-in [:systems :after] (facts-now conn target)))]
-              (doseq [line (take-last 20 (:lines state))] (say "log" line))
+              (doseq [line (take-last 20 (journal conn (state "InvocationID") {:deadline (+ (remote/now-ms) 10000)}))] (say "log" line))
               (save record)
               (say "run" id)
               (say "result" (:outcome record))

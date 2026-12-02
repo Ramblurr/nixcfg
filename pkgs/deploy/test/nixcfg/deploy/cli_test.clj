@@ -130,6 +130,7 @@
           collected (some #(when (= "r1" (:id %)) %) (world/records w))]
       (is (= 0 exit))
       (is (= "do not collect while the deploy that started this activation may still run" (line lines "warning")))
+      (is (= "activating the configuration..." (line lines "log")))
       (is (= "unknown" (line lines "result")))
       (is (= {:id "r1" :target "peirce" :machine "peirce" :action "switch" :by {:actor "agent" :label "t3 thread-9"}
               :path "swamp" :outcome "unknown" :systems {:after {:current old :profile old}}}
