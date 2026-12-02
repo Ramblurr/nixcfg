@@ -801,3 +801,15 @@
         (is (= 0 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
         (is (= [record] (world/records w)))))))
 
+(deftest collects-nothing-for-casey-unattended
+  (let [{:keys [w]} (world-with :target {:approval "casey"})
+        desc (activation w "switch" "peirce" "r1")]
+    (world/unit! w "peirce" desc :done 0)
+    (leave-direct-record! w "r1" "peirce" "peirce")
+    (let [before (world/records w)
+          {:keys [exit lines]} (world/deploy w ["--direct" "collect" "peirce"] :env {"DEPLOY_BY" "casey"})]
+      (is (= 2 exit))
+      (is (= "peirce needs Casey" (line lines "refused")))
+      (is (= before (world/records w)))
+      (is (= [desc "done"] (unit-files w "peirce")))
+      (is (not-any? #(str/starts-with? % "ssh ") (world/log-lines w))))))
