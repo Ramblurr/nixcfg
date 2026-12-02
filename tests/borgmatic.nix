@@ -75,6 +75,39 @@ let
   rootConfigBorgEntry = lib.findFirst (entry: entry.directory == "/root/.config/borg") null (
     impermanentSplitHome.environment.persistence."/persist".directories or [ ]
   );
+  onCalendar = map (lib.removePrefix "OnCalendar=") (
+    builtins.filter (lib.hasPrefix "OnCalendar=") (
+      lib.splitString "\n" enabled.systemd.units."borgmatic.timer".text
+    )
+  );
+  effectiveSchedules = builtins.foldl' (
+    schedules: entry: if entry == "" then [ ] else schedules ++ [ entry ]
+  ) [ ] onCalendar;
+  heartbeatExe = lib.getExe (pkgs.callPackage ../pkgs/gatus-heartbeat.nix { });
+  hookCommands = map (
+    command:
+    command
+    // {
+      run = map (lib.replaceStrings
+        [ heartbeatExe "/run/borgmatic/" ]
+        [
+          "__HEARTBEAT__"
+          "__RUNTIME__/"
+        ]
+      ) command.run;
+    }
+  ) enabled.services.borgmatic.settings.commands;
+  hookConfig = (pkgs.formats.yaml { }).generate "borgmatic-hooks-test.yaml" {
+    repositories = [
+      {
+        label = "local";
+        path = "__REPO__";
+      }
+    ];
+    source_directories = [ "__SRC__" ];
+    archive_name_format = archiveNameFormat;
+    commands = hookCommands;
+  };
   matchArchives = enabled.services.borgmatic.settings.match_archives;
   archiveNameFormat = enabled.services.borgmatic.settings.archive_name_format;
   pruneConfig = (pkgs.formats.yaml { }).generate "borgmatic-prune-test.yaml" {
@@ -90,6 +123,9 @@ let
     keep_daily = 1;
   };
 in
+assert lib.assertMsg (
+  builtins.elem "" onCalendar && builtins.length effectiveSchedules == 1
+) "borgmatic.timer must reset the packaged schedule and run on exactly one: ${toString onCalendar}";
 assert !(enabled.environment.persistence ? "/persist");
 assert builtins.elem "/var/lib/borgmatic" splitHomeDirs;
 assert builtins.elem "/root/.config/borg" splitHomeDirs;
@@ -126,6 +162,35 @@ pkgs.runCommand "borgmatic-test"
     if [ "$remaining" != "test-backup-2026-01-02T04:00:00.000000" ]; then
       echo "Expected prune to keep only the latest archive, got:" >&2
       printf '%s\n' "$remaining" >&2
+      exit 1
+    fi
+
+    # The completion hooks report each create's outcome to Gatus.
+    mkdir -p "$TMPDIR/bin" "$TMPDIR/run" "$TMPDIR/hooks-repo"
+    printf '#!%s\necho "$*" >> %s\n' "$BASH" "$TMPDIR/heartbeats" > "$TMPDIR/bin/heartbeat"
+    chmod +x "$TMPDIR/bin/heartbeat"
+    hook_config() {
+      sed \
+        -e "s|__REPO__|$1|g" \
+        -e "s|__SRC__|$TMPDIR/src|g" \
+        -e "s|__HEARTBEAT__|$TMPDIR/bin/heartbeat|g" \
+        -e "s|__RUNTIME__|$TMPDIR/run|g" \
+        ${hookConfig} > "$2"
+    }
+    borg init --encryption=none "$TMPDIR/hooks-repo"
+    hook_config "$TMPDIR/hooks-repo" "$TMPDIR/hooks.yaml"
+    borgmatic --config "$TMPDIR/hooks.yaml" create
+    grep -q -- '--success true --duration [0-9]*s$' "$TMPDIR/heartbeats"
+    rm "$TMPDIR/heartbeats"
+
+    hook_config "$TMPDIR/missing-repo" "$TMPDIR/failing.yaml"
+    if borgmatic --config "$TMPDIR/failing.yaml" create; then
+      echo "create against a missing repository succeeded" >&2
+      exit 1
+    fi
+    grep -q -- '--success false --error ' "$TMPDIR/heartbeats"
+    if grep -q -- '--success true' "$TMPDIR/heartbeats"; then
+      echo "a failed create reported success" >&2
       exit 1
     fi
 

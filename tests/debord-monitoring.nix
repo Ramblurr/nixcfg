@@ -65,8 +65,25 @@ let
     };
     rule_files = [ ./alertmanager-pipeline.rules.yml ];
     alerting.alertmanagers = cfg.services.prometheus.alertmanagers;
-    scrape_configs = [ ];
+    scrape_configs = dropNulls cfg.services.prometheus.scrapeConfigs;
   };
+  dropNulls =
+    value:
+    if builtins.isAttrs value then
+      lib.mapAttrs (_: dropNulls) (lib.filterAttrs (_: field: field != null) value)
+    else if builtins.isList value then
+      map dropNulls value
+    else
+      value;
+  backupRuleText = builtins.readFile backupRules;
+  ruleMatches =
+    regex: map builtins.head (builtins.filter builtins.isList (builtins.split regex backupRuleText));
+  scrapedSelectors = lib.unique (
+    map (job: ''up{job="${job}"}'') (
+      lib.concatMap (lib.splitString "|") (ruleMatches ''[{, ]job=~?"([^"]+)"'')
+    )
+    ++ ruleMatches "(up[{][^}]*[}])"
+  );
   failedAssertions = map (entry: entry.message) (lib.filter (entry: !entry.assertion) cfg.assertions);
 in
 assert
@@ -154,6 +171,23 @@ pkgs.runCommand "debord-monitoring-test"
         exit 1
       fi
       sleep 0.1
+    done
+
+    # Every series the backup alerts select must come from a configured scrape target.
+    for selector in ${lib.escapeShellArgs scrapedSelectors}; do
+      attempts=0
+      until
+        curl --fail --silent --get --data-urlencode "query=$selector" \
+          http://127.0.0.1:9090/api/v1/query >"$TMPDIR/up.json"
+        jq --exit-status '.data.result | length > 0' "$TMPDIR/up.json" >/dev/null
+      do
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 100 ]; then
+          echo "no scrape target matches $selector" >&2
+          exit 1
+        fi
+        sleep 0.1
+      done
     done
 
     attempts=0
