@@ -2057,27 +2057,47 @@
         (is (= 0 exit))
         (is (= ["swamp" "direct" "direct"] (keep #(second (re-matches #"path +(\S+)" %)) lines)))))))
 
+(defn- interrupt-group
+  "Sends SIGINT to the process group of `proc`, as a Ctrl-C does to a terminal's foreground group, with no
+  terminal whose closing would hang up a process that outlives the command, as a shell's does not."
+  [proc]
+  (p/shell "kill" "-INT" "--" (str "-" (.pid (:proc proc)))))
+
 (deftest stops-swamp-on-ctrl-c-for-other-than-a-deploy
-  (doseq [[args setup] [[["release" "t-peirce" "--reason" "checked" "--wait" "30s"] (fn [_])]
-                        [["import" "--wait" "30s"] #(leave-direct-run! % "20261201T000000Z-t-peirce-0001")]]]
-    (testing (first args)
-      (let [{:keys [w]} (swamp-world)
-            hold {:hold {:reason "unknown" :run "r0" :since "2026-12-02T10:00:00Z" :note "lost t-peirce"}}
-            lock (world/swamp-file w "t-peirce" "lock")]
+  (let [hold {:hold {:reason "unknown" :run "r0" :since "2026-12-02T10:00:00Z" :note "lost t-peirce"}}]
+    (doseq [[args setup said] [[["release" "t-peirce" "--reason" "checked" "--wait" "30s"] (fn [_]) "release of t-peirce did not start"]
+                               [["import" "--wait" "30s"] #(leave-direct-run! % "20261201T000000Z-t-peirce-0001")
+                                "import of t-peirce did not start"]]]
+      (testing (str (first args) " waiting for the lock, Swamp surviving its first SIGINT as Swamp does")
+        (let [{:keys [w]} (swamp-world)
+              lock (world/swamp-file w "t-peirce" "lock")]
+          (world/swamp-put! w "t-peirce" "hold.json" hold)
+          (setup w)
+          (fs/create-dirs lock)
+          (let [proc (world/start w args :env as-agent)]
+            (is (wait-for #(seq (method-calls w))))
+            (Thread/sleep 500)
+            (interrupt-group proc)
+            (let [{:keys [exit out]} (finish-within proc 10000)]
+              (is (= 130 exit) out)
+              (is (= said (line (str/split-lines out) "interrupt")) out)))
+          (fs/delete-tree lock)
+          (Thread/sleep 2000)
+          (is (= hold (world/swamp-get w "t-peirce" "hold.json")) "Swamp ended before the command did, so the hold stays")
+          (is (= [] (world/swamp-runs w "t-peirce")) "nor did it import a record"))))
+    (testing "release once its method runs may have completed"
+      (let [{:keys [w]} (swamp-world)]
         (world/swamp-put! w "t-peirce" "hold.json" hold)
-        (setup w)
-        (fs/create-dirs lock)
-        (let [proc (world/start w args :env as-agent :tty? true :stdin? true)]
-          (is (wait-for #(seq (method-calls w))))
-          (Thread/sleep 500)
-          (ctrl-c proc)
+        (spit (str (fs/path w "hold-release")) "")
+        (let [proc (world/start w ["release" "t-peirce" "--reason" "checked"] :env as-agent)]
+          (is (wait-for #(fs/exists? (fs/path w "release-held"))))
+          (interrupt-group proc)
           (let [{:keys [exit out]} (finish-within proc 10000)]
             (is (= 130 exit) out)
-            (is (not (str/includes? out "keeps running")) out)))
-        (fs/delete-tree lock)
+            (is (= "release may have completed; check deploy status t-peirce" (line (str/split-lines out) "interrupt")) out)))
+        (spit (str (fs/path w "release-release")) "")
         (Thread/sleep 2000)
-        (is (= hold (world/swamp-get w "t-peirce" "hold.json")) "Swamp stopped with the command, so the hold stays")
-        (is (= [] (world/swamp-runs w "t-peirce")) "nor did it import a record")))))
+        (is (= hold (world/swamp-get w "t-peirce" "hold.json")) "Swamp was killed before the command ended")))))
 
 (deftest names-each-machine-it-could-not-import
   (testing "a collect that fails is a failure, 1"

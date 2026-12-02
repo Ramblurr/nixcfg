@@ -58,6 +58,24 @@
     (fs/create-dirs (fs/path (direct-dir) "imported"))
     (fs/move f (fs/path (direct-dir) "imported" (fs/file-name f)) {:replace-existing true})))
 
+(def ^:private held-lock
+  "Releases the lock this run holds, or nil."
+  (atom nil))
+
+(defn- stop-as-swamp-does!
+  "Handles SIGINT, SIGTERM and SIGHUP as Swamp a0b6d948 does: the first only aborts a signal that neither
+  its lock wait nor the method checks, so the run goes on; a second releases the lock it holds and exits
+  130."
+  []
+  (let [n       (atom 0)
+        handler (reify sun.misc.SignalHandler
+                  (handle [_ _]
+                    (when (< 1 (swap! n inc))
+                      (some-> @held-lock (apply []))
+                      (System/exit 130))))]
+    (doseq [signal ["INT" "TERM" "HUP"]]
+      (sun.misc.Signal/handle (sun.misc.Signal. signal) handler))))
+
 (defn- lock!
   "Takes the machine's lock, waiting up to SWAMP_LOCK_TIMEOUT_MS as Swamp does, or exits 75 naming the holder."
   [definition]
@@ -66,13 +84,14 @@
         deadline (+ (System/currentTimeMillis) timeout)]
     (loop []
       (if (try (fs/create-dir lock) true (catch java.nio.file.FileAlreadyExistsException _ false))
-        (spit (str (fs/path lock "pid")) (str (.pid (java.lang.ProcessHandle/current))))
+        (do (spit (str (fs/path lock "pid")) (str (.pid (java.lang.ProcessHandle/current))))
+            (reset! held-lock #(fs/delete-tree lock)))
         (if (< (System/currentTimeMillis) deadline)
           (do (Thread/sleep 100) (recur))
           (exit! 75 (format "Error: Lock \"%s/.lock\" held by tester@t-quine (pid %s) — timed out after %dms"
                             (dir definition) (str/trim (or (try (slurp (str (fs/path lock "pid"))) (catch Exception _ nil)) "?"))
                             timeout)))))
-    #(fs/delete-tree lock)))
+    @held-lock))
 
 (defn- answer!
   "Prints the method's disposition line, and ends the method as Swamp does: failed unless its answer is
@@ -176,6 +195,14 @@
         (answer! {:disposition (:disposition answer "failed") :runId id :record record
                   :reason (when-not (= "succeeded" (:disposition answer)) (str "run " id " " (:outcome record)))})))))
 
+(defn- hold!
+  "Waits, when the test made `$W/hold-<step>`, until it makes `$W/release-<step>`, saying so with `$W/<step>-held`."
+  [step]
+  (when (fs/exists? (fs/path w (str "hold-" step)))
+    (fs/delete (fs/path w (str "hold-" step)))
+    (spit (str (fs/path w (str step "-held"))) "")
+    (while (not (fs/exists? (fs/path w (str "release-" step)))) (Thread/sleep 100))))
+
 (defn- status [definition]
   (let [{:keys [run]} (read-json (fs/path (dir definition) "inflight.json"))
         h             (hold definition)]
@@ -185,18 +212,11 @@
       (say (str "last      " (:target r) " " (:id r) " " (:action r) " " (:outcome r))))))
 
 (defn- release [definition {:keys [reason by]}]
+  (hold! "release")
   (if-let [h (hold definition)]
     (do (write-json! (fs/path (dir definition) "hold.json") {:hold nil :released {:by by :reason reason :was h}})
         (say (str "released  " (machine-of definition) ", held since " (:since h) " by run " (:run h))))
     (say (str "released  " (machine-of definition) " was not held"))))
-
-(defn- hold!
-  "Waits, when the test made `$W/hold-<step>`, until it makes `$W/release-<step>`, saying so with `$W/<step>-held`."
-  [step]
-  (when (fs/exists? (fs/path w (str "hold-" step)))
-    (fs/delete (fs/path w (str "hold-" step)))
-    (spit (str (fs/path w (str step "-held"))) "")
-    (while (not (fs/exists? (fs/path w (str "release-" step)))) (Thread/sleep 100))))
 
 (defn- run-method [[definition method & flags]]
   (let [input-file (second (drop-while #(not= "--input-file" %) flags))
@@ -254,6 +274,7 @@
     [(or dir (not-empty (System/getenv "SWAMP_REPO_DIR")) (System/getProperty "user.dir")) (concat before after)]))
 
 (defn -main [& args]
+  (stop-as-swamp-does!)
   (let [[repo args] (repo-dir args)]
     (log! (str "swamp " (str/join " " args) " cwd=" (System/getProperty "user.dir") " repo=" repo
                " env=" (str/join "," (sort (filter #(str/starts-with? % "SWAMP_") (keys (System/getenv)))))

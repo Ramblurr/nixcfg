@@ -101,11 +101,11 @@
   #"^(deploy|collect|release)(: log: .*| succeeded| failed: .*)$")
 
 (def ^:private own-group
-  "Shell that ignores SIGINT, says so by creating the file `$1`, then runs the rest of its arguments in a
-  process group of its own, in this session, and exits as they do. A Ctrl-C at the terminal reaches the
-  group of the `deploy` command, this shell's, and not Swamp's. Swamp keeps the terminal, which tells an
-  engine Casey is there."
-  "trap '' INT; : > \"$1\"; shift; set -m; (trap - INT; exec \"$@\") & wait $!")
+  "Shell that ignores SIGINT, runs the rest of its arguments in a process group of its own, in this
+  session, writes that group's id to the file `$1`, and exits as they do. A Ctrl-C at the terminal
+  reaches the group of the `deploy` command, this shell's, and not Swamp's. Swamp keeps the terminal,
+  which tells an engine Casey is there."
+  "trap '' INT; f=$1; shift; set -m; (trap - INT; exec \"$@\") & echo $! > \"$f.new\"; mv \"$f.new\" \"$f\"; wait $!")
 
 (defn runtime-dir
   "Returns this user's runtime directory."
@@ -130,8 +130,8 @@
       (str file))))
 
 (defn- handed-off?
-  "Waits until the shell of [[own-group]] that `proc` delivers has created `started`, or has ended
-  without it, and returns whether it did."
+  "Waits until the shell of [[own-group]] that `proc` delivers has started Swamp and said so in `started`,
+  or has ended without it, and returns whether it did. Nil delivered is a shell never started."
   [proc started]
   (let [proc (deref proc 10000 nil)]
     (loop []
@@ -141,10 +141,10 @@
 
 (defn- watching
   "Calls `f` with a promise of the process it starts in [[own-group]] with `started`. A Ctrl-C at the
-  terminal reaches only this command. Once the shell ignores SIGINT, the first says the deploy goes on, and
-  the second ends this command, 130, while Swamp still finishes the deploy and records it. Before that, the
-  Ctrl-C ended the shell, so Swamp never starts, and `f` sees it end. Returns what `f` returns and whether
-  a Ctrl-C stopped it before Swamp started."
+  terminal reaches only this command. Once the shell has started Swamp, the first says the deploy goes on,
+  and the second ends this command, 130, while Swamp still finishes the deploy and records it. Before
+  that, the Ctrl-C ended the shell, so Swamp never starts, and `f` sees it end. Returns what `f` returns
+  and whether a Ctrl-C stopped it before Swamp started."
   [say started f]
   (let [int  (sun.misc.Signal. "INT")
         proc (promise)
@@ -159,6 +159,56 @@
                                                (reset! cut true)))))]
     (try (let [result (f proc)] [result @cut])
          (finally (sun.misc.Signal/handle int old)))))
+
+(def ^:private stopping
+  "Whether a Ctrl-C stops the Swamp runs of this command."
+  (atom false))
+
+(def ^:private stopped
+  "Delivered once every Swamp run a Ctrl-C stops has ended."
+  (promise))
+
+(def ^:private foreground
+  "The Swamp runs a Ctrl-C stops, each `{:proc :started}` as [[handed-off?]] takes them, and the SIGINT
+  handler there was before the first."
+  (atom {:runs #{} :before nil}))
+
+(defn- stop-group!
+  "Stops the Swamp of `proc` and `started`, when its shell started one: SIGINT to its process group, then
+  SIGKILL when it has not ended 2 s later, and returns once it has ended. Swamp a0b6d948 only marks a
+  first SIGINT, and a lock wait or method it reached goes on, so the SIGKILL is what stops it."
+  [proc started]
+  (when (handed-off? proc started)
+    (let [group (str "-" (str/trim (slurp (str started))))
+          proc  @proc
+          kill  #(p/shell {:continue true :out :string :err :string} "kill" % "--" group)]
+      (kill "-INT")
+      (when (= ::running (deref proc 2000 ::running))
+        (kill "-KILL")
+        @proc))))
+
+(def ^:private stop-all
+  "SIGINT handler that stops every Swamp run of [[foreground]], once."
+  (reify sun.misc.SignalHandler
+    (handle [_ _]
+      (when (compare-and-set! stopping false true)
+        (run! deref (mapv #(future (stop-group! (:proc %) (:started %))) (:runs @foreground)))
+        (deliver stopped true)))))
+
+(defn- stoppable
+  "Calls `f` with `run` among the runs a Ctrl-C stops, and handles SIGINT with [[stop-all]] while there are
+  any."
+  [run f]
+  (let [int (sun.misc.Signal. "INT")]
+    (locking foreground
+      (when (empty? (:runs @foreground)) (swap! foreground assoc :before (sun.misc.Signal/handle int stop-all)))
+      (swap! foreground update :runs conj run))
+    (try (f)
+         (finally
+           (locking foreground
+             (swap! foreground update :runs disj run)
+             (when (and (empty? (:runs @foreground)) (not @stopping))
+               (sun.misc.Signal/handle int (:before @foreground))))))))
 
 (defn- follow!
   "Calls `on-line` with each line written to `file` as it comes, until `proc` has ended and every line is
@@ -177,8 +227,10 @@
 (defn run-method!
   "Runs `method` of `machine`'s definition in `repo` with `input` as data, waiting up to `timeout-ms`
   for the machine's lock. Passes each line the method logs to `on-line`, and says when it holds the lock.
-  Swamp writes to files, and a Ctrl-C stops it with this command, unless `detach?`: then Swamp runs in a
-  process group of its own, so it finishes the method and records it even when this command ends first.
+  Swamp runs in a process group of its own and writes to files. With `detach?`, it finishes the method
+  and records it even when this command ends first. Without, a Ctrl-C kills it (see [[stop-group!]]) and
+  ends this command, 130, saying whether the method may have run: Swamp prints its `Executing` line once
+  it holds the lock, before the method runs.
   Returns `{:exit :disposition :error :interrupted?}`: Swamp's exit code, the method's disposition line
   parsed, if it printed one, what Swamp said went wrong, and whether a Ctrl-C stopped a detached run
   before Swamp started. Throws when the method printed more than one disposition line."
@@ -198,26 +250,37 @@
     (doseq [f [dir out err started]] (.deleteOnExit (fs/file f)))
     (try
       (let [dispositions (atom [])
+            executing?   (atom false)
             follow       (fn [proc]
                            (follow! out proc
                                     (fn [line]
                                       (cond
                                         (re-find #"^\s*Executing\s" line)
-                                        (when (not= method "status") (say "lock" (str (definition machine) " taken")))
+                                        (do (reset! executing? true)
+                                            (when (not= method "status") (say "lock" (str (definition machine) " taken"))))
                                         :else
                                         (when-let [text (second (re-matches #" {6,}(\S.*)" line))]
                                           (if-let [answer (second (re-matches #"disposition (\{.*\})\s*" text))]
                                             (swap! dispositions conj (json/parse-string answer true))
                                             (when-not (re-matches chrome text) (on-line text)))))))
                            @proc)
+            launch       (fn [promised]
+                           (let [proc (start (concat ["bash" "--noprofile" "--norc" "-c" own-group "bash" (str started)] argv))]
+                             (deliver promised proc)
+                             (follow proc)))
             [{:keys [exit]} interrupted?]
             (if detach?
-              (watching say started
-                        (fn [promised]
-                          (let [proc (start (concat ["bash" "--noprofile" "--norc" "-c" own-group "bash" (str started)] argv))]
-                            (deliver promised proc)
-                            (follow proc))))
-              [(follow (start argv)) false])
+              (watching say started launch)
+              (let [run    {:proc (promise) :started started}
+                    result (stoppable run #(if @stopping (deliver (:proc run) nil) (launch (:proc run))))
+                    word   ({"collect" "import"} method method)]
+                (when @stopping
+                  @stopped
+                  (say "interrupt" (if @executing?
+                                     (str word " may have completed; check deploy status " machine)
+                                     (str word " of " machine " did not start")))
+                  (System/exit 130))
+                [result false]))
             err (slurp err)]
         (when (< 1 (count @dispositions))
           (throw (ex-info (str "Swamp's " method " method printed " (count @dispositions) " disposition lines; it prints one") {})))
