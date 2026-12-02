@@ -126,30 +126,32 @@ let
       forward != null
     ) "Mali's rsync.net metrics tunnel must listen on Mali's mgmt address";
     lib.toInt (builtins.head forward);
+  homeDomain = cfg.repo.secrets.global.domain.home;
   targetRequirements = builtins.toJSON {
-    domain = cfg.repo.secrets.global.domain.home;
     jobs = map (job: job.job_name) cfg.services.prometheus.scrapeConfigs;
     hostJobs = [
       "node"
       "smartd"
       "zfs"
     ];
-    monitoredHosts = [
-      "addams"
-      "debord"
-      "dewey"
-      "mali"
-      "mootforge"
-      "peirce"
-    ];
-    primHosts.peirce = peircePrimAddress;
+    hostEndpoints =
+      lib.genAttrs [
+        "addams"
+        "debord"
+        "dewey"
+        "mali"
+        "mootforge"
+      ] (host: "${host}.mgmt.${homeDomain}")
+      // {
+        peirce = peircePrimAddress;
+      };
     zreplSources = [
       "debord"
       "dewey"
       "mali"
       "peirce"
     ];
-    rsyncnetRelay = "mali.mgmt.${cfg.repo.secrets.global.domain.home}:${toString rsyncnetRelayPort}";
+    rsyncnetRelay = "mali.mgmt.${homeDomain}:${toString rsyncnetRelayPort}";
     upsAndBmcHost = {
       nut = "mali";
       ipmi = "mali";
