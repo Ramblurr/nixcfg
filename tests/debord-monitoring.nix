@@ -86,6 +86,31 @@ let
       )
     );
   exporters = cfg.services.prometheus.exporters;
+  maliMgmtAddress = "192.0.2.3";
+  rsyncnetRelayPort =
+    let
+      tunnel = import ../hosts/mali/zrepl-metrics-tunnel.nix {
+        inherit lib pkgs;
+        config = {
+          services.rsyncnet-zrepl-reconcile = {
+            enable = true;
+            metricsTunnel.enable = true;
+            receiverHost = "rsyncnet.invalid";
+            identityReference = "";
+            knownHostsReference = "";
+          };
+          site.net.mgmt.hosts4 = {
+            mali = [ maliMgmtAddress ];
+            debord = [ "192.0.2.2" ];
+          };
+        };
+      };
+      forward = builtins.match ".*-L '?${lib.escapeRegex maliMgmtAddress}:([0-9]+):.*" tunnel.config.content.systemd.services.rsyncnet-zrepl-metrics-tunnel.serviceConfig.ExecStart;
+    in
+    assert lib.assertMsg (
+      forward != null
+    ) "Mali's rsync.net metrics tunnel must listen on Mali's mgmt address";
+    lib.toInt (builtins.head forward);
   targetRequirements = builtins.toJSON {
     domain = cfg.repo.secrets.global.domain.home;
     jobs = map (job: job.job_name) cfg.services.prometheus.scrapeConfigs;
@@ -94,6 +119,18 @@ let
       "smartd"
       "zfs"
     ];
+    monitoredHosts = [
+      "addams"
+      "debord"
+      "dewey"
+      "mali"
+    ];
+    zreplSources = [
+      "debord"
+      "dewey"
+      "mali"
+    ];
+    rsyncnetRelay = "mali.mgmt.${cfg.repo.secrets.global.domain.home}:${toString rsyncnetRelayPort}";
     exporterPorts = {
       node = exporters.node.port;
       smartd = exporters.smartctl.port;
