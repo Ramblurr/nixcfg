@@ -89,14 +89,14 @@
     (is (= "nixcfg-activate.service" (get-in record [:unit :name])))))
 
 (deftest reports-an-activation-failure-after-the-unit-started
-  (let [{:keys [w old]} (world-with :new-opts {:exit 42})
+  (let [{:keys [w old new]} (world-with :new-opts {:exit 42})
         {:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)
         [record] (world/records w)]
     (is (= 1 exit))
     (is (= "failed" (line lines "result")))
     (is (= {:reached "activate" :outcome "failed"
             :unit    {:name "nixcfg-activate.service" :result "exit-code" :exitStatus 42}
-            :systems {:before {:current old :profile old}}}
+            :systems {:before {:current old :profile old} :after {:current new :profile new}}}
            (-> (select-keys record [:reached :outcome :unit :systems])
                (update :unit dissoc :invocationId))))))
 
@@ -129,8 +129,8 @@
           collected (some #(when (= "r1" (:id %)) %) (world/records w))]
       (is (= 0 exit))
       (is (= "unknown" (line lines "result")))
-      (is (= {:id "r1" :target "peirce" :machine "peirce" :action "switch" :by {:label "t3 thread-9"} :path "swamp"
-              :outcome "unknown" :systems {:after {:current old :profile old}}}
+      (is (= {:id "r1" :target "peirce" :machine "peirce" :action "switch" :by {:actor "agent" :label "t3 thread-9"}
+              :path "swamp" :outcome "unknown" :systems {:after {:current old :profile old}}}
              (select-keys collected [:id :target :machine :action :by :path :outcome :systems])))
       (is (some? (get-in collected [:collected :at]))))
     (testing "the unit is gone, so the next deploy runs"
@@ -218,14 +218,15 @@
     (doseq [[link to] [["current" "runner-b"] ["old" "runner-a"] ["booted" booted]]]
       (fs/create-sym-link (fs/path state link) (fs/path w to)))
     (fs/create-sym-link (fs/path state "toplevel") sys-b)
-    (world/targets! w [{:schema 1 :name "g" :kind "guest" :machine "dewey" :ssh "dewey" :approval "agent"
+    (world/targets! w [(world/host-target "dewey" host)
+                       {:schema 1 :name "g" :kind "guest" :machine "dewey" :ssh "dewey" :approval "agent"
                         :activation "microvm-hot" :program nil
                         :system {:out sys-b :drv (str sys-b ".drv")}
                         :guest {:vsock "vm-g" :stateDir (str (fs/path w "microvms"))
                                 :switch {:out "/x/switch" :drv "/x/switch.drv"}
                                 :install {:out "/x/install" :drv "/x/install.drv"}}}])
     {:w w :state state :runner-a (str (fs/path w "runner-a")) :runner-b (str (fs/path w "runner-b"))
-     :sys-a sys-a}))
+     :sys-a sys-a :sys-b sys-b}))
 
 (deftest rolls-a-guest-back-once
   (let [{:keys [w state runner-a runner-b sys-a]} (guest-world)
@@ -431,3 +432,14 @@
     (let [{:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)]
       (is (= 1 exit) (str/join "\n" lines))
       (is (= "stopped units: cups.service" (line lines "error"))))))
+
+(deftest collects-a-guest-activation-with-the-guest-state
+  (let [{:keys [w runner-a runner-b sys-b]} (guest-world)]
+    (world/unit! w "dewey" "deploy rollback g run r1 by t3 thread-9 via swamp" :done 0)
+    (is (= 0 (:exit (world/deploy w ["--direct" "collect" "dewey"] :env as-agent))))
+    (let [record (first (world/records w))]
+      (is (= {:id "r1" :target "g" :machine "dewey" :kind "guest" :action "rollback" :revision nil :startedAt nil
+              :by {:actor "agent" :label "t3 thread-9"} :path "swamp" :reached "activate" :outcome "unknown"
+              :systems {:after {:current sys-b :runner {:current runner-b :old runner-a}}}}
+             (select-keys record [:id :target :machine :kind :action :revision :startedAt :by :path :reached
+                                  :outcome :systems]))))))

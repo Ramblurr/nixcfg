@@ -63,8 +63,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   []
   (let [by (System/getenv "DEPLOY_BY") thread (System/getenv "T3CODE_THREAD_ID")]
     (cond
-      (seq by)     {:actor (cond (= by "casey") "casey" (str/starts-with? by "land-queue") "land-queue" :else "agent")
-                    :label by}
+      (seq by)     {:actor (engine/actor-of by) :label by}
       (seq thread) {:actor "agent" :label (str "t3 " thread)}
       (terminal?)  {:actor "casey" :label "casey"}
       :else        (stop! 1 "refused" "cannot tell who is deploying; set DEPLOY_BY"))))
@@ -127,12 +126,6 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   (str (.format (.withZone (DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'") ZoneOffset/UTC) (Instant/now))
        "-" target "-" (format "%04x" (rand-int 0x10000))))
 
-(defn new-record [target action {:keys [id rev by approval path reason]}]
-  {:id id :target (:name target) :machine (:machine target) :kind (:kind target) :action action
-   :revision rev :by by :approval approval :path path :reason reason
-   :startedAt (str (Instant/now)) :finishedAt nil :reached "prepare" :outcome nil
-   :systems nil :checks nil :changes [] :unit nil :collected nil :error nil})
-
 (def direct-dir
   (str (fs/path (or (System/getenv "XDG_STATE_HOME") (fs/path (fs/home) ".local" "state")) "nixcfg-deploy" "direct")))
 
@@ -185,8 +178,8 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         (reduce (fn [_ [t ok]]
                   (say "target" (str (:name t) (when (engine/guest? t) (str " (guest on " (:machine t) ")"))))
                   (let [id (run-id (:name t))
-                        {:keys [exit]} (engine/run-target! t action (new-record t action {:id id :rev rev :by by :approval ok
-                                                                                          :path "direct" :reason reason})
+                        {:keys [exit]} (engine/run-target! t action (engine/new-record t action {:id id :rev rev :by by :approval ok
+                                                                                                 :path "direct" :reason reason})
                                                            io)]
                     (say "run" id)
                     (say-saved id)
@@ -198,9 +191,9 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   [{:keys [target-json action run-id by actor revision path reason]}]
   (let [target (json/parse-string (slurp target-json) true)
         out    #(println (json/generate-string %))
-        record (new-record target action {:id run-id :by {:actor (or actor "agent") :label by}
-                                          :rev (some-> revision (json/parse-string true))
-                                          :path (or path "swamp") :reason reason})
+        record (engine/new-record target action {:id run-id :by {:actor (or actor "agent") :label by}
+                                                 :rev (some-> revision (json/parse-string true))
+                                                 :path (or path "swamp") :reason reason})
         {:keys [record exit]} (engine/run-target! target action record
                                                   (io (fn [label text] (out {:label label :text text})) (constantly nil)))]
     (out record)
@@ -208,9 +201,11 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 
 (defn- collect [machine]
   (let [by     (who)
-        [t]    (targets (revision nil) [machine])
-        _      (approve! t by)
-        {:keys [record exit]} (engine/collect! machine (:ssh t) read-direct {:say say :save save-direct!})]
+        rev    (revision nil)
+        [host] (targets rev [machine])
+        _      (approve! host by)
+        {:keys [record exit]} (engine/collect! host #(if (= % machine) host (first (targets rev [%])))
+                                               read-direct {:say say :save save-direct!})]
     (when record (say-saved (:id record)))
     exit))
 

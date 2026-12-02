@@ -349,6 +349,24 @@
   (cond-> (select-keys snap [:current :profile])
     (:runner snap) (assoc :runner (select-keys (:runner snap) [:current :old]))))
 
+(defn- facts-now
+  "Returns the system facts of `target`'s machine, or nil when they cannot be read."
+  [conn target]
+  (try (system-facts (snapshot conn target nil)) (catch Exception _ nil)))
+
+(defn actor-of
+  "Returns the kind of deployer a `by` label names."
+  [label]
+  (cond (= label "casey") "casey" (str/starts-with? label "land-queue") "land-queue" :else "agent"))
+
+(defn new-record
+  "Returns the run record of a deploy of `target` with `action` that starts now."
+  [target action {:keys [id rev by approval path reason]}]
+  {:id id :target (:name target) :machine (:machine target) :kind (:kind target) :action action
+   :revision rev :by by :approval approval :path path :reason reason
+   :startedAt (str (java.time.Instant/now)) :finishedAt nil :reached "prepare" :outcome nil
+   :systems nil :checks nil :changes [] :unit nil :collected nil :error nil})
+
 (defn- activate!
   "Starts this run's activation unit, follows it and returns its final state."
   [conn target action steps extra {:keys [say watching] :as io} update!]
@@ -472,6 +490,7 @@
             state  (activate! conn target action steps extra io update!)]
         (reset! ended true)
         (when-not (succeeded? state)
+          (update! assoc-in [:systems :after] (facts-now conn target))
           (fail "failed" (format "%s ended %s (%s, exit %s)" unit (state "ActiveState") (state "Result") (state "ExecMainStatus"))))
         (verify! conn target action before extra (:lines state) io update!)
         (say "result" (str "succeeded in " (seconds start)))
@@ -489,33 +508,35 @@
         (remote/close! conn)))))
 
 (defn collect!
-  "Finishes the record of the activation unit a dead run left on `machine`.
-  `record-for` returns the run's saved record, or nil, given its parsed
-  Description. Returns `{:record :exit}`, with a nil record when nothing is left."
-  [machine ssh record-for {:keys [say save]}]
-  (let [conn (remote/connect machine ssh)]
+  "Finishes the record of the activation unit a dead run left on the machine
+  of host target `host`. `target-for` returns the target a Description names,
+  and `record-for` the run's saved record or nil. Returns `{:record :exit}`,
+  with a nil record when nothing is left."
+  [host target-for record-for {:keys [say save]}]
+  (let [machine (:machine host)
+        conn    (remote/connect machine (:ssh host))]
     (try
       (let [state (unit-state conn)
-            [_ action target id label path] (re-find #"^deploy (\S+) (\S+) run (\S+) by (.+) via (\S+)$"
-                                                     (str (state "Description")))]
+            [_ action target-name id label path] (re-find #"^deploy (\S+) (\S+) run (\S+) by (.+) via (\S+)$"
+                                                          (str (state "Description")))]
         (cond
           (not= "loaded" (state "LoadState")) (do (say "collect" (str "no leftover activation on " machine)) {:exit 0})
           (not (abandoned? state)) (do (say "busy" machine) (say "holder" (state "Description")) {:exit 75})
           (nil? id) (do (say "refused" (str "not a deploy activation: " (state "Description"))) {:exit 1})
           :else
-          (let [now    (remote/exec! conn "printf '%s %s' \"$(readlink -e /run/current-system)\" \"$(readlink -e /nix/var/nix/profiles/system)\"")
-                [current profile] (str/split now #" ")
+          (let [target (target-for target-name)
                 ok?    (succeeded? state)
-                record (merge {:id id :target target :machine machine :action action :by {:label label} :path path
-                               :reached "activate"}
-                              (record-for id)
-                              {:unit      (unit-record state)
-                               :outcome   (if ok? "unknown" "failed")
-                               :error     (if ok? "activation finished; the run ended before its checks"
-                                              (format "%s ended %s (%s)" unit (state "ActiveState") (state "Result")))
-                               :collected {:by "deploy --direct collect" :at (str (java.time.Instant/now))}})
-                record (cond-> (update record :finishedAt #(or % (get-in record [:collected :at])))
-                         (= target machine) (assoc-in [:systems :after] {:current current :profile profile}))]
+                now    (str (java.time.Instant/now))
+                record (-> (or (record-for id)
+                               (assoc (new-record target action {:id id :by {:actor (actor-of label) :label label} :path path})
+                                      :startedAt nil :reached "activate"))
+                           (assoc :unit      (unit-record state)
+                                  :outcome   (if ok? "unknown" "failed")
+                                  :error     (if ok? "activation finished; the run ended before its checks"
+                                                 (format "%s ended %s (%s)" unit (state "ActiveState") (state "Result")))
+                                  :collected {:by "deploy --direct collect" :at now})
+                           (update :finishedAt #(or % now))
+                           (assoc-in [:systems :after] (facts-now conn target)))]
             (doseq [line (take-last 20 (:lines state))] (say "log" line))
             (save record)
             (when-not (clear-unit! conn id true) (say "collect" (str "run " id " answered again; its unit stays")))
