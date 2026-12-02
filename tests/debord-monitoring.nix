@@ -27,6 +27,10 @@ let
             default = { };
           };
         };
+        options.site.net = lib.mkOption {
+          type = lib.types.attrs;
+          default = { };
+        };
         options.modules.services.hindsight.ports.api = lib.mkOption {
           type = lib.types.port;
           default = 8888;
@@ -38,6 +42,16 @@ let
         repo.secrets = {
           global.domain.home = "example.test";
           home-ops.ports.zrepl-metrics = 9811;
+        };
+        site.net = {
+          mgmt.hosts4 = lib.genAttrs [
+            "addams"
+            "debord"
+            "dewey"
+            "mali"
+            "mootforge"
+          ] (_: [ "192.0.2.1" ]);
+          prim.hosts4.peirce = [ peircePrimAddress ];
         };
         system.stateVersion = "26.05";
         boot.loader.grub.devices = [ "nodev" ];
@@ -87,6 +101,7 @@ let
     );
   exporters = cfg.services.prometheus.exporters;
   maliMgmtAddress = "192.0.2.3";
+  peircePrimAddress = "198.51.100.24";
   rsyncnetRelayPort =
     let
       tunnel = import ../hosts/mali/zrepl-metrics-tunnel.nix {
@@ -124,11 +139,15 @@ let
       "debord"
       "dewey"
       "mali"
+      "mootforge"
+      "peirce"
     ];
+    primHosts.peirce = peircePrimAddress;
     zreplSources = [
       "debord"
       "dewey"
       "mali"
+      "peirce"
     ];
     rsyncnetRelay = "mali.mgmt.${cfg.repo.secrets.global.domain.home}:${toString rsyncnetRelayPort}";
     upsAndBmcHost = {

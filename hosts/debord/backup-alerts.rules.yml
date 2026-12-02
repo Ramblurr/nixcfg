@@ -125,7 +125,7 @@ groups:
   - name: debord-zrepl-local
     rules:
       - alert: ZreplReplicationFilesystemErrors
-        expr: zrepl_replication_filesystem_errors{job="zrepl_mali", zrepl_job=~"debord|dewey"} != 0
+        expr: zrepl_replication_filesystem_errors{job="zrepl_mali", zrepl_job=~"debord|dewey|peirce"} != 0
         for: 2h
         labels:
           severity: critical
@@ -134,16 +134,16 @@ groups:
           description: Mali's latest completed {{ $labels.zrepl_job }} pull has reported filesystem errors for two hours.
 
       - alert: ZreplReplicationMetricsMissing
-        expr: absent(zrepl_replication_filesystem_errors{job="zrepl_mali", zrepl_job="debord"}) or absent(zrepl_replication_last_successful{job="zrepl_mali", zrepl_job="debord"}) or absent(zrepl_replication_filesystem_errors{job="zrepl_mali", zrepl_job="dewey"}) or absent(zrepl_replication_last_successful{job="zrepl_mali", zrepl_job="dewey"})
+        expr: absent(zrepl_replication_filesystem_errors{job="zrepl_mali", zrepl_job="debord"}) or absent(zrepl_replication_last_successful{job="zrepl_mali", zrepl_job="debord"}) or absent(zrepl_replication_filesystem_errors{job="zrepl_mali", zrepl_job="dewey"}) or absent(zrepl_replication_last_successful{job="zrepl_mali", zrepl_job="dewey"}) or absent(zrepl_replication_filesystem_errors{job="zrepl_mali", zrepl_job="peirce"}) or absent(zrepl_replication_last_successful{job="zrepl_mali", zrepl_job="peirce"})
         for: 2h
         labels:
           severity: warning
         annotations:
           summary: Expected Mali zrepl active-job metrics are missing
-          description: Mali has not exposed both latest-attempt and last-successful metrics for an expected Debord or Dewey pull job for two hours.
+          description: Mali has not exposed both latest-attempt and last-successful metrics for an expected Debord, Dewey or Peirce pull job for two hours.
 
       - alert: ZreplReplicationStaleWarning
-        expr: (zrepl_replication_last_successful{job="zrepl_mali", zrepl_job=~"debord|dewey"} > 0 and time() - zrepl_replication_last_successful{job="zrepl_mali", zrepl_job=~"debord|dewey"} > 12 * 60 * 60) and time() - zrepl_replication_last_successful{job="zrepl_mali", zrepl_job=~"debord|dewey"} <= 24 * 60 * 60
+        expr: (zrepl_replication_last_successful{job="zrepl_mali", zrepl_job=~"debord|dewey|peirce"} > 0 and time() - zrepl_replication_last_successful{job="zrepl_mali", zrepl_job=~"debord|dewey|peirce"} > 12 * 60 * 60) and time() - zrepl_replication_last_successful{job="zrepl_mali", zrepl_job=~"debord|dewey|peirce"} <= 24 * 60 * 60
         for: 1h
         labels:
           severity: warning
@@ -152,7 +152,7 @@ groups:
           description: Mali's last completely successful pull is between twelve and twenty-four hours old.
 
       - alert: ZreplReplicationStaleCritical
-        expr: zrepl_replication_last_successful{job="zrepl_mali", zrepl_job=~"debord|dewey"} == 0 or time() - zrepl_replication_last_successful{job="zrepl_mali", zrepl_job=~"debord|dewey"} > 24 * 60 * 60
+        expr: zrepl_replication_last_successful{job="zrepl_mali", zrepl_job=~"debord|dewey|peirce"} == 0 or time() - zrepl_replication_last_successful{job="zrepl_mali", zrepl_job=~"debord|dewey|peirce"} > 24 * 60 * 60
         for: 2h
         labels:
           severity: critical

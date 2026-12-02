@@ -12,7 +12,28 @@ let
   nodePort = toString config.services.prometheus.exporters.node.port;
   zreplPort = toString config.repo.secrets.home-ops.ports.zrepl-metrics;
 
-  mkStaticConfig = port: host: { targets = [ "${host}.mgmt.${domain.home}:${port}" ]; };
+  monitoredHosts = [
+    "addams"
+    "debord"
+    "dewey"
+    "mali"
+    "mootforge"
+    "peirce"
+  ];
+  zreplSources = [
+    "debord"
+    "dewey"
+    "mali"
+    "peirce"
+  ];
+
+  hostAddress =
+    host:
+    if config.site.net.mgmt.hosts4 ? ${host} then
+      "${host}.mgmt.${domain.home}"
+    else
+      builtins.head config.site.net.prim.hosts4.${host};
+  mkStaticConfig = port: host: { targets = [ "${hostAddress host}:${port}" ]; };
   mkStaticConfigs = port: hosts: map (mkStaticConfig port) hosts;
   mkLocalScrape = jobName: target: {
     job_name = jobName;
@@ -87,31 +108,15 @@ in
   services.prometheus.scrapeConfigs = [
     {
       job_name = "node";
-      static_configs = mkStaticConfigs nodePort [
-        "dewey"
-        "debord"
-        "mali"
-        "addams"
-      ];
-
+      static_configs = mkStaticConfigs nodePort monitoredHosts;
     }
     {
       job_name = "smartd";
-      static_configs = mkStaticConfigs smartPort [
-        "dewey"
-        "debord"
-        "mali"
-        "addams"
-      ];
+      static_configs = mkStaticConfigs smartPort monitoredHosts;
     }
     {
       job_name = "zfs";
-      static_configs = mkStaticConfigs zfsPort [
-        "dewey"
-        "debord"
-        "mali"
-        "addams"
-      ];
+      static_configs = mkStaticConfigs zfsPort monitoredHosts;
     }
     {
       job_name = "nut";
@@ -122,19 +127,10 @@ in
       static_configs = mkStaticConfigs ipmiPort [ "mali" ];
     }
   ]
-  ++ (map
-    (host: {
-      job_name = "zrepl_${host}";
-      static_configs = mkStaticConfigs zreplPort [
-        host
-      ];
-    })
-    [
-      "dewey"
-      "debord"
-      "mali"
-    ]
-  )
+  ++ map (host: {
+    job_name = "zrepl_${host}";
+    static_configs = mkStaticConfigs zreplPort [ host ];
+  }) zreplSources
   ++ [
     {
       job_name = "zrepl_rsyncnet";

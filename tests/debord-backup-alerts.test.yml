@@ -47,6 +47,10 @@ tests:
         values: '0x180'
       - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="dewey"}'
         values: '1+60x180'
+      - series: 'zrepl_replication_filesystem_errors{job="zrepl_mali", instance="mali:9811", zrepl_job="peirce"}'
+        values: '0x180'
+      - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="peirce"}'
+        values: '1+60x180'
     alert_rule_test:
       - eval_time: 3h
         alertname: ZfsPoolCollectorFailed
