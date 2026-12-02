@@ -6,6 +6,8 @@ import sys
 
 LIMIT = 4096
 STATUS = re.compile(rb"HTTP/1\.[01] 200 [^\r\n]*")
+NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+DIGITS = re.compile(rb"[0-9]+")
 
 
 def fetch(ca, host, port):
@@ -33,14 +35,16 @@ def healthy(response):
     headers = {}
     for field in fields:
         name, colon, value = field.partition(b":")
-        if not colon:
+        if not colon or NAME.fullmatch(name) is None:
             return False
         headers.setdefault(name.lower(), []).append(value.strip())
     return (
         bool(separator)
         and STATUS.fullmatch(status) is not None
         and b"transfer-encoding" not in headers
-        and headers.get(b"content-length") == [str(len(body)).encode()]
+        and len(lengths := headers.get(b"content-length", [])) == 1
+        and DIGITS.fullmatch(lengths[0]) is not None
+        and int(lengths[0]) == len(body)
     )
 
 

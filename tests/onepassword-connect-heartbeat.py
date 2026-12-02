@@ -11,6 +11,10 @@ import time
 import unittest
 
 CHECK = sys.argv.pop(1)
+REQUEST = (
+    b"GET /heartbeat HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+    b"Connection: close\r\n\r\n"
+)
 CONNECT = (
     b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
     b"Date: Wed, 02 Dec 2026 09:22:31 GMT\r\nContent-Length: 1\r\n"
@@ -30,7 +34,7 @@ def certificate(directory, name):
     return cert, key
 
 
-def serve(listener, context, respond):
+def serve(listener, context, respond, requests):
     conn, _ = listener.accept()
     with conn:
         if context is None:
@@ -38,7 +42,7 @@ def serve(listener, context, respond):
             return
         try:
             with context.wrap_socket(conn, server_side=True) as tls:
-                tls.recv(4096)
+                requests.append(tls.recv(4096))
                 respond(tls)
         except (OSError, ssl.SSLError):
             pass
@@ -50,6 +54,12 @@ def reply(response, close_notify=True):
         if close_notify:
             tls.unwrap()
     return respond
+
+
+def drip(tls):
+    while True:
+        tls.sendall(b"H")
+        time.sleep(0.5)
 
 
 def flood(tls):
@@ -68,9 +78,11 @@ class HeartbeatTests(unittest.TestCase):
 
     def check(self, respond, ca=None, tls=True):
         listener = socket.create_server(("127.0.0.1", 0))
+        self.requests = []
         server = threading.Thread(
             target=serve,
-            args=(listener, self.context if tls else None, respond),
+            args=(listener, self.context if tls else None, respond,
+                  self.requests),
             daemon=True,
         )
         server.start()
@@ -87,6 +99,20 @@ class HeartbeatTests(unittest.TestCase):
 
     def test_connect_response_with_server_close(self):
         self.assertEqual(self.check(reply(CONNECT)), 0)
+        self.assertEqual(self.requests, [REQUEST])
+
+    def test_content_length_with_leading_zero(self):
+        response = CONNECT.replace(b"Content-Length: 1", b"Content-Length: 01")
+        self.assertEqual(self.check(reply(response)), 0)
+
+    def test_header_name_with_whitespace(self):
+        response = CONNECT.replace(
+            b"Connection: close", b"Transfer-Encoding : chunked"
+        )
+        self.assertNotEqual(self.check(reply(response)), 0)
+
+    def test_slow_drip(self):
+        self.assertNotEqual(self.check(drip), 0)
 
     def test_truncated_body(self):
         response = CONNECT.replace(b"Content-Length: 1", b"Content-Length: 5")
@@ -109,8 +135,9 @@ class HeartbeatTests(unittest.TestCase):
         response = b"garbage 200\r\nContent-Length: 1\r\n\r\n."
         self.assertNotEqual(self.check(reply(response)), 0)
 
-    def test_bare_status_line(self):
-        self.assertNotEqual(self.check(reply(b"HTTP/1.1 200\r\n")), 0)
+    def test_status_line_without_reason_separator(self):
+        response = CONNECT.replace(b"200 OK", b"200")
+        self.assertNotEqual(self.check(reply(response)), 0)
 
     def test_non_200(self):
         response = CONNECT.replace(b"200 OK", b"503 Service Unavailable")

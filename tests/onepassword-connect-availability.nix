@@ -37,7 +37,8 @@ let
       }
     && check.script == "${lib.getExe heartbeat} ${certificate} 127.0.0.1 9443"
     && check.user == user.name
-    && cfg.systemd.units."user@${toString user.uid}.service".overrideStrategy == "asDropin";
+    && cfg.systemd.units."user@${toString user.uid}.service".overrideStrategy == "asDropin"
+    && !cfg.systemd.services."user@${toString user.uid}".restartIfChanged;
 in
 assert enabledReplicas == replicaNames;
 assert lib.all replicaIsCorrect replicaNames;
