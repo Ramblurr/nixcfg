@@ -695,17 +695,29 @@
       (:kept :foreign) (do (say "collect" (str unit " is still loaded on " machine)) 1)
       (do (say "collect" (str "cannot tell whether " unit " is still loaded on " machine)) 1))))
 
-(defn- unit-agrees?
-  "Returns whether the ended activation unit `state` agrees with verdict `outcome` of its run's saved
-  record: a failed unit only with `failed`, a successful one with the verdict of the run's checks."
-  [state outcome]
-  (if (succeeded? state) (contains? #{"succeeded" "failed"} outcome) (= "failed" outcome)))
+(defn- verdict-stands?
+  "Returns whether the saved record `saved` of the run of the ended activation unit `state` keeps its
+  verdict: it recorded this unit's invocation with the result the unit has now, and a verdict that
+  result allows, `failed` for a failed unit, `succeeded` or `failed` (of its checks) for a successful one."
+  [state {:keys [outcome] :as saved}]
+  (and (= (unit-record state) (:unit saved))
+       (if (succeeded? state) (contains? #{"succeeded" "failed"} outcome) (= "failed" outcome))))
+
+(defn- progress-of
+  "Returns what saved record `saved` holds of the run of the ended activation unit `state`: all of it
+  when it is unfinished progress of this invocation, else what it knew before activating, as a verdict
+  or evidence from another unit, or one the unit contradicts, says nothing of this one."
+  [state saved]
+  (if (and (nil? (:outcome saved)) (contains? #{nil (state "InvocationID")} (get-in saved [:unit :invocationId])))
+    saved
+    (assoc saved :reached "activate" :finishedAt nil :checks nil :changes []
+           :systems (select-keys (:systems saved) [:before]))))
 
 (defn- unit-run-record
   "Returns the record of the run `described` by the ended activation unit `state`, with its target as
-  the revision the unit names: a saved record with a verdict the unit agrees with as it is, with
-  `:kept? true`, else the saved record or a new one, finished from the unit. A saved record of another
-  deploy than the unit names is not the run's."
+  the revision the unit names: a saved record whose verdict stands ([[verdict-stands?]]) as it is, with
+  `:kept? true`, else the saved record's [[progress-of]] the run or a new one, finished from the unit.
+  A saved record of another deploy than the unit names is not the run's."
   [conn state described {:keys [target-for record-for]} {:keys [say record-only?]}]
   (let [{:keys [id action target-name machine sha label path]} described
         saved (let [r (record-for id)]
@@ -714,15 +726,16 @@
                   (do (when r (say "warning" (str "ignoring the saved record of run " id ": it names another deploy than " unit)))
                       nil)))]
     (say "run" id)
-    (if (unit-agrees? state (:outcome saved))
+    (if (verdict-stands? state saved)
       (do (say "result" (str (:outcome saved) ", as recorded"))
           (assoc saved :kept? true))
-      (let [_      (when (#{"succeeded" "failed"} (:outcome saved))
-                     (say "warning" (str "the saved record of run " id " says " (:outcome saved) "; " unit " ended " (state "ActiveState"))))
+      (let [_      (when (:outcome saved)
+                     (say "warning" (format "the saved record of run %s says %s; %s ended %s (%s) as invocation %s"
+                                            id (:outcome saved) unit (state "ActiveState") (state "Result") (state "InvocationID"))))
             target (target-on conn target-for target-name sha say)
             ok?    (succeeded? state)
             record (finished-unseen conn
-                                    (assoc (or saved
+                                    (assoc (or (some->> saved (progress-of state))
                                                (assoc (new-record (or target {:name target-name :machine machine}) action
                                                                   {:id id :rev {:sha sha} :path path
                                                                    :by {:actor (actor-of label) :label label}})

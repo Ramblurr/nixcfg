@@ -1330,6 +1330,61 @@
           (is (= 0 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
           (is (= text (slurp (str (file w))))))))))
 
+(deftest takes-a-seed-verdict-only-for-the-invocation-and-result-it-recorded
+  (let [file     #(fs/path % "state" "nixcfg-deploy" "direct" "r1.json")
+        finished "2026-12-02T00:00:00Z"
+        unit     (fn [inv status] {:name "nixcfg-activate.service" :invocationId inv
+                                   :result (if (zero? status) "success" "exit-code") :exitStatus status})
+        checks   {:newFailedUnits ["web.service"] :stoppedUnits [] :badLoadStates [] :rebootPending false :incomplete []}
+        leave!   (fn [w status fields]
+                   (fs/create-dirs (fs/parent (file w)))
+                   (spit (str (file w))
+                         (json/generate-string (run-record (merge {:id "r1" :target "peirce" :machine "peirce" :action "switch"
+                                                                   :revision {:sha (world/git-rev w "main")}
+                                                                   :finishedAt finished}
+                                                                  fields))))
+                   (world/unit! w "peirce" (activation w "switch" "peirce" "r1" :path "direct") :done status))
+        evidence (juxt :outcome :unit :reached :checks :changes)]
+    (testing "a seed whose unit is not the unit observed now gives way to the unit, with none of its own evidence"
+      (doseq [[label status fields outcome]
+              [["an activation failure of another invocation, which then succeeded"
+                0 {:outcome "failed" :reached "activate" :unit (unit "inv-1" 1)} "unknown"]
+               ["an activation failure recorded against this invocation's success"
+                0 {:outcome "failed" :reached "activate" :unit (unit "inv-old" 1)} "unknown"]
+               ["a failure of checks of another invocation"
+                0 {:outcome "failed" :reached "done" :checks checks :changes ["hello: 1.0 → 1.1"] :unit (unit "inv-1" 0)} "unknown"]
+               ["a failure with no unit recorded"
+                0 {:outcome "failed" :reached "verify" :checks checks :unit nil} "unknown"]
+               ["a success of this invocation that then failed"
+                1 {:outcome "succeeded" :reached "done" :checks (assoc checks :newFailedUnits []) :changes ["hello: 1.0 → 1.1"]
+                   :unit (unit "inv-old" 0)} "failed"]]]
+        (testing label
+          (let [want [outcome (unit "inv-old" status) "activate" nil []]]
+            (testing "collect --record-only"
+              (let [{:keys [w]} (world-with)
+                    _ (leave! w status fields)
+                    [disposition _ record] (observe w "r1")]
+                (is (= [outcome want] [disposition (evidence record)]))
+                (is (not= finished (:finishedAt record)))))
+            (testing "--direct collect saves the unit's verdict before it clears the unit"
+              (let [{:keys [w]} (world-with)
+                    _ (leave! w status fields)
+                    {:keys [exit lines]} (world/deploy w ["--direct" "collect" "peirce"] :env as-agent)
+                    saved (json/parse-string (slurp (str (file w))) true)]
+                (is (= 0 exit) (str/join "\n" lines))
+                (is (= want (evidence saved)))
+                (is (not= finished (:finishedAt saved)))
+                (is (nil? (unit-files w "peirce")))))))))
+    (testing "a failure of checks recorded against this invocation's success stands"
+      (let [{:keys [w]} (world-with)
+            _    (leave! w 0 {:outcome "failed" :reached "done" :checks checks :unit (unit "inv-old" 0)})
+            text (slurp (str (file w)))]
+        (is (= ["failed" ["failed" (unit "inv-old" 0) "done" checks []]]
+               ((juxt first #(evidence (nth % 2))) (observe w "r1"))))
+        (is (= 0 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
+        (is (= text (slurp (str (file w)))))
+        (is (nil? (unit-files w "peirce")))))))
+
 (deftest collects-for-swamp-through-the-route-and-policy-the-run-recorded
   (let [{:keys [w]} (world-with)]
     (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 0)
