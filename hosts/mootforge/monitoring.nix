@@ -28,5 +28,7 @@ in
   systemd.services = lib.genAttrs (map (name: "prometheus-${name}-exporter") exporters) (_: {
     wants = [ "network-online.target" ];
     after = [ "network-online.target" ];
+    startLimitIntervalSec = 0;
+    serviceConfig.RestartSec = 10;
   });
 }
