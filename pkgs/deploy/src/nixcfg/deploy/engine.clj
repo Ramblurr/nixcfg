@@ -208,14 +208,26 @@
 
 (def ^:private lock (str "{ exec 9>>" lock-file " && flock -w 10 9; } || { echo lock-failed; exit 1; }\n"))
 
+(def ^:private fence-dir "/nix/var/nixcfg-deploy/")
+
 (def ^:private fence-file
-  "The runs refused a submission on the machine, one id per line. Written and read under the activation lock."
-  "/run/nixcfg-activate.fence")
+  "The runs refused a submission on the machine, one id per line. Written and read under the activation
+  lock. It is on disk on every host, so that a fence outlives a reboot of the machine."
+  (str fence-dir "fence"))
+
+(defn- fence-check
+  "Returns shell that, under the activation lock, sets $fence to whether run `id` is fenced: `yes`, `no`,
+  or `unreadable` when the fence file exists and cannot be read."
+  [id]
+  (str "if [ -e " fence-file " ] || [ -L " fence-file " ]; then grep -qxF " (q id) " " fence-file " 2>/dev/null; "
+       "case $? in 0) fence=yes;; 1) fence=no;; *) fence=unreadable;; esac; else fence=no; fi\n"))
 
 (defn- fenced-script
-  "Returns shell that, under the activation lock, says `fenced` and exits if run `id` is fenced."
+  "Returns shell that, under the activation lock, says `fenced` and exits if run `id` is fenced, and says
+  `fence-unreadable` and exits if it cannot tell."
   [id]
-  (str "! grep -qxF " (q id) " " fence-file " 2>/dev/null || { echo fenced; exit 0; }\n"))
+  (str (fence-check id)
+       "case $fence in yes) echo fenced; exit 0;; unreadable) echo fence-unreadable; exit 0;; esac\n"))
 
 (defn- unit-state
   "Reads the activation unit's properties. Throws when one it needs is missing."
@@ -398,6 +410,8 @@
           (= "fenced" (str/trim out))
           (fail "failed-before-activation" (str "run " (:id rec) " is fenced on " (:machine conn) "; it may not start an activation")
                 {:disposition "fenced"})
+          (= "fence-unreadable" (str/trim out))
+          (fail "failed-before-activation" (str "cannot read the fence on " (:machine conn)))
           (and (re-find #"submitted=[1-9]" out) (str/includes? err "already"))
           (fail "failed-before-activation" (str (:machine conn) " is busy: " (str/trim err)) {:exit 75}))
     (reset! watching (:machine conn))
@@ -561,8 +575,9 @@
   or for the run's unit `:running` or `:ended-active` or `:ended-failed`; nil when it cannot tell."
   [machine alias id]
   (let [conn  (remote/connect machine alias)
-        write (str "grep -qxF " (q id) " " fence-file " 2>/dev/null || printf '%s\\n' " (q id) " >> " fence-file
-                   " || exit 1; echo fenced")]
+        write (str (fence-check id)
+                   "case $fence in no) mkdir -p " fence-dir " && printf '%s\\n' " (q id) " >> " fence-file
+                   " && sync " fence-file " || exit 1;; yes) ;; *) exit 1;; esac; echo fenced")]
     (try
       (let [out (:out (remote/run conn (str lock (boot-id)
                                             (on-unit-of id true {:absent write :foreign write :running "echo running"

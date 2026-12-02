@@ -11,8 +11,13 @@
 (def local-host "quine")
 
 (def ^:private rewrite
-  (str "sed \"s#$W/m/[^/]*/run/#/run/#g; s#$W/m/[^/]*/profiles/#/nix/var/nix/profiles/#g;"
-       " s#/run/#$W/m/$m/run/#g; s#/nix/var/nix/profiles/#$W/m/$m/profiles/#g; s#/proc/sys/kernel/random/boot_id#$W/m/$m/boot_id#g\""))
+  "Maps a machine's paths into its directory `$W/m/$m`, undoing the map of the machine a script came through."
+  (let [paths {"/run/" "run/" "/nix/var/nix/profiles/" "profiles/" "/nix/var/nixcfg-deploy/" "deploy/"
+               "/proc/sys/kernel/random/boot_id" "boot_id" "/proc/sys/kernel/hostname" "hostname"}]
+    (str "sed \""
+         (str/join (for [[real mapped] paths] (str "s#$W/m/[^/]*/" mapped "#" real "#g; ")))
+         (str/join (for [[real mapped] paths] (str "s#" real "#$W/m/$m/" mapped "#g; ")))
+         "\"")))
 
 (def ^:private scripts
   {"bin/uname"  (str "echo " local-host)
@@ -171,6 +176,18 @@
     (doseq [link ["run/current-system" "run/booted-system" "profiles/system"]]
       (fs/create-sym-link (fs/path dir link) system))
     (spit (str (fs/path dir "units.json")) (units-json units))))
+
+(defn reboot!
+  "Reboots machine `m`: a new boot id, an empty /run with the boot profile running, and no transient units."
+  [w m]
+  (let [dir (fs/path w "m" m)
+        sys (str (fs/read-link (fs/path dir "profiles" "system")))]
+    (spit (str (fs/path dir "boot_id")) (str "boot-" m "-" (System/nanoTime) "\n"))
+    (fs/delete-tree (fs/path dir "run"))
+    (fs/delete-tree (fs/path dir "unit"))
+    (fs/create-dirs (fs/path dir "run"))
+    (doseq [link ["run/current-system" "run/booted-system"]]
+      (fs/create-sym-link (fs/path dir link) sys))))
 
 (defn host-target [name system & {:as more}]
   (merge {:schema 1 :name name :kind "host" :machine name :ssh name :approval "agent"

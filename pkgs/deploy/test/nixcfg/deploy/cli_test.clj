@@ -337,7 +337,7 @@
   (answer (apply world/deploy w ["engine-fence" "--machine" "peirce" "--run-id" id] opts)))
 
 (defn- fenced-runs [w]
-  (let [f (fs/path w "m" "peirce" "run" "nixcfg-activate.fence")]
+  (let [f (fs/path w "m" "peirce" "deploy" "fence")]
     (if (fs/exists? f) (str/split-lines (slurp (str f))) [])))
 
 (deftest never-submits-a-fenced-run
@@ -359,6 +359,7 @@
                              "--run-id" "r7" "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"])]
     (while (and (not (fs/exists? (fs/path w "copy-held"))) (.isAlive (:proc proc))) (Thread/sleep 100))
     (is (= ["fenced" "r7" nil 0] (fence w "r7")) "no unit of r7 exists yet")
+    (world/reboot! w "peirce")
     (spit (str (fs/path w "release-copy")) "")
     (let [{:keys [exit out]} @proc
           [disposition _ record] (answer {:exit exit :out out :lines (str/split-lines out)})]
@@ -375,12 +376,34 @@
         submit? #(some (fn [l] (str/includes? l "systemd-run")) (world/log-lines w))]
     (while (and (not (submit?)) (.isAlive (:proc proc))) (Thread/sleep 100))
     (Thread/sleep 1000)
-    (spit (str (fs/path w "m" "peirce" "run" "nixcfg-activate.fence")) "r8\n")
+    (fs/create-dirs (fs/path w "m" "peirce" "deploy"))
+    (spit (str (fs/path w "m" "peirce" "deploy" "fence")) "r8\n")
     (spit (str (fs/path w "release-lock")) "")
     @holder
     (let [{:keys [exit out]} @proc]
       (is (= ["fenced" 1] [(first (answer {:exit exit :out out :lines (str/split-lines out)})) exit]) out))
     (is (nil? (unit-files w "peirce")) "the fence written while the submission waited for the lock holds")))
+
+(deftest keeps-the-fence-across-a-reboot
+  (let [{:keys [w]} (world-with)]
+    (is (= ["fenced" "r5" nil 0] (fence w "r5")))
+    (world/reboot! w "peirce")
+    (is (= ["r5"] (fenced-runs w)))
+    (is (= ["fenced" "r5" 1] ((juxt first second last) (answer (engine w "peirce" "r5")))))
+    (is (nil? (unit-files w "peirce")))
+    (is (not (fs/exists? (fs/path w "activations"))))))
+
+(deftest refuses-to-submit-when-it-cannot-read-the-fence
+  (let [{:keys [w]} (world-with)]
+    (fs/create-dirs (fs/path w "m" "peirce" "deploy" "fence"))
+    (let [{:keys [lines] :as result} (engine w "peirce" "r5")
+          [disposition run-id record exit] (answer result)]
+      (is (= ["failed" "r5" 1 "failed-before-activation"] [disposition run-id exit (:outcome record)]))
+      (is (= "cannot read the fence on peirce" (:error record)) (str/join "\n" lines)))
+    (is (nil? (unit-files w "peirce")))
+    (is (not (fs/exists? (fs/path w "activations"))))
+    (testing "engine-fence answers unknown"
+      (is (= ["unknown" "r5" nil 1] (fence w "r5"))))))
 
 (deftest fences-no-run-whose-unit-exists
   (doseq [[label state status expected] [["running" :running nil ["busy" "r1" nil 75]]
