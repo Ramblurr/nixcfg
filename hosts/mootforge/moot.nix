@@ -59,8 +59,5 @@ in
     }) builders;
   };
 
-  microvm.vms = lib.mapAttrs (_: _: {
-    autostart = true;
-    restartIfChanged = true;
-  }) builders;
+  modules.microvm-host.selfDeployedGuests = builtins.attrNames builders;
 }
