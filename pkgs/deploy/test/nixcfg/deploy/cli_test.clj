@@ -1385,6 +1385,39 @@
         (is (= text (slurp (str (file w)))))
         (is (nil? (unit-files w "peirce")))))))
 
+(deftest trusts-no-seed-for-a-unit-without-an-invocation-id
+  (let [file   #(fs/path % "state" "nixcfg-deploy" "direct" "r1.json")
+        leave! (fn [w inv fields]
+                 (fs/create-dirs (fs/parent (file w)))
+                 (spit (str (file w))
+                       (json/generate-string (run-record (merge {:id "r1" :target "peirce" :machine "peirce" :action "switch"
+                                                                 :revision {:sha (world/git-rev w "main")}}
+                                                                fields))))
+                 (world/unit! w "peirce" (activation w "switch" "peirce" "r1" :path "direct") :done 0)
+                 (let [f (fs/path w "m" "peirce" "unit" "inv")]
+                   (if inv (spit (str f) inv) (fs/delete f))))
+        unit   (fn [inv] {:name "nixcfg-activate.service" :invocationId inv :result "success" :exitStatus 0})]
+    (doseq [[label inv recorded] [["no InvocationID property" nil nil] ["an empty InvocationID" "" ""]]]
+      (testing label
+        (testing "a finished seed that recorded the same missing id keeps no verdict"
+          (let [{:keys [w]} (world-with)
+                _ (leave! w inv {:outcome "succeeded" :finishedAt "2026-12-02T00:00:00Z" :reached "done" :unit (unit recorded)})
+                [disposition _ record] (observe w "r1")]
+            (is (= ["unknown" "activate"] [disposition (:reached record)]))))
+        (testing "an unfinished seed is collected without an error"
+          (doseq [seed-unit [nil (unit recorded)]]
+            (let [{:keys [w]} (world-with)
+                  _ (leave! w inv {:reached "activate" :unit seed-unit})
+                  {:keys [lines] :as result} (world/deploy w ["collect" "peirce" "--record-only" "--run-id" "r1"] :env as-agent)
+                  [disposition _ record] (answer result)]
+              (is (not-any? #(str/starts-with? % "{\"label\":\"error\"") lines) (str/join "\n" lines))
+              (is (= ["unknown" "r1"] [disposition (:id record)])))
+            (let [{:keys [w]} (world-with)
+                  _ (leave! w inv {:reached "activate" :unit seed-unit})
+                  {:keys [exit lines]} (world/deploy w ["--direct" "collect" "peirce"] :env as-agent)]
+              (is (= 0 exit) (str/join "\n" lines))
+              (is (= "unknown" (:outcome (json/parse-string (slurp (str (file w))) true)))))))))))
+
 (deftest normalises-the-deployer-label-the-same-way-when-written-and-read
   (testing "a deployer label that is blank once trimmed is refused before anything is built or run"
     (let [{:keys [w]} (world-with)

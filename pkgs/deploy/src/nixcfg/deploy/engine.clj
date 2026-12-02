@@ -703,12 +703,18 @@
       (:kept :foreign) (do (say "collect" (str unit " is still loaded on " machine)) 1)
       (do (say "collect" (str "cannot tell whether " unit " is still loaded on " machine)) 1))))
 
+(defn- invocation
+  "Returns the invocation id of the activation unit `state`, or nil when it has none to tell it by."
+  [state]
+  (not-empty (state "InvocationID")))
+
 (defn- verdict-stands?
   "Returns whether the saved record `saved` of the run of the ended activation unit `state` keeps its
-  verdict: it recorded this unit's invocation with the result the unit has now, and a verdict that
+  verdict: it recorded this unit's [[invocation]] with the result the unit has now, and a verdict that
   result allows, `failed` for a failed unit, `succeeded` or `failed` (of its checks) for a successful one."
   [state {:keys [outcome] :as saved}]
-  (and (= (unit-record state) (:unit saved))
+  (and (invocation state)
+       (= (unit-record state) (:unit saved))
        (if (succeeded? state) (contains? #{"succeeded" "failed"} outcome) (= "failed" outcome))))
 
 (defn- progress-of
@@ -716,7 +722,9 @@
   when it is unfinished progress of this invocation, else what it knew before activating, as a verdict
   or evidence from another unit, or one the unit contradicts, says nothing of this one."
   [state saved]
-  (if (and (nil? (:outcome saved)) (contains? #{nil (state "InvocationID")} (get-in saved [:unit :invocationId])))
+  (if (and (nil? (:outcome saved))
+           (let [recorded (get-in saved [:unit :invocationId])]
+             (or (nil? recorded) (= recorded (invocation state)))))
     saved
     (assoc saved :reached "activate" :finishedAt nil :checks nil :changes []
            :systems (select-keys (:systems saved) [:before]))))
