@@ -39,40 +39,56 @@
     ["sudo" "bash" "-c" script]
     (concat ["ssh"] (ssh-opts conn) [(ssh-target conn) "--" (str "bash -c " (quote-arg script))])))
 
+(def ^:private stalled {:exit 124 :out "" :err "stalled"})
+
+(defn- kill!
+  "Stops `proc` and the processes under it: TERM, then KILL after 2 s. Waits at most 3 s."
+  [proc]
+  (let [handle (.toHandle ^Process (:proc proc))
+        tree   (cons handle (iterator-seq (.iterator (.descendants handle))))]
+    (run! #(.destroy ^java.lang.ProcessHandle %) tree)
+    (when-not (deref proc 2000 nil)
+      (run! #(.destroyForcibly ^java.lang.ProcessHandle %) tree)
+      (deref proc 1000 nil))))
+
 (defn- attempt
-  "Runs `script` once. Ends it as stalled (exit 124) at `until` or when `give-up?` holds."
+  "Runs `script` once. Ends it as stalled at `until` or when `give-up?` holds."
   [conn script in until give-up?]
   (let [proc (apply p/process {:in in :out :string :err :string} (argv conn script))]
     (loop []
       (or (deref proc 100 nil)
           (if (or (give-up?) (>= (now-ms) until))
-            (do (p/destroy-tree proc) @proc {:exit 124 :out "" :err "stalled"})
+            (do (kill! proc) stalled)
             (recur))))))
 
-(defn- reset-master! [conn]
+(defn- reset-master! [conn ms]
   (apply p/shell {:out :string :err :string :continue true}
-         (concat ["timeout" "2" "ssh"] (ssh-opts conn) ["-O" "exit" (ssh-target conn)])))
+         (concat ["timeout" (str (/ ms 1000.0)) "ssh"] (ssh-opts conn) ["-O" "exit" (ssh-target conn)])))
 
 (defn run
   "Runs `script` with bash on the machine and returns `{:exit :out :err}`.
-  Over SSH an attempt ends after 25 s, and a failed or stalled attempt (exit
-  255 or 124) is tried again. Nothing runs past `deadline` ([[now-ms]], default
+  An attempt ends after 25 s. Over SSH a failed or stalled attempt (exit 255
+  or 124) is tried again. Nothing runs past `deadline` ([[now-ms]], default
   120 s from now) or after `give-up?` holds. `once?` makes one attempt only."
   [conn script & {:keys [in deadline once? give-up?] :or {give-up? (constantly false)}}]
-  (let [deadline (or deadline (+ (now-ms) reconnect-ms))]
+  (let [deadline (or deadline (+ (now-ms) reconnect-ms))
+        left     #(- deadline (now-ms))]
     (loop []
-      (let [until  (if (:local? conn) Long/MAX_VALUE (min (+ (now-ms) 25000) deadline))
-            result (attempt conn script in until give-up?)
-            wait   (min 2000 (- deadline (now-ms) 100))]
-        (if (and (not once?) (not (:local? conn)) (#{124 255} (:exit result)) (pos? wait) (not (give-up?)))
-          (do (reset-master! conn) (Thread/sleep wait) (recur))
-          result)))))
+      (if (or (give-up?) (not (pos? (left))))
+        stalled
+        (let [result (attempt conn script in (min (+ (now-ms) 25000) deadline) give-up?)]
+          (if (and (not once?) (not (:local? conn)) (#{124 255} (:exit result)) (pos? (left)))
+            (let [wake (+ (now-ms) (min 2000 (left)))]
+              (reset-master! conn (min 2000 (left)))
+              (while (and (< (now-ms) wake) (not (give-up?))) (Thread/sleep 100))
+              (recur))
+            result))))))
 
 (defn release!
   "Ends the lock `holder` of [[lock!]]."
   [holder]
   (.close (:in holder))
-  (when-not (deref holder 5000 nil) (p/destroy-tree holder)))
+  (when-not (deref holder 5000 nil) (kill! holder)))
 
 (defn lock!
   "Takes the flock on `file` on the machine without waiting and holds it until
@@ -135,5 +151,5 @@
   "Closes the connection's SSH control masters."
   [conn]
   (when-let [dir (:control-dir conn)]
-    (reset-master! conn)
+    (reset-master! conn 2000)
     (fs/delete-tree dir)))

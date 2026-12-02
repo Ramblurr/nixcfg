@@ -534,3 +534,17 @@
         {:keys [exit lines]} (world/deploy w (into ["test" "peirce"] direct) :env as-agent)]
     (is (= 1 exit) (str/join "\n" lines))
     (is (= "failed" (:outcome (first (world/records w)))))))
+
+(deftest gives-up-on-a-stuck-local-command-at-the-end-of-the-window
+  (let [w   (world/create)
+        old (world/system! w "old")
+        new (world/system! w "new" :hold? true)]
+    (world/machine! w world/local-host old)
+    (world/targets! w [(world/host-target world/local-host new)])
+    (let [proc (world/start w (into ["switch" world/local-host] direct) :env as-agent :window-ms 3000)]
+      (while (and (not (fs/exists? (fs/path w "started"))) (.isAlive (:proc proc))) (Thread/sleep 100))
+      (Thread/sleep 1000)
+      (spit (str (fs/path w "m" world/local-host "show-hangs")) "")
+      (let [result (finish-within proc 15000)]
+        (is (= 1 (:exit result)) "a local command ends at the same deadline as a remote one")
+        (is (= "unknown" (:outcome (first (world/records w)))))))))
