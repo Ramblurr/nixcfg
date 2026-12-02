@@ -34,7 +34,7 @@ let
     !(configurations.${guestName}.config.modules.microvm-guest.mootVm.enable or false)
     || (configurations.${guestHosts.${guestName}}.config.modules.microvm-host.mootNodes or { })
       ? ${guestName};
-  placementRenamesItsInterfaces =
+  interfaceNameFailures =
     guestName:
     let
       guest = configurations.${guestName}.config;
@@ -43,10 +43,48 @@ let
         _: link: link.linkConfig ? Name && link.matchConfig ? MACAddress
       ) guest.systemd.network.links;
       renamedMacs = lib.mapAttrsToList (_: link: lib.toLower link.matchConfig.MACAddress) renames;
+      assignedNames = lib.mapAttrsToList (_: link: link.linkConfig.Name) renames;
+      nftablesNames =
+        lib.concatMap
+          (
+            match:
+            builtins.filter (name: name != "") (
+              lib.splitString "," (lib.replaceStrings [ " " "\"" "{" "}" ] [ "" "" "" "" ] (builtins.head match))
+            )
+          )
+          (
+            builtins.filter builtins.isList (
+              builtins.split "[io]ifname (\\{[^}]*}|\"[^\"]*\"|[A-Za-z0-9_.-]+)" (
+                lib.concatMapStringsSep "\n" (table: table.content) (
+                  builtins.attrValues guest.networking.nftables.tables
+                )
+              )
+            )
+          );
+      referencedNames =
+        nftablesNames
+        ++ builtins.attrNames guest.networking.firewall.interfaces
+        ++ guest.networking.nat.internalInterfaces
+        ++ lib.optional (
+          guest.networking.nat.externalInterface != null
+        ) guest.networking.nat.externalInterface;
+      unassigned = builtins.filter (
+        name: guest.site.net ? ${name} && !(builtins.elem name assignedNames)
+      ) (lib.unique referencedNames);
     in
-    lib.all (name: name < "99-default") (builtins.attrNames renames)
-    && lib.all (mac: builtins.elem mac interfaceMacs) renamedMacs
-    && lib.all (mac: builtins.elem mac renamedMacs) interfaceMacs;
+    lib.optional (
+      !lib.all (name: name < "99-default") (builtins.attrNames renames)
+    ) "${guestName}: a rename sorts after 99-default.link"
+    ++ lib.optional (
+      !lib.all (mac: builtins.elem mac interfaceMacs) renamedMacs
+    ) "${guestName}: a link renames a MAC that is not a guest interface"
+    ++ lib.optional (
+      !lib.all (mac: builtins.elem mac renamedMacs) interfaceMacs
+    ) "${guestName}: a guest interface MAC has no rename"
+    ++ map (
+      name: "${guestName}: ${name} is referenced but no link names a guest interface ${name}"
+    ) unassigned;
+  interfaceFailures = lib.concatMap interfaceNameFailures placements;
 in
 assert lib.assertMsg (lib.all placementUsesSecretAwareOutput placements)
   "Every public guest placement must target the guest-declared host and use its secret-aware output";
@@ -54,8 +92,6 @@ assert lib.assertMsg (lib.all placementHasMacvtapParents placements)
   "Every guest MACVTAP parent must be generated on its host";
 assert lib.assertMsg (lib.all placementHasMootNode placements)
   "Every Moot VM guest must have a tailnet node record on its host";
-assert lib.assertMsg (lib.all placementRenamesItsInterfaces placements)
-  "Every guest interface must be renamed by a link that matches its MAC before 99-default.link: ${
-    toString (builtins.filter (guestName: !(placementRenamesItsInterfaces guestName)) placements)
-  }";
+assert lib.assertMsg (interfaceFailures == [ ])
+  "Every guest interface must be renamed by a link that matches its MAC before 99-default.link, to the name its firewall and NAT use: ${lib.concatStringsSep "; " interfaceFailures}";
 pkgs.runCommand "check-guest-host-wiring" { } "touch $out"
