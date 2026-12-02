@@ -580,3 +580,22 @@
         {:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)]
     (is (= 1 exit) (str/join "\n" lines))
     (is (= "bad unit files: web.service" (line lines "error")))))
+
+(deftest collects-nothing-from-a-queued-activation
+  (let [{:keys [w]} (world-with)]
+    (world/unit! w "peirce" "deploy switch peirce run r1 by t3 thread-9 via swamp" :queued nil)
+    (is (= 75 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
+    (is (= [] (world/records w)))
+    (is (= ["deploy switch peirce run r1 by t3 thread-9 via swamp" "queued"] (unit-files w "peirce")))))
+
+(deftest leaves-an-activation-that-starts-during-collection
+  (let [{:keys [w]} (world-with)
+        _    (world/unit! w "peirce" "deploy switch peirce run r1 by t3 thread-9 via swamp" :done 0)
+        _    (spit (str (fs/path w "hold-units")) "")
+        proc (world/start w ["--direct" "collect" "peirce"] :env as-agent)]
+    (while (and (not (fs/exists? (fs/path w "units-held"))) (.isAlive (:proc proc))) (Thread/sleep 100))
+    (fs/delete (fs/path w "m" "peirce" "unit" "status"))
+    (spit (str (fs/path w "m" "peirce" "unit" "state")) "activating")
+    (spit (str (fs/path w "release-units")) "")
+    (is (= 75 (:exit @proc)) (:out @proc))
+    (is (= ["deploy switch peirce run r1 by t3 thread-9 via swamp" "activating"] (unit-files w "peirce")))))

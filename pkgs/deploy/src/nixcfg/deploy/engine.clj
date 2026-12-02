@@ -227,15 +227,20 @@
   {:name unit :invocationId (state "InvocationID") :result (state "Result")
    :exitStatus (some-> (state "ExecMainStatus") parse-long)})
 
+(defn- ended? [state] (#{"active" "failed"} (state "ActiveState")))
+
 (defn- clear-unit!
-  "Stops and resets the activation unit if it is run `id`'s, in one step on the machine.
-  Returns whether the unit is gone. `locked?`: the caller holds the activation lock."
+  "Stops and resets the activation unit if it is run `id`'s and has ended, in one step on the machine.
+  Returns `:cleared`, `:running` if it has not ended, `:kept` if it stays loaded, `:absent` if no unit
+  of run `id` is loaded, or nil without an answer. `locked?`: the caller holds the activation lock."
   [conn id & [locked?]]
-  (str/includes? (:out (remote/run conn (str (when-not locked? lock) "case \"$(systemctl show -p Description --value " unit ")\" in *"
-                                             (q (str " run " id " by ")) "*) systemctl stop " unit "; systemctl reset-failed " unit
-                                             " 2>/dev/null; [ \"$(systemctl show -p LoadState --value " unit ")\" != not-found ]"
-                                             " || echo cleared;; esac")))
-                 "cleared"))
+  (let [show #(str "\"$(systemctl show -p " % " --value " unit ")\"")
+        out  (:out (remote/run conn (str (when-not locked? lock) "case " (show "Description") " in *" (q (str " run " id " by ")) "*)\n"
+                                         "  case " (show "ActiveState") " in active|failed) ;; *) echo running; exit;; esac\n"
+                                         "  systemctl stop " unit "; systemctl reset-failed " unit " 2>/dev/null\n"
+                                         "  [ " (show "LoadState") " = not-found ] && echo cleared || echo kept;;\n"
+                                         "*) echo absent;;\nesac")))]
+    (some #(when (str/includes? out (name %)) %) [:cleared :running :kept :absent])))
 
 (defn- succeeded? [state] (= ["active" "success" "0"] (map state ["ActiveState" "Result" "ExecMainStatus"])))
 
@@ -266,7 +271,7 @@
           (running? state) (let [lines (log lines state 5000 deadline)]
                              (Thread/sleep 2000)
                              (recur lines (+ (remote/now-ms) remote/reconnect-ms) true))
-          (#{"active" "failed"} (state "ActiveState"))
+          (ended? state)
           (do (remote/run conn "journalctl --sync" {:deadline (min deadline (+ (remote/now-ms) 5000)) :give-up? stop? :once? true})
               (assoc state :lines (log lines state 5000 deadline)))
           (< (remote/now-ms) start-by) (do (Thread/sleep 2000) (recur lines (+ (remote/now-ms) remote/reconnect-ms) true))
@@ -435,7 +440,7 @@
           (say "result" outcome)
           {:record (update! assoc :outcome outcome :error error :finishedAt (str (java.time.Instant/now))) :exit (or exit 1)}))
       (finally
-        (when (and @ended (not (clear-unit! conn (:id @rec))))
+        (when (and @ended (not= :cleared (clear-unit! conn (:id @rec))))
           (say "cleanup" (str unit " is still loaded on " (:machine conn))))
         (remote/close! conn)))))
 
@@ -455,7 +460,7 @@
                                                             (str (state "Description")))]
           (cond
             (not= "loaded" (state "LoadState")) (do (say "collect" (str "no leftover activation on " machine)) {:exit 0})
-            (running? state) (do (say "busy" (str machine " runs " (state "Description"))) {:exit 75})
+            (not (ended? state)) (do (say "busy" (str machine " has not finished " (state "Description"))) {:exit 75})
             (nil? id) (do (say "refused" (str "not a deploy activation: " (state "Description"))) {:exit 1})
             :else
             (let [found  (try (target-for target-name) (catch Exception _ nil))
@@ -477,8 +482,9 @@
               (save record)
               (say "run" id)
               (say "result" (:outcome record))
-              (if (clear-unit! conn id true)
-                {:record record :exit 0}
+              (case (clear-unit! conn id true)
+                :cleared {:record record :exit 0}
+                :running (do (say "busy" (str machine " started " unit " again")) {:record record :exit 75})
                 (do (say "collect" (str unit " is still loaded on " machine)) {:record record :exit 1}))))))
       (finally
         (when-let [r @release] (r))

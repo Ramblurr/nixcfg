@@ -170,14 +170,14 @@
   (doseq [t targets] (spit (str (fs/path w "targets" (str (:name t) ".json"))) (json/generate-string t))))
 
 (defn unit!
-  "Leaves an activation unit on machine `m`: `:running`, or `:done` with `status`."
+  "Leaves an activation unit on machine `m`: `:running`, `:queued`, or `:done` with `status`."
   [w m description state status]
   (let [d (fs/path w "m" m "unit")]
     (fs/create-dirs d)
     (spit (str (fs/path d "desc")) description)
     (spit (str (fs/path d "inv")) "inv-old")
     (spit (str (fs/path d "log")) "activating the configuration...\n")
-    (spit (str (fs/path d "state")) (if (= state :running) "activating" "done"))
+    (spit (str (fs/path d "state")) (case state :running "activating" :queued "queued" "done"))
     (when status (spit (str (fs/path d "status")) (str status)))))
 
 (defn create
