@@ -198,6 +198,9 @@ assert lib.assertMsg (
 assert lib.assertMsg (
   !(lib.any (lib.hasPrefix "HINDSIGHT_API_DECISION_MODEL_API_KEY=") mixedApp.Environment)
 ) "A SOPS decision-model key must not appear in the unit environment.";
+assert lib.assertMsg (lib.elem mixed.sops.templates."hindsight-app.env".path
+  mixedApp.EnvironmentFile
+) "The Hindsight container must read the rendered environment file that carries the provider keys.";
 pkgs.testers.runNixOSTest {
   name = "hindsight-rootless";
 
