@@ -77,6 +77,7 @@ let
     onepassword-connect-availability = import ../tests/onepassword-connect-availability.nix {
       inherit inputs pkgs;
     };
+    onepassword-connect-heartbeat = import ../tests/onepassword-connect-heartbeat.nix { inherit pkgs; };
     onepassword-connect-cold-boot-vm = import ../tests/onepassword-connect-cold-boot-vm.nix {
       inherit inputs pkgs;
     };
