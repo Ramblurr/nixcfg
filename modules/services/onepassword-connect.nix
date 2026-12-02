@@ -168,6 +168,7 @@ in
     systemd.services.tailscaled.environment.SSL_CERT_DIR = "${tls.trustDirectory pkgs tls.certificate}";
 
     systemd.services."user@${toString cfg.user.uid}" = {
+      overrideStrategy = "asDropin";
       restartIfChanged = false;
       serviceConfig.LogFilterPatterns = [
         "~^Flow [0-9]+ \\(TCP connection \\(spliced\\)\\): (shutdown\\(\\) on HOST|ERROR on epoll_ctl\\(\\)|Splicing to HOST socket)$"

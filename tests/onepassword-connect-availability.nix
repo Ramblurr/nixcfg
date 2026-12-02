@@ -9,6 +9,7 @@ let
   inherit (import ./onepassword-connect-eval.nix { inherit inputs pkgs; })
     addresses
     virtualAddress
+    user
     evaluate
     ;
   configs = lib.genAttrs (replicaNames ++ [ "quine" ]) evaluate;
@@ -30,7 +31,8 @@ let
     &&
       cfg.services.tailscale.serve.services.op-connect.endpoints == {
         "tcp:443" = "https://${virtualAddress}:9443";
-      };
+      }
+    && cfg.systemd.units."user@${toString user.uid}.service".overrideStrategy == "asDropin";
 in
 assert enabledReplicas == replicaNames;
 assert lib.all replicaIsCorrect replicaNames;
