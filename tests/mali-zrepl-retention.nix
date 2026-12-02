@@ -127,6 +127,15 @@ pkgs.runCommand "mali-zrepl-retention-test" { nativeBuildInputs = [ pkgs.zrepl ]
       check_filter "$job" REJECT "$dataset"
     done
   done
+  for dataset in tank2/iocage tank2/iocage/jails; do
+    check_filter mali_snap REJECT "$dataset"
+  done
+
+  # Ludwig also pulls Mali's own system datasets.
+  for dataset in rpool/encrypted/safe rpool/encrypted/safe/persist rpool2/encrypted/safe \
+    rpool2/encrypted/safe/persist; do
+    check_filter mali_source ACCEPT "$dataset"
+  done
 
   # Received datasets carry the source's snapshots; Mali must not snapshot them,
   # but both offsite exports must carry the backed-up descendants.
