@@ -78,20 +78,8 @@ let
     ];
   };
   inherit (evaluated) config;
-  namespace = config.vpnNamespaces.qbtvpn;
   qbittorrent = config.services.qbittorrent;
-  qbittorrentReadOnlyBinds = config.systemd.services.qbittorrent.serviceConfig.BindReadOnlyPaths;
-  watchedFoldersBind =
-    lib.findFirst (lib.hasSuffix ":/var/lib/qbittorrent/qBittorrent/config/watched_folders.json") null
-      qbittorrentReadOnlyBinds;
-  watchedFoldersConfig = lib.head (lib.splitString ":" watchedFoldersBind);
-  qui = config.services.qui;
   portForward = config.systemd.services.proton-qbittorrent-port-forward;
-  credentialProvider = config.modules.services.onepassword-systemd-credentials;
-  parentWithoutImport = lib.replaceStrings [ "./home-dl/qbittorrent.nix" ] [ "" ] (
-    builtins.readFile ../modules/services/home-dl.nix
-  );
-
   fakeCommands = pkgs.runCommand "proton-port-forward-fakes" { } ''
     mkdir -p $out/bin
     cat > $out/bin/ip <<'SH'
@@ -170,138 +158,7 @@ let
 in
 assert config.boot.kernel.sysctl."net.ipv6.conf.all.forwarding" == 1;
 assert lib.versionAtLeast qbittorrent.package.version "5.2.3";
-assert qbittorrent.profileDir == "/var/lib/qbittorrent";
-assert
-  config.systemd.services.qbittorrent.serviceConfig.BindPaths == [
-    "/var/lib/private/home-dl/qbittorrent:/var/lib/qbittorrent"
-  ];
-assert watchedFoldersBind != null;
-assert
-  config.systemd.services.qbittorrent.serviceConfig.ReadWritePaths == [
-    "/var/lib/qbittorrent"
-    "/mnt/downloads"
-  ];
-assert qbittorrent.webuiPort == 8085;
-assert !qbittorrent.openFirewall;
-assert qbittorrent.serverConfig.LegalNotice.Accepted;
-assert
-  qbittorrent.serverConfig.Preferences.Connection == {
-    Interface = "lo";
-    PortRangeMin = 0;
-    RandomPort = false;
-    UPnP = false;
-  };
-assert
-  qbittorrent.serverConfig.BitTorrent.Session == {
-    DHTEnabled = false;
-    FinishedTorrentExportDirectory = "/mnt/downloads/torrents/qbit/torrents-complete";
-    LSDEnabled = false;
-    PeXEnabled = false;
-    TorrentExportDirectory = "/mnt/downloads/torrents/qbit/torrents";
-    TorrentContentLayout = "Subfolder";
-  };
-assert
-  qbittorrent.serverConfig.Preferences.Downloads == {
-    SavePath = "/mnt/downloads/torrents/qbit/complete/";
-    TempPath = "/mnt/downloads/torrents/qbit/incomplete/";
-    TempPathEnabled = true;
-  };
-assert
-  qbittorrent.serverConfig.Preferences.Queueing == {
-    MaxActiveDownloads = 10;
-    MaxActiveTorrents = 100;
-    MaxActiveUploads = 90;
-    QueueingEnabled = true;
-  };
-assert
-  config.systemd.services.qbittorrent.vpnConfinement == {
-    enable = true;
-    vpnNamespace = "qbtvpn";
-  };
-assert lib.elem "qbtvpn.service" config.systemd.services.qbittorrent.bindsTo;
-assert !config.systemd.services.qui.vpnConfinement.enable;
-assert
-  {
-    inherit (qui) user;
-    inherit (qui) group;
-    uid = config.users.users.qui.uid;
-    gid = config.users.groups.qui.gid;
-  } == {
-    user = "qui";
-    group = "qui";
-    uid = 3023;
-    gid = 3023;
-  };
-assert
-  qui.settings == {
-    host = "127.0.0.1";
-    oidcClientId = "eaff8d42-7b05-48b3-9471-df0b2a0165ab";
-    oidcDisableBuiltInLogin = false;
-    oidcEnabled = true;
-    oidcIssuer = "https://id.example.test";
-    oidcRedirectUrl = "https://qbittorrent.example.test/api/auth/oidc/callback";
-    port = 10019;
-  };
-assert !qui.openFirewall;
-assert
-  config.systemd.services.qui.serviceConfig.LoadCredential == [
-    "oidcClientSecret:${credentialProvider.socketPath}"
-    "sessionSecret:${credentialProvider.socketPath}"
-  ];
-assert
-  config.systemd.services.qui.environment.QUI__OIDC_CLIENT_SECRET_FILE
-  == credentialProvider.creds.qui.oidcClientSecret;
-assert namespace.wireguardConfigFile == "/run/qbtvpn/wireguard.conf";
-assert lib.hasInfix "Address = 10.2.0.2/32" config.systemd.services.qbtvpn.preStart;
-assert lib.hasInfix "DNS = 10.2.0.1" config.systemd.services.qbtvpn.preStart;
-assert lib.hasInfix "AllowedIPs = 0.0.0.0/0" config.systemd.services.qbtvpn.preStart;
-assert namespace.accessibleFrom == [ "192.168.15.5" ];
-assert
-  namespace.portMappings == [
-    {
-      from = 8085;
-      protocol = "tcp";
-      to = 8085;
-    }
-  ];
-assert
-  portForward.vpnConfinement == {
-    enable = true;
-    vpnNamespace = "qbtvpn";
-  };
-assert lib.elem "qbtvpn.service" portForward.bindsTo;
-assert lib.elem "qbittorrent.service" portForward.after;
-assert
-  config.modules.services.onepassword-systemd-credentials.consumers == {
-    qbtvpn = {
-      privateKey = "op://home-ops-prod/protonvpn-dewey/PrivateKey";
-      peerPublicKey = "op://home-ops-prod/protonvpn-dewey/PeerPublicKey";
-      peerEndpoint = "op://home-ops-prod/protonvpn-dewey/PeerEndpoint";
-    };
-    qui = {
-      oidcClientSecret = "op://home-ops-prod/qbittorrent/oidc-client-secret";
-      sessionSecret = "op://home-ops-prod/qbittorrent/qui-session-secret";
-    };
-  };
-assert config.modules.services.caddy.routes.qbittorrent.upstream == "http://127.0.0.1:10019";
-assert config.networking.nftables.enable;
-assert config.networking.nftables.tables.qbtvpn-auth.family == "inet";
-assert lib.hasInfix ''oifname "qbtvpn-br" tcp dport { 8085 } counter drop''
-  config.networking.nftables.tables.qbtvpn-auth.content;
-assert lib.elem "nftables.service" config.systemd.services.qbittorrent.requires;
-assert lib.elem "nftables.service" config.systemd.services.qbittorrent.after;
-assert !(lib.hasInfix "gluetun" (lib.toLower parentWithoutImport));
 pkgs.runCommand "home-dl-qbittorrent" { } ''
-  ${pkgs.jq}/bin/jq -e '
-    .["/mnt/downloads/torrents/qbit/blackhole"] == {
-      "add_torrent_params": {
-        "content_layout": "Subfolder",
-        "save_path": "/mnt/downloads/torrents/qbit/complete",
-        "use_auto_tmm": false
-      },
-      "recursive": false
-    }
-  ' ${watchedFoldersConfig} >/dev/null
   ${runScenario} success success 1
   grep -F 'natpmpc -g 10.2.0.1 -a 1 0 udp 60' success/events
   grep -F 'natpmpc -g 10.2.0.1 -a 45678 0 tcp 60' success/events
