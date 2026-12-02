@@ -529,6 +529,39 @@
       (spit (str (fs/path w "m" "peirce" "show-fails")) "")
       (is (= ["unknown" "r1" nil 1] (answer (world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" "r1"])))))))
 
+(deftest refuses-malformed-engine-arguments-before-connecting
+  (let [{:keys [w]} (world-with)
+        desc (activation w "switch" "peirce" "r1")]
+    (world/unit! w "peirce" desc :done 0)
+    (doseq [args [["engine-clear" "--run-id"]
+                  ["engine-clear" "--machine" "peirce" "--run-id"]
+                  ["engine-fence" "--machine" "--run-id" "r1"]
+                  ["engine-fence" "--machine" "peirce" "--run-id" "r 1"]
+                  ["engine-fence" "--machine" "peirce" "--run-id" "../r1"]
+                  ["engine" "--target-json" (str (fs/path w "targets" "peirce.json")) "--run-id" "r2"
+                   "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"]
+                  ["engine" "--target-json" (str (fs/path w "targets" "peirce.json")) "--action" "switch" "--run-id" "r2"
+                   "--revision" "{\"sha\":\"abc\"}"]
+                  ["collect" "peirce" "--record-only" "--run-id"]
+                  ["collect" "peirce" "--record-only=true" "--direct"]
+                  ["collect" "peirce" "--record-only=false" "--direct"]]]
+      (testing (str/join " " args)
+        (let [result (world/deploy w args :env as-agent)
+              [disposition run-id record exit] (answer result)]
+          (is (= ["failed" 1 nil] [disposition exit record]) (:out result))
+          (is (or (nil? run-id) (= "r2" run-id)) (:out result)))))
+    (is (not-any? #(str/starts-with? % "ssh ") (world/log-lines w)))
+    (is (= [desc "done"] (unit-files w "peirce")))
+    (is (= [] (fenced-runs w)))
+    (is (= [] (world/records w))))
+  (testing "--record-only in another spelling or place still only reads"
+    (let [{:keys [w]} (world-with)]
+      (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 0)
+      (is (= ["unknown" "r1"] (take 2 (answer (world/deploy w ["collect" "peirce" "--record-only=true" "--run-id" "r1"] :env as-agent)))))
+      (is (= ["unknown" "r1"] (take 2 (answer (world/deploy w ["--record-only" "collect" "peirce"] :env as-agent)))))
+      (is (some? (unit-files w "peirce")))
+      (is (= [] (world/records w))))))
+
 (defn- finish-within
   "Waits up to `ms` for the started `proc`. Returns its result, or kills it and returns nil."
   [proc ms]

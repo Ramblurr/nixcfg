@@ -46,10 +46,16 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (def changes #{"switch" "boot" "test" "dry-activate" "install" "rollback"})
 
 (def spec
-  (merge (zipmap [:reason :rev :max-jobs :cores :target-json :action :run-id :by :actor :revision :path :machine :ssh :approval]
-                 (repeat {}))
-         {:direct {:coerce :boolean} :record-only {:coerce :boolean} :show-trace {:coerce :boolean}
+  (merge (zipmap [:reason :rev :target-json :action :run-id :by :actor :revision :path :machine :ssh :approval]
+                 (repeat {:coerce :string}))
+         {:max-jobs {} :cores {}
+          :direct {:coerce :boolean} :record-only {:coerce :boolean} :show-trace {:coerce :boolean}
           :help {:alias :h :coerce :boolean}}))
+
+(defn run-id?
+  "Returns whether `id` can name a run: it goes into the activation unit's Description and a file name."
+  [id]
+  (boolean (and (string? id) (re-matches #"[A-Za-z0-9][A-Za-z0-9._:-]*" id))))
 
 (def ^:dynamic *json-events*
   "True in an engine command, whose output is JSON lines for the Swamp method."
@@ -233,11 +239,22 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (def ^:private outcome-dispositions
   {"succeeded" "succeeded" "failed" "failed" "failed-before-activation" "failed" "unknown" "unknown"})
 
+(defn- need!
+  "Refuses engine command `command` unless `opts` has each of `ks` as text, and a run id that
+  [[run-id?]] takes where it has `:run-id`."
+  [command opts & ks]
+  (when-let [missing (seq (remove #(and (string? (opts %)) (not (str/blank? (opts %)))) ks))]
+    (stop! 1 "error" (str command " needs " (str/join ", " (map #(str "--" (name %)) missing)))))
+  (when (and (contains? opts :run-id) (not (run-id? (:run-id opts))))
+    (stop! 1 "error" (str command " needs --run-id of letters, digits and . _ : - only"))))
+
 (defn- engine-entry
   "Runs one target for the Swamp method. Prints JSON lines: events, `{progress}` with the run record
   each time it is saved, and the disposition with the final record last."
-  [{{:keys [target-json action run-id by actor revision path reason]} :opts}]
-  (when-not (:sha (some-> revision (json/parse-string true)))
+  [{{:keys [target-json action run-id by actor revision path reason] :as opts} :opts}]
+  (need! "engine" opts :target-json :action :run-id :by :revision)
+  (when-not (changes action) (stop! 1 "error" (str "engine cannot " action)))
+  (when-not (:sha (try (json/parse-string revision true) (catch Exception _ nil)))
     (stop! 1 "error" "engine needs --revision with the deployed commit's sha"))
   (let [target (json/parse-string (slurp target-json) true)]
     (or (unattended-casey (:approval target) (:name target) run-id)
@@ -251,8 +268,8 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn- engine-clear
   "Clears the ended activation unit of a run whose record the Swamp method has stored. Answers
   `cleared` when no unit of that run is left: cleared, none loaded, or another run's."
-  [{{:keys [machine ssh run-id approval]} :opts}]
-  (when-not (and machine run-id) (stop! 1 "error" "engine-clear needs --machine and --run-id"))
+  [{{:keys [machine ssh run-id approval] :as opts} :opts}]
+  (need! "engine-clear" opts :machine :run-id)
   (or (unattended-casey approval machine run-id)
       (let [result (engine/clear! machine (or ssh machine) run-id)]
         (say "cleanup" (if result (name result) "unknown"))
@@ -273,7 +290,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn- engine-command
   "Runs engine command `command` with `args` parsed, for the Swamp method: its events print as JSON
   lines, and it returns the exit code of the disposition it answers. One that throws, or whose `args`
-  do not parse, answers `failed`."
+  do not parse, answers `failed`, with its run id only when [[run-id?]] takes it."
   [command args]
   (binding [*json-events* true]
     (let [{:keys [opts] :as parsed} (try (cli/parse-args args {:spec spec :restrict (keys spec)})
@@ -281,14 +298,14 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
       (try (if-let [e (:error parsed)] (throw e) (command parsed))
            (catch Exception e
              (when-not (:said (ex-data e)) (say "error" (or (ex-message e) (str e))))
-             (answer "failed" (:run-id opts) nil))))))
+             (answer "failed" (when (run-id? (:run-id opts)) (:run-id opts)) nil))))))
 
 (defn- engine-fence
   "Refuses run `run-id` any later submission on the machine, so that the Swamp method may record it as
   never activated. Answers `fenced`, or with a unit of the run there, `busy` while it runs, else the
   unit's verdict for the caller to collect."
-  [{{:keys [machine ssh run-id approval]} :opts}]
-  (when-not (and machine run-id) (stop! 1 "error" "engine-fence needs --machine and --run-id"))
+  [{{:keys [machine ssh run-id approval] :as opts} :opts}]
+  (need! "engine-fence" opts :machine :run-id)
   (or (unattended-casey approval machine run-id)
       (let [{:keys [result boot-id]} (engine/fence! machine (or ssh machine) run-id)]
         (say "fence" (case result
@@ -302,9 +319,12 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn- collect-record
   "Reads the activation unit a dead run left on machine M for the Swamp method, and leaves it loaded.
   Answers the record of the unit's run, `busy` while it runs, or with no unit, `no-unit` with what
-  the machine runs for run `--run-id`. Writes no direct record."
-  [{[machine] :args {:keys [run-id]} :opts}]
-  (when-not machine (stop! 1 "error" "collect --record-only needs a machine"))
+  the machine runs for run `--run-id`. Writes no direct record. Refuses `--direct`, and
+  `--record-only` other than true, so that no spelling of it can clear a unit."
+  [{[command machine & more] :args {:keys [run-id record-only direct] :as opts} :opts}]
+  (when-not (and (= "collect" command) (true? record-only) (not direct) machine (empty? more))
+    (stop! 1 "error" "use deploy collect <machine> --record-only [--run-id ID], without --direct"))
+  (when (contains? opts :run-id) (need! "collect --record-only" opts :run-id))
   (let [[host] (targets (revision nil) [machine])]
     (or (unattended-casey (:approval host) machine run-id)
         (let [{:keys [disposition run-id record boot-id]} (engine/collect! host {:target-for #(first (targets %2 [%1] true)) :record-for read-direct}
@@ -317,8 +337,8 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   "Runs the command line `args` and returns the exit code."
   [args]
   (if-let [command (or (engine-commands (first args))
-                       (and (= "collect" (first args)) (some #{"--record-only"} args) collect-record))]
-    (engine-command command (rest args))
+                       (and (some #(re-matches #"--record-only(=.*)?" %) args) collect-record))]
+    (engine-command command args)
     (try
       (let [{:keys [args opts]} (cli/parse-args args {:spec spec :restrict (keys spec)})
             [command & names] args]
