@@ -170,8 +170,14 @@ let
       )
     )
   );
-  deliveredEnvNames = builtins.attrNames cfg.modules.services.onepassword-systemd-credentials.consumers.caddy-env-setup;
   envSetup = cfg.systemd.services.caddy-env-setup;
+  providerSocket = cfg.systemd.sockets.onepassword-credential-provider.socketConfig.ListenStream;
+  providerUnit = "onepassword-credential-provider.socket";
+  loadedEnvNames = map (entry: lib.removeSuffix ":${providerSocket}" entry) (
+    builtins.filter (lib.hasSuffix ":${providerSocket}") (
+      lib.toList (envSetup.serviceConfig.LoadCredential or [ ])
+    )
+  );
   caddyEnvironmentFiles = lib.toList cfg.systemd.services.caddy.serviceConfig.EnvironmentFile;
   envSetupScript = pkgs.writeShellScript "caddy-env-setup" (
     lib.replaceStrings caddyEnvironmentFiles (map (_: "$OUT_ENV") caddyEnvironmentFiles) envSetup.script
@@ -183,7 +189,12 @@ assert
 assert
   maliFailedAssertions == [ ]
   || throw "failed Mali Caddy assertions: ${lib.concatStringsSep "; " maliFailedAssertions}";
-assert lib.sort lib.lessThan caddyEnvNames == deliveredEnvNames;
+assert lib.assertMsg (
+  lib.sort lib.lessThan caddyEnvNames == lib.sort lib.lessThan loadedEnvNames
+) "caddy-env-setup must load exactly the variables Caddy reads from the 1Password provider socket";
+assert lib.assertMsg (
+  builtins.elem providerUnit envSetup.requires && builtins.elem providerUnit envSetup.after
+) "caddy-env-setup must require and start after the 1Password provider socket";
 assert lib.assertMsg (
   builtins.elem "caddy.service" envSetup.before && builtins.elem "caddy.service" envSetup.wantedBy
 ) "caddy-env-setup must run before Caddy whenever Caddy starts";
@@ -212,7 +223,7 @@ pkgs.runCommand "home-ops-caddy-test"
     # Caddy reads its environment from the file caddy-env-setup writes.
     export CREDENTIALS_DIRECTORY="$TMPDIR/creds" OUT_ENV="$TMPDIR/caddy.env"
     mkdir "$CREDENTIALS_DIRECTORY"
-    for name in ${toString deliveredEnvNames}; do
+    for name in ${toString loadedEnvNames}; do
       printf 'value-%s' "$name" > "$CREDENTIALS_DIRECTORY/$name"
     done
     ${envSetupScript}
