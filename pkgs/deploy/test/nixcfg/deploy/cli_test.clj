@@ -308,3 +308,15 @@
     (signal!)
     (is (= 1 (:exit (finish-within proc 5000))))
     (is (= "unknown" (:outcome (first (world/records w)))))))
+
+(deftest fails-when-it-cannot-read-units-after-the-change
+  (let [{:keys [w]} (world-with :new-opts {:sh "touch $W/m/$MACHINE/units-fail"})
+        {:keys [exit lines]} (world/deploy w (into ["test" "peirce"] direct) :env as-agent)]
+    (is (= 1 exit) (str/join "\n" lines))
+    (is (= "failed" (:outcome (first (world/records w)))))))
+
+(deftest gives-up-when-the-unit-state-cannot-be-read
+  (let [{:keys [w]} (world-with :new-opts {:sh "touch $W/m/$MACHINE/show-fails"})
+        result (finish-within (world/start w (into ["switch" "peirce"] direct) :env as-agent :window-ms 3000) 20000)]
+    (is (= 1 (:exit result)) "a failed systemctl show is no answer, so the window runs out")
+    (is (= "unknown" (:outcome (first (world/records w)))))))

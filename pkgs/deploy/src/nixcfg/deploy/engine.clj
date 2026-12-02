@@ -132,36 +132,42 @@
                  :when (seq k)]
              [k (or v "")])))
 
+(defn- links
+  "Returns the shell command that reads each system link of `target`, by snapshot path."
+  [target]
+  (if (guest? target)
+    (into {} (for [l ["current" "old" "toplevel" "rollback-from"]]
+               [[:runner (keyword l)] (str "readlink " (q (str (state-dir target) "/" l)))]))
+    {[:current] "readlink -e /run/current-system" [:profile] "readlink -e /nix/var/nix/profiles/system"}))
+
+(defn- parse-units [text]
+  (let [rows (try (json/parse-string text true) (catch Exception _ nil))]
+    (when-not (and (sequential? rows) (every? :unit rows) (seq rows))
+      (throw (ex-info "systemctl list-units gave no units" {})))
+    (into {} (for [{:keys [unit load active sub]} rows] [unit {:load load :active active :sub sub}]))))
+
 (defn snapshot
   "Reads the systems and units of `target`'s machine. With `out`, also reads
-  whether booting `out` needs a reboot."
+  whether booting `out` needs a reboot. Throws when the units cannot be read."
   [conn target out]
-  (let [link  (fn [k path] (str "printf '" k "=%s\\n' \"$(readlink -e " path ")\"\n"))
+  (let [paths (links target)
         props (parse-props
                (remote/exec! conn
-                             (str (if (guest? target)
-                                    (str "d=" (q (state-dir target)) "\n"
-                                         "for l in current old toplevel rollback-from; do"
-                                         " printf 'runner-%s=%s\\n' $l \"$(readlink $d/$l)\"; done\n"
-                                         "vm=$(systemctl is-active " (guest-service target) ")\n"
+                             (str (str/join (for [[path cmd] paths]
+                                              (str "printf '" (str/join "." (map name path)) "=%s\\n' \"$(" cmd ")\"\n")))
+                                  (when (guest? target)
+                                    (str "vm=$(systemctl is-active " (guest-service target) ")\n"
                                          "printf 'vm=%s\\n' \"$vm\"\n"
-                                         "[ \"$vm\" != active ] || printf 'current=%s\\n' \"$(" (guest-system-cmd target) ")\"\n")
-                                    (str (link "current" "/run/current-system")
-                                         (link "profile" "/nix/var/nix/profiles/system")
-                                         (when out
-                                           (str "for f in kernel initrd kernel-params; do cmp -s /run/booted-system/$f "
-                                                (q out) "/$f || echo reboot=$f; done\n"))))
-                                  "printf 'units=%s\\n' \"$(systemctl list-units --all --output=json)\"")))
-        value (fn [k] (not-empty (props k)))]
-    {:current (value "current")
-     :profile (value "profile")
-     :runner  (when (guest? target)
-                (into {} (for [k ["current" "old" "toplevel" "rollback-from"]]
-                           [(keyword k) (value (str "runner-" k))])))
-     :vm      (value "vm")
-     :reboot? (contains? props "reboot")
-     :units   (into {} (for [{:keys [unit load active sub]} (json/parse-string (props "units" "[]") true)]
-                         [unit {:load load :active active :sub sub}]))}))
+                                         "[ \"$vm\" != active ] || printf 'current=%s\\n' \"$(" (guest-system-cmd target) ")\"\n"))
+                                  (when out
+                                    (str "for f in kernel initrd kernel-params; do cmp -s /run/booted-system/$f "
+                                         (q out) "/$f || echo reboot=$f; done\n"))
+                                  "units=$(systemctl list-units --all --output=json) || exit 1\n"
+                                  "printf 'units=%s\\n' \"$units\"")))]
+    (reduce (fn [snap path] (assoc-in snap path (not-empty (props (str/join "." (map name path))))))
+            {:current (not-empty (props "current")) :vm (not-empty (props "vm"))
+             :reboot? (contains? props "reboot") :units (parse-units (props "units"))}
+            (keys paths))))
 
 (defn switched-units
   "Returns the units switch-to-configuration reported starting, and those it
@@ -226,15 +232,18 @@
   "Reads the activation unit's properties and its current run's output lines."
   ([conn] (unit-state conn {}))
   ([conn opts]
-   (let [[props journal] (str/split (remote/exec! conn (str "inv=$(systemctl show -p InvocationID --value " unit ")\n"
-                                                            "systemctl show -p LoadState,ActiveState,Result,ExecMainStatus,"
-                                                            "InvocationID,Description,InactiveExitTimestampMonotonic " unit "\n"
-                                                            "echo --journal--\n"
+   (let [[props journal] (str/split (remote/exec! conn (str "p=$(systemctl show -p LoadState,ActiveState,Result,ExecMainStatus,"
+                                                            "InvocationID,Description,InactiveExitTimestampMonotonic " unit ") || exit 1\n"
+                                                            "printf '%s\\n--journal--\\n' \"$p\"\n"
+                                                            "inv=$(printf '%s\\n' \"$p\" | sed -n 's/^InvocationID=//p')\n"
                                                             "[ -z \"$inv\" ] || journalctl --no-pager --quiet --output=cat "
-                                                            "_SYSTEMD_INVOCATION_ID=$inv")
+                                                            "_SYSTEMD_INVOCATION_ID=$inv 2>/dev/null || true")
                                                   opts)
-                                    #"--journal--\n?" 2)]
-     (assoc (parse-props props) :lines (if (str/blank? journal) [] (str/split-lines journal))))))
+                                    #"--journal--\n?" 2)
+         state (parse-props props)]
+     (when-not (#{"loaded" "not-found"} (state "LoadState"))
+       (throw (ex-info (str "cannot read " unit) {})))
+     (assoc state :lines (if (str/blank? journal) [] (str/split-lines journal))))))
 
 (defn- running? [state] (contains? transitional (state "ActiveState")))
 
