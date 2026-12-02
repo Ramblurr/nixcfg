@@ -191,11 +191,16 @@ pkgs.testers.runNixOSTest {
           assert machine.succeed(firmware) == before_firmware, "refused deployment changed firmware selection"
 
       def deploy_with_fault(kind, candidate, argument=""):
+          # A menu timeout no installer writes: recovery must restore loader.conf, not regenerate it.
+          machine.succeed("sed -i 's/^timeout .*/timeout 7/' /boot/loader/loader.conf && grep -qx 'timeout 7' /boot/loader/loader.conf")
+          before = snapshot()
           machine.succeed("printf '%s\\n%s\\n' " + shlex.join([kind, argument]) + " > /run/tpm-deploy-fault")
           try:
-              return machine.execute(f"{candidate}/thinkpad1-tpm-deploy boot {candidate} 2>&1")
+              status, output = machine.execute(f"{candidate}/thinkpad1-tpm-deploy boot {candidate} 2>&1")
+              return status, output, before, snapshot()
           finally:
               machine.succeed("rm /run/tpm-deploy-fault")
+              machine.succeed("sed -i 's/^timeout 7$/timeout 0/' /boot/loader/loader.conf")
 
       start_all()
       machine.wait_for_unit("multi-user.target")
@@ -351,10 +356,8 @@ pkgs.testers.runNixOSTest {
           machine.crash()
           machine.wait_for_unit("multi-user.target")
           machine.succeed("grep -F 'init=${settings}/init' /proc/cmdline")
-          before = snapshot()
-          status, output = deploy_with_fault("menu", "${failing}")
+          status, output, before, after = deploy_with_fault("menu", "${failing}")
           assert status != 0 and "bootloader changed during installation" in output, output
-          after = snapshot()
           assert all(after[key] == before[key] for key in ["profile", "loader", "efi"]), "previous boot default was not restored"
           for section in ["keyslots", "tokens"]:
               assert all(after["luks"][section].get(key) == value for key, value in before["luks"][section].items()), "existing credentials changed"
@@ -453,10 +456,8 @@ pkgs.testers.runNixOSTest {
               ("loader", "preferred nixos-generation-1.conf", "unsupported loader directive: preferred"),
               ("loader", " default\tmissing.conf", "no explicit boot default"),
           ]:
-              before = snapshot()
-              status, output = deploy_with_fault(kind, "${failing}", argument)
+              status, output, before, after = deploy_with_fault(kind, "${failing}", argument)
               assert status != 0 and message in output, output
-              after = snapshot()
               assert after["profile"] == before["profile"] and after["loader"] == before["loader"]
               for slot, value in before["luks"]["keyslots"].items():
                   assert after["luks"]["keyslots"][slot] == value
@@ -566,10 +567,8 @@ pkgs.testers.runNixOSTest {
               for token in fillers:
                   machine.succeed(f"cryptsetup token remove --token-id {token} /dev/vdb")
       with subtest("failed loader replacement restores both EFI images and the prior default"):
-          before = snapshot()
-          status, output = deploy_with_fault("fail", "${changedBootloader}")
+          status, output, before, after = deploy_with_fault("fail", "${changedBootloader}")
           assert status != 0 and "deliberate boot installation failure" in output, output
-          after = snapshot()
           for key in ["profile", "loader", "efi"]:
               assert after[key] == before[key], f"failed loader update changed {key}"
           for section in ["keyslots", "tokens"]:
