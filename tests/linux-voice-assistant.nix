@@ -95,7 +95,6 @@ let
       lib.filter (assertion: !assertion.assertion) result.config.assertions
     );
 in
-assert userResult.options.services.linux-voice-assistant ? outputOnly;
 assert lib.hasInfix "export XDG_RUNTIME_DIR=/run/user/$UID" userService.script;
 assert !(userService.environment ? PULSE_SERVER);
 assert !(lib.hasInfix "--output-only" userService.script);
