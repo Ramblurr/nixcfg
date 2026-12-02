@@ -4,10 +4,7 @@
     baseZfsDataset = "rpool/encrypted/safe/vms/microvms";
   };
 
-  microvm.vms.ward = {
-    autostart = true;
-    restartIfChanged = true;
-  };
+  modules.microvm-host.selfDeployedGuests = [ "ward" ];
   modules.services.onepassword-systemd-credentials.microvmSecrets.ward = {
     "ca-cert" = "op://mootward/ts-egress-ca/certificate";
     "ca-key" = "op://mootward/ts-egress-ca/private-key";
