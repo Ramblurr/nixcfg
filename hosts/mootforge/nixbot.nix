@@ -110,7 +110,7 @@ in
     ];
     buildSystems = [ "x86_64-linux" ];
     buildConcurrency = 2;
-    evalWorkerCount = 4;
+    evalWorkerCount = 6;
     evalMaxMemorySize = 8192;
     github = {
       enable = true;
