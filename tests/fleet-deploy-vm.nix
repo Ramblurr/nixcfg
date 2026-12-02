@@ -181,7 +181,7 @@ pkgs.testers.runNixOSTest {
         target.wait_until_succeeds("systemctl show -p ActiveState --value nixcfg-activate.service | grep -qx activating", timeout=120)
         status, output = deploy("test target")
         assert status == 75, output
-        assert "target is busy: deploy test target run" in output
+        assert "target is busy: deploy test target rev " in output
         target.succeed("touch /run/release")
         deployer.wait_until_succeeds("test -e /tmp/background.exit", timeout=120)
         assert deployer.succeed("cat /tmp/background.exit").strip() == "0", deployer.succeed("cat /tmp/background.log")

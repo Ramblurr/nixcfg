@@ -94,7 +94,7 @@
         "  [ ! -e $W/m/$MACHINE/show-hangs ] || exec sleep 600\n"
         "  if [ \"$3 $4\" = 'Description --value' ] && [ -e $W/m/$MACHINE/successor ]; then\n"
         "    rm $W/m/$MACHINE/successor; rm -rf $d; mkdir -p $d; echo inv-r2 > $d/inv; echo activating > $d/state\n"
-        "    printf 'deploy switch %s run r2 by casey via direct' $MACHINE > $d/desc\n"
+        "    printf 'deploy switch %s rev 0 run r2 by casey via direct' $MACHINE > $d/desc\n"
         "  fi\n"
         "  props | while IFS='=' read -r k v; do case \",$3,\" in *\",$k,\"*)\n"
         "    if [ \"$4\" = --value ]; then printf '%s\\n' \"$v\"; else printf '%s=%s\\n' \"$k\" \"$v\"; fi;; esac; done;;\n"

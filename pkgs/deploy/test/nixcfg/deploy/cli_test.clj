@@ -30,6 +30,11 @@
   (let [id (some #(second (re-find #"^run +(\S+)$" %)) (str/split-lines out))]
     (some #(when (= id (:id %)) %) (world/records w))))
 
+(defn- activation
+  "Returns the Description of run `id`'s activation unit, deploying `action` of `target` at main."
+  [w action target id & {:keys [by path] :or {by "t3 thread-9" path "swamp"}}]
+  (str "deploy " action " " target " rev " (world/git-rev w "main") " run " id " by " by " via " path))
+
 (defn- line [lines label] (some #(when (str/starts-with? % (str (format "%-9s" label) " ")) (subs % 10)) lines))
 
 (deftest help-evaluates-nothing
@@ -118,11 +123,12 @@
       (is (not (fs/exists? (fs/path w "activations")))))))
 
 (deftest refuses-a-finished-activation-of-another-run-until-it-is-collected
-  (let [{:keys [w old]} (world-with)]
-    (world/unit! w "peirce" "deploy switch peirce run r1 by t3 thread-9 via swamp" :done 0)
+  (let [{:keys [w old]} (world-with)
+        desc (activation w "switch" "peirce" "r1")]
+    (world/unit! w "peirce" desc :done 0)
     (let [{:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)]
       (is (= 75 exit))
-      (is (= "peirce is busy: deploy switch peirce run r1 by t3 thread-9 via swamp" (line lines "error")))
+      (is (= (str "peirce is busy: " desc) (line lines "error")))
       (is (= "deploy --direct collect peirce once that deploy has ended" (line lines "next"))))
     (testing "collect needs --direct"
       (is (= 1 (:exit (world/deploy w ["collect" "peirce"] :env as-agent)))))
@@ -133,8 +139,9 @@
       (is (= "activating the configuration..." (line lines "log")))
       (is (= "unknown" (line lines "result")))
       (is (= {:id "r1" :target "peirce" :machine "peirce" :action "switch" :by {:actor "agent" :label "t3 thread-9"}
-              :path "swamp" :outcome "unknown" :systems {:after {:current old :profile old}}}
-             (select-keys collected [:id :target :machine :action :by :path :outcome :systems])))
+              :revision {:sha (world/git-rev w "main")} :path "swamp" :outcome "unknown"
+              :systems {:after {:current old :profile old}}}
+             (select-keys collected [:id :target :machine :action :by :revision :path :outcome :systems])))
       (is (some? (get-in collected [:collected :at]))))
     (testing "the unit is gone, so the next deploy runs"
       (is (= "no leftover activation on peirce"
@@ -298,7 +305,7 @@
                (update :systems :after))))
     (is (= [] (world/records w)))
     (testing "the unit stays until the method clears it, by run id"
-      (is (= ["deploy switch peirce run r9 by t3 thread-2 via swamp" "done"] (unit-files w "peirce")))
+      (is (= ["deploy switch peirce rev abc run r9 by t3 thread-2 via swamp" "done"] (unit-files w "peirce")))
       (let [clear #(world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" %])]
         (is (= 0 (:exit (clear "r8"))))
         (is (some? (unit-files w "peirce")) "another run's unit stays")
@@ -371,10 +378,10 @@
 
 (deftest collect-leaves-a-successor-alone
   (let [{:keys [w]} (world-with)]
-    (world/unit! w "peirce" "deploy switch peirce run r1 by t3 thread-9 via swamp" :done 0)
+    (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 0)
     (spit (str (fs/path w "m" "peirce" "successor")) "")
     (is (= 1 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))) "the unit is still loaded")
-    (is (= ["deploy switch peirce run r2 by casey via direct" "activating"] (unit-files w "peirce")))))
+    (is (= ["deploy switch peirce rev 0 run r2 by casey via direct" "activating"] (unit-files w "peirce")))))
 
 (deftest records-a-vanished-unit-as-unknown
   (doseq [submission [nil "lose"]]
@@ -450,10 +457,11 @@
 
 (deftest collects-a-guest-activation-with-the-guest-state
   (let [{:keys [w runner-a runner-b sys-b]} (guest-world)]
-    (world/unit! w "dewey" "deploy rollback g run r1 by t3 thread-9 via swamp" :done 0)
+    (world/unit! w "dewey" (activation w "rollback" "g" "r1") :done 0)
     (is (= 0 (:exit (world/deploy w ["--direct" "collect" "dewey"] :env as-agent))))
     (let [record (first (world/records w))]
-      (is (= {:id "r1" :target "g" :machine "dewey" :kind "guest" :action "rollback" :revision nil :startedAt nil
+      (is (= {:id "r1" :target "g" :machine "dewey" :kind "guest" :action "rollback"
+              :revision {:sha (world/git-rev w "main")} :startedAt nil
               :by {:actor "agent" :label "t3 thread-9"} :path "swamp" :reached "activate" :outcome "unknown"
               :systems {:after {:current sys-b :runner {:current runner-b :old runner-a}}}}
              (select-keys record [:id :target :machine :kind :action :revision :startedAt :by :path :reached
@@ -477,7 +485,7 @@
 
 (deftest collects-nothing-while-the-machine-lock-is-held
   (let [{:keys [w]} (world-with)
-        _      (world/unit! w "peirce" "deploy switch peirce run r1 by t3 thread-9 via swamp" :done 0)
+        _      (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 0)
         holder (p/process "flock" (str (fs/path w "m" "peirce" "run" "nixcfg-activate.lock")) "sleep" "4")]
     (Thread/sleep 300)
     (let [result (finish-within (world/start w ["--direct" "collect" "peirce"] :env as-agent) 3000)]
@@ -493,7 +501,7 @@
       (let [{:keys [w]} (guest-world)
             targets     (for [n ["dewey" "g"]] (json/parse-string (slurp (str (fs/path w "targets" (str n ".json")))) true))]
         (world/targets! w (retarget targets))
-        (world/unit! w "dewey" "deploy rollback g run r1 by t3 thread-9 via swamp" :done 0)
+        (world/unit! w "dewey" (activation w "rollback" "g" "r1") :done 0)
         (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "dewey"] :env as-agent)]
           (is (= 0 exit) (str/join "\n" lines))
           (is (= {:id "r1" :target "g" :machine "dewey" :kind nil :action "rollback" :outcome "unknown"
@@ -503,7 +511,7 @@
 
 (deftest says-a-unit-it-could-not-clear-is-still-there
   (let [{:keys [w]} (world-with)]
-    (world/unit! w "peirce" "deploy switch peirce run r1 by t3 thread-9 via swamp" :done 0)
+    (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 0)
     (spit (str (fs/path w "m" "peirce" "stop-fails")) "")
     (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "peirce"] :env as-agent)]
       (is (= 1 exit) (str/join "\n" lines))
@@ -594,14 +602,14 @@
 
 (deftest collects-nothing-from-a-queued-activation
   (let [{:keys [w]} (world-with)]
-    (world/unit! w "peirce" "deploy switch peirce run r1 by t3 thread-9 via swamp" :queued nil)
+    (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :queued nil)
     (is (= 75 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
     (is (= [] (world/records w)))
-    (is (= ["deploy switch peirce run r1 by t3 thread-9 via swamp" "queued"] (unit-files w "peirce")))))
+    (is (= [(activation w "switch" "peirce" "r1") "queued"] (unit-files w "peirce")))))
 
 (deftest leaves-an-activation-that-starts-during-collection
   (let [{:keys [w]} (world-with)
-        _    (world/unit! w "peirce" "deploy switch peirce run r1 by t3 thread-9 via swamp" :done 0)
+        _    (world/unit! w "peirce" (activation w "switch" "peirce" "r1") :done 0)
         _    (spit (str (fs/path w "hold-units")) "")
         proc (world/start w ["--direct" "collect" "peirce"] :env as-agent)]
     (while (and (not (fs/exists? (fs/path w "units-held"))) (.isAlive (:proc proc))) (Thread/sleep 100))
@@ -609,7 +617,7 @@
     (spit (str (fs/path w "m" "peirce" "unit" "state")) "activating")
     (spit (str (fs/path w "release-units")) "")
     (is (= 75 (:exit @proc)) (:out @proc))
-    (is (= ["deploy switch peirce run r1 by t3 thread-9 via swamp" "activating"] (unit-files w "peirce")))))
+    (is (= [(activation w "switch" "peirce" "r1") "activating"] (unit-files w "peirce")))))
 
 (deftest collect-keeps-the-verdict-of-a-finished-run
   (doseq [[label opts outcome] [["a run that succeeded" {} "succeeded"]
@@ -641,7 +649,7 @@
           (json/generate-string {:id "r1" :target "g" :machine "dewey" :kind "guest" :action "rollback"
                                  :revision {:sha sha} :by {:actor "agent" :label "t3 thread-9"} :path "direct"
                                  :reached "activate" :outcome nil}))
-    (world/unit! w "dewey" "deploy rollback g run r1 by t3 thread-9 via direct" :done 0)))
+    (world/unit! w "dewey" (str "deploy rollback g rev " sha " run r1 by t3 thread-9 via direct") :done 0)))
 
 (defn- saved-targets [w] (for [n ["dewey" "g"]] (json/parse-string (slurp (str (fs/path w "targets" (str n ".json")))) true)))
 
@@ -721,3 +729,19 @@
       (is (= {:outcome "succeeded" :reached "done"} (select-keys record [:outcome :reached])))
       (is (= "success" (get-in record [:unit :result])))
       (is (nil? (unit-files w "peirce"))))))
+
+(deftest collects-a-guest-at-the-revision-its-unit-names
+  (let [{:keys [w runner-a runner-b sys-b]} (guest-world)
+        sys-h (world/system! w "guest-h")
+        then  (saved-targets w)
+        sha   (world/git-rev w "main~1")]
+    (world/machine! w "vm-h" sys-h)
+    (world/targets! w then sha)
+    (world/targets! w (map #(cond-> % (= "g" (:name %)) (assoc-in [:guest :vsock] "vm-h")) then))
+    (world/unit! w "dewey" (str "deploy rollback g rev " sha " run r1 by t3 thread-9 via swamp") :done 0)
+    (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "dewey"] :env as-agent)]
+      (is (= 0 exit) (str/join "\n" lines))
+      (is (= {:id "r1" :kind "guest" :revision {:sha sha} :outcome "unknown"
+              :systems {:after {:current sys-b :runner {:current runner-b :old runner-a}}}}
+             (select-keys (first (world/records w)) [:id :kind :revision :outcome :systems])))
+      (is (nil? (unit-files w "dewey"))))))

@@ -224,7 +224,22 @@
 
 (defn- running? [state] (contains? transitional (state "ActiveState")))
 
-(defn- run-of [state] (second (re-find #" run (\S+) by " (str (state "Description")))))
+(defn- description
+  "Returns the Description of run record `rec`'s activation unit, which names what it deploys:
+  `deploy <action> <target> rev <sha> run <id> by <label> via <path>`."
+  [rec]
+  (str "deploy " (:action rec) " " (:target rec) " rev " (get-in rec [:revision :sha]) " run " (:id rec)
+       " by " (get-in rec [:by :label]) " via " (:path rec)))
+
+(defn- described
+  "Returns the run an activation unit's `state` describes, as `{:action :target-name :sha :id :label :path}`,
+  or nil when its Description is not one [[description]] writes."
+  [state]
+  (some->> (re-find #"^deploy (\S+) (\S+) rev (\S+) run (\S+) by (.+) via (\S+)$" (str (state "Description")))
+           rest
+           (zipmap [:action :target-name :sha :id :label :path])))
+
+(defn- run-of [state] (:id (described state)))
 
 (defn- unit-record [state]
   {:name unit :invocationId (state "InvocationID") :result (state "Result")
@@ -333,9 +348,7 @@
         {:keys [out err]} (remote/run conn (str lock "systemd-run --unit=" unit
                                                 " --property=Type=oneshot --property=RemainAfterExit=yes"
                                                 " --property=StandardOutput=journal --property=StandardError=journal"
-                                                " --setenv=PATH --no-block --description="
-                                                (q (str "deploy " action " " (:name target) " run " (:id rec)
-                                                        " by " (get-in rec [:by :label]) " via " (:path rec)))
+                                                " --setenv=PATH --no-block --description=" (q (description rec))
                                                 " -- /bin/sh -c " (q (str/replace (unit-script target action steps extra) "$" "$$"))
                                                 "\necho submitted=$?")
                                       {:once? true})]
@@ -487,12 +500,12 @@
   "Returns the record of a run whose activation unit ended unwatched, from the unit `state`: the
   `saved` record, or a new one from the unit's `described` run. Its systems after are those of
   `target`, or unknown without `target`."
-  [conn state target saved {:keys [id action target-name machine label path]}]
+  [conn state target saved {:keys [id action target-name machine sha label path]}]
   (let [ok? (succeeded? state)
         now (str (java.time.Instant/now))]
     (-> (or saved
             (assoc (new-record (or target {:name target-name :machine machine})
-                               action {:id id :by {:actor (actor-of label) :label label} :path path})
+                               action {:id id :rev {:sha sha} :by {:actor (actor-of label) :label label} :path path})
                    :startedAt nil :reached "activate"))
         (assoc :unit      (unit-record state)
                :outcome   (if ok? "unknown" "failed")
@@ -513,16 +526,17 @@
       (do (say "collect" (str unit " is still loaded on " machine)) {:record record :exit 1}))))
 
 (defn- collect-run!
-  "Finishes the run `described` by the ended activation unit `state`. A run whose saved record
-  has a verdict keeps it, and only its unit is cleared. Returns `{:record :exit}`."
+  "Finishes the run `described` by the ended activation unit `state`, with its target as the
+  revision the unit names. A run whose saved record has a verdict keeps it, and only its unit is
+  cleared. Returns `{:record :exit}`."
   [conn state described target-for record-for {:keys [say save]}]
-  (let [{:keys [id target-name machine]} described
+  (let [{:keys [id target-name machine sha]} described
         saved (record-for id)]
     (say "run" id)
     (if (#{"succeeded" "failed"} (:outcome saved))
       (do (say "result" (str (:outcome saved) ", as recorded"))
           (clear-collected! conn id nil say))
-      (let [found  (try (target-for target-name (:revision saved)) (catch Exception _ nil))
+      (let [found  (try (target-for target-name {:sha sha}) (catch Exception _ nil))
             target (when (= machine (:machine found)) found)
             record (collected-record conn state target saved described)]
         (when-not target (say "after" (str "unknown; " target-name " of this run is not on " machine)))
@@ -534,7 +548,7 @@
 
 (defn collect!
   "Finishes the record of the activation unit left on `host`'s machine, under its activation lock.
-  `target-for` gets a target by name at a revision (nil: main), `record-for` a saved record by run id.
+  `target-for` gets a target by name at a revision, `record-for` a saved record by run id.
   Returns `{:record :exit}`."
   [host target-for record-for {:keys [say] :as io}]
   (let [machine (:machine host)
@@ -544,15 +558,13 @@
     (try
       (if-not (reset! release (remote/lock! conn lock-file))
         (do (say "busy" (str machine " is starting or clearing an activation")) {:exit 75})
-        (let [state     (unit-state conn)
-              described (some->> (re-find #"^deploy (\S+) (\S+) run (\S+) by (.+) via (\S+)$" (str (state "Description")))
-                                 rest
-                                 (zipmap [:action :target-name :id :label :path]))]
+        (let [state (unit-state conn)
+              run   (described state)]
           (cond
             (not= "loaded" (state "LoadState")) (do (say "collect" (str "no leftover activation on " machine)) {:exit 0})
             (not (ended? state)) (do (say "busy" (str machine " has not finished " (state "Description"))) {:exit 75})
-            (nil? described) (do (say "refused" (str "not a deploy activation: " (state "Description"))) {:exit 1})
-            :else (collect-run! conn state (assoc described :machine machine) target-for record-for io))))
+            (nil? run) (do (say "refused" (str "not a deploy activation: " (state "Description"))) {:exit 1})
+            :else (collect-run! conn state (assoc run :machine machine) target-for record-for io))))
       (finally
         (when-let [r @release] (r))
         (remote/close! conn)))))

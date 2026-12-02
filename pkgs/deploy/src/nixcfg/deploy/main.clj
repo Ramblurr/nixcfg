@@ -186,10 +186,12 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn- engine-entry
   "Runs one target for the Swamp method: JSON events, then the run record."
   [{:keys [target-json action run-id by actor revision path reason]}]
+  (when-not (:sha (some-> revision (json/parse-string true)))
+    (stop! 1 "error" "engine needs --revision with the deployed commit's sha"))
   (let [target (json/parse-string (slurp target-json) true)
         out    #(println (json/generate-string %))
         record (engine/new-record target action {:id run-id :by {:actor (or actor "agent") :label by}
-                                                 :rev (some-> revision (json/parse-string true))
+                                                 :rev (json/parse-string revision true)
                                                  :path (or path "swamp") :reason reason})
         {:keys [record exit]} (engine/run-target! target action record
                                                   (make-io (fn [label text] (out {:label label :text text})) (constantly nil) false))]
@@ -209,7 +211,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         rev    (revision nil)
         [host] (targets rev [machine])
         _      (approve! host by)
-        {:keys [record exit]} (engine/collect! host #(first (targets (or %2 rev) [%1] true))
+        {:keys [record exit]} (engine/collect! host #(first (targets %2 [%1] true))
                                                read-direct {:say say :save save-direct!})]
     (when record (say-saved (:id record)))
     exit))
