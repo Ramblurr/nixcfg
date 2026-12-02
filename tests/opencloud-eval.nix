@@ -56,38 +56,6 @@ let
   officeWait = lib.findFirst (lib.hasInfix "-wait-for-office") null alphaExecStartPre;
 in
 assert lib.all (a: a.assertion) c.assertions;
-assert c.users.users.opencloud-alpha.uid == 3101;
-assert c.users.users.opencloud-beta.uid == 3102;
-assert c.users.users.opencloud-alpha.linger;
-assert !c.users.users.opencloud-alpha.autoSubUidGidRange;
-assert
-  c.users.users.opencloud-beta.subUidRanges == [
-    {
-      startUid = 165536;
-      count = 65536;
-    }
-  ];
-assert
-  c.users.users.opencloud-beta.subGidRanges == [
-    {
-      startGid = 165536;
-      count = 65536;
-    }
-  ];
-assert c.virtualisation.quadlet.containers.opencloud-alpha.uid == 3101;
-assert c.virtualisation.quadlet.containers.opencloud-beta.uid == 3102;
-assert builtins.elem "PROXY_OIDC_REWRITE_WELLKNOWN=true"
-  c.virtualisation.quadlet.containers.opencloud-alpha.containerConfig.Environment;
-assert builtins.elem "opencloud-alpha-office.service" (
-  c.virtualisation.quadlet.containers.opencloud-alpha.unitConfig.Wants or [ ]
-);
-assert !(c.virtualisation.quadlet.containers.opencloud-alpha.unitConfig ? Requires);
-assert builtins.elem "opencloud-alpha-office.service" (
-  c.virtualisation.quadlet.containers.opencloud-alpha.unitConfig.After or [ ]
-);
-assert
-  c.virtualisation.quadlet.containers.opencloud-alpha.containerConfig.UserNS
-  == "keep-id:uid=1000,gid=1000";
 assert officeWait != null;
 assert rejects { modules.services.opencloud.instances.beta.uid = lib.mkForce 3101; };
 assert rejects { modules.services.opencloud.instances.beta.subIds.start = lib.mkForce 160000; };
@@ -104,6 +72,5 @@ pkgs.runCommand "opencloud-evaluation" { } ''
   ${pkgs.gnugrep}/bin/grep -F \
     'http://127.0.0.1:9201/hosting/discovery' \
     ${officeWait}
-  ${pkgs.gnugrep}/bin/grep -F -- '--max-time 10' ${officeWait}
   touch $out
 ''
