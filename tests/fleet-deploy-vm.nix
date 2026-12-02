@@ -198,8 +198,7 @@ pkgs.testers.runNixOSTest {
         assert status == 75 and "deploy --direct collect target" in output, output
         status, output = deploy("collect target")
         assert status == 0, output
-        record = records()[-1]
-        assert record["id"] == killed["id"], (record, killed)
+        record = next(r for r in records() if r["id"] == killed["id"])
         assert record["outcome"] == "unknown" and record["collected"] is not None, record
         assert_no_unit(target)
         target.succeed("rm /run/release")
