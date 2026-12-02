@@ -49,14 +49,15 @@
          (throw (ex-info (str "cannot run swamp: " (ex-message e)) {:swamp true})))))
 
 (defn- read!
-  "Runs read-only Swamp command `args` in `repo` and returns its JSON output, nil when it found
-  nothing. Throws what Swamp says on any other failure."
+  "Runs read-only Swamp command `args` in `repo` and returns its JSON output. Throws what Swamp says
+  went wrong otherwise: the `error` of the JSON it prints on stderr, else its last error line."
   [repo & args]
   (let [{:keys [exit out err]} (apply swamp (partial p/shell {:dir repo :env (env {}) :out :string :err :string :continue true})
                                       (concat args ["--repo-dir" repo "--json"]))]
-    (cond (zero? exit) (json/parse-string out true)
-          (str/includes? err "not_found") nil
-          :else (throw (ex-info (error-of err) {:swamp true})))))
+    (if (zero? exit)
+      (json/parse-string out true)
+      (throw (ex-info (or (:error (try (json/parse-string err true) (catch Exception _ nil))) (error-of err))
+                      {:swamp true})))))
 
 (defn machines
   "Returns the machines that have a deploy definition, sorted."
@@ -84,10 +85,15 @@
             (zipmap machines (repeat {}))
             rows)))
 
+(def ^:private history-report "@ramblurr/deploy-history")
+
 (defn runs
-  "Returns the newest runs of `machine`, newest first, as its deploy history report has them."
+  "Returns the newest runs of `machine`, newest first, as its deploy history report has them: none when
+  no method of its definition has written the report yet."
   [repo machine]
-  (vec (get-in (read! repo "report" "get" "@ramblurr/deploy-history" "--model" (definition machine)) [:json :runs])))
+  (try (vec (get-in (read! repo "report" "get" history-report "--model" (definition machine)) [:json :runs]))
+       (catch clojure.lang.ExceptionInfo e
+         (if (= (str "Report not found: " history-report) (ex-message e)) [] (throw e)))))
 
 (def ^:private chrome
   "Lines of a method's own log that the command does not show: where the log is and the method's end,

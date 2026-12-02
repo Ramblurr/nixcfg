@@ -224,10 +224,14 @@
                                                       :let [content (read-json (fs/path (dir d) file))]
                                                       :when content]
                                                   {:model d :name name :content content})}))
+      ;; As Swamp a0b6d948 answers: a definition no method has run for has no report, a JSON error on stderr.
       ["report" "get"]      (let [d (second (drop-while #(not= "--model" %) more))]
-                              (if (seq (runs d))
-                                (println (json/generate-string {:json {:runs (reverse (sort-by :id (runs d)))}}))
-                                (exit! 1 "{\"error\": \"Data not found\", \"code\": \"not_found\"}")))
+                              (cond (fs/exists? (fs/path (dir d) "report-fails"))
+                                    (exit! 1 (json/generate-string {:error "Failed to read data: boom"} {:pretty true}))
+                                    (fs/exists? (fs/path (dir d) "runs.json"))
+                                    (println (json/generate-string {:json {:runs (reverse (sort-by :id (runs d)))}}))
+                                    :else
+                                    (exit! 1 (json/generate-string {:error (str "Report not found: " (first more))} {:pretty true}))))
       (exit! 2 (str "fake swamp cannot " group " " command)))
     (System/exit 0)))
 

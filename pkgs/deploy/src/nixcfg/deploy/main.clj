@@ -431,6 +431,12 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (:error r)     (conj ["error" (:error r)])
     (:collected r) (conj ["collected" (str "by " (get-in r [:collected :by]) " at " (get-in r [:collected :at]))])))
 
+(defn- pmap!
+  "Returns `(f x)` for each of `xs`, computed in parallel. Throws the first exception one of them threw, as
+  it was thrown."
+  [f xs]
+  (mapv #(if (instance? Throwable %) (throw %) %) (pmap #(try (f %) (catch Exception e e)) xs)))
+
 (defn- history!
   "Says the newest `n` runs of target `name`, or of every machine without one."
   [names n]
@@ -438,7 +444,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   (let [repo     (swamp-repo)
         [name]   names
         machines (if name (machines-named repo [name]) (swamp-read #(swamp/machines repo)))
-        runs     (->> (swamp-read #(doall (pmap (fn [m] (swamp/runs repo m)) machines)))
+        runs     (->> (swamp-read #(pmap! (fn [m] (swamp/runs repo m)) machines))
                       (apply concat)
                       (filter #(or (nil? name) (= name (:target %))))
                       (sort-by :id #(compare %2 %1))

@@ -2014,6 +2014,24 @@
         (is (= 75 exit) (str/join "\n" lines))
         (is (re-find #"^deploy-t-peirce: Lock .* timed out after 1000ms$" (str (line lines "busy"))) (str/join "\n" lines))))))
 
+(deftest shows-a-machine-without-history-as-empty
+  (let [{:keys [w]} (swamp-world)]
+    (world/definitions! w "t-dewey" "t-mali")
+    (world/swamp-put! w "t-dewey" "runs.json"
+                      [(assoc (history-run "20261201T100000Z-t-dewey-0001" "t-dewey" "switch" "succeeded" "/a" "/b") :machine "t-dewey")])
+    (world/swamp-put! w "t-mali" "runs.json" [])
+    (testing "history of every machine shows the runs there are, t-peirce having no report and t-mali no runs"
+      (let [{:keys [exit lines]} (world/deploy w ["history"] :env as-agent)]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (= ["20261201T100000Z-t-dewey-0001"] (keep #(second (re-matches #"run +(\S+)" %)) lines)))))
+    (testing "history of a machine with no report is empty"
+      (is (= {:exit 0 :lines ["history   no runs"]} (select-keys (world/deploy w ["history" "t-peirce"] :env as-agent) [:exit :lines]))))
+    (testing "a report Swamp cannot read still fails the command"
+      (spit (str (world/swamp-file w "t-dewey" "report-fails")) "")
+      (let [{:keys [exit lines]} (world/deploy w ["history"] :env as-agent)]
+        (is (= 1 exit))
+        (is (= "Failed to read data: boom" (line lines "swamp")) (str/join "\n" lines))))))
+
 (deftest shows-status-and-history-of-each-machine
   (let [{:keys [w]} (swamp-world)]
     (world/definitions! w "t-dewey")
