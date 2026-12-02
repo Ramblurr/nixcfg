@@ -57,6 +57,7 @@ in
     #./arm.nix
     ./llm.nix
     ./signal-t3-bridge.nix
+    ./swamp-hooks.nix
   ];
 
   assertions = [
