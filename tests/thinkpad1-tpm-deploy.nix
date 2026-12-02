@@ -85,6 +85,10 @@ pkgs.testers.runNixOSTest {
       ];
 
       specialisation.encrypted.configuration = encryptedConfig;
+      specialisation.settings.configuration = {
+        imports = [ encryptedConfig ];
+        environment.etc."tpm-deploy-example".text = "settings changed";
+      };
       specialisation.changedKernel.configuration = {
         imports = [ encryptedConfig ];
         boot.kernelPackages = pkgs.linuxPackages_6_12;
@@ -113,6 +117,7 @@ pkgs.testers.runNixOSTest {
       changedKernel = toplevel "changedKernel";
       changedBootloader = toplevel "changedBootloader";
       rebuiltSystemd = toplevel "rebuiltSystemd";
+      settings = toplevel "settings";
       encryptedCopy =
         tag: extraCommands:
         encrypted.overrideAttrs (old: {
@@ -125,7 +130,6 @@ pkgs.testers.runNixOSTest {
           ${pkgs.jq}/bin/jq ${pkgs.lib.escapeShellArg ''.["org.nixos.bootspec.v1"].kernelParams |= ${filter}''} "$out/boot.json" > boot.json
           mv boot.json "$out/boot.json"
         '';
-      settings = encryptedCopy "settings" "";
       settings2 = encryptedCopy "settings2" "";
       settings3 = encryptedCopy "settings3" "";
       failing = encryptedCopy "failing" "";
@@ -301,6 +305,7 @@ pkgs.testers.runNixOSTest {
       with subtest("settings-changing deployment prepares unattended unlock"):
           machine.succeed("${settings}/thinkpad1-tpm-deploy switch ${settings}")
           check_boot_menu()
+          machine.succeed("grep -Fx 'settings changed' /etc/tpm-deploy-example")
           machine.succeed("test $(readlink -f /run/current-system) = ${settings}")
           for candidate in ["${settings2}", "${settings}"] * 4:
               started = time.monotonic()
@@ -321,6 +326,7 @@ pkgs.testers.runNixOSTest {
           machine.crash()
           machine.wait_for_unit("multi-user.target")
           machine.succeed("grep -F 'init=${settings}/init' /proc/cmdline")
+          machine.succeed("grep -Fx 'settings changed' /etc/tpm-deploy-example")
           machine.succeed("findmnt -n -o SOURCE / | grep /dev/mapper/cryptroot")
       with subtest("known-good rollback survives ordinary generation pruning"):
           machine.succeed("nix-env --profile /nix/var/nix/profiles/system --delete-generations old")
