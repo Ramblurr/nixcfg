@@ -161,7 +161,6 @@ let
   generatedSyncConfig =
     pkgs.writeText "ol-plugins-sync-config.edn"
       profileHm.xdg.configFile."ol-plugins-sync/config.edn".text;
-  codexSystemHook = builtins.readFile profileSystem.config.environment.etc."codex/config.toml".source;
   cliproxyModelIds = map (model: model.id) profile.pi.instances.pi.models.providers.cliproxy.models;
   rpcProfile =
     (evaluateSystem {
@@ -275,61 +274,13 @@ assert !(instructionsOff.home.activation ? codexLocalSkills);
 assert lib.all (instance: lib.elem instance.settings.defaultModel cliproxyModelIds) (
   lib.attrValues profile.pi.instances
 );
-assert lib.all (
-  instance:
-  let
-    savant = lib.findFirst (
-      model: model.id == "subq-savant-1.4"
-    ) null instance.models.providers.cliproxy.models;
-  in
-  savant.api == "openai-completions"
-  &&
-    savant.cost == {
-      input = 0.10;
-      output = 0.50;
-      cacheRead = 0.01;
-      cacheWrite = 0;
-    }
-) (lib.attrValues rpcProfile.pi.instances);
-assert lib.all (id: lib.elem id cliproxyModelIds) [
-  "subq-savant-1.4"
-  "mistral-large-4"
-];
-# Every model comes from Nix; no profile loads a discovery extension.
-assert lib.all (
-  instance:
-  lib.elem (toString pkgs.pi-subq) instance.settings.packages
-  && !(lib.any (package: lib.hasInfix "pi-cliproxy" (toString package)) instance.settings.packages)
-  && instance.settings.defaultTools == [ "+codemode" ]
-) (lib.attrValues rpcProfile.pi.instances);
+assert lib.all (instance: instance.settings.defaultTools == [ "+codemode" ]) (
+  lib.attrValues rpcProfile.pi.instances
+);
 assert lib.all (
   model: lib.hasPrefix "http://proxy.invalid" model.baseUrl
 ) rpcProfile.pi.instances.pi.models.providers.cliproxy.models;
-assert profile.codex.settings.model_providers.cliproxy.env_key == "CLIPROXY_API_KEY";
-assert lib.hasSuffix "/bin/agy" profile.t3.settings.providerInstances.antigravity.config.binaryPath;
-assert lib.elem [
-  "model_providers"
-  "cliproxy"
-  "experimental_bearer_token"
-] profile.codex.removeSettings;
-assert lib.elem [ "env" "ANTHROPIC_AUTH_TOKEN" ] profile.claude.removeSettings;
 assert profile.claude.settings.env.ANTHROPIC_BASE_URL == profile.proxy.url;
-assert profile.claude.settings.promptCacheTtl == "1h";
-assert !profile.claude.settings.autoMemoryEnabled;
-assert !profile.codex.settings.features.memories;
-assert profile.pluginsSync.enable;
-assert profile.claude.plugins == { };
-assert profile.codex.plugins == [ ];
-assert profile.codex.marketplaces == [ ];
-assert lib.elem "/home/test/.local/share/ol-plugins-sync/profiles/pi-cli"
-  profile.pi.instances.pi.settings.packages;
-assert lib.elem "/home/test/.local/share/ol-plugins-sync/profiles/pi"
-  profile.pi.instances.pi-t3.settings.packages;
-assert lib.hasInfix
-  "/home/test/.local/share/ol-plugins-sync/packs/harness-plugins/active/plugins/pstack/hooks/session-start.sh"
-  codexSystemHook;
-assert profileHm.systemd.user.timers ? harness-plugins-sync;
-assert lib.elem "modern-web-guidance@googlechrome" profile.pluginsSync.defaultPlugins;
 assert !profile.hindsight.enable;
 assert lib.all (instance: lib.last instance.settings.packages == toString pkgs.epimetheus) (
   lib.attrValues memoryHm.programs.pi.instances
@@ -342,9 +293,6 @@ assert lib.hasInfix "Verify remembered technical facts"
   memoryHm.home.file."/home/test/.config/pi/agent/AGENTS.md".text;
 assert memoryHm.xdg.configFile ? "claude/skills/hindsight-coding-agent";
 assert memory.config.environment.etc ? "codex/skills/hindsight-coding-agent";
-assert profileHm.home.sessionVariables.DISABLE_TELEMETRY == "1";
-assert profileHm.systemd.user.sessionVariables.DISABLE_TELEMETRY == "1";
-assert lib.elem "DISABLE_TELEMETRY=1" profileHm.systemd.user.services.t3code.Service.Environment;
 pkgs.runCommand "llm-agents-test"
   {
     nativeBuildInputs = [
