@@ -25,7 +25,21 @@ let
         home-manager.users.alice.home.stateVersion = "26.05";
       };
     };
+  unmanaged =
+    (inputs.nixpkgs.lib.nixosSystem {
+      system = pkgs.stdenv.hostPlatform.system;
+      modules = [
+        base
+        { modules.shell.git.credentialCache.enable = false; }
+      ];
+    }).config.home-manager.users.alice;
 in
+assert pkgs.lib.hasInfix (builtins.unsafeDiscardStringContext ''
+  [credential]
+  	helper = "cache --timeout 86400"
+  	helper = "${pkgs.git-credential-oauth}/bin/git-credential-oauth"
+'') unmanaged.xdg.configFile."git/config".text;
+assert !(unmanaged.systemd.user.services ? git-credential-cache);
 pkgs.testers.runNixOSTest {
   name = "git-credential-cache";
   nodes.machine = base;

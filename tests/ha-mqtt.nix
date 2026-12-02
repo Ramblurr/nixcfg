@@ -18,7 +18,7 @@ let
           config = {
             _module.args.pkgs = pkgs;
             networking.hostName = "test-host";
-            modules.users.primaryUser.username = "desktop";
+            modules.users.primaryUser.username = "alice";
             modules.hardware.pipewire.enable = true;
             services.pipewire.pulse.enable = true;
             modules.desktop.services.ha-mqtt = settings;
@@ -32,6 +32,7 @@ let
     mqtt.username = "desktop";
   };
   enabled = evaluate base;
+  disabled = evaluate { };
   tls = evaluate (
     base
     // {
@@ -49,6 +50,8 @@ in
 assert enabled.modules.desktop.services.ha-mqtt.topicPrefix == "ha-mqtt/test-host";
 assert tls.modules.desktop.services.ha-mqtt.mqtt.port == 8883;
 assert lib.all (a: a.assertion) enabled.assertions;
+assert enabled.systemd.user.services.ha-mqtt.unitConfig.ConditionUser == "alice";
+assert !(disabled.systemd.user.services ? ha-mqtt);
 assert lib.all invalid [
   ""
   "prefix/"
