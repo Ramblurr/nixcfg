@@ -1189,6 +1189,35 @@
           (is (= {:outcome "unknown" :systems {:after {:current (world current) :runner {:current runner-b :old runner-a}}}}
                  (select-keys (first (world/records w)) [:outcome :systems]))))))))
 
+(deftest infers-no-failure-before-activation-when-it-recovers-a-run
+  (let [{:keys [w new]} (world-with)
+        dir   (fs/path w "state" "nixcfg-deploy" "direct")
+        leave (fn [id fields]
+                (fs/create-dirs dir)
+                (spit (str (fs/path dir (str id ".json")))
+                      (json/generate-string (merge {:id id :target "peirce" :machine "peirce" :kind "host" :action "switch"
+                                                    :revision {:sha (world/git-rev w "main")} :by {:actor "agent" :label "t3 thread-9"}
+                                                    :path "direct" :reached "prepare" :outcome nil :collected nil}
+                                                   fields))))]
+    (testing "a run whose saved progress never reached activation, with no unit and nothing of it on the machine"
+      (leave "r1" {})
+      (let [result (world/deploy w ["collect" "peirce" "--record-only" "--run-id" "r1" "--target" "peirce"
+                                    "--revision" (world/git-rev w "main")]
+                                 :env as-agent)
+            [disposition _ record] (answer result)
+            line (json/parse-string (last (:lines result)) true)]
+        (is (= ["no-unit" false new] [disposition (:persisted line) (:targetSystem line)]))
+        (is (not (contains? record :outcome)) "collect --record-only gives the evidence, not a verdict"))
+      (is (= "fenced" (first (answer (world/deploy w ["engine-fence" "--machine" "peirce" "--run-id" "r1"])))))
+      (is (= 0 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
+      (is (= "unknown" (:outcome (first (world/records w)))) "--direct collect"))
+    (testing "a run that saved a failure before activation, whose unit is there after all"
+      (leave "r2" {:outcome "failed-before-activation" :finishedAt "2026-12-02T00:00:00Z"})
+      (world/unit! w "peirce" (activation w "switch" "peirce" "r2" :path "direct") :done 0)
+      (is (= ["unknown" "unknown"] ((juxt first #(:outcome (nth % 2))) (observe w "r2"))))
+      (world/deploy w ["--direct" "collect" "peirce"] :env as-agent)
+      (is (= "unknown" (:outcome (second (world/records w))))))))
+
 (deftest collects-nothing-for-casey-unattended
   (let [{:keys [w]} (world-with :target {:approval "casey"})
         desc (activation w "switch" "peirce" "r1")]
