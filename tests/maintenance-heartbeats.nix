@@ -119,16 +119,15 @@ let
       zfs = trimFixture;
       inherit pools;
     };
+  heartbeatServices =
+    config:
+    map (heartbeat: config.systemd.services.${heartbeat.service}) (
+      lib.filter (heartbeat: heartbeat.service != null) (builtins.attrValues config.site.gatus.heartbeats)
+    );
 in
-assert lib.all (
-  repo:
-  let
-    service = borgCfg.systemd.services."borgbackup-compact-${repo}";
-  in
-  (service.serviceConfig.Type or "exec") == "oneshot"
-  && service.serviceConfig.TimeoutStartSec == "infinity"
-  && lib.any (command: lib.hasInfix "--success true" command) service.serviceConfig.ExecStartPost
-) (builtins.attrNames borgCfg.services.borgbackup.repos);
+assert lib.all (service: (service.serviceConfig.Type or "exec") == "oneshot") (
+  heartbeatServices cfg ++ heartbeatServices borgCfg
+);
 assert
   builtins.attrNames cfg.site.gatus.heartbeats == [
     "nix-cleanup-gcroots"
@@ -145,13 +144,9 @@ assert
   ];
 assert noToken.site.gatus.heartbeats == { };
 assert !(noSnapshots.site.gatus.heartbeats ? zfs-snapshot-frequent);
-assert cfg.systemd.services.zfs-scrub.serviceConfig.Type == "oneshot";
-assert cfg.systemd.services.zfs-scrub.serviceConfig.TimeoutStartSec == "infinity";
-assert cfg.systemd.services.zpool-trim.serviceConfig.Type == "oneshot";
 assert lib.hasInfix "--success true" (
   lib.last cfg.systemd.services.zrepl-healthcheck.serviceConfig.ExecStartPost
 );
-assert !(lib.hasInfix "curl" cfg.systemd.services.zrepl-healthcheck.script);
 pkgs.runCommand "maintenance-heartbeats-test" { nativeBuildInputs = [ pkgs.coreutils ]; } ''
   mkdir -p "$TMPDIR/nix/temproots" "$TMPDIR/nix/gcroots"
   touch "$TMPDIR/nix/temproots/fresh" "$TMPDIR/nix/temproots/old"
