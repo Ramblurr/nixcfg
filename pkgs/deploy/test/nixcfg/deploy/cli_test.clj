@@ -342,8 +342,8 @@
   (let [{:keys [w]} (world-with)]
     (spit (str (fs/path w "submit-peirce")) "steal")
     (let [{:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)]
-      (is (= 75 exit) (str/join "\n" lines))
-      (is (= "failed-before-activation" (:outcome (first (world/records w)))))
+      (is (= 1 exit) (str/join "\n" lines))
+      (is (= "unknown" (:outcome (first (world/records w)))) "a lost reply cannot prove this run never started")
       (is (= ["deploy switch peirce run other by t3 thread-8 via swamp" "done"] (unit-files w "peirce"))
           "the other run's unit stays for its owner")
       (is (not (fs/exists? (fs/path w "activations")))))))
@@ -496,3 +496,23 @@
       (is (= 1 exit) (str/join "\n" lines))
       (is (= "r1" (:id (first (world/records w)))))
       (is (= "nixcfg-activate.service is still loaded on peirce" (line lines "collect"))))))
+
+(deftest starts-nothing-without-the-activation-lock
+  (let [{:keys [w]} (world-with)]
+    (fs/create-dirs (fs/path w "m" "peirce" "run" "nixcfg-activate.lock"))
+    (let [{:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)]
+      (is (= 1 exit) (str/join "\n" lines))
+      (is (= "failed-before-activation" (:outcome (first (world/records w)))))
+      (is (not (fs/exists? (fs/path w "activations")))))))
+
+(deftest refuses-as-busy-when-systemd-has-the-unit-at-submission
+  (let [{:keys [w]} (world-with)
+        _    (spit (str (fs/path w "hold-copy")) "")
+        proc (world/start w (into ["switch" "peirce"] direct) :env as-agent)]
+    (while (and (not (fs/exists? (fs/path w "copy-held"))) (.isAlive (:proc proc))) (Thread/sleep 100))
+    (world/unit! w "peirce" "deploy switch peirce run r1 by casey via direct" :running nil)
+    (spit (str (fs/path w "release-copy")) "")
+    (let [{:keys [exit out]} @proc]
+      (is (= 75 exit) out)
+      (is (= "failed-before-activation" (:outcome (first (world/records w)))))
+      (is (= ["deploy switch peirce run r1 by casey via direct" "activating"] (unit-files w "peirce"))))))

@@ -217,7 +217,7 @@
 
 (def ^:private lock-file "/run/nixcfg-activate.lock")
 
-(def ^:private lock (str "exec 9>>" lock-file "\nflock 9\n"))
+(def ^:private lock (str "{ exec 9>>" lock-file " && flock -w 10 9; } || { echo lock-failed; exit 1; }\n"))
 
 (defn- if-run
   "Returns shell text that runs `body` when the Description in `subject` names run `id`."
@@ -264,8 +264,8 @@
 
 (defn- watch!
   "Follows run `id`'s activation unit to its end and returns its final state.
-  `acked?` tells that systemd answered the submission; `seen!` gets its first state."
-  [conn id acked? {:keys [say interrupts]} seen!]
+  `seen!` gets its first state."
+  [conn id {:keys [say interrupts]} seen!]
   (let [stop?   #(>= @interrupts 2)
         machine (:machine conn)]
     (loop [shown 0 deadline (+ (remote/now-ms) remote/reconnect-ms) seen? false]
@@ -280,8 +280,6 @@
           (nil? state) (if (< (remote/now-ms) deadline)
                          (do (Thread/sleep 2000) (recur shown deadline seen?))
                          (fail "unknown" (str "lost " machine "; " unit " may still run there")))
-          (and (not mine?) (not acked?) (not seen?) (run-of state))
-          (fail "failed-before-activation" (str machine " is busy: " (state "Description")) {:exit 75})
           (not mine?) (fail "unknown" (str unit " of this run is gone from " machine))
           (not (#{"active" "failed"} (state "ActiveState")))
           (do (Thread/sleep 2000) (recur (count (:lines state)) (+ (remote/now-ms) remote/reconnect-ms) true))
@@ -337,19 +335,21 @@
   [conn target action steps extra {:keys [say watching] :as io} update!]
   (let [rec   (update! assoc :reached "activate")
         start (remote/now-ms)
-        {:keys [exit err]} (remote/run conn (str lock "systemd-run --unit=" unit
-                                                 " --property=Type=oneshot --property=RemainAfterExit=yes"
-                                                 " --property=StandardOutput=journal --property=StandardError=journal"
-                                                 " --setenv=PATH --no-block --description="
-                                                 (q (str "deploy " action " " (:name target) " run " (:id rec)
-                                                         " by " (get-in rec [:by :label]) " via " (:path rec)))
-                                                 " -- /bin/sh -c " (q (str/replace (unit-script target action steps extra) "$" "$$")))
-                                       {:once? true})]
-    (when-not (#{0 124 255} exit)
-      (fail "failed-before-activation" (str "could not start " unit ": " (str/trim err))
-            {:exit (if (str/includes? err "already") 75 1)}))
+        {:keys [out err]} (remote/run conn (str lock "systemd-run --unit=" unit
+                                                " --property=Type=oneshot --property=RemainAfterExit=yes"
+                                                " --property=StandardOutput=journal --property=StandardError=journal"
+                                                " --setenv=PATH --no-block --description="
+                                                (q (str "deploy " action " " (:name target) " run " (:id rec)
+                                                        " by " (get-in rec [:by :label]) " via " (:path rec)))
+                                                " -- /bin/sh -c " (q (str/replace (unit-script target action steps extra) "$" "$$"))
+                                                "\necho submitted=$?")
+                                      {:once? true})]
+    (cond (str/includes? out "lock-failed")
+          (fail "failed-before-activation" (str "cannot take the activation lock on " (:machine conn)))
+          (and (re-find #"submitted=[1-9]" out) (str/includes? err "already"))
+          (fail "failed-before-activation" (str (:machine conn) " is busy: " (str/trim err)) {:exit 75}))
     (reset! watching (:machine conn))
-    (let [state (try (watch! conn (:id rec) (zero? exit) io #(update! assoc :unit (unit-record %)))
+    (let [state (try (watch! conn (:id rec) io #(update! assoc :unit (unit-record %)))
                      (finally (reset! watching nil)))]
       (update! assoc :unit (unit-record state))
       (say "activate" (seconds start))
@@ -462,7 +462,8 @@
           {:record (update! assoc :outcome outcome :error (or (ex-message e) (str e)) :finishedAt (str (java.time.Instant/now)))
            :exit   (or exit 1)}))
       (finally
-        (when @ended (clear-unit! conn (:id @rec)))
+        (when (and @ended (not (clear-unit! conn (:id @rec))))
+          (say "cleanup" (str unit " is still loaded on " (:machine conn))))
         (remote/close! conn)))))
 
 (defn collect!
