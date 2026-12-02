@@ -21,6 +21,7 @@ assert d.microvm.vms.opencloud-home.evaluatedConfig.config.networking.hostName =
 assert d.modules.zfs.datasets.properties.${stateDataset}.mountpoint == "/var/lib/opencloud-home-vm";
 assert builtins.elem "/var/lib/opencloud-home-vm"
   d.systemd.services."microvm@opencloud-home".unitConfig.AssertPathIsMountPoint;
+assert !(builtins.elem "zfs-mount.service" d.systemd.services."microvm@opencloud-home".bindsTo);
 assert hasSelection "rpool/encrypted/safe/vms<" d.services.zrepl.settings.jobs;
 assert hasSelection "tank2<" (
   builtins.filter (job: job.name == "mali_snap") m.services.zrepl.settings.jobs

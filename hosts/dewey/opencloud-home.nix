@@ -16,10 +16,7 @@ in
   microvm.vms.opencloud-home.evaluatedConfig = nodes.opencloud-home;
 
   modules = {
-    zfs.datasets = {
-      properties.${dataset}.mountpoint = stateDir;
-      services.${dataset} = [ "microvm@opencloud-home" ];
-    };
+    zfs.datasets.properties.${dataset}.mountpoint = stateDir;
     services = {
       onepassword-systemd-credentials.microvmSecrets.opencloud-home = {
         IDM_ADMIN_PASSWORD = "op://home-ops-prod/opencloud-home/admin-password";
@@ -40,6 +37,14 @@ in
           });
         };
       };
+    };
+  };
+  systemd.services."microvm@opencloud-home" = {
+    requires = [ "zfs-datasets.service" ];
+    after = [ "zfs-datasets.service" ];
+    unitConfig = {
+      AssertPathIsMountPoint = [ stateDir ];
+      RequiresMountsFor = [ stateDir ];
     };
   };
   systemd.tmpfiles.rules = [
