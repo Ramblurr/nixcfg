@@ -167,6 +167,14 @@ in
 
     systemd.services.tailscaled.environment.SSL_CERT_DIR = "${tls.trustDirectory pkgs tls.certificate}";
 
+    systemd.services."user@${toString cfg.user.uid}" = {
+      restartIfChanged = false;
+      serviceConfig.LogFilterPatterns = [
+        "~^Flow [0-9]+ \\(TCP connection \\(spliced\\)\\): shutdown\\(\\) on HOST$"
+        "~^: Transport endpoint is not connected$"
+      ];
+    };
+
     services.keepalived = {
       enable = true;
       enableScriptSecurity = true;
