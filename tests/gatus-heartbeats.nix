@@ -75,6 +75,8 @@ assert
 assert
   builtins.head enabled.systemd.services.example-job.serviceConfig.ExecStartPost
   == "${pkgs.coreutils}/bin/true";
+assert lib.hasPrefix "${lib.getExe heartbeatPackage} report " environmentFileReporterCommand;
+assert lib.hasInfix "'Git Archive (dewey)'" environmentFileReporterCommand;
 assert !(lib.hasInfix "--token-file" environmentFileReporterCommand);
 assert
   environmentFileEnabled.systemd.services.example-job.serviceConfig.EnvironmentFile
