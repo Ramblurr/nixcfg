@@ -442,6 +442,26 @@
     (is (= {:current old :profile old} (get-in record [:systems :after])))
     (is (= [] (world/records w)))))
 
+(deftest leaves-a-casey-target-alone-unattended
+  (let [{:keys [w]} (world-with :target {:approval "casey"})
+        desc (activation w "switch" "peirce" "r1")]
+    (world/unit! w "peirce" desc :done 0)
+    (doseq [[label result] [["engine" (engine w "peirce" "r2")]
+                            ["collect" (world/deploy w ["collect" "peirce" "--record-only" "--run-id" "r1"] :env {"DEPLOY_BY" "casey"})]
+                            ["engine-clear" (world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" "r1" "--approval" "casey"])]
+                            ["engine-fence" (world/deploy w ["engine-fence" "--machine" "peirce" "--run-id" "r2" "--approval" "casey"])]]]
+      (testing label
+        (is (= "needs-casey" (first (answer result))))
+        (is (= 2 (:exit result)))))
+    (is (not-any? #(str/starts-with? % "ssh ") (world/log-lines w)))
+    (is (= [desc "done"] (unit-files w "peirce")))
+    (is (= [] (fenced-runs w)))
+    (is (= [] (world/records w)))
+    (testing "with Casey at a terminal, it goes ahead"
+      (is (= ["fenced" "r2" nil 0]
+             (answer (world/deploy w ["engine-fence" "--machine" "peirce" "--run-id" "r2" "--approval" "casey"] :tty? true))))
+      (is (= ["r2"] (fenced-runs w))))))
+
 (deftest ends-every-engine-command-with-its-disposition
   (testing "a busy machine"
     (let [{:keys [w]} (world-with)]

@@ -31,6 +31,8 @@ For the Swamp method, each ending with a JSON disposition line
   engine-clear    Clear a run's ended activation unit once its record is stored.
   engine-fence    Refuse a run any later activation, unless it has one already.
   collect M --record-only    Read a leftover activation without clearing it.
+On a target that needs Casey (engine-clear and engine-fence: --approval casey),
+each answers needs-casey without a terminal and connects to nothing.
 
 Options
   --direct        Deploy without Swamp: no Swamp lock, no Swamp record.
@@ -44,7 +46,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (def changes #{"switch" "boot" "test" "dry-activate" "install" "rollback"})
 
 (def spec
-  (merge (zipmap [:reason :rev :max-jobs :cores :target-json :action :run-id :by :actor :revision :path :machine :ssh]
+  (merge (zipmap [:reason :rev :max-jobs :cores :target-json :action :run-id :by :actor :revision :path :machine :ssh :approval]
                  (repeat {}))
          {:direct {:coerce :boolean} :record-only {:coerce :boolean} :show-trace {:coerce :boolean}
           :help {:alias :h :coerce :boolean}}))
@@ -213,6 +215,20 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                 0 (map vector ts approval)))
       (do (when (= action "diff") (doseq [t ts] (say "target" (:name t)) (engine/diff! t say))) 0))))
 
+(defn- attended?
+  "Returns whether this process has a controlling terminal, as it has when started at one, even
+  through Swamp, which gives an engine command no terminal input."
+  []
+  (try (.close (java.io.FileInputStream. "/dev/tty")) true (catch Exception _ false)))
+
+(defn- unattended-casey
+  "Answers `needs-casey` for run `run-id` when `approval` is Casey's and nobody started this at a
+  terminal, as for a scheduled sweep. Returns nil otherwise."
+  [approval what run-id]
+  (when (and (= "casey" approval) (not (attended?)))
+    (say "refused" (str what " needs Casey"))
+    (answer "needs-casey" run-id nil)))
+
 (def ^:private outcome-dispositions
   {"succeeded" "succeeded" "failed" "failed" "failed-before-activation" "failed" "unknown" "unknown"})
 
@@ -222,22 +238,24 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   [{{:keys [target-json action run-id by actor revision path reason]} :opts}]
   (when-not (:sha (some-> revision (json/parse-string true)))
     (stop! 1 "error" "engine needs --revision with the deployed commit's sha"))
-  (let [target (json/parse-string (slurp target-json) true)
-        record (engine/new-record target action {:id run-id :by {:actor (or actor "agent") :label by}
-                                                 :rev (json/parse-string revision true)
-                                                 :path (or path "swamp") :reason reason})
-        {:keys [record exit disposition]} (engine/run-target! target action record
-                                                              (make-io say #(println (json/generate-string {:progress %})) false))]
-    (answer (or disposition (if (= 75 exit) "busy" (outcome-dispositions (:outcome record)))) run-id record exit)))
+  (let [target (json/parse-string (slurp target-json) true)]
+    (or (unattended-casey (:approval target) (:name target) run-id)
+        (let [record (engine/new-record target action {:id run-id :by {:actor (or actor "agent") :label by}
+                                                       :rev (json/parse-string revision true)
+                                                       :path (or path "swamp") :reason reason})
+              {:keys [record exit disposition]} (engine/run-target! target action record
+                                                                    (make-io say #(println (json/generate-string {:progress %})) false))]
+          (answer (or disposition (if (= 75 exit) "busy" (outcome-dispositions (:outcome record)))) run-id record exit)))))
 
 (defn- engine-clear
   "Clears the ended activation unit of a run whose record the Swamp method has stored. Answers
   `cleared` when no unit of that run is left: cleared, none loaded, or another run's."
-  [{{:keys [machine ssh run-id]} :opts}]
+  [{{:keys [machine ssh run-id approval]} :opts}]
   (when-not (and machine run-id) (stop! 1 "error" "engine-clear needs --machine and --run-id"))
-  (let [result (engine/clear! machine (or ssh machine) run-id)]
-    (say "cleanup" (if result (name result) "unknown"))
-    (answer (case result (:cleared :absent :foreign) "cleared" :running "busy" :kept "failed" "unknown") run-id nil)))
+  (or (unattended-casey approval machine run-id)
+      (let [result (engine/clear! machine (or ssh machine) run-id)]
+        (say "cleanup" (if result (name result) "unknown"))
+        (answer (case result (:cleared :absent :foreign) "cleared" :running "busy" :kept "failed" "unknown") run-id nil))))
 
 (defn- collect [machine]
   (let [by     (who)
@@ -268,15 +286,16 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   "Refuses run `run-id` any later submission on the machine, so that the Swamp method may record it as
   never activated. Answers `fenced`, or with a unit of the run there, `busy` while it runs, else the
   unit's verdict for the caller to collect."
-  [{{:keys [machine ssh run-id]} :opts}]
+  [{{:keys [machine ssh run-id approval]} :opts}]
   (when-not (and machine run-id) (stop! 1 "error" "engine-fence needs --machine and --run-id"))
-  (let [result (engine/fence! machine (or ssh machine) run-id)]
-    (say "fence" (case result
-                   :fenced "no activation of this run can start now"
-                   :running "the run's activation is running"
-                   (:ended-active :ended-failed) "the run's activation has ended; collect it"
-                   "cannot tell whether the run has an activation"))
-    (answer (case result :fenced "fenced" :running "busy" :ended-failed "failed" "unknown") run-id nil)))
+  (or (unattended-casey approval machine run-id)
+      (let [result (engine/fence! machine (or ssh machine) run-id)]
+        (say "fence" (case result
+                       :fenced "no activation of this run can start now"
+                       :running "the run's activation is running"
+                       (:ended-active :ended-failed) "the run's activation has ended; collect it"
+                       "cannot tell whether the run has an activation"))
+        (answer (case result :fenced "fenced" :running "busy" :ended-failed "failed" "unknown") run-id nil))))
 
 (defn- collect-record
   "Reads the activation unit a dead run left on machine M for the Swamp method, and leaves it loaded.
@@ -284,10 +303,11 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   the machine runs for run `--run-id`. Writes no direct record."
   [{[machine] :args {:keys [run-id]} :opts}]
   (when-not machine (stop! 1 "error" "collect --record-only needs a machine"))
-  (let [[host] (targets (revision nil) [machine])
-        {:keys [disposition run-id record]} (engine/collect! host {:target-for #(first (targets %2 [%1] true)) :record-for read-direct}
-                                                             {:say say :record-only? true :run-id run-id})]
-    (answer disposition run-id record)))
+  (let [[host] (targets (revision nil) [machine])]
+    (or (unattended-casey (:approval host) machine run-id)
+        (let [{:keys [disposition run-id record]} (engine/collect! host {:target-for #(first (targets %2 [%1] true)) :record-for read-direct}
+                                                                   {:say say :record-only? true :run-id run-id})]
+          (answer disposition run-id record)))))
 
 (def ^:private engine-commands {"engine" engine-entry "engine-clear" engine-clear "engine-fence" engine-fence})
 
