@@ -547,13 +547,17 @@
 
 (defn diff!
   "Copies `target`'s system to its machine and reports the version changes
-  against the system it runs."
+  against the system it runs. Throws when it cannot compare them."
   [target say]
   (let [conn (remote/connect (:machine target) (:ssh target))
         out  (get-in target [:system :out])]
     (try
       (remote/copy! conn [out])
-      (let [running (:current (snapshot conn target nil))]
-        (say "running" (or running "unknown"))
-        (doseq [line (or (seq (changes conn running out)) ["none"])] (say "changes" line)))
+      (let [running (or (:current (snapshot conn target nil))
+                        (fail "failed" (str "cannot read the running system of " (:name target))))]
+        (say "running" running)
+        (doseq [line (or (seq (filter #(str/includes? % "→")
+                                      (str/split-lines (remote/exec! conn (str "nix store diff-closures " (q running) " " (q out))))))
+                         ["none"])]
+          (say "changes" line)))
       (finally (remote/close! conn)))))

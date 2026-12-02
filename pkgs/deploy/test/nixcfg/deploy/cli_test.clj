@@ -443,3 +443,19 @@
               :systems {:after {:current sys-b :runner {:current runner-b :old runner-a}}}}
              (select-keys record [:id :target :machine :kind :action :revision :startedAt :by :path :reached
                                   :outcome :systems]))))))
+
+(deftest fails-a-diff-it-cannot-make
+  (testing "a diff it can make succeeds"
+    (let [{:keys [w old]} (world-with)
+          {:keys [exit lines]} (world/deploy w ["diff" "peirce"] :env as-agent)]
+      (is (= [0 old "hello: 1.0 → 1.1"] [exit (line lines "running") (line lines "changes")]))))
+  (testing "the guest's running system cannot be read"
+    (let [{:keys [w]} (guest-world)]
+      (fs/delete (fs/path w "m" "vm-g" "run" "current-system"))
+      (let [{:keys [exit lines]} (world/deploy w ["diff" "g"] :env as-agent)]
+        (is (= 1 exit) (str/join "\n" lines)))))
+  (testing "the closure diff fails"
+    (let [{:keys [w]} (world-with)]
+      (spit (str (fs/path w "diff-fails")) "")
+      (let [{:keys [exit lines]} (world/deploy w ["diff" "peirce"] :env as-agent)]
+        (is (= 1 exit) (str/join "\n" lines))))))
