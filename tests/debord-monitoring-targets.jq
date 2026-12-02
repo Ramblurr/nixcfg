@@ -19,6 +19,10 @@ $want[0] as $want
       | "\($job): scrapes \(addresses($job)), not \($host)'s zrepl metrics port \($want.zreplPort)"),
     (select(addresses("zrepl_rsyncnet") != [$want.rsyncnetRelay])
       | "zrepl_rsyncnet: scrapes \(addresses("zrepl_rsyncnet")), not Mali's rsync.net metrics relay \($want.rsyncnetRelay)"),
+    ($want.zreplSources[] | ("zrepl_" + .) as $job | select(addresses($job) | index($want.rsyncnetRelay))
+      | "zrepl_rsyncnet: relay \($want.rsyncnetRelay) is also \($job)'s endpoint"),
+    ($want.upsAndBmcHost | to_entries[] | select(hosts(.key) != [.value])
+      | "\(.key): scrapes \(hosts(.key)), not \(.value)"),
     ($want.localAddresses | to_entries[] | select(addresses(.key) != [.value])
       | "\(.key): scrapes \(addresses(.key)), not \(.value)"),
     ($want.selectors[] | . as $selector

@@ -131,6 +131,10 @@ let
       "mali"
     ];
     rsyncnetRelay = "mali.mgmt.${cfg.repo.secrets.global.domain.home}:${toString rsyncnetRelayPort}";
+    upsAndBmcHost = {
+      nut = "mali";
+      ipmi = "mali";
+    };
     exporterPorts = {
       node = exporters.node.port;
       smartd = exporters.smartctl.port;
