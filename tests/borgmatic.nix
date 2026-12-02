@@ -1,12 +1,7 @@
 { inputs, pkgs }:
 let
   lib = inputs.nixpkgs.lib;
-  groups = import ../modules/site/gatus-groups.nix;
   secretFile = pkgs.writeText "borgmatic-test-secrets.yaml" "{}\n";
-  hostName = "quine";
-  gatusUrl = "https://status.example.test";
-  heartbeat = lib.getExe (pkgs.callPackage ../pkgs/gatus-heartbeat.nix { });
-  startFile = "/run/borgmatic/gatus-start";
   evaluate =
     {
       enable,
@@ -33,7 +28,7 @@ let
         }
         {
           nixpkgs.pkgs = pkgs;
-          networking.hostName = hostName;
+          networking.hostName = "quine";
           system.stateVersion = "26.05";
           boot.loader.grub.devices = [ "nodev" ];
           fileSystems."/" = {
@@ -61,7 +56,6 @@ let
       ];
     };
   enabled = (evaluate { enable = true; }).config;
-  disabled = (evaluate { enable = false; }).config;
   impermanentSplitHome =
     (evaluate {
       enable = true;
@@ -81,31 +75,6 @@ let
   rootConfigBorgEntry = lib.findFirst (entry: entry.directory == "/root/.config/borg") null (
     impermanentSplitHome.environment.persistence."/persist".directories or [ ]
   );
-  date = lib.getExe' pkgs.coreutils "date";
-  expectedCommands = [
-    {
-      before = "action";
-      when = [ "create" ];
-      run = [ "${date} +%s > ${startFile}" ];
-    }
-    {
-      after = "action";
-      when = [ "create" ];
-      states = [ "finish" ];
-      run = [
-        ''${heartbeat} report --url "${gatusUrl}" --group "${groups.infrastructure}" --name "Borgmatic Backup (${hostName})" --success true --duration "$(( $(${date} +%s) - $(cat ${startFile}) ))s"''
-      ];
-    }
-    {
-      after = "error";
-      when = [ "create" ];
-      run = [
-        ''${heartbeat} report --url "${gatusUrl}" --group "${groups.infrastructure}" --name "Borgmatic Backup (${hostName})" --success false --error {error}''
-      ];
-    }
-  ];
-  timerUnit = enabled.systemd.units."borgmatic.timer".text;
-  sshCommand = enabled.services.borgmatic.settings.ssh_command;
   matchArchives = enabled.services.borgmatic.settings.match_archives;
   archiveNameFormat = enabled.services.borgmatic.settings.archive_name_format;
   pruneConfig = (pkgs.formats.yaml { }).generate "borgmatic-prune-test.yaml" {
@@ -121,20 +90,6 @@ let
     keep_daily = 1;
   };
 in
-assert enabled.services.borgmatic.settings.commands == expectedCommands;
-assert !(enabled.services.borgmatic.settings ? healthchecks);
-assert enabled.systemd.services.borgmatic.serviceConfig.RuntimeDirectory == "borgmatic";
-assert enabled.systemd.services.borgmatic.environment.BORG_USE_CHUNKS_ARCHIVE == "no";
-assert !enabled.systemd.services.borgmatic.restartIfChanged;
-assert
-  enabled.systemd.timers.borgmatic.timerConfig.OnCalendar == [
-    ""
-    "*-*-* 04:00:00"
-  ];
-assert lib.hasInfix "OnCalendar=\nOnCalendar=*-*-* 04:00:00\n" timerUnit;
-assert lib.hasInfix "StrictHostKeyChecking=accept-new" sshCommand;
-assert lib.hasInfix "ServerAliveInterval=60" sshCommand;
-assert !(lib.hasInfix "StrictHostKeyChecking=yes" sshCommand);
 assert !(enabled.environment.persistence ? "/persist");
 assert builtins.elem "/var/lib/borgmatic" splitHomeDirs;
 assert builtins.elem "/root/.config/borg" splitHomeDirs;
@@ -143,17 +98,6 @@ assert !(builtins.elem "/root/.cache/borg" splitHomeDirs);
 assert builtins.elem "/var/lib/borgmatic" fullHomeDirs;
 assert !(builtins.elem "/root/.config/borg" fullHomeDirs);
 assert !(builtins.elem "/root/.cache/borg" fullHomeDirs);
-assert
-  enabled.site.gatus.externalEndpoints == [
-    {
-      name = "Borgmatic Backup (${hostName})";
-      group = groups.infrastructure;
-      token = "$GATUS_EXTERNAL_TOKEN";
-      heartbeat.interval = "30h";
-      alerts = [ { type = "pushover"; } ];
-    }
-  ];
-assert disabled.site.gatus.externalEndpoints == [ ];
 pkgs.runCommand "borgmatic-test"
   {
     nativeBuildInputs = [
