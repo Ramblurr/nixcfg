@@ -17,10 +17,16 @@ in
   };
 
   services.prometheus.exporters = lib.genAttrs exporters (name: {
+    listenAddress = hostMgmtAddress;
     firewallRules = ''
       iifname "mgmt" ip saddr ${debordMgmtAddress}/32 ip daddr ${hostMgmtAddress} tcp dport ${
         toString config.services.prometheus.exporters.${name}.port
       } accept comment "${name}-exporter for Debord"
     '';
+  });
+
+  systemd.services = lib.genAttrs (map (name: "prometheus-${name}-exporter") exporters) (_: {
+    wants = [ "network-online.target" ];
+    after = [ "network-online.target" ];
   });
 }
