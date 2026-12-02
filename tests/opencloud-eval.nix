@@ -46,25 +46,35 @@ let
     ];
   };
   rejects =
-    extra:
+    message: extra:
     let
       changed = configuration.extendModules { modules = [ extra ]; };
     in
-    lib.any (a: !a.assertion) changed.config.assertions;
+    lib.any (a: !a.assertion && a.message == message) changed.config.assertions;
   c = configuration.config;
   alphaExecStartPre = c.virtualisation.quadlet.containers.opencloud-alpha.serviceConfig.ExecStartPre;
   officeWait = lib.findFirst (lib.hasInfix "-wait-for-office") null alphaExecStartPre;
 in
 assert lib.all (a: a.assertion) c.assertions;
 assert officeWait != null;
-assert rejects { modules.services.opencloud.instances.beta.uid = lib.mkForce 3101; };
-assert rejects { modules.services.opencloud.instances.beta.subIds.start = lib.mkForce 160000; };
-assert rejects { modules.services.opencloud.instances.beta.subIds.start = lib.mkForce 1000; };
-assert rejects { modules.services.opencloud.instances.beta.ports.app = lib.mkForce 9200; };
-assert rejects {
+assert rejects "OpenCloud instances require distinct users, UIDs and GIDs." {
+  modules.services.opencloud.instances.beta.uid = lib.mkForce 3101;
+};
+assert rejects "OpenCloud instances require non-overlapping subordinate ID ranges." {
+  modules.services.opencloud.instances.beta.subIds.start = lib.mkForce 160000;
+};
+assert rejects
+  "OpenCloud subordinate ID ranges must start at 100000 or above, clear of login UIDs and GIDs."
+  {
+    modules.services.opencloud.instances.beta.subIds.start = lib.mkForce 1000;
+  };
+assert rejects "OpenCloud published ports must be distinct." {
+  modules.services.opencloud.instances.beta.ports.app = lib.mkForce 9200;
+};
+assert rejects "OpenCloud writable roots must be absolute, distinct and non-overlapping." {
   modules.services.opencloud.instances.beta.dataMount = lib.mkForce "/mnt/alpha/child";
 };
-assert rejects {
+assert rejects "OpenCloud writable roots must be absolute, distinct and non-overlapping." {
   modules.services.opencloud.instances.beta.stateDir =
     lib.mkForce "/var/lib/other/../opencloud-alpha";
 };
