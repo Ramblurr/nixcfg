@@ -169,6 +169,8 @@
                                                 (when reason ["--reason" reason])))
             record (some-> (:record answer) (assoc :approval approval))]
         (when record (store-run! definition record))
+        (when (fs/exists? (fs/path (dir definition) "extra-disposition"))
+          (say (str "disposition " (json/generate-string {:disposition "succeeded" :runId id :record nil}))))
         (engine-lines engine ["engine-clear" "--machine" (:machine target) "--ssh" (:ssh target) "--run-id" id])
         (fs/delete-if-exists (fs/path (dir definition) "inflight.json"))
         (answer! {:disposition (:disposition answer "failed") :runId id :record record

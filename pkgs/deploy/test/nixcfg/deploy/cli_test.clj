@@ -1780,12 +1780,19 @@
 
 (deftest exits-with-the-method-disposition
   (testing "each answer of the method"
-    (doseq [[answer exit label] [["failed" 1 "error"] ["unknown" 1 "error"] ["busy" 75 "busy"] ["needs-casey" 2 "refused"]]]
+    (doseq [[answer exit label] [["failed" 1 "error"] ["unknown" 1 "error"] ["busy" 75 "busy"] ["needs-casey" 2 "refused"]
+                                 ["cleared" 1 "error"] ["fenced" 1 "error"] ["no-unit" 1 "error"]]]
       (let [{:keys [w]} (swamp-world)]
         (world/swamp-put! w "t-peirce" "answer" answer)
         (let [{:keys [lines] :as result} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
           (is (= exit (:exit result)) answer)
           (is (= (str "forced " answer) (line lines label)) (str/join "\n" lines))))))
+  (testing "a method that prints a second disposition line is an error, whatever either says"
+    (let [{:keys [w]} (swamp-world)]
+      (spit (str (world/swamp-file w "t-peirce" "extra-disposition")) "")
+      (let [{:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
+        (is (= 1 exit) (str/join "\n" lines))
+        (is (= "Swamp's deploy method printed 2 disposition lines; it prints one" (line lines "error"))))))
   (testing "an activation that fails is the method's failed run"
     (let [{:keys [w]} (swamp-world :new-opts {:exit 42})
           {:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent)]

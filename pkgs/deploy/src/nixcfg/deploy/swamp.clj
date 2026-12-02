@@ -125,24 +125,25 @@
   for the machine's lock. Passes each line the method logs to `on-line`, and says when it holds the lock.
   Swamp runs in a process group of its own and writes to files, so it finishes the method and records
   it even when this command ends first. Returns `{:exit :disposition :error}`: Swamp's exit code, the
-  method's disposition line parsed, if it printed one, and what Swamp said went wrong."
+  method's disposition line parsed, if it printed one, and what Swamp said went wrong. Throws when the
+  method printed more than one disposition line."
   [repo machine method input {:keys [timeout-ms skip-reports? say on-line]}]
   (let [dir (fs/create-temp-dir {:prefix "deploy-swamp."})
         [file out err] (for [n ["input.json" "out" "err"]] (fs/file dir n))]
     (doseq [f [dir file out err]] (.deleteOnExit (fs/file f)))
     (try
       (when input (spit file (json/generate-string input)))
-      (let [proc        (apply p/process {:dir     repo
-                                          :env     (env {"SWAMP_LOCK_TIMEOUT_MS" (str timeout-ms)})
-                                          :in      ""
-                                          :out     :write :out-file out
-                                          :err     :write :err-file err}
-                                 "bash" "--noprofile" "--norc" "-c" own-group "bash"
-                                 "swamp" "behavior" "run" (definition machine) method "--no-color"
-                                 (concat (when input ["--literal-inputs" "--input-file" (str file)])
-                                         (when skip-reports? ["--skip-reports"])
-                                         ["--repo-dir" repo]))
-            disposition (atom nil)]
+      (let [proc         (apply p/process {:dir repo
+                                           :env (env {"SWAMP_LOCK_TIMEOUT_MS" (str timeout-ms)})
+                                           :in  ""
+                                           :out :write :out-file out
+                                           :err :write :err-file err}
+                                  "bash" "--noprofile" "--norc" "-c" own-group "bash"
+                                  "swamp" "behavior" "run" (definition machine) method "--no-color"
+                                  (concat (when input ["--literal-inputs" "--input-file" (str file)])
+                                          (when skip-reports? ["--skip-reports"])
+                                          ["--repo-dir" repo]))
+            dispositions (atom [])]
         (follow! out proc
                  (fn [line]
                    (cond
@@ -151,12 +152,14 @@
                      :else
                      (when-let [text (second (re-matches #" {6,}(\S.*)" line))]
                        (if-let [answer (second (re-matches #"disposition (\{.*\})\s*" text))]
-                         (reset! disposition (json/parse-string answer true))
+                         (swap! dispositions conj (json/parse-string answer true))
                          (when-not (re-matches chrome text) (on-line text)))))))
         (let [{:keys [exit]} @proc
               err            (slurp err)]
+          (when (< 1 (count @dispositions))
+            (throw (ex-info (str "Swamp's " method " method printed " (count @dispositions) " disposition lines; it prints one") {})))
           {:exit        exit
-           :disposition @disposition
+           :disposition (first @dispositions)
            :error       (cond (zero? exit) nil
                               (= 127 exit) "cannot run swamp: not found"
                               :else (error-of err))}))

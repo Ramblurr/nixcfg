@@ -89,6 +89,10 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   "The exit code of each answer an engine command ends with."
   {"succeeded" 0 "cleared" 0 "fenced" 0 "no-unit" 0 "failed" 1 "unknown" 1 "needs-casey" 2 "busy" 75})
 
+(def ^:private method-exits
+  "The exit code of a Swamp method's answer, by its disposition: any but these is 1."
+  {"succeeded" 0 "needs-casey" 2 "busy" 75})
+
 (defn- answer
   "Returns an engine command's answer: as `:line`, its `disposition` of run `run-id` with run `record`
   and the `:facts` of the machine, and as `:exit`, `exit`, by default the disposition's.
@@ -339,7 +343,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (cond
       disposition (do (when (and (nil? (:record disposition)) (:reason disposition))
                         (say (case (:disposition disposition) "busy" "busy" "needs-casey" "refused" "error") (:reason disposition)))
-                      (get dispositions (:disposition disposition) 1))
+                      (get method-exits (:disposition disposition) 1))
       (= 75 exit) (say-lock-busy repo m error again)
       :else       (do (say "swamp" error)
                       (say "next" (str "if Swamp is broken: " again " --direct --reason \"...\""))
@@ -493,7 +497,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                            answer (:disposition disposition)
                            why    (str m ": " (or (:reason disposition) answer))]
                        (cond (= "succeeded" answer)           0
-                             (#{"busy" "needs-casey"} answer) (do (say "deferred" why) (dispositions answer))
+                             (#{"busy" "needs-casey"} answer) (do (say "deferred" why) (method-exits answer))
                              disposition                      (do (say "failed" why) 1)
                              (= 75 exit)                      (say-lock-busy repo m error "deploy import")
                              :else                            (do (say "swamp" (str m ": " error)) 1)))))]
