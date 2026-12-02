@@ -568,3 +568,14 @@
     (testing "a repeat finds the old runner booted and leaves it running"
       (is (= 0 (:exit (rollback))))
       (is (= ["restart g"] (str/split-lines (slurp (str (fs/path w "vm-starts")))))))))
+
+(deftest keeps-each-finding-seen-while-units-settle
+  (let [running ["loaded" "active" "running"]
+        failed  ["loaded" "failed" "failed"]
+        before  (assoc world/healthy "web.service" failed "slow.service" running)
+        {:keys [w]} (world-with :units before
+                                :new-opts {:samples [(assoc before "slow.service" ["loaded" "activating" "start"])]
+                                           :units   (assoc before "web.service" ["bad-setting" "failed" "failed"])})
+        {:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)]
+    (is (= 1 exit) (str/join "\n" lines))
+    (is (= "bad unit files: web.service" (line lines "error")))))

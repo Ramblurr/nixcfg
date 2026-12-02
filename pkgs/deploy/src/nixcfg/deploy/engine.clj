@@ -185,21 +185,24 @@
         sockets))
 
 (defn unit-checks
-  "Compares unit states `before` and `after` a change. A unit of `left-stopped`
-  that an active socket of `sockets` can start again is not flagged."
-  [before after left-stopped sockets]
-  (let [watched (remove #(re-find ignored (key %)) after)
+  "Compares unit states `before` and `after` a change. A unit failed or with a
+  bad unit file in `after` or in an `earlier` sample is flagged. A unit of
+  `left-stopped` that an active socket of `sockets` can start again is not."
+  [before after left-stopped sockets & [earlier]]
+  (let [watch   #(remove (fn [[u]] (re-find ignored u)) %)
+        watched (watch after)
+        seen    (mapcat watch (cons after earlier))
         failed  (fn [units] (set (for [[u s] units :when (= "failed" (:active s))] u)))]
-    {:newFailedUnits (sort (set/difference (failed watched) (failed before)))
+    {:newFailedUnits (sort (set/difference (failed seen) (failed before)))
      :stoppedUnits   (sort (for [[u s] watched
                                  :when (and (left-stopped u) (= "inactive" (:active s))
                                             (not (#{"not-found" "masked"} (:load s)))
                                             (not (socket-starts? sockets after u)))]
                              u))
-     :badLoadStates  (sort (for [[u s] watched
-                                 :when (and (#{"bad-setting" "error"} (:load s))
-                                            (not= (:load s) (get-in before [u :load])))]
-                             u))}))
+     :badLoadStates  (sort (set (for [[u s] seen
+                                      :when (and (#{"bad-setting" "error"} (:load s))
+                                                 (not= (:load s) (get-in before [u :load])))]
+                                  u)))}))
 
 (defn verify-failures
   "Returns a line for each expectation the snapshot `after` does not meet."
@@ -365,21 +368,18 @@
       state)))
 
 (defn- settled-snapshot
-  "Snapshots until units that ran before settle and a running guest answers, up to
-  90 s. A unit seen failed or with a bad unit file in any snapshot keeps that state."
+  "Snapshots until units that ran before settle and a running guest answers, up
+  to 90 s. Returns the last snapshot with the units of the others as `:earlier`."
   [conn target out before]
   (let [deadline (+ (remote/now-ms) 90000)]
-    (loop [broken {}]
-      (let [snap   (snapshot conn target out)
-            broken (merge (into {} (filter (fn [[_ s]] (or (= "failed" (:active s)) (#{"bad-setting" "error"} (:load s))))
-                                           (:units snap)))
-                          broken)]
+    (loop [earlier []]
+      (let [snap (snapshot conn target out)]
         (if (and (< (remote/now-ms) deadline)
                  (or (some #(transitional (get-in snap [:units % :active]))
                            (for [[u s] (:units before) :when (= "running" (:sub s))] u))
                      (and (guest? target) (= "active" (:vm snap)) (nil? (:current snap)))))
-          (do (Thread/sleep 3000) (recur broken))
-          (update snap :units merge broken))))))
+          (do (Thread/sleep 3000) (recur (conj earlier (:units snap))))
+          (assoc snap :earlier earlier))))))
 
 (defn- shown-units [conn units]
   (when (seq units)
@@ -398,7 +398,7 @@
         units    (merge (:units after) (shown-units conn (remove (:units after) stopped)))
         sockets  (when (seq stopped)
                    (json/parse-string (remote/exec! conn "systemctl list-sockets --all --output=json") true))
-        checks   (assoc (unit-checks (:units before) units stopped sockets)
+        checks   (assoc (unit-checks (:units before) units stopped sockets (:earlier after))
                         :rebootPending (and host? (#{"switch" "boot"} action) (:reboot? after)))
         diff     (if (= action "rollback")
                    (changes conn (get-in before [:runner :toplevel]) (get-in after [:runner :toplevel]) false)
