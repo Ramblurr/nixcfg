@@ -62,8 +62,14 @@ let
 in
 assert failedAssertions full == [ ];
 assert failedAssertions minimal == [ ];
-assert failedAssertions halfOnepassword != [ ];
-assert failedAssertions halfBroker != [ ];
+assert
+  failedAssertions halfOnepassword == [
+    "modules.services.ts-egress.onepassword injects secrets only into decrypted flows and needs ca.enable."
+  ];
+assert
+  failedAssertions halfBroker == [
+    "modules.services.ts-egress.broker names op:// secrets and needs onepassword.url."
+  ];
 assert unit.serviceConfig.SupplementaryGroups == [ "ts-broker-clients" ];
 assert config.users.groups ? ts-broker-clients;
 assert minimal.config.systemd.services.ts-egress.serviceConfig.SupplementaryGroups == [ ];
