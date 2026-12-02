@@ -100,6 +100,14 @@ pkgs.testers.runNixOSTest {
     def state(name):
         return machine.succeed(f"systemctl show -p ActiveState --value '{name}'").strip()
 
+    parent = machine.succeed(
+        "systemd-escape --path --suffix=device /sys/subsystem/net/devices/vlan-svc"
+    ).strip()
+
+    def parent_jobs():
+        jobs = [line.split() for line in machine.succeed("systemctl list-jobs --no-legend").splitlines()]
+        return [job[0] for job in jobs if job[1] == parent]
+
     with subtest("the MACVTAP setup waits while the parent link is missing"):
         machine.wait_until_succeeds("systemctl is-failed systemd-networkd-wait-online.service", timeout=120)
         machine.fail("ip link show vlan-svc")
@@ -108,6 +116,8 @@ pkgs.testers.runNixOSTest {
         assert state("microvm@ward.service") != "active"
 
     with subtest("a switch while the parent link is missing completes"):
+        jobs = parent_jobs()
+        assert jobs, "nothing waits for the missing parent device"
         started = time.monotonic()
         status, output = machine.execute(
             "timeout 300 /run/booted-system/specialisation/changed/bin/switch-to-configuration test 2>&1"
@@ -117,6 +127,7 @@ pkgs.testers.runNixOSTest {
         print(f"switch: status {status} after {elapsed:.1f}s")
         assert status != 124 and elapsed < 60, f"switch status {status} after {elapsed:.1f}s"
         machine.succeed("test -e /etc/changed")
+        assert parent_jobs() == jobs, "the switch returned only once the parent device job ended"
 
     with subtest("a manual guest start while the parent link is missing returns"):
         started = time.monotonic()
@@ -130,10 +141,7 @@ pkgs.testers.runNixOSTest {
         machine.fail("ip link show vlan-svc")
         machine.succeed("ip link add trunk0 type dummy")
         machine.wait_until_succeeds("ip link show vlan-svc")
-        alias = machine.succeed(
-            "systemd-escape --path --suffix=device /sys/subsystem/net/devices/vlan-svc"
-        ).strip()
-        machine.wait_until_succeeds(f"systemctl is-active '{alias}'", timeout=30)
+        machine.wait_until_succeeds(f"systemctl is-active '{parent}'", timeout=30)
         machine.wait_until_succeeds(f"systemctl is-active {unit}", timeout=60)
         machine.succeed("ip link show svc-ward")
         machine.wait_until_succeeds("systemctl is-active microvm@ward.service", timeout=120)
