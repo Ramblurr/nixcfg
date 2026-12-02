@@ -1,0 +1,76 @@
+(ns nixcfg.deploy.engine-test
+  (:require
+   [clojure.test :refer [deftest is testing]]
+   [nixcfg.deploy.engine :as engine]))
+
+(defn- units [m] (update-vals m (fn [[load active sub]] {:load load :active active :sub sub})))
+
+(defn- checks [before after switch-lines sockets]
+  (let [{:keys [started left-stopped]} (engine/switched-units switch-lines)
+        live? #(or (started %) (= "active" (get-in after [% :active])))]
+    (engine/unit-checks before after left-stopped (partial engine/socket-starts? sockets live?))))
+
+(def running ["loaded" "active" "running"])
+
+(deftest flags-only-what-the-change-broke
+  (let [before (units {"a.service" running "b.service" ["loaded" "failed" "failed"] "c.service" running})]
+    (is (= {:newFailedUnits ["c.service"] :stoppedUnits [] :badLoadStates []}
+           (checks before (units {"a.service" running "b.service" ["loaded" "failed" "failed"]
+                                  "c.service" ["loaded" "failed" "failed"]})
+                   [] [])))))
+
+(deftest flags-a-unit-file-that-turned-bad
+  (is (= {:newFailedUnits [] :stoppedUnits [] :badLoadStates ["user@3007.service"]}
+         (checks (units {"user@3007.service" running})
+                 (units {"user@3007.service" ["bad-setting" "active" "running"]})
+                 [] [])))
+  (testing "a unit already bad before is not flagged again"
+    (is (= [] (:badLoadStates (checks (units {"x.service" ["error" "inactive" "dead"]})
+                                      (units {"x.service" ["error" "inactive" "dead"]})
+                                      [] []))))))
+
+(deftest flags-units-the-switch-stopped-and-left-stopped
+  (let [before (units {"user@3007.service" running "web.service" running})]
+    (is (= ["user@3007.service"]
+           (:stoppedUnits (checks before
+                                  (units {"user@3007.service" ["loaded" "inactive" "dead"]
+                                          "web.service" running})
+                                  ["stopping the following units: user@3007.service, web.service"
+                                   "starting the following units: web.service"]
+                                  []))))
+    (testing "removed, masked and dry-run units are not stopped units"
+      (is (= [] (:stoppedUnits (checks before
+                                       (units {"user@3007.service" ["not-found" "inactive" "dead"]
+                                               "web.service" ["masked" "inactive" "dead"]})
+                                       ["stopping the following units: user@3007.service, web.service"
+                                        "would stop the following units: x.service"]
+                                       [])))))))
+
+(deftest lets-a-live-socket-start-a-stopped-service-again
+  (let [before (units {"cups.service" running "op@1-2.service" running})
+        after  (units {"cups.service" ["loaded" "inactive" "dead"] "cups.socket" ["loaded" "active" "listening"]
+                       "op@1-2.service" ["loaded" "inactive" "dead"] "op.socket" ["loaded" "active" "listening"]})]
+    (is (= [] (:stoppedUnits (checks before after
+                                     ["stopping the following units: cups.service, op@1-2.service"]
+                                     [{:unit "cups.socket" :activates "cups.service"}
+                                      {:unit "op.socket" :activates nil}]))))
+    (testing "a dead socket does not excuse its service"
+      (is (= ["cups.service"]
+             (:stoppedUnits (checks before (assoc after "cups.socket" {:load "loaded" :active "inactive" :sub "dead"})
+                                    ["stopping the following units: cups.service"]
+                                    [{:unit "cups.socket" :activates ["cups.service"]}])))))))
+
+(deftest ignores-sessions-and-its-own-unit
+  (is (= {:newFailedUnits [] :stoppedUnits [] :badLoadStates []}
+         (checks {}
+                 (units {"session-4.scope" ["loaded" "failed" "failed"]
+                         "nixcfg-activate.service" ["loaded" "failed" "failed"]
+                         "run-u12.service" ["loaded" "failed" "failed"]})
+                 [] []))))
+
+(deftest plans-each-action
+  (is (= [:hot-switch :install] (engine/plan {:name "g" :kind "guest" :activation "microvm-hot"} "switch")))
+  (is (= [:install :restart] (engine/plan {:name "w" :kind "guest" :activation "microvm-restart"} "switch")))
+  (is (= "ward cannot test: it has no hot switch; it runs a new system only after a restart"
+         (ex-message (try (engine/plan {:name "ward" :kind "guest" :activation "microvm-restart"} "test")
+                          (catch Exception e e))))))

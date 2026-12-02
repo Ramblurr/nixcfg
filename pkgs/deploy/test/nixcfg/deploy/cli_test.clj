@@ -1,0 +1,261 @@
+(ns nixcfg.deploy.cli-test
+  (:require
+   [babashka.fs :as fs]
+   [babashka.process :as p]
+   [clojure.string :as str]
+   [clojure.test :refer [deftest is testing]]
+   [nixcfg.deploy.fake-world :as world]))
+
+(def as-agent {"T3CODE_THREAD_ID" "thread-1"})
+
+(def direct ["--direct" "--reason" "swamp is down"])
+
+(defn- world-with
+  "A world where machine `peirce` runs `old` and its target builds `new`."
+  [& {:keys [new-opts target]}]
+  (let [w   (world/create)
+        old (world/system! w "old")
+        new (apply world/system! w "new" (mapcat identity new-opts))]
+    (world/machine! w "peirce" old)
+    (world/targets! w [(merge (world/host-target "peirce" new) target)])
+    {:w w :old old :new new}))
+
+(defn- labelled? [lines]
+  (every? #(re-matches #"[A-Za-z]{1,9} +\S.*" %) lines))
+
+(defn- line [lines label] (some #(when (str/starts-with? % (str (format "%-9s" label) " ")) (subs % 10)) lines))
+
+(deftest help-evaluates-nothing
+  (let [{:keys [w]} (world-with)
+        {:keys [exit out]} (world/deploy w ["--help"])]
+    (is (= 0 exit))
+    (is (str/starts-with? out "Usage: deploy"))
+    (is (empty? (world/log-lines w)))))
+
+(deftest refuses-to-change-without-direct
+  (let [{:keys [w]} (world-with)]
+    (is (= {:exit 1 :lines ["refused   the Swamp path is not built yet; use --direct --reason"]}
+           (select-keys (world/deploy w ["switch" "peirce"] :env as-agent) [:exit :lines])))
+    (is (= {:exit 1 :lines ["refused   --direct needs --reason \"...\""]}
+           (select-keys (world/deploy w ["switch" "peirce" "--direct"] :env as-agent) [:exit :lines])))
+    (is (empty? (world/log-lines w)))))
+
+(deftest refuses-an-unknown-deployer
+  (let [{:keys [w]} (world-with)]
+    (is (= {:exit 1 :lines ["refused   cannot tell who is deploying; set DEPLOY_BY"]}
+           (select-keys (world/deploy w (into ["switch" "peirce"] direct)) [:exit :lines])))))
+
+(deftest checks-the-revision
+  (let [{:keys [w]} (world-with)]
+    (testing "a commit off main is refused"
+      (is (= {:exit 1 :lines ["refused   side is not a commit of main"]}
+             (select-keys (world/deploy w ["build" "peirce" "--rev" "side"]) [:exit :lines]))))
+    (testing "an older commit of main is built at that commit"
+      (let [{:keys [exit lines]} (world/deploy w ["build" "peirce" "--rev" "main~1"])]
+        (is (= 0 exit))
+        (is (re-matches #"[0-9a-f]{8} \d{4}-\d\d-\d\d one" (line lines "revision")))
+        (is (some #(str/includes? % (str "?rev=" (world/git-rev w "main~1") "#deployTargets.peirce"))
+                  (world/log-lines w)))))))
+
+(deftest refuses-a-checkout-without-targets
+  (let [{:keys [w]} (world-with)]
+    (spit (str (fs/path w "no-targets")) "")
+    (is (= "this checkout cannot deploy (no deployTargets output)"
+           (line (:lines (world/deploy w ["build" "peirce"])) "error")))))
+
+(deftest switches-a-host
+  (let [{:keys [w new]} (world-with)
+        {:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)
+        [record] (world/records w)]
+    (is (= 0 exit) (str/join "\n" lines))
+    (is (labelled? lines))
+    (is (= "hello: 1.0 → 1.1" (line lines "changes")))
+    (is (= {:target  "peirce" :machine "peirce" :kind "host" :action "switch"
+            :by      {:actor "agent" :label "t3 thread-1"} :approval nil :path "direct" :reason "swamp is down"
+            :reached "done" :outcome "succeeded" :error nil :collected nil
+            :checks  {:newFailedUnits [] :stoppedUnits [] :badLoadStates [] :rebootPending false}
+            :changes ["hello: 1.0 → 1.1"]
+            :systems {:after {:current new :profile new}}}
+           (-> (select-keys record [:target :machine :kind :action :by :approval :path :reason :reached :outcome
+                                    :error :collected :checks :changes :systems])
+               (update :systems select-keys [:after]))))
+    (is (= "nixcfg-activate.service" (get-in record [:unit :name])))))
+
+(deftest reports-an-activation-failure-after-the-unit-started
+  (let [{:keys [w old]} (world-with :new-opts {:exit 42})
+        {:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)
+        [record] (world/records w)]
+    (is (= 1 exit))
+    (is (= "failed" (line lines "result")))
+    (is (= {:reached "activate" :outcome "failed"
+            :unit    {:name "nixcfg-activate.service" :result "exit-code" :exitStatus 42}
+            :systems {:before {:current old :profile old}}}
+           (-> (select-keys record [:reached :outcome :unit :systems])
+               (update :unit dissoc :invocationId))))))
+
+(deftest reports-a-failure-before-activation
+  (let [{:keys [w]} (world-with)]
+    (spit (str (fs/path w "copy-fails")) "")
+    (let [{:keys [exit]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)]
+      (is (= 1 exit))
+      (is (= [{:reached "prepare" :outcome "failed-before-activation" :unit nil}]
+             (map #(select-keys % [:reached :outcome :unit]) (world/records w))))
+      (is (not (fs/exists? (fs/path w "activations")))))))
+
+(deftest refuses-a-busy-machine
+  (let [{:keys [w]} (world-with)]
+    (world/unit! w "peirce" "deploy switch peirce run r1 by casey via swamp" :running nil)
+    (let [{:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)]
+      (is (= 75 exit))
+      (is (= "peirce is busy: deploy switch peirce run r1 by casey via swamp" (line lines "error")))
+      (is (not (fs/exists? (fs/path w "activations")))))))
+
+(deftest refuses-a-leftover-activation-and-collects-it
+  (let [{:keys [w old]} (world-with)]
+    (world/unit! w "peirce" "deploy switch peirce run r1 by t3 thread-9 via swamp" :done 0)
+    (let [{:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)]
+      (is (= 75 exit))
+      (is (= "deploy --direct collect peirce" (line lines "next"))))
+    (testing "collect needs --direct"
+      (is (= 1 (:exit (world/deploy w ["collect" "peirce"] :env as-agent)))))
+    (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "peirce"] :env as-agent)
+          collected (some #(when (= "r1" (:id %)) %) (world/records w))]
+      (is (= 0 exit))
+      (is (= "unknown" (line lines "result")))
+      (is (= {:id "r1" :target "peirce" :machine "peirce" :action "switch" :by {:label "t3 thread-9"} :path "swamp"
+              :outcome "unknown" :systems {:after {:current old :profile old}}}
+             (select-keys collected [:id :target :machine :action :by :path :outcome :systems])))
+      (is (some? (get-in collected [:collected :at]))))
+    (testing "the unit is gone, so the next deploy runs"
+      (is (= "no leftover activation on peirce"
+             (line (:lines (world/deploy w ["--direct" "collect" "peirce"] :env as-agent)) "collect")))
+      (is (= 0 (:exit (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)))))))
+
+(deftest addams-needs-casey
+  (let [{:keys [w]} (world-with :target {:approval "casey"})]
+    (doseq [args [(into ["switch" "peirce"] direct) ["diff" "peirce"]]]
+      (is (= {:exit 2 :lines ["revision" "refused   peirce needs Casey" "next      ask Casey to run this deploy of peirce"]}
+             (-> (world/deploy w args :env as-agent)
+                 (select-keys [:exit :lines])
+                 (update-in [:lines 0] #(subs % 0 8))))))
+    (is (not-any? #(str/starts-with? % "nix build") (world/log-lines w)))))
+
+(deftest fails-a-switch-that-breaks-units
+  (doseq [[label opts expected]
+          [["a unit file turned bad"
+            {:units (assoc world/healthy "user@3007.service" ["bad-setting" "active" "running"])}
+            "bad unit files: user@3007.service"]
+           ["a running unit the switch stopped"
+            {:lines ["stopping the following units: user@3007.service"]
+             :units (assoc world/healthy "user@3007.service" ["loaded" "inactive" "dead"])}
+            "stopped units: user@3007.service"]]]
+    (testing label
+      (let [{:keys [w]} (world-with :new-opts opts)
+            {:keys [exit lines]} (world/deploy w (into ["switch" "peirce"] direct) :env as-agent)]
+        (is (= 1 exit))
+        (is (= expected (line lines "error")))
+        (is (= "failed" (:outcome (first (world/records w)))))))))
+
+(deftest ignores-a-stop-that-a-live-socket-undoes
+  (let [{:keys [w]} (world-with :new-opts {:lines ["stopping the following units: cups.service"]
+                                           :units (assoc world/healthy
+                                                         "cups.service" ["loaded" "inactive" "dead"]
+                                                         "cups.socket" ["loaded" "active" "listening"])})]
+    (spit (str (fs/path w "m" "peirce" "sockets.json")) "[{\"unit\":\"cups.socket\",\"activates\":\"cups.service\"}]")
+    (is (= 0 (:exit (world/deploy w (into ["switch" "peirce"] direct) :env as-agent))))))
+
+(deftest rides-out-ssh-drops
+  (let [{:keys [w]} (world-with)]
+    (spit (str (fs/path w "down-peirce")) "2")
+    (is (= 0 (:exit (world/deploy w (into ["switch" "peirce"] direct) :env as-agent))))))
+
+(deftest activates-this-machine-through-sudo-and-the-unit
+  (let [w   (world/create)
+        old (world/system! w "old")
+        new (world/system! w "new")]
+    (world/machine! w world/local-host old)
+    (world/targets! w [(world/host-target world/local-host new)])
+    (let [{:keys [exit lines]} (world/deploy w (into ["test" world/local-host] direct) :env as-agent)]
+      (is (= 0 exit) (str/join "\n" lines))
+      (is (= "skipped; quine is this machine" (line lines "copy")))
+      (is (not-any? #(str/starts-with? % "ssh ") (world/log-lines w)))
+      (is (some #(str/includes? % "systemd-run --unit=nixcfg-activate.service") (world/log-lines w))))))
+
+(deftest stops-at-the-first-failed-target
+  (let [w   (world/create)
+        old (world/system! w "old")
+        bad (world/system! w "bad" :exit 1)
+        new (world/system! w "new")]
+    (world/machine! w "mali" old)
+    (world/machine! w "peirce" old)
+    (world/targets! w [(world/host-target "mali" bad) (world/host-target "peirce" new)])
+    (is (= 1 (:exit (world/deploy w (into ["switch" "mali" "peirce"] direct) :env as-agent))))
+    (is (= ["mali switch bad"] (str/split-lines (slurp (str (fs/path w "activations"))))))
+    (is (= 1 (count (filter #(str/starts-with? % "nix build") (world/log-lines w)))))))
+
+(defn- guest-world
+  "A world where guest `g` runs on VM host `dewey` and its runner has an old one."
+  []
+  (let [w     (world/create)
+        host  (world/system! w "host")
+        sys-a (world/system! w "guest-a")
+        sys-b (world/system! w "guest-b")
+        state (fs/path w "microvms" "g")]
+    (world/machine! w "dewey" host)
+    (world/machine! w "vm-g" sys-b)
+    (doseq [[runner sys] [["runner-a" sys-a] ["runner-b" sys-b]]]
+      (fs/create-dirs (fs/path w runner "bin"))
+      (spit (str (fs/path w runner "bin" "microvm-run")) (str "exec qemu -append 'init=" sys "/init'\n")))
+    (fs/create-dirs state)
+    (doseq [[link to] [["current" "runner-b"] ["old" "runner-a"] ["booted" "runner-b"]]]
+      (fs/create-sym-link (fs/path state link) (fs/path w to)))
+    (fs/create-sym-link (fs/path state "toplevel") sys-b)
+    (world/targets! w [{:schema 1 :name "g" :kind "guest" :machine "dewey" :ssh "dewey" :approval "agent"
+                        :activation "microvm-hot" :program nil
+                        :system {:out sys-b :drv (str sys-b ".drv")}
+                        :guest {:vsock "vm-g" :stateDir (str (fs/path w "microvms"))
+                                :switch {:out "/x/switch" :drv "/x/switch.drv"}
+                                :install {:out "/x/install" :drv "/x/install.drv"}}}])
+    {:w w :state state :runner-a (str (fs/path w "runner-a")) :runner-b (str (fs/path w "runner-b"))
+     :sys-a sys-a}))
+
+(deftest rolls-a-guest-back-once
+  (let [{:keys [w state runner-a runner-b sys-a]} (guest-world)
+        rollback #(world/deploy w (into ["rollback" "g"] direct) :env as-agent)
+        first-run (rollback)]
+    (is (= 0 (:exit first-run)) (:out first-run))
+    (is (= [runner-b runner-a] [(line (:lines first-run) "from") (line (:lines first-run) "to")]))
+    (is (= [runner-a runner-b sys-a]
+           (map #(str (fs/read-link (fs/path state %))) ["current" "old" "toplevel"])))
+    (testing "a repeat keeps the same pin and changes nothing"
+      (let [again (rollback)]
+        (is (= 0 (:exit again)) (:out again))
+        (is (= [runner-b (str runner-a " (already current)")] [(line (:lines again) "from") (line (:lines again) "to")]))
+        (is (= [runner-a runner-b] (map #(str (fs/read-link (fs/path state %))) ["current" "old"])))
+        (is (= ["restart g"] (str/split-lines (slurp (str (fs/path w "vm-starts"))))))))))
+
+(deftest refuses-what-a-target-cannot-do
+  (let [{:keys [w]} (world-with)]
+    (is (= "peirce cannot install: it is a host; install applies only to guests"
+           (line (:lines (world/deploy w (into ["install" "peirce"] direct) :env as-agent)) "error")))
+    (is (= "peirce cannot rollback: host rollback needs the Swamp deploy history, which is not built yet"
+           (line (:lines (world/deploy w (into ["rollback" "peirce"] direct) :env as-agent)) "error")))
+    (is (not-any? #(str/starts-with? % "nix build") (world/log-lines w)))))
+
+(deftest stops-watching-only-on-a-second-interrupt
+  (let [{:keys [w]} (world-with :new-opts {:hold? true})
+        proc    (world/start w (into ["switch" "peirce"] direct) :env as-agent)
+        started (fs/path w "started")
+        signal! #(p/shell "kill" "-INT" (str (.pid (:proc proc))))]
+    (while (not (fs/exists? started)) (Thread/sleep 100))
+    (Thread/sleep 2500)
+    (signal!)
+    (Thread/sleep 2500)
+    (is (.isAlive (:proc proc)) "the first interrupt does not stop the run")
+    (signal!)
+    (let [{:keys [exit out]} @proc
+          lines (str/split-lines out)]
+      (is (= 1 exit))
+      (is (= "activation keeps running on peirce; Ctrl-C again to stop watching" (line lines "interrupt")))
+      (is (= "unknown" (:outcome (first (world/records w)))))
+      (is (= "activating\n" (slurp (str (fs/path w "m" "peirce" "unit" "state"))))))))

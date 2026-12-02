@@ -109,6 +109,7 @@ let
       inherit (pkgs) deploy;
     };
     deploy-targets = import ../tests/deploy-targets.nix { inherit pkgs; };
+    fleet-deploy = import ../tests/fleet-deploy.nix { inherit pkgs; };
     deploy-user = import ../tests/deploy-user.nix { inherit inputs pkgs; };
     userborn-persistence = import ../tests/userborn-persistence.nix { inherit pkgs; };
     userborn-persistence-stable = import ../tests/userborn-persistence.nix {

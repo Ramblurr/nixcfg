@@ -1,0 +1,198 @@
+(ns nixcfg.deploy.fake-world
+  "A fake fleet for driving the `deploy` command: a git checkout, fake nix,
+  ssh, sudo and systemd commands, and machine state under one directory."
+  (:require
+   [babashka.fs :as fs]
+   [babashka.process :as p]
+   [cheshire.core :as json]
+   [clojure.string :as str]))
+
+(def local-host "quine")
+
+(def ^:private rewrite
+  (str "sed \"s#$W/m/[^/]*/run/#/run/#g; s#$W/m/[^/]*/profiles/#/nix/var/nix/profiles/#g;"
+       " s#/run/#$W/m/$m/run/#g; s#/nix/var/nix/profiles/#$W/m/$m/profiles/#g\""))
+
+(def ^:private scripts
+  {"bin/uname"  (str "echo " local-host)
+   "bin/ssh"    (str "while :; do case \"$1\" in -o) shift 2;; -n) shift;; *) break;; esac; done\n"
+                     "[ \"$1\" != -O ] || exit 0\n"
+                     "host=${1#root@}; shift; [ \"$1\" != -- ] || shift\n"
+                     "echo \"ssh $host $*\" >> $W/log\n"
+                     "n=$(cat $W/down-$host 2>/dev/null || echo 0)\n"
+                     "if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > $W/down-$host; exit 255; fi\n"
+                     "case $host in *-lan) m=${host%-lan};; *) m=$host;; esac\n"
+                     "export MACHINE=$m PATH=$W/remote-bin:$PATH\n"
+                     "exec sh -c \"$(printf '%s' \"$*\" | " rewrite ")\"")
+   "bin/sudo"   (str "echo \"sudo $*\" >> $W/log\n"
+                     "m=" local-host "\n"
+                     "export MACHINE=$m PATH=$W/remote-bin:$PATH\n"
+                     "exec bash -c \"$(printf '%s' \"$3\" | " rewrite ")\"")
+   "bin/nix"    (str "echo \"nix $*\" >> $W/log\n"
+                     "case \"$1\" in\n"
+                     "eval)\n"
+                     "  [ ! -e $W/no-targets ] || { echo \"error: flake 'x' does not provide attribute 'deployTargets'\" >&2; exit 1; }\n"
+                     "  case \"$2\" in *#deployTargets) cat $W/targets/names.json;; *) cat $W/targets/${2##*.}.json;; esac;;\n"
+                     "build)\n"
+                     "  [ ! -e $W/build-fails ] || exit 1\n"
+                     "  for a; do case $a in *^out) echo \"${a%.drv^out}\";; esac; done;;\n"
+                     "copy) [ ! -e $W/copy-fails ] || { echo 'error: copy failed' >&2; exit 1; };;\n"
+                     "store) echo 'hello: 1.0 → 1.1';;\n"
+                     "esac")
+   "remote-bin/nix-env"
+   "ln -sfn \"$4\" \"$2\""
+   "remote-bin/systemd-run"
+   (str "d=$W/m/$MACHINE/unit\n"
+        "[ ! -e $d/state ] || { echo 'Unit nixcfg-activate.service was already loaded' >&2; exit 1; }\n"
+        "mkdir -p $d\n"
+        "while [ \"$1\" != -- ]; do case \"$1\" in --description=*) printf '%s' \"${1#--description=}\" > $d/desc;; esac; shift; done\n"
+        "shift\n"
+        "script=$(printf '%s' \"$3\" | sed 's/[$][$]/\\x01/g')\n"
+        "case $script in *'$'*) echo 'systemd would expand a $ in the command' >&2; exit 1;; esac\n"
+        "set -- \"$1\" \"$2\" \"$(printf '%s' \"$script\" | sed 's/\\x01/$/g')\"\n"
+        "echo inv-$$ > $d/inv; echo activating > $d/state\n"
+        "( \"$@\" > $d/log 2>&1; echo $? > $d/status; echo done > $d/state ) >/dev/null 2>&1 </dev/null &\n")
+   "remote-bin/journalctl"
+   "[ \"$1\" = --sync ] || cat $W/m/$MACHINE/unit/log 2>/dev/null; true"
+   "remote-bin/systemctl"
+   (str "d=$W/m/$MACHINE/unit\n"
+        "props() {\n"
+        "  if [ ! -e $d/state ]; then printf 'LoadState=not-found\\nActiveState=inactive\\nResult=success\\nExecMainStatus=0\\nInactiveExitTimestampMonotonic=0\\n'; return; fi\n"
+        "  printf 'Description=%s\\nInvocationID=%s\\nLoadState=loaded\\nInactiveExitTimestampMonotonic=1\\n' \"$(cat $d/desc)\" \"$(cat $d/inv)\"\n"
+        "  case \"$(cat $d/state)/$(cat $d/status 2>/dev/null)\" in\n"
+        "    activating/*) printf 'ActiveState=activating\\nResult=success\\nExecMainStatus=0\\n';;\n"
+        "    done/0) printf 'ActiveState=active\\nResult=success\\nExecMainStatus=0\\n';;\n"
+        "    *) printf 'ActiveState=failed\\nResult=exit-code\\nExecMainStatus=%s\\n' \"$(cat $d/status)\";;\n"
+        "  esac\n"
+        "}\n"
+        "case \"$1 $2 $3\" in\n"
+        "'show -p InvocationID') cat $d/inv 2>/dev/null || echo;;\n"
+        "'show -p Id,LoadState,ActiveState,SubState') shift 4; for u; do printf 'Id=%s\\nLoadState=not-found\\nActiveState=inactive\\nSubState=dead\\n\\n' \"$u\"; done;;\n"
+        "'show -p '*) props;;\n"
+        "'list-units '*) cat $W/m/$MACHINE/units.json;;\n"
+        "'list-sockets '*) cat $W/m/$MACHINE/sockets.json 2>/dev/null || echo '[]';;\n"
+        "'stop '*|'reset-failed '*) [ \"$(cat $d/state 2>/dev/null)\" = activating ] || rm -rf $d;;\n"
+        "'is-active '*) echo active;;\n"
+        "'restart '*|'start '*) n=${2#microvm@}; n=${n%.service}; cd $W/microvms/$n;"
+        " ln -sfn \"$(readlink current)\" booted; ln -sfn \"$(readlink toplevel)\" $W/m/vm-$n/run/current-system;"
+        " echo \"$1 $n\" >> $W/vm-starts;;\n"
+        "esac")})
+
+(defn- write-script! [file body]
+  (fs/create-dirs (fs/parent file))
+  (spit (str file) (str "#!/bin/sh\n" body "\n"))
+  (fs/set-posix-file-permissions file "rwxr-xr-x"))
+
+(defn- sh! [dir & args]
+  (apply p/shell {:dir (str dir) :out :string :err :string} args))
+
+(defn units-json
+  "Returns `systemctl list-units --output=json` text for unit states, given
+  as `{unit [load active sub]}`."
+  [units]
+  (json/generate-string (for [[u [load active sub]] units] {:unit u :load load :active active :sub sub})))
+
+(def healthy {"sshd.service" ["loaded" "active" "running"]})
+
+(defn system!
+  "Creates a fake NixOS system named `name` and returns its path. `opts`:
+  `:exit` of its switch, `:lines` it prints, `:units` it leaves behind, and
+  `:hold?` to wait for the file `release` before it finishes."
+  [w name & {:keys [exit lines units hold?]}]
+  (let [dir (fs/path w "sys" name)]
+    (write-script! (fs/path dir "bin" "switch-to-configuration")
+                   (str "echo \"$MACHINE $1 " name "\" >> $W/activations\n"
+                        (when hold? "touch $W/started; while [ ! -e $W/release ]; do sleep 0.1; done\n")
+                        (str/join (for [l lines] (str "echo '" l "'\n")))
+                        (when units (str "cat " dir "/units.json > $W/m/$MACHINE/units.json\n"))
+                        "case $1 in switch|test) ln -sfn " dir " $W/m/$MACHINE/run/current-system;; esac\n"
+                        "exit " (or exit 0)))
+    (when units (spit (str (fs/path dir "units.json")) (units-json units)))
+    (doseq [f ["kernel" "initrd" "kernel-params"]] (spit (str (fs/path dir f)) "k"))
+    (str dir)))
+
+(defn machine!
+  "Creates machine `m` running `system`."
+  [w m system]
+  (let [dir (fs/path w "m" m)]
+    (fs/create-dirs (fs/path dir "run"))
+    (fs/create-dirs (fs/path dir "profiles"))
+    (doseq [link ["run/current-system" "run/booted-system" "profiles/system"]]
+      (fs/create-sym-link (fs/path dir link) system))
+    (spit (str (fs/path dir "units.json")) (units-json healthy))))
+
+(defn host-target [name system & {:as more}]
+  (merge {:schema 1 :name name :kind "host" :machine name :ssh name :approval "agent"
+          :activation "nixos" :program nil :guest nil
+          :system {:out system :drv (str system ".drv")}}
+         more))
+
+(defn targets!
+  "Writes the evaluated `targets` the fake nix returns."
+  [w targets]
+  (fs/create-dirs (fs/path w "targets"))
+  (spit (str (fs/path w "targets" "names.json")) (json/generate-string (map :name targets)))
+  (doseq [t targets] (spit (str (fs/path w "targets" (str (:name t) ".json"))) (json/generate-string t))))
+
+(defn unit!
+  "Leaves an activation unit on machine `m`: `:running`, or `:done` with `status`."
+  [w m description state status]
+  (let [d (fs/path w "m" m "unit")]
+    (fs/create-dirs d)
+    (spit (str (fs/path d "desc")) description)
+    (spit (str (fs/path d "inv")) "inv-old")
+    (spit (str (fs/path d "log")) "activating the configuration...\n")
+    (spit (str (fs/path d "state")) (if (= state :running) "activating" "done"))
+    (when status (spit (str (fs/path d "status")) (str status)))))
+
+(defn create
+  "Creates a fake world and returns its directory. The checkout `repo` has a
+  `main` with two commits and a branch `side` with one more."
+  []
+  (let [w    (str (fs/create-temp-dir {:prefix "deploy-world."}))
+        _    (.addShutdownHook (Runtime/getRuntime) (Thread. #(fs/delete-tree w)))
+        repo (fs/path w "repo")
+        git  (fn [& args] (apply sh! repo "git" "-c" "user.name=t" "-c" "user.email=t@t" args))]
+    (doseq [[file body] scripts] (write-script! (fs/path w file) body))
+    (fs/create-dirs repo)
+    (spit (str (fs/path w "log")) "")
+    (git "init" "-q" "-b" "main")
+    (git "commit" "-q" "--allow-empty" "-m" "one")
+    (git "commit" "-q" "--allow-empty" "-m" "two")
+    (git "checkout" "-q" "-b" "side")
+    (git "commit" "-q" "--allow-empty" "-m" "three")
+    (git "checkout" "-q" "main")
+    w))
+
+(defn git-rev [w ref] (str/trim (:out (sh! (fs/path w "repo") "git" "rev-parse" ref))))
+
+(defn log-lines [w] (remove str/blank? (str/split-lines (slurp (str (fs/path w "log"))))))
+
+(defn start
+  "Starts the `deploy` command in the world's checkout without waiting for it."
+  [w args & {:keys [env]}]
+  (apply p/process {:dir       (str (fs/path w "repo"))
+                    :extra-env (merge {"W"                w
+                                       "PATH"             (str w "/bin:" (System/getenv "PATH"))
+                                       "XDG_STATE_HOME"   (str w "/state")
+                                       "T3CODE_THREAD_ID" ""
+                                       "DEPLOY_BY"        ""}
+                                      env)
+                    :in        ""
+                    :out       :string
+                    :err       :string}
+         (System/getenv "DEPLOY") args))
+
+(defn deploy
+  "Runs the `deploy` command in the world's checkout. Returns `{:exit :out :err :lines}`."
+  [w args & opts]
+  (let [{:keys [exit out err]} @(apply start w args opts)]
+    {:exit exit :out out :err err :lines (str/split-lines out)}))
+
+(defn records
+  "Returns the direct run records the world's deploys saved, oldest first."
+  [w]
+  (let [dir (fs/path w "state" "nixcfg-deploy" "direct")]
+    (if (fs/exists? dir)
+      (vec (for [f (sort (map str (fs/glob dir "*.json")))] (json/parse-string (slurp f) true)))
+      [])))
