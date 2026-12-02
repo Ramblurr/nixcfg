@@ -269,18 +269,18 @@
 (defn- succeeded? [state] (= ["active" "success" "0"] (map state ["ActiveState" "Result" "ExecMainStatus"])))
 
 (defn- watch!
-  "Follows run `id`'s activation unit to its end and returns its final state with the `:lines` it
-  could read; `seen!` gets its first state. Gives up when the machine is silent, or the unit has not
-  started, for `remote/reconnect-ms`."
+  "Follows run `id`'s activation unit to its end and returns its final state with its output `:lines`,
+  nil when its journal could not be read whole; `seen!` gets its first state. Gives up when the
+  machine is silent, or the unit has not started, for `remote/reconnect-ms`."
   [conn id {:keys [say interrupts]} seen!]
   (let [stop?    #(>= @interrupts 2)
         machine  (:machine conn)
         start-by (+ (remote/now-ms) remote/reconnect-ms)
-        log     (fn [lines state deadline]
-                  (let [more (drop (count lines) (journal conn (state "InvocationID")
-                                                          {:deadline (min deadline (+ (remote/now-ms) 5000)) :give-up? stop?}))]
-                    (doseq [line more] (say "log" line))
-                    (into lines more)))]
+        bounded  (fn [deadline] {:deadline (min deadline (+ (remote/now-ms) 5000)) :give-up? stop?})
+        log      (fn [lines state deadline]
+                   (when-let [all (journal conn (state "InvocationID") (bounded deadline))]
+                     (doseq [line (drop (count lines) all)] (say "log" line))
+                     all))]
     (loop [lines [] deadline start-by seen? false]
       (let [state (try (unit-state conn {:deadline deadline :give-up? stop?})
                        (catch clojure.lang.ExceptionInfo _ nil))
@@ -292,12 +292,13 @@
                          (do (Thread/sleep 2000) (recur lines deadline seen?))
                          (fail "unknown" (str "lost " machine "; " unit " may still run there")))
           (not mine?) (fail "unknown" (str unit " of this run is gone from " machine))
-          (running? state) (let [lines (log lines state deadline)]
+          (running? state) (let [lines (or (log lines state deadline) lines)]
                              (Thread/sleep 2000)
                              (recur lines (+ (remote/now-ms) remote/reconnect-ms) true))
           (ended? state)
-          (do (remote/run conn "journalctl --sync" {:deadline (min deadline (+ (remote/now-ms) 5000)) :give-up? stop? :once? true})
-              (assoc state :lines (log lines state deadline)))
+          (let [synced? (zero? (:exit (remote/run conn "journalctl --sync" (assoc (bounded deadline) :once? true))))
+                all     (log lines state deadline)]
+            (assoc state :lines (when synced? all)))
           (< (remote/now-ms) start-by) (do (Thread/sleep 2000) (recur lines (+ (remote/now-ms) remote/reconnect-ms) true))
           :else (fail "unknown" (str unit " is loaded on " machine " but has not started")))))))
 
@@ -391,17 +392,22 @@
                    :let [p (parse-props block)]]
                [(p "Id") {:load (p "LoadState") :active (p "ActiveState") :sub (p "SubState")}]))))
 
-(defn- verify! [conn target action before extra lines {:keys [say]} update!]
+(defn- verify!
+  "Checks the machine after the activation against `before`. A host's stopped units come from the
+  activation's output `lines`; without them that check is incomplete, which never fails the run."
+  [conn target action before extra lines {:keys [say]} update!]
   (update! assoc :reached "verify")
   (let [host?    (not (guest? target))
         out      (get-in target [:system :out])
         after    (settled-snapshot conn target (when (#{"switch" "boot"} action) out) before)
-        stopped  (if host? (left-stopped lines) #{})
+        stopped  (cond (not host?) #{} lines (left-stopped lines))
         units    (merge (:units after) (shown-units conn (remove (:units after) stopped)))
         sockets  (when (seq stopped)
                    (json/parse-string (remote/exec! conn "systemctl list-sockets --all --output=json") true))
-        checks   (assoc (unit-checks (:units before) units stopped sockets (:earlier after))
-                        :rebootPending (boolean (and host? (#{"switch" "boot"} action) (:reboot? after))))
+        checks   (cond-> (assoc (unit-checks (:units before) units (or stopped #{}) sockets (:earlier after))
+                                :rebootPending (boolean (and host? (#{"switch" "boot"} action) (:reboot? after)))
+                                :incomplete [])
+                   (nil? stopped) (assoc :stoppedUnits nil :incomplete ["stoppedUnits"]))
         diff     (if (= action "rollback")
                    (changes conn (get-in before [:runner :toplevel]) (get-in after [:runner :toplevel]) false)
                    (when-not (= action "dry-activate") (changes conn (:current before) out false)))
@@ -415,7 +421,8 @@
     (when (empty? failures)
       (say "verify" (str (str/join ", " (map (comp path-names first) (get-in expectations [(if host? :host :guest) action])))
                          " as expected"))
-      (say "verify" "no new failed, stopped or broken units"))
+      (say "verify" (if stopped "no new failed, stopped or broken units" "no new failed or broken units")))
+    (when-not stopped (say "verify" "stopped units unknown: journal unavailable"))
     (doseq [c diff] (say "changes" c))
     (when (:rebootPending checks) (say "reboot" "needed for the new kernel"))
     (when (seq failures) (fail "failed" (first failures)))))

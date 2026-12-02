@@ -85,7 +85,7 @@
     (is (= {:target  "peirce" :machine "peirce" :kind "host" :action "switch"
             :by      {:actor "agent" :label "t3 thread-1"} :approval nil :path "direct" :reason "swamp is down"
             :reached "done" :outcome "succeeded" :error nil :collected nil
-            :checks  {:newFailedUnits [] :stoppedUnits [] :badLoadStates [] :rebootPending false}
+            :checks  {:newFailedUnits [] :stoppedUnits [] :badLoadStates [] :rebootPending false :incomplete []}
             :changes ["hello: 1.0 → 1.1"]
             :systems {:after {:current new :profile new}}}
            (-> (select-keys record [:target :machine :kind :action :by :approval :path :reason :reached :outcome
@@ -539,10 +539,17 @@
       (is (= ["deploy switch peirce run r1 by casey via direct" "activating"] (unit-files w "peirce"))))))
 
 (deftest takes-the-unit-state-without-its-journal
-  (let [{:keys [w]} (world-with :new-opts {:sh "touch $W/m/$MACHINE/journal-hangs"})
-        result (finish-within (world/start w (into ["switch" "peirce"] direct) :env as-agent :window-ms 3000) 30000)]
-    (is (= 0 (:exit result)) (:out result))
-    (is (= "succeeded" (:outcome (first (world/records w)))))))
+  (let [{:keys [w]} (world-with :new-opts {:sh    "touch $W/m/$MACHINE/journal-hangs"
+                                           :lines ["stopping the following units: user@3007.service"]
+                                           :units (assoc world/healthy "user@3007.service" ["loaded" "inactive" "dead"])})
+        {:keys [exit out]} (finish-within (world/start w (into ["switch" "peirce"] direct) :env as-agent :window-ms 3000) 30000)
+        lines (str/split-lines out)]
+    (is (= 0 exit) out)
+    (is (= ["running system, boot profile as expected" "no new failed or broken units" "stopped units unknown: journal unavailable"]
+           (keep #(second (re-matches #"verify +(.*)" %)) lines)))
+    (is (= {:outcome "succeeded"
+            :checks  {:newFailedUnits [] :stoppedUnits nil :badLoadStates [] :rebootPending false :incomplete ["stoppedUnits"]}}
+           (select-keys (first (world/records w)) [:outcome :checks])))))
 
 (deftest gives-up-when-the-unit-state-lacks-a-field
   (let [{:keys [w]} (world-with :new-opts {:sh "touch $W/m/$MACHINE/show-partial"})
