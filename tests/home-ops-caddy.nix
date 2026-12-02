@@ -202,6 +202,13 @@ pkgs.runCommand "home-ops-caddy-test"
   }
   ''
     set -euo pipefail
+    refute() {
+      if grep "$@"; then
+        echo "unexpected match: grep $*" >&2
+        exit 1
+      fi
+    }
+
     # Caddy reads its environment from the file caddy-env-setup writes.
     export CREDENTIALS_DIRECTORY="$TMPDIR/creds" OUT_ENV="$TMPDIR/caddy.env"
     mkdir "$CREDENTIALS_DIRECTORY"
@@ -219,12 +226,12 @@ pkgs.runCommand "home-ops-caddy-test"
     grep -Fxq http.handlers.authenticator "$TMPDIR/modules"
     grep -Fxq http.authentication.providers.authorizer "$TMPDIR/modules"
     grep -Fxq dns.providers.desec "$TMPDIR/modules"
-    ! grep -Fqi frankenphp "$TMPDIR/modules"
+    refute -Fqi frankenphp "$TMPDIR/modules"
     caddy adapt --adapter caddyfile --config ${generatedConfig} > "$TMPDIR/caddy.json"
     caddy adapt --adapter caddyfile --config ${maliCaddy.configFile} > "$TMPDIR/mali-caddy.json"
     grep -Fq 'attic.mgmt.example.test' "$TMPDIR/mali-caddy.json"
-    ! grep -Fq 'minio.data.example.test' "$TMPDIR/mali-caddy.json"
-    ! grep -Fq 's3.data.example.test' "$TMPDIR/mali-caddy.json"
+    refute -Fq 'minio.data.example.test' "$TMPDIR/mali-caddy.json"
+    refute -Fq 's3.data.example.test' "$TMPDIR/mali-caddy.json"
     grep -Fq 'nix-cache.int.example.test' "$TMPDIR/mali-caddy.json"
     grep -Fq 'nix-cache.moot.land' "$TMPDIR/mali-caddy.json"
 
@@ -283,7 +290,7 @@ pkgs.runCommand "home-ops-caddy-test"
     grep -Fq '{env.DESEC_API_TOKEN}' ${generatedConfig}
     grep -Fq '{env.ALPHA_OIDC_CLIENT_SECRET}' ${generatedConfig}
     grep -Fq '{env.ALPHA_SIGNING_KEY}' ${generatedConfig}
-    ! grep -Fq '18080' ${generatedConfig}
-    ! grep -Fq '/healthz' ${generatedConfig}
+    refute -Fq '18080' ${generatedConfig}
+    refute -Fq '/healthz' ${generatedConfig}
     touch "$out"
   ''

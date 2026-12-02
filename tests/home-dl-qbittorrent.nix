@@ -159,6 +159,13 @@ in
 assert config.boot.kernel.sysctl."net.ipv6.conf.all.forwarding" == 1;
 assert lib.versionAtLeast qbittorrent.package.version "5.2.3";
 pkgs.runCommand "home-dl-qbittorrent" { } ''
+  refute() {
+    if grep "$@"; then
+      echo "unexpected match: grep $*" >&2
+      exit 1
+    fi
+  }
+
   ${runScenario} success success 1
   grep -F 'natpmpc -g 10.2.0.1 -a 1 0 udp 60' success/events
   grep -F 'natpmpc -g 10.2.0.1 -a 45678 0 tcp 60' success/events
@@ -170,18 +177,18 @@ pkgs.runCommand "home-dl-qbittorrent" { } ''
   grep -F 'natpmpc -g 10.2.0.1 -a 45678 0 tcp 0' success/events
 
   ${runScenario} mismatch mismatch 0
-  ! grep -F -- '-A qbt-pf' mismatch/events
+  refute -F -- '-A qbt-pf' mismatch/events
   grep -F 'natpmpc -g 10.2.0.1 -a 45678 0 udp 0' mismatch/events
   grep -F 'natpmpc -g 10.2.0.1 -a 45679 0 tcp 0' mismatch/events
 
   ${runScenario} malformed malformed 0
-  ! grep -F -- '-A qbt-pf' malformed/events
+  refute -F -- '-A qbt-pf' malformed/events
 
   ${runScenario} failure failure 0
-  ! grep -F -- '-A qbt-pf' failure/events
+  refute -F -- '-A qbt-pf' failure/events
 
   ${runScenario} bad-lifetime bad-lifetime 0
-  ! grep -F -- '-A qbt-pf' bad-lifetime/events
+  refute -F -- '-A qbt-pf' bad-lifetime/events
 
   ${runScenario} renew-change renew-change 1
   test "$(grep -c -- '-A qbt-pf' renew-change/events)" -eq 2

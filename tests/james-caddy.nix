@@ -133,6 +133,12 @@ pkgs.runCommand "james-caddy-source-test"
   }
   ''
     set -euo pipefail
+    refute() {
+      if grep "$@"; then
+        echo "unexpected match: grep $*" >&2
+        exit 1
+      fi
+    }
 
     export DESEC_API_TOKEN=test-desec-token
     caddy adapt --adapter caddyfile --config ${caddyConfig} > "$TMPDIR/caddy.json"
@@ -218,7 +224,7 @@ pkgs.runCommand "james-caddy-source-test"
       }
     ' "$TMPDIR/caddy.json"
     grep -Fq '"token":"{env.DESEC_API_TOKEN}"' "$TMPDIR/caddy.json"
-    ! grep -Fq 'test-desec-token' "$TMPDIR/caddy.json"
+    refute -Fq 'test-desec-token' "$TMPDIR/caddy.json"
 
     cat > "$TMPDIR/caddy-access.json" <<'JSON'
     {"level":"info","ts":1786816800.0,"logger":"http.log.access","msg":"handled request","request":{"remote_ip":"198.51.100.25","remote_port":"4242","client_ip":"198.51.100.25","proto":"HTTP/2.0","method":"GET","host":"work.example.test","uri":"/login","headers":{"User-Agent":["representative-agent"]}},"bytes_read":0,"duration":0.001,"size":123,"status":404}
