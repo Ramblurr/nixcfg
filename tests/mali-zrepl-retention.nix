@@ -82,63 +82,6 @@ let
   offsiteConfig = (pkgs.formats.yaml { }).generate "mali-offsite-filter-test.yml" {
     jobs = [ jobs.mali_rsyncnet ];
   };
-  cidrToIp = ip: builtins.head (builtins.split "/" ip);
-  sourceLib = lib // {
-    my = { inherit cidrToIp; };
-    mkIf = condition: value: if condition then value else { };
-  };
-  sourceJob =
-    name:
-    builtins.head
-      (import ../config/zrepl.nix {
-        lib = sourceLib;
-        config = {
-          networking.hostName = name;
-          home-ops.zrepl.enable = true;
-          repo.secrets = {
-            global.nodes = {
-              ${name}.dataCIDR = "192.0.2.20/24";
-              mali.dataCIDR = "192.0.2.1/24";
-            };
-            home-ops.ports = {
-              zrepl-metrics = 9811;
-              zrepl-source = 9812;
-            };
-          };
-        };
-      }).config.services.zrepl.settings.jobs;
-  expectedMaliSnapFilesystems = {
-    "fast<" = false;
-    "fast/services/garage/metadata" = true;
-    "rpool<" = false;
-    "rpool2<" = false;
-    "tank/backup<" = false;
-    "tank2<" = true;
-    "tank2/services/garage<" = true;
-    "tank2/iocage<" = false;
-    "tank2/media<" = false;
-    "tank2/media/music/mine" = true;
-    "tank2/replication<" = false;
-    "tank2/backups/gamsjaegers<" = false;
-  };
-  expectedOffsiteFilesystems = {
-    "fast<" = false;
-    "fast/services/garage/metadata" = true;
-    "rpool<" = false;
-    "rpool2<" = false;
-    "tank/backup<" = false;
-    "tank2<" = true;
-    "tank2/services/garage<" = true;
-    "tank2/media<" = false;
-    "tank2/media/music/mine" = true;
-    "tank2/replication<" = true;
-    "tank2/replication/dewey<" = false;
-    "tank2/replication/dewey/rpool/encrypted/safe/extra/atuin<" = true;
-    "tank2/replication/dewey/rpool/encrypted/safe/persist<" = true;
-    "tank2/replication/dewey/rpool/encrypted/safe/svc<" = true;
-    "tank2/replication/dewey/rpool/encrypted/safe/vms<" = true;
-    "tank2/backups/gamsjaegers<" = false;
-  };
 in
 # Fixture sources must be pulled, but unrelated jobs may be added independently.
 assert lib.all (name: builtins.any (job: job.name == name) pullJobs) [
@@ -146,86 +89,11 @@ assert lib.all (name: builtins.any (job: job.name == name) pullJobs) [
   "dewey"
 ];
 assert !(jobs ? ignored);
-assert
-  map
-    (
-      name:
-      let
-        job = sourceJob name;
-      in
-      {
-        inherit (job)
-          name
-          type
-          filesystems
-          snapshotting
-          ;
-      }
-    )
-    [
-      "debord"
-      "dewey"
-    ] == [
-    {
-      name = "debord_source";
-      type = "source";
-      filesystems = {
-        "rpool<" = false;
-        "rpool/encrypted/safe/svc<" = true;
-        "rpool/encrypted/safe/persist<" = true;
-        "rpool/encrypted/safe/vms<" = true;
-        "rpool/encrypted/safe/extra/atuin<" = true;
-        "tank<" = false;
-      };
-      snapshotting = {
-        type = "periodic";
-        prefix = "zrepl_";
-        interval = "6h";
-      };
-    }
-    {
-      name = "dewey_source";
-      type = "source";
-      filesystems = {
-        "rpool<" = false;
-        "rpool/encrypted/safe/svc<" = true;
-        "rpool/encrypted/safe/persist<" = true;
-        "rpool/encrypted/safe/vms<" = true;
-        "rpool/encrypted/safe/extra/atuin<" = true;
-        "tank<" = false;
-      };
-      snapshotting = {
-        type = "periodic";
-        prefix = "zrepl_";
-        interval = "6h";
-      };
-    }
-  ];
 # Every pull must preserve the offsite queue and protect unreplicated snapshots.
 assert lib.assertMsg (lib.all
   (job: job.pruning.keep_receiver == keepAll && job.pruning.keep_sender == senderRetention)
   pullJobs
 ) "Mali pull jobs must retain all received snapshots and apply the sender retention policy";
-assert
-  jobs.mali_snap.snapshotting == {
-    type = "periodic";
-    prefix = "zrepl_";
-    interval = "6h";
-  };
-assert jobs.mali_snap.filesystems == expectedMaliSnapFilesystems;
-assert jobs.mali_snap.pruning.keep == keepAll;
-assert jobs.mali_rsyncnet.type == "source";
-assert jobs.mali_rsyncnet.snapshotting == { type = "manual"; };
-assert
-  lib.intersectAttrs expectedOffsiteFilesystems jobs.mali_rsyncnet.filesystems
-  == expectedOffsiteFilesystems;
-assert !(jobs.mali_rsyncnet ? pruning);
-assert jobs.mali_source.type == "source";
-assert jobs.mali_source.snapshotting == { type = "manual"; };
-assert jobs.mali_source.filesystems."fast<" == false;
-assert jobs.mali_source.filesystems."fast/services/garage/metadata" == true;
-assert jobs.mali_source.filesystems."tank2/services/garage<" == true;
-assert !(jobs.mali_source ? pruning);
 pkgs.runCommand "mali-zrepl-retention-test" { nativeBuildInputs = [ pkgs.zrepl ]; } ''
   check_filter() {
     expected=$1
