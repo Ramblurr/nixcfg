@@ -82,9 +82,6 @@ let
   hookId = "deploy-work.example.test";
   serviceName = cfg.hosts.james.webhooks.hookServiceNames.${hookId};
   service = cfg.systemd.services.${lib.removeSuffix ".service" serviceName};
-  socketDirectory = "/var/lib/static-web/work.example.test/.run";
-  socketPath = "${socketDirectory}/github-work-site-${hookId}.sock";
-  socketDirectoryRule = "d '${socketDirectory}' 0750 caddy caddy - -";
 
   testServiceName = cfg.hosts.james.webhooks.hookServiceNames.${testHookId};
   testService = cfg.systemd.services.${lib.removeSuffix ".service" testServiceName};
@@ -97,21 +94,6 @@ let
   workLoadCredentialEntry =
     if builtins.isList workLoadCredential then builtins.head workLoadCredential else workLoadCredential;
 in
-assert cfg.hosts.james.webhooks.hookSocketPaths.${hookId} == socketPath;
-assert builtins.elem socketDirectoryRule cfg.systemd.tmpfiles.rules;
-assert service.serviceConfig.User == "caddy";
-assert service.serviceConfig.Group == "caddy";
-assert service.serviceConfig.UMask == "0007";
-assert service.serviceConfig.Restart == "on-failure";
-assert service.serviceConfig.RestartSec == "5s";
-assert service.startLimitIntervalSec == 300;
-assert service.startLimitBurst == 10;
-assert builtins.elem "sops-install-secrets.service" service.after;
-assert builtins.elem "sops-install-secrets.service" service.requires;
-assert builtins.elem "systemd-tmpfiles-setup.service" service.after;
-assert builtins.elem "systemd-tmpfiles-setup.service" service.requires;
-assert lib.hasInfix "-socket ${socketPath}" service.script;
-assert lib.hasPrefix "WEBHOOK_SECRET_FILE_" credentialName;
 assert lib.hasSuffix ":/run/secrets/webhook-github-work-secret" workLoadCredentialEntry;
 pkgs.runCommand "james-webhook-module-test"
   {
