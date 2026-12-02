@@ -141,6 +141,14 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn- read-direct [id]
   (when (fs/exists? (direct-file id)) (json/parse-string (slurp (direct-file id)) true)))
 
+(defn- unfinished-direct
+  "Returns the direct records of runs on `machine` that have no verdict and were not collected."
+  [machine]
+  (for [f (when (fs/exists? direct-dir) (sort (map str (fs/glob direct-dir "*.json"))))
+        :let [r (json/parse-string (slurp f) true)]
+        :when (and (= machine (:machine r)) (contains? #{nil "unknown"} (:outcome r)) (nil? (:collected r)))]
+    r))
+
 (defn- make-io [say save clear?]
   (let [interrupts (atom 0) watching (atom nil)]
     (sun.misc.Signal/handle (sun.misc.Signal. "INT")
@@ -213,9 +221,11 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         rev    (revision nil)
         [host] (targets rev [machine])
         _      (approve! host by)
-        {:keys [record exit]} (engine/collect! host #(first (targets %2 [%1] true))
-                                               read-direct {:say say :save save-direct!})]
-    (when record (say-saved (:id record)))
+        {:keys [records exit]} (engine/collect! host {:target-for #(first (targets %2 [%1] true))
+                                                      :record-for read-direct
+                                                      :unfinished #(unfinished-direct machine)}
+                                                {:say say :save save-direct!})]
+    (doseq [r records] (say-saved (:id r)))
     exit))
 
 (defn run

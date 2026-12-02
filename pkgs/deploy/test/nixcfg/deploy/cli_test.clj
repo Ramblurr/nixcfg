@@ -775,3 +775,29 @@
       (is (= "unknown" (:outcome (first (world/records w)))))
       (is (nil? (unit-files w "peirce"))))))
 
+(defn- leave-direct-record!
+  "Saves run `id`'s direct record as a deploy of `target` on `machine` that died after submitting its activation."
+  [w id target machine]
+  (let [dir (fs/path w "state" "nixcfg-deploy" "direct")]
+    (fs/create-dirs dir)
+    (spit (str (fs/path dir (str id ".json")))
+          (json/generate-string {:id id :target target :machine machine :kind "host" :action "switch"
+                                 :revision {:sha (world/git-rev w "main")} :by {:actor "agent" :label "t3 thread-9"}
+                                 :path "direct" :reached "activate" :outcome nil :collected nil}))))
+
+(deftest collects-a-run-whose-activation-unit-is-gone
+  (let [{:keys [w old new]} (world-with)]
+    (fs/delete (fs/path w "m" "peirce" "run" "current-system"))
+    (fs/create-sym-link (fs/path w "m" "peirce" "run" "current-system") new)
+    (leave-direct-record! w "r1" "peirce" "peirce")
+    (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "peirce"] :env as-agent)
+          record (first (world/records w))]
+      (is (= 0 exit) (str/join "\n" lines))
+      (is (= "unknown" (line lines "result")))
+      (is (= {:id "r1" :outcome "unknown" :systems {:after {:current new :profile old}}}
+             (select-keys record [:id :outcome :systems])))
+      (is (some? (get-in record [:collected :at])))
+      (testing "a repeat leaves it alone"
+        (is (= 0 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
+        (is (= [record] (world/records w)))))))
+
