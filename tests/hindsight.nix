@@ -115,11 +115,8 @@ let
       ];
     };
   };
-in
-pkgs.testers.runNixOSTest {
-  name = "hindsight-rootless";
 
-  nodes.machine = {
+  hindsightModule = {
     imports = [
       inputs.impermanence.nixosModules.impermanence
       (import ../modules/quadlet-nix.nix inputs)
@@ -139,6 +136,76 @@ pkgs.testers.runNixOSTest {
       neededForBoot = true;
     };
 
+    sops = {
+      defaultSopsFile = testSecrets;
+      age.keyFile = "/etc/sops/age/keys.txt";
+    };
+  };
+
+  mixed =
+    (inputs.nixpkgs.lib.nixosSystem {
+      system = pkgs.stdenv.hostPlatform.system;
+      modules = [
+        hindsightModule
+        {
+          modules.services.hindsight = {
+            enable = true;
+            domain = "hindsight.example.test";
+            acmeHost = "example.test";
+            llm = {
+              retain.profile = "openai-gpt-4.1-nano";
+              consolidation.profile = "cerebras-gemma-4-31b";
+              reflect.profile = "openai-codex-gpt-5.4-mini";
+            };
+            embeddings.profile = "openai-large";
+            decisionModel = {
+              provider = "hindsight";
+              apiKeySecret = "hindsight/decision-model-api-key";
+            };
+          };
+        }
+      ];
+    }).config;
+  mixedApp = mixed.virtualisation.quadlet.containers.hindsight.containerConfig;
+  mixedSecretLines = lib.splitString "\n" mixed.sops.templates."hindsight-app.env".content;
+  secretLine = variable: secret: "${variable}=${mixed.sops.placeholder.${secret}}";
+  inherit (pkgs) lib;
+in
+assert lib.assertMsg (lib.all (entry: lib.elem entry mixedApp.Environment) [
+  "HINDSIGHT_API_RETAIN_LLM_PROVIDER=openai"
+  "HINDSIGHT_API_RETAIN_LLM_MODEL=gpt-4.1-nano"
+  "HINDSIGHT_API_CONSOLIDATION_LLM_PROVIDER=openai"
+  "HINDSIGHT_API_CONSOLIDATION_LLM_MODEL=gemma-4-31b"
+  "HINDSIGHT_API_CONSOLIDATION_LLM_BASE_URL=https://api.cerebras.ai/v1"
+  "HINDSIGHT_API_REFLECT_LLM_PROVIDER=openai-codex"
+  "HINDSIGHT_API_REFLECT_LLM_MODEL=gpt-5.4-mini"
+  "HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL=text-embedding-3-large"
+  "HINDSIGHT_API_DECISION_MODEL_PROVIDER=hindsight"
+]) "Retain, consolidation and reflect must each run on their own selected provider and model.";
+assert lib.assertMsg (lib.all (line: lib.elem line mixedSecretLines) [
+  (secretLine "HINDSIGHT_API_RETAIN_LLM_API_KEY" "hindsight/openai-api-key")
+  (secretLine "HINDSIGHT_API_CONSOLIDATION_LLM_API_KEY" "hindsight/cerebras-api-key")
+  (secretLine "HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY" "hindsight/openai-api-key")
+  (secretLine "HINDSIGHT_API_DECISION_MODEL_API_KEY" "hindsight/decision-model-api-key")
+]) "Each SOPS-keyed operation must receive its own provider's secret through the environment file.";
+assert lib.assertMsg (
+  !(lib.any (lib.hasPrefix "HINDSIGHT_API_REFLECT_LLM_API_KEY=") (
+    mixedSecretLines ++ mixedApp.Environment
+  ))
+  && lib.elem "CODEX_HOME=/var/lib/hindsight/codex" mixedApp.Environment
+  && lib.any (lib.hasSuffix ":/var/lib/hindsight/codex:U") mixedApp.Volume
+) "Codex OAuth reflect must get its mounted OAuth state and no API key.";
+assert lib.assertMsg (
+  !(lib.any (lib.hasPrefix "HINDSIGHT_API_DECISION_MODEL_API_KEY=") mixedApp.Environment)
+) "A SOPS decision-model key must not appear in the unit environment.";
+pkgs.testers.runNixOSTest {
+  name = "hindsight-rootless";
+
+  nodes.machine = {
+    imports = [
+      hindsightModule
+    ];
+
     modules.services.hindsight = {
       enable = true;
       domain = "hindsight.example.test";
@@ -151,11 +218,6 @@ pkgs.testers.runNixOSTest {
       };
       embeddings.profile = "openai-small";
       extraEnvironment = latencyEnvironment;
-    };
-
-    sops = {
-      defaultSopsFile = testSecrets;
-      age.keyFile = "/etc/sops/age/keys.txt";
     };
 
     environment.etc."sops/age/keys.txt".text =
