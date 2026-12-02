@@ -195,8 +195,9 @@
     (is (= 1 (count (filter #(str/starts-with? % "nix build") (world/log-lines w)))))))
 
 (defn- guest-world
-  "A world where guest `g` runs on VM host `dewey` and its runner has an old one."
-  []
+  "A world where guest `g` runs system b on VM host `dewey`, with runner b
+  current and runner a old. `booted` names the runner its service last started."
+  [& {:keys [booted] :or {booted "runner-b"}}]
   (let [w     (world/create)
         host  (world/system! w "host")
         sys-a (world/system! w "guest-a")
@@ -208,7 +209,7 @@
       (fs/create-dirs (fs/path w runner "bin"))
       (spit (str (fs/path w runner "bin" "microvm-run")) (str "exec qemu -append 'init=" sys "/init'\n")))
     (fs/create-dirs state)
-    (doseq [[link to] [["current" "runner-b"] ["old" "runner-a"] ["booted" "runner-b"]]]
+    (doseq [[link to] [["current" "runner-b"] ["old" "runner-a"] ["booted" booted]]]
       (fs/create-sym-link (fs/path state link) (fs/path w to)))
     (fs/create-sym-link (fs/path state "toplevel") sys-b)
     (world/targets! w [{:schema 1 :name "g" :kind "guest" :machine "dewey" :ssh "dewey" :approval "agent"
@@ -382,3 +383,22 @@
     (is (= 0 (:exit (world/deploy w (into ["switch" "peirce"] direct) :env as-agent))))
     (spit (str (fs/path w "release-copy")) "")
     (is (= 0 (:exit @boot)) (:out @boot))))
+
+(deftest restarts-a-guest-a-hot-switch-moved-off-its-boot-runner
+  (let [{:keys [w state runner-a sys-a]} (guest-world :booted "runner-a")
+        rollback #(world/deploy w (into ["rollback" "g"] direct) :env as-agent)
+        running  #(str (fs/read-link (fs/path w "m" "vm-g" "run" "current-system")))
+        first-run (rollback)]
+    (is (= 0 (:exit first-run)) (:out first-run))
+    (is (= [runner-a sys-a] [(str (fs/read-link (fs/path state "current"))) (running)]))
+    (testing "a repeat finds the guest on the old system and leaves it running"
+      (is (= 0 (:exit (rollback))))
+      (is (= ["restart g"] (str/split-lines (slurp (str (fs/path w "vm-starts")))))))))
+
+(deftest refuses-a-rollback-to-a-missing-runner
+  (let [{:keys [w state runner-a runner-b]} (guest-world)]
+    (fs/delete-tree runner-a)
+    (let [{:keys [exit out]} (world/deploy w (into ["rollback" "g"] direct) :env as-agent)]
+      (is (= 1 exit) out)
+      (is (= [runner-b runner-a] (map #(str (fs/read-link (fs/path state %))) ["current" "old"])))
+      (is (not (fs/exists? (fs/path w "vm-starts")))))))

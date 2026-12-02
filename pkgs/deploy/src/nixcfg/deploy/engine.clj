@@ -50,7 +50,7 @@
            "test"         [[[:current] :out]]
            "dry-activate" [[[:current] :before] [[:runner :current] :before]]
            "install"      [[[:runner :toplevel] :out] [[:vm] "active"]]
-           "rollback"     [[[:runner :current] :to] [[:current] [:runner :toplevel]]]}})
+           "rollback"     [[[:runner :current] :to] [[:current] [:runner :toplevel]] [[:vm] "active"]]}})
 
 (def path-names
   {[:current]          "running system"
@@ -92,20 +92,29 @@
   (str "ssh -n -o BatchMode=yes -o ConnectTimeout=5 " (q (str "root@" (get-in target [:guest :vsock])))
        " readlink -e /run/current-system 2>/dev/null"))
 
-(defn- rollback-script [target {:keys [from to]}]
+(defn- rollback-script
+  "Moves the runner links from `from` to `to`, after it checks that `to` can
+  boot a system, and restarts the guest unless it already runs that system."
+  [target {:keys [from to]}]
   (str "cd " (q (state-dir target)) "\n"
+       "sys=$(grep -o -m1 'init=/[^ ]*/init' " (q (str to "/bin/microvm-run")) " || true)\n"
+       "sys=${sys#init=}\n"
+       "sys=${sys%/init}\n"
+       "[ -n \"$sys\" ] && [ -e \"$sys\" ] || { echo " (q (str "the old runner " to " has no system to boot")) " >&2; exit 1; }\n"
        "cur=$(readlink current)\n"
        "if [ \"$cur\" = " (q from) " ]; then\n"
        "  [ \"$(readlink old)\" = " (q to) " ] || { echo 'the old runner changed since the plan' >&2; exit 1; }\n"
-       "  ln -sfnT " (q to) " current.new && mv -Tf current.new current\n"
-       "  ln -sfnT " (q from) " old.new && mv -Tf old.new old\n"
+       "  ln -sfnT " (q to) " current.new\n"
+       "  mv -Tf current.new current\n"
+       "  ln -sfnT " (q from) " old.new\n"
+       "  mv -Tf old.new old\n"
        "  ln -sfnT " (q from) " rollback-from\n"
        "elif [ \"$cur\" != " (q to) " ]; then\n"
        "  echo \"the current runner is $cur, not the planned one\" >&2; exit 1\n"
        "fi\n"
-       "sys=$(grep -o -m1 'init=/[^ ]*/init' current/bin/microvm-run || true)\n"
-       "[ -z \"$sys\" ] || { sys=${sys#init=}; ln -sfnT \"${sys%/init}\" toplevel; }\n"
-       "[ \"$(readlink booted)\" = " (q to) " ] || systemctl restart " (guest-service target)))
+       "ln -sfnT \"$sys\" toplevel.new\n"
+       "mv -Tf toplevel.new toplevel\n"
+       "[ \"$(" (guest-system-cmd target) ")\" = \"$sys\" ] || systemctl restart " (guest-service target)))
 
 (defn unit-script
   "Returns the shell script the activation unit runs for `steps`."
@@ -223,7 +232,7 @@
                              (vector? want) (get-in after want)
                              :else want)
               got      (get-in after path)]
-        :when (not= expected got)]
+        :when (or (nil? expected) (not= expected got))]
     (str (path-names path) " is " (or got "unknown") ", expected " (or expected "unknown"))))
 
 (def ^:private transitional #{"activating" "deactivating" "reloading"})
