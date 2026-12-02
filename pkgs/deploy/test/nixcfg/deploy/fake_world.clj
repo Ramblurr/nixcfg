@@ -60,7 +60,9 @@
         "script=$(printf '%s' \"$3\" | sed 's/[$][$]/\\x01/g')\n"
         "case $script in *'$'*) echo 'systemd would expand a $ in the command' >&2; exit 1;; esac\n"
         "set -- \"$1\" \"$2\" \"$(printf '%s' \"$script\" | sed 's/\\x01/$/g')\"\n"
-        "echo inv-$$ > $d/inv; echo activating > $d/state\n"
+        "echo inv-$$ > $d/inv\n"
+        "[ ! -e $W/m/$MACHINE/queue ] || { echo queued > $d/state; exit 0; }\n"
+        "echo activating > $d/state\n"
         "setsid sh -c '\"$@\" > \"$0/log\" 2>&1; echo $? > \"$0/status\"; echo done > \"$0/state\"' $d \"$@\" >/dev/null 2>&1 </dev/null 9>&- &\n"
         "echo $! > $d/pid\n")
    "remote-bin/journalctl"
@@ -74,6 +76,7 @@
         "  [ ! -e $W/m/$MACHINE/show-partial ] || return 0\n"
         "  case \"$(cat $d/state)/$(cat $d/status 2>/dev/null)\" in\n"
         "    activating/*) printf 'ActiveState=activating\\nResult=success\\nExecMainStatus=0\\n';;\n"
+        "    queued/*) printf 'ActiveState=inactive\\nResult=success\\nExecMainStatus=0\\n';;\n"
         "    done/0) printf 'ActiveState=active\\nResult=success\\nExecMainStatus=0\\n';;\n"
         "    *) printf 'ActiveState=failed\\nResult=exit-code\\nExecMainStatus=%s\\n' \"$(cat $d/status)\";;\n"
         "  esac\n"

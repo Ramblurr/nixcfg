@@ -267,16 +267,19 @@
 
 (defn- watch!
   "Follows run `id`'s activation unit to its end and returns its final state
-  with the output `:lines` it could read. `seen!` gets its first state."
+  with the output `:lines` it could read. `seen!` gets its first state. Gives
+  up when the machine does not answer, or the unit does not start, within
+  `remote/reconnect-ms`."
   [conn id {:keys [say interrupts]} seen!]
-  (let [stop?   #(>= @interrupts 2)
-        machine (:machine conn)
+  (let [stop?    #(>= @interrupts 2)
+        machine  (:machine conn)
+        start-by (+ (remote/now-ms) remote/reconnect-ms)
         log     (fn [lines state ms deadline]
                   (let [more (drop (count lines) (journal conn (state "InvocationID")
                                                           {:deadline (min deadline (+ (remote/now-ms) ms)) :give-up? stop?}))]
                     (doseq [line more] (say "log" line))
                     (into lines more)))]
-    (loop [lines [] deadline (+ (remote/now-ms) remote/reconnect-ms) seen? false]
+    (loop [lines [] deadline start-by seen? false]
       (let [state (try (unit-state conn {:deadline deadline :give-up? stop?})
                        (catch clojure.lang.ExceptionInfo _ nil))
             mine? (and state (= id (run-of state)))]
@@ -287,12 +290,14 @@
                          (do (Thread/sleep 2000) (recur lines deadline seen?))
                          (fail "unknown" (str "lost " machine "; " unit " may still run there")))
           (not mine?) (fail "unknown" (str unit " of this run is gone from " machine))
-          (not (#{"active" "failed"} (state "ActiveState")))
-          (let [lines (log lines state 5000 deadline)]
-            (Thread/sleep 2000)
-            (recur lines (+ (remote/now-ms) remote/reconnect-ms) true))
-          :else (do (remote/run conn "journalctl --sync" {:deadline (min deadline (+ (remote/now-ms) 5000)) :give-up? stop? :once? true})
-                    (assoc state :lines (log lines state 5000 deadline))))))))
+          (running? state) (let [lines (log lines state 5000 deadline)]
+                             (Thread/sleep 2000)
+                             (recur lines (+ (remote/now-ms) remote/reconnect-ms) true))
+          (#{"active" "failed"} (state "ActiveState"))
+          (do (remote/run conn "journalctl --sync" {:deadline (min deadline (+ (remote/now-ms) 5000)) :give-up? stop? :once? true})
+              (assoc state :lines (log lines state 5000 deadline)))
+          (< (remote/now-ms) start-by) (do (Thread/sleep 2000) (recur lines (+ (remote/now-ms) remote/reconnect-ms) true))
+          :else (fail "unknown" (str unit " is loaded on " machine " but has not started")))))))
 
 (defn- seconds [start] (format "%.1f s" (/ (- (remote/now-ms) start) 1000.0)))
 

@@ -548,3 +548,11 @@
       (let [result (finish-within proc 15000)]
         (is (= 1 (:exit result)) "a local command ends at the same deadline as a remote one")
         (is (= "unknown" (:outcome (first (world/records w)))))))))
+
+(deftest gives-up-on-a-unit-that-never-starts
+  (let [{:keys [w]} (world-with)]
+    (spit (str (fs/path w "m" "peirce" "queue")) "")
+    (let [result (finish-within (world/start w (into ["switch" "peirce"] direct) :env as-agent :window-ms 3000) 15000)]
+      (is (= 1 (:exit result)) "a queued start is not progress")
+      (is (= {:outcome "unknown" :error "nixcfg-activate.service is loaded on peirce but has not started"}
+             (select-keys (first (world/records w)) [:outcome :error]))))))
