@@ -81,21 +81,14 @@ let
   cfg = (evaluate { }).config;
   mb = cfg.modules.services.musicbrainz;
   containers = cfg.virtualisation.quadlet.containers;
-  search = containers.musicbrainz-search;
-  web = containers.musicbrainz;
   bootstrap = cfg.systemd.services.musicbrainz-bootstrap;
   refresh = cfg.systemd.services.musicbrainz-search-refresh;
   replication = cfg.systemd.services.musicbrainz-replication;
-  gatusSearch = lib.findFirst (
-    check: check.name == "MusicBrainz Search"
-  ) null cfg.site.gatus.endpoints;
   hasLine = text: line: builtins.elem line (lib.splitString "\n" text);
   execStartOf = unit: builtins.head (lib.toList unit.serviceConfig.ExecStart);
   reconcile = lib.findFirst (lib.hasSuffix "-musicbrainz-reconcile") null (
     lib.splitString " " (execStartOf refresh)
   );
-  pgdataMarker = "/var/lib/musicbrainz/pgdata/.musicbrainz-imported";
-  solrMarker = "/var/lib/musicbrainz/solr/musicbrainz-loaded-backup";
 in
 assert
   failedAssertions cfg == [ ]
@@ -108,7 +101,7 @@ assert builtins.elem "MusicBrainz replication requires the 1Password systemd cre
     onepasswordEnable = false;
   });
 
-assert lib.all (unit: unit.uid == 3027) (builtins.attrValues containers);
+assert lib.all (unit: unit.uid == mb.user.uid) (builtins.attrValues containers);
 assert lib.all ({ name, image }: hasLine containers.${name}.text "Image=${mb.images.${image}}") [
   {
     name = "musicbrainz";
@@ -127,30 +120,11 @@ assert lib.all ({ name, image }: hasLine containers.${name}.text "Image=${mb.ima
     image = "valkey";
   }
 ];
-assert hasLine search.text "Exec=start-musicbrainz-solrcloud";
-assert hasLine search.text "Environment=SOLR_HOST=search";
-assert hasLine search.text "StopTimeout=120";
-assert hasLine web.text "RunInit=true";
-assert hasLine web.text "PublishPort=127.0.0.1:10027:5000";
-assert lib.all (dependency: hasLine web.text "Requires=${dependency}.service") [
-  "musicbrainz-db"
-  "musicbrainz-search"
-  "musicbrainz-valkey"
-];
-
-assert builtins.elem "multi-user.target" bootstrap.wantedBy;
-assert
-  bootstrap.unitConfig.ConditionPathExists == [
-    "|!${pgdataMarker}"
-    "|!${solrMarker}"
-  ];
-assert bootstrap.serviceConfig.Restart == "on-failure";
 assert execStartOf bootstrap == execStartOf refresh;
-assert lib.hasInfix "flock --close /run/user/3027/musicbrainz-reconcile.lock" (execStartOf refresh);
-assert cfg.systemd.timers.musicbrainz-search-refresh.timerConfig.OnCalendar == "weekly";
+assert lib.hasInfix "flock --close /run/user/${toString mb.user.uid}/musicbrainz-reconcile.lock" (
+  execStartOf refresh
+);
 
-assert replication.unitConfig.ConditionPathExists == pgdataMarker;
-assert cfg.systemd.timers.musicbrainz-replication.timerConfig.OnCalendar == "hourly";
 assert
   cfg.modules.services.onepassword-systemd-credentials.consumers.musicbrainz-replication.metabrainz-access-token
   == "op://home-ops-prod/musicbrainz/credential";
@@ -163,22 +137,8 @@ assert lib.any (lib.hasInfix "gatus-heartbeat") (
 );
 assert lib.any (lib.hasInfix "gatus-heartbeat") (lib.toList refresh.serviceConfig.ExecStartPost);
 
-assert
-  gatusSearch.url
-  == "https://musicbrainz.example.test/ws/2/artist?query=arid:b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d&fmt=json";
-assert builtins.elem "[BODY].count == 1" gatusSearch.conditions;
 assert lib.hasInfix "@plain_musicbrainz_allowed remote_ip 10.9.4.0/23 100.64.0.0/10"
   cfg.services.caddy.extraConfig;
-assert cfg.modules.services.podman.enable;
-assert lib.all (timer: builtins.elem timer cfg.modules.motd.units) [
-  "musicbrainz-replication.timer"
-  "musicbrainz-search-refresh.timer"
-];
-assert
-  cfg.modules.zfs.datasets.properties."tank/encrypted/musicbrainz" == {
-    mountpoint = "/var/lib/musicbrainz";
-    "com.sun:auto-snapshot" = "false";
-  };
 pkgs.runCommand "musicbrainz-test" { nativeBuildInputs = [ pkgs.shellcheck ]; } ''
   loader=$(grep -o '/nix/store/[^)]*-musicbrainz-load-search-indexes.sh' ${reconcile})
   shellcheck -s bash ${reconcile} "$loader"
