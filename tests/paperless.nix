@@ -124,6 +124,9 @@ assert sidecarService.environment.PAPERLESS_BASE_URL == "http://127.0.0.1:28981"
 assert
   sidecar.modules.services.caddy.protectedRoutes.paperless-gpt.upstream
   == "unix/${sidecarService.environment.LISTEN_SOCKET}";
+assert lib.assertMsg (builtins.elem sidecarService.serviceConfig.Group
+  sidecar.users.users.${sidecar.services.caddy.user}.extraGroups
+) "Caddy must be in the group that owns the paperless-gpt socket";
 assert builtins.all (assertion: assertion.assertion) sidecar.assertions;
 pkgs.runCommand "paperless-oidc-module-test" { } ''
   touch "$out"

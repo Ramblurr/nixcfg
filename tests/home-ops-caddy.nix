@@ -171,6 +171,11 @@ let
     )
   );
   deliveredEnvNames = builtins.attrNames cfg.modules.services.onepassword-systemd-credentials.consumers.caddy-env-setup;
+  envSetup = cfg.systemd.services.caddy-env-setup;
+  caddyEnvironmentFiles = lib.toList cfg.systemd.services.caddy.serviceConfig.EnvironmentFile;
+  envSetupScript = pkgs.writeShellScript "caddy-env-setup" (
+    lib.replaceStrings caddyEnvironmentFiles (map (_: "$OUT_ENV") caddyEnvironmentFiles) envSetup.script
+  );
 in
 assert
   failedAssertions == [ ]
@@ -179,6 +184,9 @@ assert
   maliFailedAssertions == [ ]
   || throw "failed Mali Caddy assertions: ${lib.concatStringsSep "; " maliFailedAssertions}";
 assert lib.sort lib.lessThan caddyEnvNames == deliveredEnvNames;
+assert lib.assertMsg (
+  builtins.elem "caddy.service" envSetup.before && builtins.elem "caddy.service" envSetup.wantedBy
+) "caddy-env-setup must run before Caddy whenever Caddy starts";
 assert calibreWebCheck.url == "https://books.example.test/_health/gatus";
 assert lib.hasInfix "handle /_health/gatus" caddy.extraConfig;
 assert lib.hasInfix "rewrite * /ping?full=true" caddy.extraConfig;
@@ -194,6 +202,18 @@ pkgs.runCommand "home-ops-caddy-test"
   }
   ''
     set -euo pipefail
+    # Caddy reads its environment from the file caddy-env-setup writes.
+    export CREDENTIALS_DIRECTORY="$TMPDIR/creds" OUT_ENV="$TMPDIR/caddy.env"
+    mkdir "$CREDENTIALS_DIRECTORY"
+    for name in ${toString deliveredEnvNames}; do
+      printf 'value-%s' "$name" > "$CREDENTIALS_DIRECTORY/$name"
+    done
+    ${envSetupScript}
+    for name in ${toString caddyEnvNames}; do
+      grep -Fxq "$name=value-$name" "$OUT_ENV"
+    done
+    unset CREDENTIALS_DIRECTORY OUT_ENV
+
     caddy list-modules > "$TMPDIR/modules"
     grep -Fxq security "$TMPDIR/modules"
     grep -Fxq http.handlers.authenticator "$TMPDIR/modules"
