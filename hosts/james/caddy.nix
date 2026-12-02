@@ -99,18 +99,29 @@ let
     request_body {
       max_size 1MB
     }
-    @t3_hook_not_post not method POST
+    @hook_not_post not method POST
     ${lib.concatMapAttrsStringSep "\n" (name: upstream: ''
       handle_path /t3/${name}/* {
         @t3_scheduled_task_hook path_regexp ^/scheduled-task:[^/]+/[A-Za-z0-9_-]+$
         handle @t3_scheduled_task_hook {
-          respond @t3_hook_not_post 405
+          respond @hook_not_post 405
           rewrite * /api/hooks{path}
           reverse_proxy https://${upstream}
         }
         respond 404
       }
     '') ingressRoutes.t3HookHosts}
+    ${lib.concatMapAttrsStringSep "\n" (name: upstream: ''
+      handle_path /swamp/${name}/* {
+        @swamp_github_hook path /github
+        handle @swamp_github_hook {
+          respond @hook_not_post 405
+          rewrite * /hooks/github
+          reverse_proxy https://${upstream}
+        }
+        respond 404
+      }
+    '') ingressRoutes.swampHookHosts}
     handle {
       respond 404
     }

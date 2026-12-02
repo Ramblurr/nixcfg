@@ -51,6 +51,10 @@ in
     quine = "quine.${tailnet}:8443";
   };
 
+  swampHookHosts = {
+    quine = "quine.${tailnet}:8446";
+  };
+
   thingsteadServices = [
     moot
     ".${moot}"
