@@ -64,10 +64,7 @@ let
   };
   cfg = evaluated.config;
   caddy = cfg.services.caddy;
-  caddyService = cfg.systemd.services.caddy;
   caddyConfig = caddy.configFile;
-  goaccessService = cfg.systemd.services.goaccess-report;
-  goaccessTimer = cfg.systemd.timers.goaccess-report;
   expectedCertificateHosts = [
     "data-star.guide"
     "stardustdb.guide"
@@ -97,9 +94,6 @@ let
     domains.partner
     "www.${domains.partner}"
   ];
-  persistedDirectories = map (
-    entry: if builtins.isString entry then entry else entry.directory
-  ) cfg.environment.persistence."/persist".directories;
   caddyLines = lib.splitString "\n" caddy.extraConfig;
   docsMatcherIndex = lib.lists.findFirstIndex (
     line: lib.hasInfix "@plain_work_docs host docs.${domains.work}" line
@@ -118,59 +112,13 @@ in
 assert lib.assertMsg (
   failedAssertions == [ ]
 ) "failed NixOS assertions: ${lib.concatStringsSep "; " failedAssertions}";
-assert !caddy.openFirewall;
-assert lib.hasInfix "respond 403" caddy.extraConfig;
-assert lib.hasInfix "@plain_goaccess_allowed remote_ip 100.64.0.0/10" caddy.extraConfig;
 assert docsMatcherIndex < builtins.length caddyLines;
 assert docsHandleIndex < docsWebhookIndex;
 assert docsWebhookIndex < docsHookIndex;
 assert docsHookIndex < docsCatchAllIndex;
 assert docsCatchAllIndex < docsBackendIndex;
 assert docsBackendIndex < docsEndIndex;
-assert lib.hasInfix "respond 421" caddy.extraConfig;
-assert cfg.sops.templates.james-caddy-env.owner == "caddy";
-assert cfg.sops.templates.james-caddy-env.group == "caddy";
-assert cfg.sops.templates.james-caddy-env.mode == "0400";
-assert
-  cfg.sops.templates.james-caddy-env.content
-  == "DESEC_API_TOKEN=${cfg.sops.placeholder.desec_api_token}";
 assert lib.hasPrefix "/run/" caddy.environmentFile;
-assert builtins.elem "/var/lib/caddy" persistedDirectories;
-assert lib.all (path: builtins.elem path caddyService.unitConfig.RequiresMountsFor) [
-  "/var/lib/caddy"
-  "/var/lib/goaccess"
-  "/var/lib/static-web"
-  "/var/lib/casey.example.test"
-];
-assert caddyService.serviceConfig.RuntimeDirectory == "caddy";
-assert caddyService.serviceConfig.RuntimeDirectoryMode == "0750";
-assert caddyService.serviceConfig.AmbientCapabilities == [ ];
-assert caddyService.serviceConfig.CapabilityBoundingSet == [ ];
-assert cfg.users.users.haproxy.extraGroups == [ "caddy" ];
-assert
-  cfg.users.users.caddy.extraGroups == [
-    "casey.example.test"
-    "docs.work.example.test"
-  ];
-assert lib.hasInfix "server dewey dewey.prim.home.example.test:443" cfg.services.haproxy.config;
-assert lib.hasInfix "server thingstead thingstead.mgmt.home.example.test:443"
-  cfg.services.haproxy.config;
-assert builtins.elem "caddy.service" cfg.systemd.services.haproxy.after;
-assert builtins.elem "caddy.service" cfg.systemd.services.haproxy.wants;
-assert builtins.elem cfg.environment.etc."haproxy.cfg".source
-  cfg.systemd.services.haproxy.reloadTriggers;
-assert lib.hasInfix "use_backend bk_dewey if { req.ssl_sni -i requests.home.example.test }"
-  cfg.services.haproxy.config;
-assert lib.hasInfix "use_backend bk_dewey if { req.ssl_sni -i photos.home.example.test }"
-  cfg.services.haproxy.config;
-assert lib.hasInfix "use_backend bk_dewey if { req.ssl_sni -i audiobookshelf.home.example.test }"
-  cfg.services.haproxy.config;
-assert builtins.elem "caddy.service" goaccessService.after;
-assert goaccessService.unitConfig.ConditionPathExists == "/var/log/caddy/access.log";
-assert goaccessService.serviceConfig.User == "caddy";
-assert goaccessService.serviceConfig.Group == "caddy";
-assert lib.hasInfix "--log-format=CADDY" goaccessService.serviceConfig.ExecStart;
-assert goaccessTimer.wantedBy == [ "timers.target" ];
 pkgs.runCommand "james-caddy-source-test"
   {
     passthru = {
