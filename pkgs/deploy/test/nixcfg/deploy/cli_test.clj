@@ -484,8 +484,8 @@
         (is (= ["cleared" "r1" nil 0] (answer (world/deploy w ["engine-clear" "--machine" "peirce" "--run-id" "r1"]))))
         (is (some? (unit-files w "peirce")))))))
 
-(defn- observe [w id & opts]
-  (answer (apply world/deploy w ["collect" "peirce" "--record-only" "--run-id" id] :env as-agent opts)))
+(defn- observe [w id & args]
+  (answer (world/deploy w (concat ["collect" "peirce" "--record-only" "--run-id" id] args) :env as-agent)))
 
 (deftest collects-a-record-for-swamp-and-leaves-the-unit
   (let [{:keys [w old]} (world-with)
@@ -515,12 +515,27 @@
     (is (= ["busy" "r1" nil 75] (observe w "r1")))
     (is (some? (unit-files w "peirce")))))
 
-(deftest collects-no-unit-for-swamp-with-what-the-machine-runs
-  (let [{:keys [w old]} (world-with)
-        [disposition run-id record exit] (observe w "r1")]
-    (is (= ["no-unit" "r1" 0] [disposition run-id exit]))
-    (is (= {:current old :profile old} (get-in record [:systems :after])))
-    (is (= [] (world/records w)))))
+(deftest collects-no-unit-for-swamp-with-what-the-run-target-runs
+  (testing "a host"
+    (let [{:keys [w old]} (world-with)
+          [disposition run-id record exit] (observe w "r1" "--target" "peirce" "--revision" (world/git-rev w "main"))]
+      (is (= ["no-unit" "r1" 0] [disposition run-id exit]))
+      (is (= {:current old :profile old} (get-in record [:systems :after])))
+      (is (= [] (world/records w)))))
+  (testing "a guest"
+    (let [{:keys [w runner-a runner-b sys-b]} (guest-world)
+          observe (fn [& args]
+                    (answer (world/deploy w (concat ["collect" "dewey" "--record-only" "--run-id" "r1"] args) :env as-agent)))
+          of-g    ["--target" "g" "--revision" (world/git-rev w "main")]]
+      (is (= ["no-unit" {:after {:current sys-b :runner {:current runner-b :old runner-a}}}]
+             ((juxt first #(:systems (nth % 2))) (apply observe of-g)))
+          "the guest's own state, read from the guest")
+      (is (= {:after nil} (:systems (nth (observe) 2))) "without the run's target, the systems after are unknown")
+      (is (= {:after nil} (:systems (nth (observe "--target" "nowhere" "--revision" (world/git-rev w "main")) 2)))
+          "a target it cannot find there")
+      (spit (str (fs/path w "m" "vm-g" "hostname")) "h\n")
+      (is (= {:after {:current nil :runner {:current runner-b :old runner-a}}} (:systems (nth (apply observe of-g) 2)))
+          "another guest's answer is not the guest's running system"))))
 
 (defn- boot-id-in [{:keys [lines]}] (:bootId (json/parse-string (last lines) true)))
 
@@ -1157,6 +1172,22 @@
       (testing "a repeat leaves it alone"
         (is (= 0 (:exit (world/deploy w ["--direct" "collect" "peirce"] :env as-agent))))
         (is (= [record] (world/records w)))))))
+
+(deftest collects-a-guest-run-whose-activation-unit-is-gone
+  (doseq [[label answers-as current] [["the guest answers as itself" "g" :sys-b] ["another guest answers" "h" nil]]]
+    (testing label
+      (let [{:keys [w runner-a runner-b] :as world} (guest-world)
+            dir (fs/path w "state" "nixcfg-deploy" "direct")]
+        (spit (str (fs/path w "m" "vm-g" "hostname")) (str answers-as "\n"))
+        (fs/create-dirs dir)
+        (spit (str (fs/path dir "r1.json"))
+              (json/generate-string {:id "r1" :target "g" :machine "dewey" :kind "guest" :action "test"
+                                     :revision {:sha (world/git-rev w "main")} :by {:actor "agent" :label "t3 thread-9"}
+                                     :path "direct" :reached "activate" :outcome nil :collected nil}))
+        (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "dewey"] :env as-agent)]
+          (is (= 0 exit) (str/join "\n" lines))
+          (is (= {:outcome "unknown" :systems {:after {:current (world current) :runner {:current runner-b :old runner-a}}}}
+                 (select-keys (first (world/records w)) [:outcome :systems]))))))))
 
 (deftest collects-nothing-for-casey-unattended
   (let [{:keys [w]} (world-with :target {:approval "casey"})

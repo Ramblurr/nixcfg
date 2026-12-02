@@ -31,8 +31,8 @@ For the Swamp method, each ending with a JSON disposition line
   engine-clear    Clear a run's ended activation unit once its record is stored.
   engine-fence    Refuse a run any later activation, unless it has one already.
   collect M --record-only    Read a leftover activation without clearing it. With no
-                             activation, --target T --revision SHA tells whether M
-                             shows that target's system (persisted).
+                             activation, --target T --revision SHA tells what T runs
+                             and whether M shows T's system (persisted).
 On a target that needs Casey (engine-clear and engine-fence: --approval casey),
 each answers needs-casey without a terminal and connects to nothing.
 
@@ -347,10 +347,10 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 
 (defn- collect-record
   "Reads the activation unit a dead run left on machine M for the Swamp method, and leaves it loaded.
-  Answers the record of the unit's run, `busy` while it runs, or with no unit, `no-unit` with what
-  the machine runs for run `--run-id`, and given the run's `--target` and `--revision` (a sha), with
-  that target's system as `targetSystem` and whether the machine shows it as `persisted`, both null
-  when unknown. Writes no direct record. Refuses `--direct`, and `--record-only` other than true, so
+  Answers the record of the unit's run, `busy` while it runs, or with no unit, `no-unit` for run
+  `--run-id`. Given the run's `--target` and `--revision` (a sha), that answer has what the target runs
+  now as the record's systems after, its system as `targetSystem`, and whether the machine shows it as
+  `persisted`; each is null when unknown, and all are without `--target`. Writes no direct record. Refuses `--direct`, and `--record-only` other than true, so
   that no spelling of it can clear a unit."
   [{[command machine & more] :args {:keys [run-id record-only direct target] sha :revision :as opts} :opts}]
   (when-not (and (= "collect" command) (true? record-only) (not direct) machine (empty? more))

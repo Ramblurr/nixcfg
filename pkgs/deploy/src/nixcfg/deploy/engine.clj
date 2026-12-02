@@ -395,15 +395,18 @@
   [snap]
   (assoc (system-facts snap) :bootId (:boot-id snap)))
 
-(defn- facts-now [conn target] (try (system-facts (snapshot conn target nil)) (catch Exception _ nil)))
+(defn- snapshot-now [conn target] (try (snapshot conn target nil) (catch Exception _ nil)))
+
+(defn- facts-now [conn target] (some-> (snapshot-now conn target) system-facts))
 
 (defn- persisted
-  "Returns whether `target`'s machine shows its system set to run, as an activation of it leaves it,
-  or nil when it cannot tell. A host: its running system or boot profile is the target's. A guest:
-  its runner links the target's system, its current runner boots it, the guest runs it, or a rollback
-  is pinned. A guest that runs but does not answer as itself leaves its running system unknown."
-  [conn target]
-  (when-let [snap (try (snapshot conn target nil) (catch Exception _ nil))]
+  "Returns whether snapshot `snap` of `target`'s machine shows its system set to run, as an activation
+  of it leaves it, or nil when it cannot tell. A host: its running system or boot profile is the
+  target's. A guest: its runner links the target's system, its current runner boots it, the guest runs
+  it, or a rollback is pinned. A guest that runs but does not answer as itself leaves its running
+  system unknown."
+  [target snap]
+  (when snap
     (let [out   (get-in target [:system :out])
           seen  (if (guest? target)
                   [(:current snap) (get-in snap [:runner :toplevel]) (get-in snap [:runner :boots])]
@@ -707,9 +710,11 @@
   the run of a leftover activation unit, or without one, the `unfinished` runs. `store` has
   `target-for` (a target by name at a revision), `record-for` (a saved record by run id) and
   `unfinished` (the saved records of the machine's runs without a verdict, not yet collected).
-  With `record-only?` in `io` it saves nothing and leaves the unit loaded, and with no unit
-  answers for run `run-id` with what the machine runs; given the run's `target-name` and revision `sha`,
-  also with the target's system as `target-system` and whether the machine shows it as `persisted`.
+  With `record-only?` in `io` it saves nothing and leaves the unit loaded, and with no unit answers
+  for run `run-id`. Given the run's `target-name` and revision `sha`, that answer has what the target
+  runs now (a guest as read from itself, identity checked), the target's system as `target-system` and
+  whether the machine shows it as `persisted`. Without them, or a target not on this machine, all three
+  are unknown: what the machine runs is not what a guest of it runs.
   Returns `{:disposition :run-id :record}`, with the machine's `boot-id` when record only, else the
   `records` it saved and the `exit` code."
   [host {:keys [unfinished] :as store} {:keys [say save record-only? run-id target-name sha] :as io}]
@@ -725,12 +730,13 @@
               boot  (when record-only? (boot-id-in (:out (remote/run conn (boot-id)))))]
           (cond-> (cond
                     (and (not= "loaded" (state "LoadState")) record-only?)
-                    (let [target (when (and target-name sha) (target-on conn (:target-for store) target-name sha say))]
+                    (let [target (when (and target-name sha) (target-on conn (:target-for store) target-name sha say))
+                          snap   (some->> target (snapshot-now conn))]
                       (say "collect" (str "no leftover activation on " machine))
                       {:disposition   "no-unit" :run-id run-id
-                       :record        {:id run-id :machine machine :systems {:after (facts-now conn host)}}
+                       :record        {:id run-id :machine machine :systems {:after (some-> snap system-facts)}}
                        :target-system (get-in target [:system :out])
-                       :persisted     (some->> target (persisted conn))})
+                       :persisted     (persisted target snap)})
                     (not= "loaded" (state "LoadState"))
                     (assoc (collect-unseen! conn (unfinished) (:target-for store) io) :disposition "no-unit")
                     (not (ended? state))
