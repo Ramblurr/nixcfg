@@ -173,11 +173,11 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (fs/move tmp file {:replace-existing true :atomic-move true})))
 
 (defn- read-direct-file
-  "Returns the direct record in `file`, or nil when it is not a JSON object whose id is the file's
-  name. Says so and leaves such a file in place, for a person to look at."
+  "Returns the direct record in `file`, or nil when it is not a run record ([[engine/run-record?]])
+  whose id is the file's name. Says so and leaves such a file in place, for a person to look at."
   [file]
   (let [record (try (json/parse-string (slurp (str file)) true) (catch Exception _ nil))]
-    (if (and (map? record) (= (str (fs/file-name file)) (str (:id record) ".json")))
+    (if (and (engine/run-record? record) (= (str (fs/file-name file)) (str (:id record) ".json")))
       record
       (do (say "warning" (str "ignoring direct record " file ": not a run record named for its run id")) nil))))
 

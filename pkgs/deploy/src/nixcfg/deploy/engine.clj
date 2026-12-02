@@ -429,6 +429,16 @@
    :startedAt (str (java.time.Instant/now)) :finishedAt nil :reached "prepare" :outcome nil
    :systems nil :checks nil :changes [] :unit nil :collected nil :error nil})
 
+(defn run-record?
+  "Returns whether `r` has the shape of a run record [[new-record]] starts: every field, the fields
+  that name its run as text, and a revision with a sha when it has one."
+  [r]
+  (and (map? r)
+       (every? #(contains? r %) (keys (new-record {} nil {})))
+       (every? #(and (string? (r %)) (not (str/blank? (r %)))) [:id :target :machine :action :path :reached])
+       (string? (get-in r [:by :label]))
+       (or (nil? (:revision r)) (string? (get-in r [:revision :sha])))))
+
 (defn- activate!
   "Starts this run's activation unit, follows it and returns its final state. Sets `activation` to
   `:submitted` before it asks systemd to start the unit."

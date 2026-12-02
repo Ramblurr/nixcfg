@@ -35,6 +35,14 @@
   [w action target id & {:keys [by path] :or {by "t3 thread-9" path "swamp"}}]
   (str "deploy " action " " target " rev " (world/git-rev w "main") " run " id " by " by " via " path))
 
+(defn- run-record
+  "Returns a direct run record as the engine saves it: every field a run record has, with `fields`."
+  [fields]
+  (merge {:kind "host" :revision nil :by {:actor "agent" :label "t3 thread-9"} :approval nil :path "direct" :reason nil
+          :startedAt "2026-12-02T00:00:00Z" :finishedAt nil :reached "prepare" :outcome nil :systems nil :checks nil
+          :changes [] :unit nil :collected nil :error nil}
+         fields))
+
 (defn- line [lines label] (some #(when (str/starts-with? % (str (format "%-9s" label) " ")) (subs % 10)) lines))
 
 (deftest help-evaluates-nothing
@@ -981,9 +989,8 @@
     (world/targets! w now)
     (fs/create-dirs dir)
     (spit (str (fs/path dir "r1.json"))
-          (json/generate-string {:id "r1" :target "g" :machine "dewey" :kind "guest" :action "rollback"
-                                 :revision {:sha sha} :by {:actor "agent" :label "t3 thread-9"} :path "direct"
-                                 :reached "activate" :outcome nil}))
+          (json/generate-string (run-record {:id "r1" :target "g" :machine "dewey" :kind "guest" :action "rollback"
+                                             :revision {:sha sha} :reached "activate"})))
     (world/unit! w "dewey" (str "deploy rollback g rev " sha " run r1 by t3 thread-9 via direct") :done 0)))
 
 (defn- saved-targets [w] (for [n ["dewey" "g"]] (json/parse-string (slurp (str (fs/path w "targets" (str n ".json")))) true)))
@@ -1153,9 +1160,8 @@
   (let [dir (fs/path w "state" "nixcfg-deploy" "direct")]
     (fs/create-dirs dir)
     (spit (str (fs/path dir (str id ".json")))
-          (json/generate-string {:id id :target target :machine machine :kind "host" :action "switch"
-                                 :revision {:sha (world/git-rev w "main")} :by {:actor "agent" :label "t3 thread-9"}
-                                 :path "direct" :reached "activate" :outcome nil :collected nil}))))
+          (json/generate-string (run-record {:id id :target target :machine machine :action "switch"
+                                             :revision {:sha (world/git-rev w "main")} :reached "activate"})))))
 
 (deftest collects-a-run-whose-activation-unit-is-gone
   (let [{:keys [w old new]} (world-with)]
@@ -1181,9 +1187,8 @@
         (spit (str (fs/path w "m" "vm-g" "hostname")) (str answers-as "\n"))
         (fs/create-dirs dir)
         (spit (str (fs/path dir "r1.json"))
-              (json/generate-string {:id "r1" :target "g" :machine "dewey" :kind "guest" :action "test"
-                                     :revision {:sha (world/git-rev w "main")} :by {:actor "agent" :label "t3 thread-9"}
-                                     :path "direct" :reached "activate" :outcome nil :collected nil}))
+              (json/generate-string (run-record {:id "r1" :target "g" :machine "dewey" :kind "guest" :action "test"
+                                                 :revision {:sha (world/git-rev w "main")} :reached "activate"})))
         (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "dewey"] :env as-agent)]
           (is (= 0 exit) (str/join "\n" lines))
           (is (= {:outcome "unknown" :systems {:after {:current (world current) :runner {:current runner-b :old runner-a}}}}
@@ -1195,10 +1200,9 @@
         leave (fn [id fields]
                 (fs/create-dirs dir)
                 (spit (str (fs/path dir (str id ".json")))
-                      (json/generate-string (merge {:id id :target "peirce" :machine "peirce" :kind "host" :action "switch"
-                                                    :revision {:sha (world/git-rev w "main")} :by {:actor "agent" :label "t3 thread-9"}
-                                                    :path "direct" :reached "prepare" :outcome nil :collected nil}
-                                                   fields))))]
+                      (json/generate-string (run-record (merge {:id id :target "peirce" :machine "peirce" :action "switch"
+                                                                :revision {:sha (world/git-rev w "main")}}
+                                                               fields)))))]
     (testing "a run whose saved progress never reached activation, with no unit and nothing of it on the machine"
       (leave "r1" {})
       (let [result (world/deploy w ["collect" "peirce" "--record-only" "--run-id" "r1" "--target" "peirce"
@@ -1220,14 +1224,17 @@
 
 (deftest ignores-an-invalid-direct-record-and-leaves-it
   (let [main   #(world/git-rev % "main")
-        seed   (fn [w] {:id "r1" :target "peirce" :machine "peirce" :kind "host" :action "switch" :revision {:sha (main w)}
-                        :by {:actor "agent" :label "t3 thread-9"} :path "direct" :reached "verify" :outcome "succeeded"
-                        :finishedAt "2026-12-02T00:00:00Z"})
+        seed   (fn [w] (run-record {:id "r1" :target "peirce" :machine "peirce" :action "switch" :revision {:sha (main w)}
+                                    :reached "done" :outcome "succeeded" :finishedAt "2026-12-02T00:00:00Z"}))
         file   #(fs/path % "state" "nixcfg-deploy" "direct" "r1.json")
         leave! (fn [w text] (fs/create-dirs (fs/parent (file w))) (spit (str (file w)) text))]
     (doseq [[label text invalid?] [["not JSON" (constantly "{\"id\": \"r1\",") true]
                                    ["not an object" (constantly "[\"r1\"]") true]
                                    ["another run's id" #(json/generate-string (assoc (seed %) :id "r9")) true]
+                                   ["no machine" #(json/generate-string (dissoc (seed %) :machine)) true]
+                                   ["no id" #(json/generate-string (dissoc (seed %) :id)) true]
+                                   ["not a whole run record" #(json/generate-string (select-keys (seed %) [:id :target :machine :action :outcome])) true]
+                                   ["a run record with a target that is not text" #(json/generate-string (assoc (seed %) :target 7)) true]
                                    ["another deploy of the run" #(json/generate-string (assoc (seed %) :target "dewey")) false]]]
       (testing label
         (testing "with the run's unit loaded, collect --record-only takes the run from the unit"
