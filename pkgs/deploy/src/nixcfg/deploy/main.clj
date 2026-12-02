@@ -38,7 +38,8 @@ Commands
 
 A change takes the Swamp lock of the target's machine, deploy-<machine>, in
 the worktree that has main checked out. A busy or held machine is refused
-before anything is built.
+before anything is built. Ctrl-C leaves a running deploy to Swamp, which
+finishes and records it; a second Ctrl-C stops watching.
 
 For the Swamp method, each ending with a JSON disposition line
   engine          Deploy one evaluated target.
@@ -310,6 +311,20 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 
 (defn- say-line [line] (println line) (flush))
 
+(defn- watching
+  "Calls `f`, which follows a deploy that Swamp runs in a process group of its own, so that a Ctrl-C at
+  the terminal reaches only this command. The first says the deploy goes on; the second ends this
+  command, 130, and Swamp still finishes the deploy and records it."
+  [f]
+  (let [int (sun.misc.Signal. "INT")
+        n   (atom 0)
+        old (sun.misc.Signal/handle int (reify sun.misc.SignalHandler
+                                          (handle [_ _]
+                                            (if (= 1 (swap! n inc))
+                                              (say "interrupt" "the deploy keeps running under Swamp; Ctrl-C again to stop watching")
+                                              (System/exit 130)))))]
+    (try (f) (finally (sun.misc.Signal/handle int old)))))
+
 (defn- through-swamp!
   "Deploys `t` with `action` through its machine's Swamp definition and returns the exit code of the
   method's disposition: 0 succeeded, 75 busy or held, 2 needs Casey, else 1. `again` is the command line."
@@ -319,8 +334,8 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                        :targetJson (json/generate-string t) :engine engine}
                 approval (assoc :approval approval)
                 (not (str/blank? reason)) (assoc :reason reason))
-        {:keys [exit disposition error]} (swamp/run-method! repo m "deploy" input
-                                                            {:timeout-ms wait-ms :say say :on-line say-line})]
+        {:keys [exit disposition error]} (watching #(swamp/run-method! repo m "deploy" input
+                                                                       {:timeout-ms wait-ms :say say :on-line say-line}))]
     (cond
       disposition (do (when (and (nil? (:record disposition)) (:reason disposition))
                         (say (case (:disposition disposition) "busy" "busy" "needs-casey" "refused" "error") (:reason disposition)))

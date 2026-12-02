@@ -1835,6 +1835,24 @@
           (is (= "t-peirce, run r1; waiting for it" (line lines "busy")))
           (is (str/ends-with? (first (method-calls w)) (str "lock-timeout=" wait-ms))))))))
 
+(deftest leaves-a-deploy-to-swamp-on-ctrl-c
+  (let [{:keys [w new]} (swamp-world :new-opts {:hold? true})
+        proc   (world/start w ["switch" "t-peirce"] :env as-agent :tty? true :stdin? true)
+        ctrl-c #(doto ^java.io.OutputStream (:in proc) (.write 3) (.flush))]
+    (is (wait-for #(fs/exists? (fs/path w "started"))))
+    (ctrl-c)
+    (Thread/sleep 1500)
+    (is (.isAlive (:proc proc)) "the first Ctrl-C leaves the command watching")
+    (ctrl-c)
+    (let [{:keys [exit out]} (finish-within proc 10000)]
+      (is (= 130 exit) out)
+      (is (str/includes? out "interrupt the deploy keeps running under Swamp; Ctrl-C again to stop watching") out))
+    (is (empty? (world/swamp-runs w "t-peirce")) "Swamp still runs the deploy")
+    (spit (str (fs/path w "release")) "")
+    (is (wait-for #(= ["succeeded"] (map :outcome (world/swamp-runs w "t-peirce")))) "Swamp finishes and records the run")
+    (is (wait-for #(nil? (world/swamp-get w "t-peirce" "inflight.json"))))
+    (is (= [new new] (systems-of w "t-peirce")))))
+
 (deftest says-what-to-do-when-swamp-is-broken
   (let [{:keys [w]} (swamp-world)]
     (spit (str (fs/path w "swamp-broken")) "")

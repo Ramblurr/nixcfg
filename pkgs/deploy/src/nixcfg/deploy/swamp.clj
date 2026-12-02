@@ -6,7 +6,6 @@
    [babashka.fs :as fs]
    [babashka.process :as p]
    [cheshire.core :as json]
-   [clojure.java.io :as io]
    [clojure.string :as str]))
 
 (defn definition [machine] (str "deploy-" machine))
@@ -95,34 +94,64 @@
   which its disposition says better."
   #"^(deploy|collect|release)(: log: .*| succeeded| failed: .*)$")
 
+(def ^:private own-group
+  "Shell that runs its arguments in a process group of their own, in this session, and exits as they do.
+  A Ctrl-C at the terminal reaches the group of the `deploy` command, this shell's, which ignores it, and
+  not Swamp's. Swamp keeps the terminal, which tells an engine Casey is there."
+  "set -m; trap '' INT; (trap - INT; exec \"$@\") & wait $!")
+
+(defn- follow!
+  "Calls `on-line` with each line written to `file` as it comes, until `proc` has ended and every line is
+  read."
+  [file proc on-line]
+  (with-open [in (java.io.BufferedInputStream. (java.io.FileInputStream. (str file)))]
+    (let [line (java.io.ByteArrayOutputStream.)
+          emit #(do (on-line (.toString line "UTF-8")) (.reset line))]
+      (loop [ended? false]
+        (let [b (.read in)]
+          (cond (= 10 b) (do (emit) (recur ended?))
+                (<= 0 b) (do (.write line b) (recur ended?))
+                ended?   (when (pos? (.size line)) (emit))
+                :else    (do (Thread/sleep 50) (recur (not (p/alive? proc))))))))))
+
 (defn run-method!
   "Runs `method` of `machine`'s definition in `repo` with `input` as data, waiting up to `timeout-ms`
   for the machine's lock. Passes each line the method logs to `on-line`, and says when it holds the lock.
-  Returns `{:exit :disposition :error}`: Swamp's exit code, the method's disposition line parsed, if
-  it printed one, and what Swamp said went wrong."
+  Swamp runs in a process group of its own and writes to files, so it finishes the method and records
+  it even when this command ends first. Returns `{:exit :disposition :error}`: Swamp's exit code, the
+  method's disposition line parsed, if it printed one, and what Swamp said went wrong."
   [repo machine method input {:keys [timeout-ms skip-reports? say on-line]}]
-  (let [file (when input (fs/create-temp-file {:prefix "deploy-input." :suffix ".json"}))]
+  (let [dir (fs/create-temp-dir {:prefix "deploy-swamp."})
+        [file out err] (for [n ["input.json" "out" "err"]] (fs/file dir n))]
+    (doseq [f [dir file out err]] (.deleteOnExit (fs/file f)))
     (try
-      (when file (spit (str file) (json/generate-string input)))
-      (let [proc        (apply swamp (partial p/process {:dir repo
-                                                          :env (env {"SWAMP_LOCK_TIMEOUT_MS" (str timeout-ms)})
-                                                          :in  ""
-                                                          :out :stream
-                                                          :err :string})
-                               "behavior" "run" (definition machine) method "--no-color"
-                               (concat (when file ["--literal-inputs" "--input-file" (str file)])
-                                       (when skip-reports? ["--skip-reports"])
-                                       ["--repo-dir" repo]))
+      (when input (spit file (json/generate-string input)))
+      (let [proc        (apply p/process {:dir     repo
+                                          :env     (env {"SWAMP_LOCK_TIMEOUT_MS" (str timeout-ms)})
+                                          :in      ""
+                                          :out     :write :out-file out
+                                          :err     :write :err-file err}
+                                 "bash" "--noprofile" "--norc" "-c" own-group "bash"
+                                 "swamp" "behavior" "run" (definition machine) method "--no-color"
+                                 (concat (when input ["--literal-inputs" "--input-file" (str file)])
+                                         (when skip-reports? ["--skip-reports"])
+                                         ["--repo-dir" repo]))
             disposition (atom nil)]
-        (doseq [line (line-seq (io/reader (:out proc)))]
-          (cond
-            (re-find #"^\s*Executing\s" line)
-            (when (not= method "status") (say "lock" (str (definition machine) " taken")))
-            :else
-            (when-let [text (second (re-matches #" {6,}(\S.*)" line))]
-              (if-let [answer (second (re-matches #"disposition (\{.*\})\s*" text))]
-                (reset! disposition (json/parse-string answer true))
-                (when-not (re-matches chrome text) (on-line text))))))
-        (let [{:keys [exit err]} @proc]
-          {:exit exit :disposition @disposition :error (when-not (zero? exit) (error-of err))}))
-      (finally (when file (fs/delete-if-exists file))))))
+        (follow! out proc
+                 (fn [line]
+                   (cond
+                     (re-find #"^\s*Executing\s" line)
+                     (when (not= method "status") (say "lock" (str (definition machine) " taken")))
+                     :else
+                     (when-let [text (second (re-matches #" {6,}(\S.*)" line))]
+                       (if-let [answer (second (re-matches #"disposition (\{.*\})\s*" text))]
+                         (reset! disposition (json/parse-string answer true))
+                         (when-not (re-matches chrome text) (on-line text)))))))
+        (let [{:keys [exit]} @proc
+              err            (slurp err)]
+          {:exit        exit
+           :disposition @disposition
+           :error       (cond (zero? exit) nil
+                              (= 127 exit) "cannot run swamp: not found"
+                              :else (error-of err))}))
+      (finally (fs/delete-tree dir)))))
