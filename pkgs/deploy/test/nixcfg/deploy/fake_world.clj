@@ -66,8 +66,9 @@
         "set -- \"$1\" \"$2\" \"$(printf '%s' \"$script\" | sed 's/\\x01/$/g')\"\n"
         "echo inv-$$ > $d/inv\n"
         "[ ! -e $W/m/$MACHINE/queue ] || { echo queued > $d/state; exit 0; }\n"
-        "echo activating > $d/state\n"
-        "setsid sh -c '\"$@\" > \"$0/log\" 2>&1; echo $? > \"$0/status\"; echo done > \"$0/state\"' $d \"$@\" >/dev/null 2>&1 </dev/null 9>&- &\n"
+        "echo activating > $d/state.new; mv -f $d/state.new $d/state\n"
+        "setsid sh -c '\"$@\" > \"$0/log\" 2>&1; echo $? > \"$0/status\"; echo done > \"$0/state.new\"; mv -f \"$0/state.new\" \"$0/state\"'"
+        " $d \"$@\" >/dev/null 2>&1 </dev/null 9>&- &\n"
         "echo $! > $d/pid\n")
    "remote-bin/journalctl"
    (str "[ ! -e $W/m/$MACHINE/journal-hangs ] || exec sleep 600\n"
