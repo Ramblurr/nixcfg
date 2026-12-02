@@ -370,9 +370,9 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
       exit)))
 
 (defn- engine-fence
-  "Refuses run `run-id` any later submission on the machine, so that the Swamp method may record it as
-  never activated. Answers `fenced`, or with a unit of the run there, `busy` while it runs, else the
-  unit's verdict for the caller to collect."
+  "Refuses run `run-id` any later submission on the machine, so that no late engine of an orphaned run
+  can activate after the Swamp method has recorded it. Answers `fenced`, or with a unit of the run there,
+  `busy` while it runs, else the unit's verdict for the caller to collect."
   [{{:keys [machine ssh run-id approval] :as opts} :opts}]
   (need! "engine-fence" opts :machine :run-id)
   (or (unattended-casey approval machine run-id)
