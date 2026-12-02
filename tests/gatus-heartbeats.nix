@@ -60,12 +60,12 @@ let
     }).config;
   enabled = evaluate "30h" null true;
   environmentFileEnabled = evaluate "30h" "/run/secrets/gatus-heartbeat" false;
-  invalidInterval = builtins.tryEval (
-    builtins.deepSeq (evaluate "8d" null false).site.gatus.externalEndpoints true
-  );
+  rendersEndpoints =
+    config: (builtins.tryEval (builtins.deepSeq config.site.gatus.externalEndpoints true)).success;
   environmentFileReporterCommand = lib.last environmentFileEnabled.systemd.services.example-job.serviceConfig.ExecStartPost;
 in
-assert !invalidInterval.success;
+assert rendersEndpoints enabled;
+assert !(rendersEndpoints (evaluate "8d" null true));
 assert enabled.site.gatus.heartbeatToken.available;
 assert environmentFileEnabled.site.gatus.heartbeatToken.available;
 assert environmentFileEnabled.modules.services.onepassword-systemd-credentials.consumers == { };
