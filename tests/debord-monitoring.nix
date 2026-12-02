@@ -78,12 +78,46 @@ let
   backupRuleText = builtins.readFile backupRules;
   ruleMatches =
     regex: map builtins.head (builtins.filter builtins.isList (builtins.split regex backupRuleText));
-  scrapedSelectors = lib.unique (
-    map (job: ''up{job="${job}"}'') (
-      lib.concatMap (lib.splitString "|") (ruleMatches ''[{, ]job=~?"([^"]+)"'')
-    )
-    ++ ruleMatches "(up[{][^}]*[}])"
-  );
+  labelMatchers =
+    selector:
+    lib.listToAttrs (
+      map (match: lib.nameValuePair (builtins.head match) (builtins.elemAt match 1)) (
+        builtins.filter builtins.isList (builtins.split ''([a-z_]+)="([^"]+)"'' selector)
+      )
+    );
+  exporters = cfg.services.prometheus.exporters;
+  targetRequirements = builtins.toJSON {
+    domain = cfg.repo.secrets.global.domain.home;
+    jobs = map (job: job.job_name) cfg.services.prometheus.scrapeConfigs;
+    hostJobs = [
+      "node"
+      "smartd"
+      "zfs"
+    ];
+    exporterPorts = {
+      node = exporters.node.port;
+      smartd = exporters.smartctl.port;
+      zfs = exporters.zfs.port;
+      nut = exporters.nut.port;
+      ipmi = exporters.ipmi.port;
+    };
+    zreplPort = cfg.repo.secrets.home-ops.ports.zrepl-metrics;
+    localAddresses = {
+      prometheus = "127.0.0.1:${toString cfg.services.prometheus.port}";
+      alertmanager = "127.0.0.1:${toString alertmanagerCfg.port}";
+      thanos-sidecar = cfg.services.thanos.sidecar.http-address;
+      thanos-store = cfg.services.thanos.store.http-address;
+      thanos-query = cfg.services.thanos.query.http-address;
+      thanos-compact = cfg.services.thanos.compact.http-address;
+      hindsight = "127.0.0.1:${toString cfg.modules.services.hindsight.ports.api}";
+    };
+    selectors = lib.unique (
+      map (job: { inherit job; }) (
+        lib.concatMap (lib.splitString "|") (ruleMatches ''[{, ]job=~?"([^"]+)"'')
+      )
+      ++ map labelMatchers (ruleMatches "up([{][^}]*[}])")
+    );
+  };
   failedAssertions = map (entry: entry.message) (lib.filter (entry: !entry.assertion) cfg.assertions);
 in
 assert
@@ -103,6 +137,8 @@ pkgs.runCommand "debord-monitoring-test"
       pkgs.curl
       pkgs.jq
     ];
+    inherit targetRequirements;
+    passAsFile = [ "targetRequirements" ];
   }
   ''
     set -euo pipefail
@@ -173,22 +209,27 @@ pkgs.runCommand "debord-monitoring-test"
       sleep 0.1
     done
 
-    # Every series the backup alerts select must come from a configured scrape target.
-    for selector in ${lib.escapeShellArgs scrapedSelectors}; do
-      attempts=0
-      until
-        curl --fail --silent --get --data-urlencode "query=$selector" \
-          http://127.0.0.1:9090/api/v1/query >"$TMPDIR/up.json"
-        jq --exit-status '.data.result | length > 0' "$TMPDIR/up.json" >/dev/null
-      do
-        attempts=$((attempts + 1))
-        if [ "$attempts" -ge 100 ]; then
-          echo "no scrape target matches $selector" >&2
-          exit 1
-        fi
-        sleep 0.1
-      done
+    attempts=0
+    until
+      curl --fail --silent http://127.0.0.1:9090/api/v1/targets >"$TMPDIR/targets.json"
+      jq --exit-status --slurpfile want "$targetRequirementsPath" \
+        '([.data.activeTargets[].labels.job] | unique) == ($want[0].jobs | unique)' \
+        "$TMPDIR/targets.json" >/dev/null
+    do
+      attempts=$((attempts + 1))
+      if [ "$attempts" -ge 300 ]; then
+        echo "Prometheus did not activate a target for every scrape job" >&2
+        jq -c '[.data.activeTargets[].labels.job] | unique' "$TMPDIR/targets.json" >&2
+        exit 1
+      fi
+      sleep 0.1
     done
+    jq --slurpfile want "$targetRequirementsPath" -f ${./debord-monitoring-targets.jq} \
+      "$TMPDIR/targets.json" >"$TMPDIR/target-failures.json"
+    if ! jq --exit-status 'length == 0' "$TMPDIR/target-failures.json" >/dev/null; then
+      jq -r '.[]' "$TMPDIR/target-failures.json" >&2
+      exit 1
+    fi
 
     attempts=0
     until
