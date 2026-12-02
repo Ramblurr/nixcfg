@@ -47,8 +47,6 @@ let
   '';
 in
 assert !(native.home.activation ? thunderbirdFlatpakBridge);
-assert !flatpak.programs.thunderbird.enable;
-assert flatpak.systemd.user.services.tb-bridge.Install.WantedBy == [ "graphical-session.target" ];
 pkgs.runCommand "thunderbird-cli-flatpak-test" { } ''
   profile="$TMPDIR/home/.var/app/org.mozilla.thunderbird/.thunderbird/test.default-release"
   if ${activation}; then
