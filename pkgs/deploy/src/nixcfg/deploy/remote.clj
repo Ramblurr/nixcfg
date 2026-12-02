@@ -1,0 +1,112 @@
+(ns nixcfg.deploy.remote
+  "Runs bash scripts on a machine as root: through sudo when the machine is
+  this host, otherwise over SSH with a shared control connection."
+  (:require
+   [babashka.fs :as fs]
+   [babashka.process :as p]
+   [clojure.string :as str]))
+
+(def reconnect-ms 120000)
+
+(defn quote-arg
+  "Returns `s` quoted for a POSIX shell."
+  [s]
+  (str "'" (str/replace (str s) "'" "'\\''") "'"))
+
+(defn now-ms [] (System/currentTimeMillis))
+
+(defn connect
+  "Returns a connection to `machine` through SSH alias `alias`."
+  [machine alias]
+  (let [local? (= machine (str/trim (:out (p/shell {:out :string} "uname" "-n"))))
+        base   (if (fs/writable? "/dev/shm") "/dev/shm" (str (fs/temp-dir)))]
+    {:machine     machine
+     :alias       alias
+     :local?      local?
+     :control-dir (when-not local?
+                    (str (fs/create-temp-dir {:dir base :prefix "nixcfg-deploy."})))}))
+
+(defn ssh-opts [{:keys [control-dir]}]
+  ["-o" "ConnectTimeout=5" "-o" "ServerAliveInterval=5" "-o" "ServerAliveCountMax=2"
+   "-o" "ControlMaster=auto" "-o" (str "ControlPath=" control-dir "/cm-%C")
+   "-o" "ControlPersist=300"])
+
+(defn- ssh-target [conn] (str "root@" (:alias conn)))
+
+(defn- attempt [conn script in]
+  (let [cmd (if (:local? conn)
+              ["sudo" "bash" "-c" script]
+              (concat ["timeout" "--foreground" "25" "ssh"]
+                      (ssh-opts conn)
+                      [(ssh-target conn) "--" (str "bash -c " (quote-arg script))]))]
+    (apply p/shell {:in in :out :string :err :string :continue true} cmd)))
+
+(defn- reset-master! [conn]
+  (apply p/shell {:out :string :err :string :continue true}
+         (concat ["timeout" "5" "ssh"] (ssh-opts conn) ["-O" "exit" (ssh-target conn)])))
+
+(defn run
+  "Runs `script` with bash on the machine and returns `{:exit :out :err}`.
+  Retries SSH failures (exit 255) and stalled attempts (exit 124) until
+  `deadline`, an epoch millisecond time, unless `give-up?` returns true."
+  ([conn script] (run conn script {}))
+  ([conn script {:keys [in deadline give-up?] :or {give-up? (constantly false)}}]
+   (let [deadline (or deadline (+ (now-ms) reconnect-ms))]
+     (loop []
+       (let [result (attempt conn script in)]
+         (if (and (not (:local? conn)) (#{124 255} (:exit result)) (< (now-ms) deadline) (not (give-up?)))
+           (do (reset-master! conn) (Thread/sleep 2000) (recur))
+           result))))))
+
+(defn- checked
+  "Returns the trimmed stdout of process `result`, or throws `what` failed."
+  [{:keys [exit out err]} what]
+  (when-not (zero? exit)
+    (throw (ex-info (str what ": " (or (last (str/split-lines (str/trim err))) (str "exit " exit))) {})))
+  (str/trim out))
+
+(defn exec!
+  "Runs `script` like [[run]] and returns its trimmed stdout. Throws when it fails."
+  ([conn script] (exec! conn script {}))
+  ([conn script opts] (checked (run conn script opts) (str "on " (:machine conn)))))
+
+(defn copy!
+  "Copies store `paths` to the machine. Does nothing for this host."
+  [conn paths]
+  (when (and (seq paths) (not (:local? conn)))
+    (checked (apply p/shell {:extra-env {"NIX_SSHOPTS" (str/join " " (ssh-opts conn))}
+                             :out :string :err :string :continue true}
+                    "nix" "copy" "--substitute-on-destination" "--to" (str "ssh://" (ssh-target conn)) paths)
+             (str "copy to " (:machine conn) " failed"))))
+
+(defn- shim! [dir cmd body]
+  (let [file (fs/path dir cmd)]
+    (spit (str file) (str "#!/bin/sh\n" body "\n"))
+    (fs/set-posix-file-permissions file "rwxr-xr-x")))
+
+(defn install-script!
+  "Runs the guest `installer` here and returns the script it would run on the
+  machine. The installer still copies its derivations there."
+  [conn installer]
+  (let [dir      (fs/create-temp-dir {:prefix "nixcfg-install."})
+        captured (str (fs/path dir "script"))
+        real-ssh (str (fs/which "ssh"))]
+    (try
+      (shim! dir "ssh" (str "if [ \"$2 $3 $4\" = '-- bash -e' ]; then exec cat > " (quote-arg captured) "; fi\n"
+                            "exec " (quote-arg real-ssh) " \"$@\""))
+      (when (:local? conn)
+        (shim! dir "nix" (str "[ \"$1\" = copy ] && exit 0\nexec " (quote-arg (str (fs/which "nix"))) " \"$@\"")))
+      (checked (p/shell {:extra-env {"PATH"        (str dir ":" (System/getenv "PATH"))
+                                     "NIX_SSHOPTS" (str/join " " (ssh-opts conn))}
+                         :out :string :err :string :continue true}
+                        (str installer "/bin/microvm-install-on-host") (ssh-target conn))
+               "preparing the runner install failed")
+      (slurp captured)
+      (finally (fs/delete-tree dir)))))
+
+(defn close!
+  "Closes the connection's SSH control masters."
+  [conn]
+  (when-let [dir (:control-dir conn)]
+    (reset-master! conn)
+    (fs/delete-tree dir)))
