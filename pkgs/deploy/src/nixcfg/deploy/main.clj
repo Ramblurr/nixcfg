@@ -39,9 +39,10 @@ Commands
 A change takes the Swamp lock of the target's machine, deploy-<machine>, in
 the worktree that has main checked out. A busy or held machine is refused
 before anything is built. Ctrl-C leaves a running deploy or rollback to
-Swamp, which finishes and records it; a second Ctrl-C stops watching. Ctrl-C
-kills the Swamp run of release, import and status before it returns, and
-says whether the method may have run.
+Swamp, which finishes and records it; a second Ctrl-C stops watching. On
+release, import and status, Ctrl-C starts no further Swamp run and waits for
+Swamp, which stops at its next step, or at once on a second Ctrl-C; then
+deploy says whether each run started.
 
 For the Swamp method, each ending with a JSON disposition line
   engine          Deploy one evaluated target.
@@ -83,8 +84,10 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   "True in an engine command, whose output is JSON lines for the Swamp method."
   false)
 
-(defn say [label text]
-  (println (if *json-events* (json/generate-string {:label label :text text}) (str (format "%-9s" label) " " text)))
+(defn say
+  "Prints `text` labelled `label` as one line, in one write, so that no other line can split it."
+  [label text]
+  (print (str (if *json-events* (json/generate-string {:label label :text text}) (str (format "%-9s" label) " " text)) "\n"))
   (flush))
 
 (def dispositions
@@ -393,19 +396,37 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (distinct (map #(if (known %) % (evaluated %)) names))))
 
 (defn- pmap!
-  "Returns `(f x)` for each of `xs`, computed in parallel. Once every call has ended, throws the first
-  exception one of them threw, as it was thrown."
+  "Returns `(f x)` for each of `xs`, computed in parallel, a few at a time. Waits until every call it
+  started has ended, however it ended, even when one could not start, then throws the first Throwable
+  one threw, as it was thrown."
   [f xs]
-  (mapv #(if (instance? Throwable %) (throw %) %) (vec (pmap #(try (f %) (catch Exception e e)) xs))))
+  (let [slots   (java.util.concurrent.Semaphore. (+ 2 (.availableProcessors (Runtime/getRuntime))))
+        started (volatile! [])]
+    (try (doseq [x xs]
+           (vswap! started conj (future (try (.acquire slots)
+                                             (try (f x) (finally (.release slots)))
+                                             (catch Throwable e e)))))
+         (finally (run! deref @started)))
+    (mapv #(if (instance? Throwable @%) (throw @%) @%) @started)))
 
 (defn- say-err
   "Says `text` on stderr, apart from the output a command reads."
   [label text]
   (binding [*out* *err*] (say label text)))
 
+(defn- cut-short?
+  "Says with `say`, when a Ctrl-C reached this command and `run` of `method` of `machine` did not end as
+  Swamp tells, whether it started. Returns whether it said so. [[swamp/fate]] tells which."
+  [say method machine run]
+  (when (swamp/interrupted?)
+    (case (swamp/fate run)
+      :unstarted (do (say "interrupt" (str method " of " machine " did not start")) true)
+      :unknown   (do (say "interrupt" (str method " of " machine " may have completed; check deploy status " machine)) true)
+      false)))
+
 (defn- status!
-  "Says the state of each machine of `names`, or of every machine without any. Waits until every status
-  run has ended before it throws."
+  "Says the state of each machine of `names`, or of every machine without any, once every status run has
+  ended."
   [names]
   (let [repo     (swamp-repo)
         machines (if (seq names) (machines-named repo names) (swamp-read #(swamp/machines repo)))
@@ -416,10 +437,12 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                                                                                 :on-line #(swap! lines conj %)})]
                             (assoc result :machine m :lines @lines)))
                         machines)]
-    (reduce (fn [exit {:keys [machine lines error]}]
+    (reduce (fn [exit {:keys [machine lines error] :as run}]
               (say "machine" machine)
               (run! say-line lines)
-              (if error (do (say "swamp" error) 1) exit))
+              (cond (cut-short? say-err "status" machine run) exit
+                    error                                     (do (say "swamp" error) 1)
+                    :else                                     exit))
             0 results)))
 
 (defn- run-facts
@@ -463,9 +486,10 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   (let [[machine] names
         by        (who)
         repo      (swamp-repo)
-        {:keys [exit error]} (swamp/run-method! repo machine "release" {:reason reason :by by}
-                                                {:timeout-ms wait-ms :say say :on-line say-line})]
-    (cond (zero? exit) 0
+        {:keys [exit error] :as run} (swamp/run-method! repo machine "release" {:reason reason :by by}
+                                                        {:timeout-ms wait-ms :say say :on-line say-line})]
+    (cond (cut-short? say "release" machine run) 130
+          (zero? exit) 0
           (= 75 exit)  (say-lock-busy repo machine error (str "deploy release " machine " --reason \"...\""))
           :else        (do (say "swamp" error) 1))))
 
@@ -489,11 +513,12 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
             exits (doall
                    (for [m machines]
                      (let [_ (say "import" m)
-                           {:keys [exit disposition error]} (swamp/run-method! repo m "collect" nil
-                                                                               {:timeout-ms wait-ms :say say :on-line say-line})
+                           {:keys [exit disposition error] :as run} (swamp/run-method! repo m "collect" nil
+                                                                                       {:timeout-ms wait-ms :say say :on-line say-line})
                            answer (:disposition disposition)
                            why    (str m ": " (or (:reason disposition) answer))]
-                       (cond (= "succeeded" answer)           0
+                       (cond (cut-short? say "import" m run)  130
+                             (= "succeeded" answer)           0
                              (#{"busy" "needs-casey"} answer) (do (say "deferred" why) (method-exits answer))
                              disposition                      (do (say "failed" why) 1)
                              (= 75 exit)                      (say-lock-busy repo m error "deploy import")
@@ -675,6 +700,11 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                   :facts (cond-> {:bootId boot-id}
                            (= "no-unit" disposition) (assoc :persisted persisted :targetSystem target-system)))))))
 
+(defn- exit-code
+  "Returns the exit code of a command that ended with `exit`: 130 when a Ctrl-C reached it."
+  [exit]
+  (if (swamp/interrupted?) 130 exit))
+
 (def ^:private engine-commands {"engine" engine-entry "engine-clear" engine-clear "engine-fence" engine-fence})
 
 (defn run
@@ -684,29 +714,31 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                        (and (some #(re-matches #"--record-only(=.*)?" %) args) collect-record))]
     (engine-command command args)
     (let [remind? (atom false)]
-      (try
-        (let [[args wait]         (take-wait args)
-              {:keys [args opts]} (cli/parse-args args {:spec spec :restrict (keys spec)})
-              opts                (assoc opts :wait? (some? wait) :wait-ms (or wait 1000))
-              [command & names]   args]
-          (reset! remind? (not (or (:help opts) (nil? command))))
-          (cond
-            (not @remind?) (do (println usage) 0)
-            (= "collect" command) (if (and (:direct opts) (= 1 (count names)))
-                                    (collect (first names))
-                                    (stop! 1 "refused" "use deploy --direct collect <machine>"))
-            (= "status" command) (status! names)
-            (= "history" command) (history! names (:n opts))
-            (= "release" command) (release! names opts)
-            (= "import" command) (import! opts)
-            (not (or (changes command) (#{"diff" "build"} command))) (stop! 1 "error" (str "unknown command " command))
-            (empty? names) (stop! 1 "error" (str command " needs a target"))
-            :else (deploy! command names opts)))
-        (catch clojure.lang.ExceptionInfo e
-          (when-not (:said (ex-data e)) (say "error" (ex-message e)))
-          (:exit (ex-data e) 1))
-        (finally
-          (when @remind? (remind-direct!)))))))
+      (exit-code
+       (try
+         (let [[args wait]         (take-wait args)
+               {:keys [args opts]} (cli/parse-args args {:spec spec :restrict (keys spec)})
+               opts                (assoc opts :wait? (some? wait) :wait-ms (or wait 1000))
+               [command & names]   args]
+           (reset! remind? (not (or (:help opts) (nil? command))))
+           (when (#{"status" "release" "import"} command) (swamp/handle-ctrl-c! say-err (not (terminal?))))
+           (cond
+             (not @remind?) (do (println usage) 0)
+             (= "collect" command) (if (and (:direct opts) (= 1 (count names)))
+                                     (collect (first names))
+                                     (stop! 1 "refused" "use deploy --direct collect <machine>"))
+             (= "status" command) (status! names)
+             (= "history" command) (history! names (:n opts))
+             (= "release" command) (release! names opts)
+             (= "import" command) (import! opts)
+             (not (or (changes command) (#{"diff" "build"} command))) (stop! 1 "error" (str "unknown command " command))
+             (empty? names) (stop! 1 "error" (str command " needs a target"))
+             :else (deploy! command names opts)))
+         (catch clojure.lang.ExceptionInfo e
+           (when-not (:said (ex-data e)) (say "error" (ex-message e)))
+           (:exit (ex-data e) 1))
+         (finally
+           (when @remind? (remind-direct!))))))))
 
 (defn -main [& args]
   (System/exit (run args)))

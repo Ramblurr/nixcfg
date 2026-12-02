@@ -352,17 +352,14 @@
     (let [[state _ group] (str/split (subs stat (+ 2 (str/last-index-of stat ")"))) #" ")]
       (when-not (= "Z" state) group))))
 
-(defn group-pids
-  "Returns the live processes of process group `pgid`: a stopped one counts, a zombie does not."
-  [pgid]
-  (for [d     (fs/list-dir "/proc")
-        :let  [pid (str (fs/file-name d))]
-        :when (and (re-matches #"\d+" pid) (= pgid (live-group pid)))]
-    pid))
+(defn alive?
+  "Returns whether process `pid` can still run: a stopped one can, a zombie cannot."
+  [pid]
+  (some? (live-group pid)))
 
 (defn swamp-groups
-  "Returns the process group of each Swamp method run the world's fake Swamp started, as
-  `[definition method pgid]`, oldest first."
+  "Returns the process group and pid of each Swamp method run the world's fake Swamp started, as
+  `[definition method pgid pid]`, oldest first."
   [w]
   (let [f (fs/path w "swamp-groups")]
     (if (fs/exists? f) (mapv #(str/split % #" ") (str/split-lines (slurp (str f)))) [])))
