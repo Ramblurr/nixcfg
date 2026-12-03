@@ -2120,6 +2120,21 @@
 
 (def ^:private released-r0 "t-peirce, held since 2026-12-02T10:00:00Z by run r0")
 
+(deftest refuses-outside-a-nixcfg-private-checkout
+  (let [{:keys [w]} (swamp-world)
+        plain (str (fs/path w "plain"))
+        other (str (fs/path w "other"))]
+    (fs/create-dirs plain)
+    (fs/create-dirs other)
+    (p/shell {:dir other :out :string :err :string} "git" "init" "-q")
+    (doseq [[where dir] [["not in a git checkout" plain] ["in a checkout without .swamp.yaml" other]]
+            args [["status"] ["switch" "t-peirce"]]]
+      (testing (str where ", " (str/join " " args))
+        (let [{:keys [exit lines]} (world/deploy w args :env as-agent :dir dir)]
+          (is (= 1 exit) (str/join "\n" lines))
+          (is (= "run deploy from a nixcfg-private checkout" (line lines "refused")) (str/join "\n" lines))
+          (is (empty? (method-calls w)) "nothing reached Swamp"))))))
+
 (deftest gives-swamp-no-input
   (let [{:keys [w]} (swamp-world)
         {:keys [exit lines]} (world/deploy w ["status"] :env as-agent)]

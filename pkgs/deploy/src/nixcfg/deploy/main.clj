@@ -140,6 +140,14 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         (stop! 2 "refused" (str n " was not confirmed")))
       {:by "casey" :via "terminal"})))
 
+(defn- private-checkout!
+  "Stops unless this runs in a checkout of nixcfg-private: a git worktree with Swamp's `.swamp.yaml` at
+  its top."
+  []
+  (let [{:keys [exit out]} (sh "git" "rev-parse" "--show-toplevel")]
+    (when-not (and (zero? exit) (fs/exists? (fs/path (str/trim out) ".swamp.yaml")))
+      (stop! 1 "refused" "run deploy from a nixcfg-private checkout"))))
+
 (defn- git [& args]
   (let [{:keys [exit out err]} (apply sh "git" args)]
     (when-not (zero? exit) (stop! 1 "error" (str/trim err)))
@@ -739,6 +747,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                {:keys [args opts]} (cli/parse-args args {:spec spec :restrict (keys spec)})
                opts                (assoc opts :wait? (some? wait) :wait-ms (or wait 1000))
                [command & names]   args]
+           (when-not (or (:help opts) (nil? command)) (private-checkout!))
            (reset! remind? (not (or (:help opts) (nil? command))))
            (if (waiting-commands command) (swamp/handle-signals! say-err) (swamp/end-on-sigint!))
            (cond
