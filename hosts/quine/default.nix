@@ -178,6 +178,7 @@ in
   networking.firewall.extraInputRules = ''
     iifname "svc" ip saddr { ${deweyServiceAddress} } tcp dport { ${toString config.services.ollama.port} } accept comment "Ollama for Paperless"
     iifname "svc" ip saddr { ${debordServiceAddress} } tcp dport { ${toString config.services.prometheus.exporters.nvidia-gpu.port} } accept comment "GPU metrics for Prometheus"
+    iifname "svc" ip saddr { ${debordServiceAddress} } tcp dport { ${toString config.services.prometheus.exporters.node.port} } accept comment "Node metrics for Prometheus"
   '';
 
   services.prometheus.exporters.nvidia-gpu = {
@@ -185,6 +186,16 @@ in
     listenAddress = serviceAddress;
   };
   systemd.services.prometheus-nvidia-gpu-exporter = {
+    wants = [ "network-online.target" ];
+    after = [ "network-online.target" ];
+  };
+
+  modules.telemetry.prometheus-node-exporter = {
+    enable = true;
+    openFirewall = false;
+  };
+  services.prometheus.exporters.node.listenAddress = serviceAddress;
+  systemd.services.prometheus-node-exporter = {
     wants = [ "network-online.target" ];
     after = [ "network-online.target" ];
   };

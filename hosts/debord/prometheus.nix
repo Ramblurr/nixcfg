@@ -21,6 +21,16 @@ let
     "mootforge"
     "peirce"
   ];
+  nodeOnlyAddresses = [
+    (hostAddress "thingstead")
+    quineService
+    "octoprint.iot.${domain.home}"
+  ]
+  ++ map (host: "${host}.${domain.tailnet}") [
+    "james"
+    "ludwig"
+    "witt"
+  ];
   zreplSources = [
     "debord"
     "dewey"
@@ -109,7 +119,9 @@ in
   services.prometheus.scrapeConfigs = [
     {
       job_name = "node";
-      static_configs = mkStaticConfigs nodePort monitoredHosts;
+      static_configs =
+        mkStaticConfigs nodePort monitoredHosts
+        ++ map (address: { targets = [ "${address}:${nodePort}" ]; }) nodeOnlyAddresses;
     }
     {
       job_name = "smartd";

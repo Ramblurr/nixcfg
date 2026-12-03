@@ -58,6 +58,10 @@ in
       autoLogin.enable = false;
     };
     vpn.tailscale.enable = true;
+    telemetry.prometheus-node-exporter = {
+      enable = true;
+      openFirewall = false;
+    };
     firewall.enable = true;
     security.default.enable = true;
     hardware.pipewire.enable = true;

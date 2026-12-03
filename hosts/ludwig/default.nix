@@ -54,6 +54,10 @@ in
       ];
     };
     telemetry.smartd.enable = true;
+    telemetry.prometheus-node-exporter = {
+      enable = true;
+      openFirewall = false;
+    };
     shell = {
       htop.enable = true;
       tmux.enable = true;

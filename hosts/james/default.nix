@@ -81,12 +81,24 @@ in
       autoSnapshot.enable = false;
     };
     zfs.datasets.enable = true;
+    telemetry.prometheus-node-exporter = {
+      enable = true;
+      openFirewall = false;
+    };
     security.default.enable = true;
     users.enable = true;
     users.headless.enable = true;
     users.primaryUser.extraGroups = [
       "wheel"
     ];
+  };
+
+  services.prometheus.exporters.node.listenAddress = "100.93.35.127";
+  systemd.services.prometheus-node-exporter = {
+    after = [ "tailscaled.service" ];
+    wants = [ "tailscaled.service" ];
+    startLimitIntervalSec = 0;
+    serviceConfig.RestartSec = "5s";
   };
 
   environment.persistence."/persist" = {

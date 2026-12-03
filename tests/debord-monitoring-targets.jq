@@ -4,7 +4,9 @@ $want[0] as $want
   def endpoint($host; $port): "\($want.hostEndpoints[$host]):\($port)";
   ($want.hostEndpoints | keys) as $monitored
 | [
-    ($want.hostJobs[] | . as $job | [$monitored[] | endpoint(.; $want.exporterPorts[$job])] as $expected
+    ($want.hostJobs[] | . as $job
+      | ([$monitored[] | endpoint(.; $want.exporterPorts[$job])]
+         + (if $job == "node" then [$want.nodeOnlyEndpoints[] | "\(.):\($want.exporterPorts.node)"] else [] end)) as $expected
       | select(addresses($job) != ($expected | sort))
       | "\($job): scrapes \(addresses($job)), not exactly \($expected)"),
     ($want.upsAndBmcHost | to_entries[] | [endpoint(.value; $want.exporterPorts[.key])] as $expected

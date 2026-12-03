@@ -28,6 +28,10 @@
   };
   documentation.enable = false;
 
+  networking.firewall.interfaces.mgmt.allowedTCPPorts = [
+    config.services.prometheus.exporters.node.port
+  ];
+
   modules = {
     motd = {
       enable = true;
@@ -54,6 +58,10 @@
       zsh.enable = true;
     };
     editors.vim.enable = true;
+    telemetry.prometheus-node-exporter = {
+      enable = true;
+      openFirewall = false;
+    };
     impermanence.enable = true;
     boot.zfs = {
       enable = true;

@@ -62,6 +62,7 @@ in
       sshd.enable = true;
     };
     editors.vim.enable = true;
+    telemetry.prometheus-node-exporter.enable = true;
     impermanence.enable = false;
     boot.zfs.enable = false;
     users.enable = true;

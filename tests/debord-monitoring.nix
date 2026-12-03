@@ -40,7 +40,10 @@ let
         nixpkgs.pkgs = pkgs;
         networking.hostName = "debord";
         repo.secrets = {
-          global.domain.home = "example.test";
+          global.domain = {
+            home = "example.test";
+            tailnet = "tailnet.example.test";
+          };
           home-ops.ports.zrepl-metrics = 9811;
         };
         site.net = {
@@ -50,6 +53,7 @@ let
             "dewey"
             "mali"
             "mootforge"
+            "thingstead"
           ] (_: [ "192.0.2.1" ]);
           prim.hosts4.peirce = [ peircePrimAddress ];
           svc.hosts4.quine = [ "198.51.100.2" ];
@@ -146,6 +150,14 @@ let
       // {
         peirce = peircePrimAddress;
       };
+    nodeOnlyEndpoints = [
+      "thingstead.mgmt.${homeDomain}"
+      "198.51.100.2"
+      "octoprint.iot.${homeDomain}"
+      "james.tailnet.example.test"
+      "ludwig.tailnet.example.test"
+      "witt.tailnet.example.test"
+    ];
     zreplSources = [
       "debord"
       "dewey"
