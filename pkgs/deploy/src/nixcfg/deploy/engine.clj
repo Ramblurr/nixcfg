@@ -163,9 +163,23 @@
 
 (def ^:private boot-id-file "/proc/sys/kernel/random/boot_id")
 
+(def ^:private managers-cmd
+  "Shell that prints `ok`, then ` user@<uid>.service=<state>` for the user manager of each lingering user."
+  (str "{ printf ok; for f in /var/lib/systemd/linger/*; do [ -e \"$f\" ] || continue; "
+       "u=$(id -u -- \"${f##*/}\" 2>/dev/null) || continue; "
+       "printf ' user@%s.service=%s' \"$u\" \"$(systemctl is-active \"user@$u.service\")\"; done; }"))
+
+(defn- parse-managers
+  "Returns the `{unit state}` of the user managers [[managers-cmd]] printed as `text`, or nil when it
+  did not run."
+  [text]
+  (when (str/starts-with? (str text) "ok")
+    (into {} (for [kv (rest (str/split text #" ")) :let [[u s] (str/split kv #"=" 2)]] [u s]))))
+
 (defn snapshot
-  "Reads the systems and units of `target`'s machine. With `out`, also reads
-  whether booting `out` needs a reboot. Throws when the units cannot be read."
+  "Reads the systems and units of `target`'s machine, and as `:managers` the states of the user managers
+  of lingering users where the target's system runs, in a guest only when it answers as itself. With
+  `out`, also reads whether booting `out` needs a reboot. Throws when the units cannot be read."
   [conn target out]
   (let [paths (if (guest? target)
                 (into {[:runner :pin]   (str "cat " (q (str (state-dir target) "/rollback-pin")) " 2>/dev/null")
@@ -181,7 +195,10 @@
                                               (str "printf '" (str/join "." (map name path)) "=%s\\n' \"$(" cmd ")\"\n")))
                                   (when (guest? target)
                                     (str "vm=$(systemctl is-active " (guest-service target) "); printf 'vm=%s\\n' \"$vm\"\n"
-                                         "[ \"$vm\" != active ] || printf 'current=%s\\n' \"$(" (guest-system-cmd target) ")\"\n"))
+                                         "[ \"$vm\" != active ] || printf 'current=%s\\n' \"$(" (guest-system-cmd target) ")\"\n"
+                                         "[ \"$vm\" != active ] || printf 'managers=%s\\n' \"$(" (guest-cmd target managers-cmd) ")\"\n"))
+                                  (when-not (guest? target)
+                                    (str "printf 'managers=%s\\n' \"$(" managers-cmd ")\"\n"))
                                   (when out
                                     (str "for f in kernel initrd kernel-params; do cmp -s /run/booted-system/$f "
                                          (q out) "/$f || echo reboot=$f; done\n"))
@@ -191,6 +208,7 @@
             {:current (when-not (str/starts-with? (str (props "current")) "answers-as:") (not-empty (props "current")))
              :answers-as (some->> (props "current") (re-matches #"answers-as:(.*)") second)
              :vm (not-empty (props "vm"))
+             :managers (parse-managers (props "managers"))
              :reboot? (contains? props "reboot") :units (parse-units (props "units"))}
             (keys paths))))
 
@@ -230,6 +248,12 @@
                                       :when (and (#{"bad-setting" "error"} (:load s))
                                                  (not= (:load s) (get-in before [u :load])))]
                                   u)))}))
+
+(defn stopped-managers
+  "Returns the user managers that are active in `before` and inactive or failed in `after`, both
+  `{unit state}` as [[snapshot]] reads them. A manager not in `after` is not flagged."
+  [before after]
+  (sort (for [[u s] before :when (and (= "active" s) (#{"inactive" "failed"} (get after u)))] u)))
 
 (defn verify-failures
   "Returns a line for each expectation the snapshot `after` does not meet."
@@ -541,6 +565,8 @@
         (if (and (< (remote/now-ms) deadline)
                  (or (some #(transitional (get-in snap [:units % :active]))
                            (for [[u s] (:units before) :when (= "running" (:sub s))] u))
+                     (some #(transitional (get-in snap [:managers %]))
+                           (for [[u s] (:managers before) :when (= "active" s)] u))
                      (and (guest? target) (= "active" (:vm snap)) (nil? (:current snap)) (nil? (:answers-as snap)))))
           (do (Thread/sleep 3000) (recur (conj earlier (:units snap))))
           (assoc snap :earlier earlier))))))
@@ -555,7 +581,9 @@
 
 (defn- verify!
   "Checks the machine after the activation against `before`. A host's stopped units come from the
-  activation's output `lines`; without them that check is incomplete, which never fails the run."
+  activation's output `lines`; without them that check is incomplete, which never fails the run.
+  A user manager of a lingering user that the change stopped is a stopped unit, in a guest named
+  `<guest>/user@<uid>.service`."
   [conn target action before extra lines {:keys [say]} update!]
   (update! assoc :reached "verify")
   (let [host?    (not (guest? target))
@@ -563,12 +591,15 @@
         after    (settled-snapshot conn target (when (#{"switch" "boot" "rollback"} action) out) before)
         stopped  (cond (not host?) #{} lines (left-stopped lines))
         units    (merge (:units after) (shown-units conn (remove (:units after) stopped)))
+        managers (cond->> (stopped-managers (:managers before) (:managers after))
+                   (not host?) (map #(str (:name target) "/" %)))
         sockets  (when (seq stopped)
                    (json/parse-string (remote/exec! conn "systemctl list-sockets --all --output=json") true))
         checks   (cond-> (assoc (unit-checks (:units before) units (or stopped #{}) sockets (:earlier after))
                                 :rebootPending (boolean (and host? (#{"switch" "boot" "rollback"} action) (:reboot? after)))
                                 :incomplete [])
-                   (nil? stopped) (assoc :stoppedUnits nil :incomplete ["stoppedUnits"]))
+                   (nil? stopped) (assoc :stoppedUnits nil :incomplete ["stoppedUnits"])
+                   (seq managers) (update :stoppedUnits #(sort (distinct (concat % managers)))))
         diff     (if (and (= action "rollback") (not host?))
                    (changes conn (get-in before [:runner :toplevel]) (get-in after [:runner :toplevel]) false)
                    (when-not (= action "dry-activate") (changes conn (:current before) out false)))

@@ -46,6 +46,7 @@ let
       ln -sfn "$self" /run/current-system
       systemd-run --wait --collect --unit=doomed false || exit 4
     '';
+    stopsManager = system "stops-manager" "systemctl stop user@1000.service";
   };
 
   guestTarget =
@@ -91,6 +92,7 @@ let
 
   guestTargets = {
     activationFails = guestTarget "activation-fails" systems.activationFails;
+    stopsManager = guestTarget "stops-manager" systems.stopsManager;
   };
 
   target = name: system: {
@@ -157,6 +159,11 @@ pkgs.testers.runNixOSTest {
           StrictHostKeyChecking no
           UserKnownHostsFile /dev/null
       '';
+      users.users.lingerer = {
+        isNormalUser = true;
+        uid = 1000;
+        linger = true;
+      };
       systemd.services.victim = {
         wantedBy = [ "multi-user.target" ];
         serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
@@ -312,6 +319,15 @@ pkgs.testers.runNixOSTest {
         assert "stopped units: victim.service" in output
         target.succeed("systemctl start victim.service")
 
+    with subtest("a lingering user's manager the switch stopped fails the run"):
+        target.wait_for_unit("user@1000.service")
+        use_target("target", targets["stopsManager"])
+        status, output = deploy("test target")
+        assert status == 1, output
+        assert "stopped units: user@1000.service" in output, output
+        assert records()[-1]["checks"]["stoppedUnits"] == ["user@1000.service"], records()[-1]
+        target.succeed("systemctl start user@1000.service")
+
     with subtest("a guest rollback restarts onto the pinned runner, a repeat does nothing, and another guest's answer counts for nothing"):
         running = target.succeed("readlink -e /run/current-system").strip()
         target.succeed(
@@ -362,5 +378,14 @@ pkgs.testers.runNixOSTest {
         assert record["systems"]["after"]["runner"]["current"] == "/root/runners/activation-fails", record
         assert record["systems"]["after"]["current"] == activated, record
         assert_no_unit(target)
+
+    with subtest("a guest switch that stops a lingering user's manager in the guest fails the run"):
+        target.wait_for_unit("user@1000.service")
+        use_target("g", guest_targets["stopsManager"])
+        status, output = deploy("switch g")
+        assert status == 1, output
+        assert "stopped units: g/user@1000.service" in output, output
+        assert records()[-1]["checks"]["stoppedUnits"] == ["g/user@1000.service"], records()[-1]
+        target.succeed("systemctl start user@1000.service")
   '';
 }
