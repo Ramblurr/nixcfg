@@ -427,7 +427,7 @@
             (if detach?
               (let [[exit cut] (watching say started
                                          (fn [promised]
-                                           (let [proc (try (start (own-scope say machine (concat ["bash" "--noprofile" "--norc" "-c" own-session "bash" (str started)] argv)))
+                                           (let [proc (try (start (own-scope say machine (concat remote/plain-bash [own-session "bash" (str started)] argv)))
                                                            (catch Throwable e (deliver promised nil) (throw e)))]
                                              (deliver promised proc)
                                              (follow proc))))]

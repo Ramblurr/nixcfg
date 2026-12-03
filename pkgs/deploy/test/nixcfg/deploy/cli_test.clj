@@ -1974,7 +1974,7 @@
         (let [{:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
           (is (= 0 exit) (str/join "\n" lines))
           (is (nil? (line lines "warning")) (str/join "\n" lines))))
-      (is (= ["timeout" "bash" "timeout" "bash"] (world/scopes w)) "the connection, its prompt bounded, then Swamp")
+      (is (= ["timeout" "env" "timeout" "env"] (world/scopes w)) "the connection, its prompt bounded, then Swamp")
       (is (= ["succeeded" "succeeded"] (map :outcome (world/swamp-runs w "t-peirce"))))))
   (doseq [[manager file] [["does not answer" "no-manager"] ["hangs" "manager-hangs"]]]
     (testing (str "when the user manager " manager ", even with a user bus left behind, the deploy says what that risks once and runs as before")
@@ -2992,20 +2992,33 @@
         (is (every? #(= (:dir opened) (:dir %)) calls))
         (is (not (fs/exists? (:dir opened))) "it is closed when the deploy ends")))))
 
+(defn- shell-settings
+  "Returns `env` with the shell settings a caller's shell can pass on: errexit and noglob, and a startup
+  file that marks in world `w` when the shell that closes connections reads it."
+  [w env]
+  (let [startup (str (fs/path w "bash-env"))]
+    (spit startup (str "case \"$BASH_EXECUTION_STRING\" in *cm-*) touch " w "/close-read-bash-env;; esac\n"))
+    (assoc env "SHELLOPTS" "errexit:noglob" "BASH_ENV" startup)))
+
 (deftest closes-the-connection-when-swamp-ends-after-the-command
-  (let [{:keys [w]} (swamp-world :new-opts {:hold? true})
-        proc (world/start w ["switch" "t-peirce"] :env as-agent :tty? true :stdin? true)]
-    (is (wait-for #(fs/exists? (fs/path w "started"))))
-    (ctrl-c proc)
-    (Thread/sleep 1500)
-    (ctrl-c proc)
-    (is (= 130 (:exit (finish-within proc 10000))))
-    (let [dir (:dir (first (world/ssh-calls w)))]
-      (is (= ["t-peirce"] (world/masters dir)) "Swamp still has the connection")
-      (is (= "rwx------" (fs/posix->str (fs/posix-file-permissions dir))) "only this user can reach it")
-      (spit (str (fs/path w "release")) "")
-      (is (wait-for #(= ["succeeded"] (map :outcome (world/swamp-runs w "t-peirce")))))
-      (is (wait-for #(not (fs/exists? dir))) "Swamp's wrapper closes it once Swamp ends"))))
+  (doseq [[label settings] [["" (fn [_ env] env)] [", whatever shell settings its caller had" shell-settings]]]
+    (testing (str "Swamp's wrapper closes the connection once Swamp ends" label)
+      (let [{:keys [w]} (swamp-world :new-opts {:hold? true})
+            proc (world/start w ["switch" "t-peirce"] :env (settings w as-agent) :tty? true :stdin? true)]
+        (is (wait-for #(fs/exists? (fs/path w "started"))))
+        (ctrl-c proc)
+        (Thread/sleep 1500)
+        (ctrl-c proc)
+        (is (= 130 (:exit (finish-within proc 10000))))
+        (let [dir (:dir (first (world/ssh-calls w)))]
+          (is (= ["t-peirce"] (world/masters dir)) "Swamp still has the connection")
+          (is (= "rwx------" (fs/posix->str (fs/posix-file-permissions dir))) "only this user can reach it")
+          (spit (str (fs/path w "release")) "")
+          (is (wait-for #(= ["succeeded"] (map :outcome (world/swamp-runs w "t-peirce")))))
+          (is (wait-for #(not (fs/exists? dir))))
+          (is (some #(and (= "exit" (:op %)) (contains? (:opts %) (str "ControlPath=" dir "/cm-t-peirce"))) (world/ssh-argv w))
+              "it asked the master to exit, not only removed its socket")
+          (is (not (fs/exists? (fs/path w "close-read-bash-env")))))))))
 
 (defn- lose-connection
   "Runs the engine for Casey's target t-peirce at a terminal, attended, through a control connection that
@@ -3306,12 +3319,13 @@
       (is (= [old old] (systems-of w "t-peirce"))))))
 
 (deftest ends-a-hung-close-of-its-connections-within-5-s
-  (doseq [[label env] [["" as-agent] [", even from a shell that stops on errors" (assoc as-agent "SHELLOPTS" "errexit")]]]
+  (doseq [[label settings] [["" (fn [_ env] env)] [", whatever shell settings its caller had" shell-settings]]]
     (testing (str "the hung close ends and the directory is removed" label)
       (let [{:keys [w]} (world-with)
             _   (spit (str (fs/path w "hang-exit")) "")
-            {:keys [exit out]} (world/deploy w ["diff" "t-peirce"] :env env)
+            {:keys [exit out]} (world/deploy w ["diff" "t-peirce"] :env (settings w as-agent))
             dir (:dir (first (world/ssh-calls w)))]
         (is (= 0 exit) out)
         (is (< 4000 (hung-close-ms w) 7000))
-        (is (not (fs/exists? dir)))))))
+        (is (not (fs/exists? dir)))
+        (is (not (fs/exists? (fs/path w "close-read-bash-env"))))))))

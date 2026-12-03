@@ -403,19 +403,23 @@
   @pinger
   nil)
 
+(def plain-bash
+  "Bash as `-c`, with none of the caller's shell settings or startup files: no `SHELLOPTS`,
+  `BASHOPTS`, `BASH_ENV` or `ENV` reach it, so its own script runs as written."
+  ["env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "-u" "BASH_ENV" "-u" "ENV" "bash" "--noprofile" "--norc" "-c"])
+
 (def close-dir-command
   "The command line that closes the control connections in the directory given as its next argument,
-  each within 5 s, by `timeout`, with no terminal, input or askpass, then removes the directory. A
-  close that fails or times out never stops the rest, whatever shell options it inherits. Both
-  owners of a run's connections run it: this command, and the shell a detached Swamp run outlives it in."
+  each within 5 s, by `timeout`, with no terminal, input or askpass, then removes the directory, in
+  [[plain-bash]]. Both owners of a run's connections run it: this command, and the shell a detached
+  Swamp run outlives it in."
   (let [opts (-> (str/join " " (map quote-arg (ssh-opts "@C@")))
                  (str/replace (quote-arg "ControlPath=@C@") "\"ControlPath=$c\""))]
-    ["bash" "--noprofile" "--norc" "-c"
-     (str "set +e\n"
-          "for c in \"$1\"/cm-*; do [ ! -e \"$c\" ] || SSH_ASKPASS_REQUIRE=never timeout -k 1 5 setsid -w ssh " opts
+    (conj plain-bash
+     (str "for c in \"$1\"/cm-*; do [ ! -e \"$c\" ] || SSH_ASKPASS_REQUIRE=never timeout -k 1 5 setsid -w ssh " opts
           " -O exit deploy < /dev/null > /dev/null 2>&1; done\n"
           "rm -rf \"$1\"")
-     "close-dir"]))
+     "close-dir")))
 
 (defn close-all!
   "Stops the pings of [[keep-open!]] in `dir`, then closes the control connections there and removes
