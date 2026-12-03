@@ -381,6 +381,10 @@
 (defn- health-age [ctx at]
   (if (>= (:w ctx) 95) (ago ctx at) (short-age (human/instant at) (:now ctx))))
 
+(def nixbot-fresh-seconds
+  "How old the land queue's probe of nixbot may be before its answer no longer says nixbot's health."
+  (* 30 60))
+
 (defn- health-line [ctx state ui now]
   (let [{:keys [queue runner nixbot serve sweep main]} (:health state)
         runner-stale? (source-stale? state ui now :runner)
@@ -394,10 +398,16 @@
                           (:held? runner) (part :bad "runner held" :bold true)
                           (= "degraded" (:state runner)) (part :bad "runner degraded" :bold true)
                           :else (paint ctx :dim (str "runner " (clean (or (:state runner) "?")))))
-        nixbot-text (case (:ok? nixbot)
-                      false (part :bad "nixbot DOWN" :bold true)
-                      true  (paint ctx :dim "nixbot ok")
-                      (paint ctx :grey "nixbot ?"))
+        nixbot-age (some->> (:as-of nixbot) (health-age ctx))
+        nixbot-old? (or (nil? nixbot-age) (false? (get-in state [:sources :nixbot :ok?]))
+                        (> (seconds-between (human/instant (:as-of nixbot)) (:now ctx)) nixbot-fresh-seconds))
+        nixbot-text (cond
+                      (nil? nixbot-age)       (paint ctx :grey "nixbot ?")
+                      nixbot-old?             (paint ctx :grey (str "nixbot ? " (case (:ok? nixbot) true "ok " false "down " "")
+                                                                   nixbot-age))
+                      (false? (:ok? nixbot))  (part :bad (str "nixbot DOWN " nixbot-age) :bold true)
+                      (true? (:ok? nixbot))   (paint ctx :dim (str "nixbot ok " nixbot-age))
+                      :else                   (paint ctx :grey (str "nixbot ? " nixbot-age)))
         serve-text (if (:ok? serve)
                      (paint ctx :dim (str "serve ok" (when (and (:ms serve) (>= (:w ctx) 95))
                                                        (str " " (:ms serve) "ms"))))

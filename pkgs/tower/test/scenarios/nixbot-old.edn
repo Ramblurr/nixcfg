@@ -1,0 +1,2 @@
+{:base  "../snapshots/calm.json"
+ :ticks [{:set {[:nixbot] {:reachable true :at "2026-12-03T15:30:00Z"}}}]}

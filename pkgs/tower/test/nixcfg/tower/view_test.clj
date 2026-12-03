@@ -30,6 +30,8 @@
 
 (def ^:private down (scenario "fake-down-serve" 5))
 
+(def ^:private nixbot-old (scenario "nixbot-old" 1))
+
 (def ^:private base-ui
   (assoc (view/default-ui) :color? false :zone "UTC" :link {:connected? true}
          :looked-at "2026-12-03T16:20:00Z"))
@@ -42,7 +44,7 @@
   ([state events ui now] (san/strip (view/render-string state events ui now))))
 
 (def ^:private golden-worlds
-  [["calm" calm 4] ["landing" landing 4] ["needs-you" needs 4] ["stale" down 42]])
+  [["calm" calm 4] ["landing" landing 4] ["needs-you" needs 4] ["stale" down 42] ["nixbot-old" nixbot-old 4]])
 
 (defn- trimmed
   "Returns `text` with the trailing spaces of each line removed: cell padding is invisible, and the
@@ -204,3 +206,16 @@
             (str/includes? cleared "ALL CLEAR")
             (str/includes? block "38;5;245")
             (view/title clear base-ui (now-of calm 4))]))))
+
+(deftest nixbot-shows-the-age-of-its-probe-and-greys-once-it-is-old
+  (let [now   (now-of calm 4)
+        probe (fn [ok? minutes]
+                (assoc-in (:state calm) [:health :nixbot] {:ok? ok? :as-of (str (.minusSeconds now (* 60 minutes)))}))
+        text  (fn [state] (plain state (:events calm) (assoc base-ui :size [120 40]) now))
+        old   (plain (:state nixbot-old) (:events nixbot-old) (assoc base-ui :size [120 40]) (now-of nixbot-old 4))]
+    (is (= [true true true true false]
+           [(str/includes? (text (probe true 10)) "nixbot ok 10m ago")
+            (str/includes? (text (probe false 10)) "nixbot DOWN 10m ago")
+            (str/includes? (text (probe true 45)) "nixbot ? ok 45m ago")
+            (str/includes? old "nixbot ? ok 1h ago")
+            (str/includes? old "nixbot ok")]))))
