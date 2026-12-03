@@ -405,12 +405,14 @@
 
 (def close-dir-command
   "The command line that closes the control connections in the directory given as its next argument,
-  each within 5 s, by `timeout`, with no terminal, input or askpass, then removes the directory. Both
+  each within 5 s, by `timeout`, with no terminal, input or askpass, then removes the directory. A
+  close that fails or times out never stops the rest, whatever shell options it inherits. Both
   owners of a run's connections run it: this command, and the shell a detached Swamp run outlives it in."
   (let [opts (-> (str/join " " (map quote-arg (ssh-opts "@C@")))
                  (str/replace (quote-arg "ControlPath=@C@") "\"ControlPath=$c\""))]
     ["bash" "--noprofile" "--norc" "-c"
-     (str "for c in \"$1\"/cm-*; do [ ! -e \"$c\" ] || SSH_ASKPASS_REQUIRE=never timeout -k 1 5 setsid -w ssh " opts
+     (str "set +e\n"
+          "for c in \"$1\"/cm-*; do [ ! -e \"$c\" ] || SSH_ASKPASS_REQUIRE=never timeout -k 1 5 setsid -w ssh " opts
           " -O exit deploy < /dev/null > /dev/null 2>&1; done\n"
           "rm -rf \"$1\"")
      "close-dir"]))

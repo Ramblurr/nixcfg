@@ -396,7 +396,8 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 
 (defn- with-connections
   "Calls `f` with [[remote/*control-dir*]] bound to a new directory, and closes the connections opened
-  there when `f` returns, or with `on-exit?` when this command ends first. Without it, a Swamp run this
+  there when `f` returns, or with `on-exit?` when this command ends first, or when that close left the
+  directory behind. Without it, a Swamp run this
   command leaves behind closes them once it ends ([[swamp/run-method!]]). A connection nobody closes
   ends [[remote/persist-ms]] after its last session."
   [on-exit? f]
@@ -404,7 +405,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         cancel (when on-exit? (on-exit #(remote/close-all! dir)))]
     (try (binding [remote/*control-dir* dir] (f))
          (finally (remote/close-all! dir)
-                  (when cancel (cancel))))))
+                  (when (and cancel (not (fs/exists? dir))) (cancel))))))
 
 (defn- through-swamp!
   "Deploys `t` with `action` through its machine's Swamp definition and returns the exit code of the

@@ -3306,10 +3306,12 @@
       (is (= [old old] (systems-of w "t-peirce"))))))
 
 (deftest ends-a-hung-close-of-its-connections-within-5-s
-  (let [{:keys [w]} (world-with)
-        _   (spit (str (fs/path w "hang-exit")) "")
-        {:keys [exit out]} (world/deploy w ["diff" "t-peirce"] :env as-agent)
-        dir (:dir (first (world/ssh-calls w)))]
-    (is (= 0 exit) out)
-    (is (< 4000 (hung-close-ms w) 7000))
-    (is (not (fs/exists? dir)))))
+  (doseq [[label env] [["" as-agent] [", even from a shell that stops on errors" (assoc as-agent "SHELLOPTS" "errexit")]]]
+    (testing (str "the hung close ends and the directory is removed" label)
+      (let [{:keys [w]} (world-with)
+            _   (spit (str (fs/path w "hang-exit")) "")
+            {:keys [exit out]} (world/deploy w ["diff" "t-peirce"] :env env)
+            dir (:dir (first (world/ssh-calls w)))]
+        (is (= 0 exit) out)
+        (is (< 4000 (hung-close-ms w) 7000))
+        (is (not (fs/exists? dir)))))))
