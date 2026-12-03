@@ -13,6 +13,7 @@
    [nixcfg.tower.sources :as sources]
    [org.httpkit.server :as http])
   (:import
+   [java.io FileOutputStream]
    [java.time Duration Instant]))
 
 (def snapshot-events
@@ -67,28 +68,45 @@
                                           (fs/read-all-lines f))))
       [])))
 
-(defn- save-events!
-  "Appends `added` to the events file, and rewrites it from `log` once it holds twice the log's capacity."
-  [state-dir log added]
-  (let [f (:events (files state-dir))]
-    (when (seq added)
-      (fs/create-dirs state-dir)
-      (if (> (+ (count added) (if (fs/exists? f) (count (fs/read-all-lines f)) 0)) (* 2 events/capacity))
-        (fs/write-lines f (map json/generate-string log))
-        (fs/write-lines f (map json/generate-string added) {:append (fs/exists? f)})))))
+(defn- log! [& parts] (binding [*out* *err*] (println (str (Instant/now)) (str/join " " parts))))
+
+(defn- replace-file! [path text]
+  (let [dir (fs/parent path)]
+    (fs/create-dirs dir)
+    (when (fs/directory? path {:nofollow-links true})
+      (throw (ex-info "state path is a directory" {})))
+    (let [tmp (fs/create-temp-file {:dir dir :posix-file-permissions "rw-------"})]
+      (try
+        (with-open [out (FileOutputStream. (str tmp))]
+          (.write out (.getBytes text "UTF-8"))
+          (.force (.getChannel out) true))
+        (fs/move tmp path {:atomic-move true :replace-existing true})
+        (finally (fs/delete-if-exists tmp))))))
 
 (defn load-marks
   "Reads when each client last looked and which items Casey dismissed."
   [state-dir]
-  (let [f (:marks (files state-dir))]
-    (merge {:looked {} :dismissed {}} (when (fs/exists? f) (edn/read-string (slurp f))))))
-
-(defn- save-marks! [state-dir marks]
-  (fs/create-dirs state-dir)
-  (spit (:marks (files state-dir)) (pr-str marks)))
+  (let [f (:marks (files state-dir))
+        stored (when (fs/exists? f)
+                 (try (edn/read-string (slurp f))
+                      (catch Exception _ (log! "cannot read marks.edn"))))]
+    (merge {:looked {} :dismissed {}} (when (map? stored) stored))))
 
 (defn- prune [dismissed now]
-  (into {} (filter #(.isAfter (Instant/parse (val %)) (.minus now (Duration/ofDays dismiss-days)))) dismissed))
+  (let [cutoff (.minus now (Duration/ofDays dismiss-days))]
+    (into {} (filter (fn [[_ at]]
+                       (try (.isAfter (Instant/parse at) cutoff) (catch Exception _ false)))) dismissed)))
+
+(defn- mark! [{:keys [marks state-dir]} f status]
+  (locking marks
+    (let [updated (-> @marks (update :dismissed prune (Instant/now)) f)]
+      (try
+        (replace-file! (:marks (files state-dir)) (pr-str updated))
+        (reset! marks updated)
+        {:status status}
+        (catch Exception _
+          (log! "cannot save marks.edn")
+          {:status 503})))))
 
 (defn- broadcast! [clients text]
   (doseq [ch @clients] (http/send! ch text false)))
@@ -110,21 +128,19 @@
                                 (swap! clients conj ch))
                     :on-close (fn [ch _] (swap! clients disj ch))}))
 
-(defn- looked! [{:keys [marks state-dir]} req]
+(defn- looked! [svc req]
   (let [{:keys [client at]} (body-json req)]
     (if (and (string? client) (not (str/blank? client)) (inst? (try (Instant/parse at) (catch Exception _ nil))))
-      (do (save-marks! state-dir (swap! marks assoc-in [:looked client] at))
-          {:status 204})
+      (mark! svc #(assoc-in % [:looked client] at) 204)
       (json-response 400 {:error "send {\"client\": \"<name>\", \"at\": \"<ISO instant>\"}"}))))
 
-(defn- dismiss! [{:keys [world marks state-dir]} req]
+(defn- dismiss! [{:keys [world] :as svc} req]
   (let [{:keys [id]} (body-json req)
         item         (some #(when (= id (:id %)) %) (get-in @world [:state :needs-you]))]
     (cond
       (nil? item)                (json-response 404 {:error (str "no item " id " needs you")})
       (not (:dismissable? item)) (json-response 409 {:error (str id " clears only when its cause does")})
-      :else                      (do (save-marks! state-dir (swap! marks assoc-in [:dismissed id] (str (Instant/now))))
-                                     {:status 202}))))
+      :else                      (mark! svc #(assoc-in % [:dismissed id] (str (Instant/now))) 202))))
 
 (defn- local-write [f svc {:keys [headers] :as req}]
   (let [{:strs [host origin content-type]} headers]
@@ -147,8 +163,6 @@
       [:post "/dismiss"] (local-write dismiss! svc req)
       (json-response 404 {:error "GET /stream, GET /state, POST /looked, POST /dismiss"}))))
 
-(defn- log! [& parts] (binding [*out* *err*] (println (str (Instant/now)) (str/join " " parts))))
-
 (defn tick!
   "Reads the sources once with `read-raw`, updates the world, keeps the new events and pushes the change."
   [{:keys [world marks clients state-dir opts read-raw]}]
@@ -156,13 +170,20 @@
         now       (Instant/now)
         raw       (read-raw (:raw @world) now)
         ms        (quot (- (System/nanoTime) start) 1000000)
-        dismissed (set (keys (:dismissed (swap! marks update :dismissed prune now))))
-        {next-world :world added :added} (step @world raw now ms opts dismissed)]
+        dismissed (set (keys (prune (:dismissed @marks) now)))
+        {next-world :world added :added} (step @world raw now ms opts dismissed)
+        dirty? (or (:events-dirty? next-world) (seq added))
+        next-world (assoc next-world :events-dirty? (boolean dirty?))]
     (reset! world next-world)
-    (save-events! state-dir (:events next-world) added)
     (broadcast! clients (sse "state" {:rev (:rev next-world) :state (:state next-world)}))
     (when (seq added) (broadcast! clients (sse "events" {:events added})))
-    next-world))
+    (when dirty?
+      (try
+        (replace-file! (:events (files state-dir))
+                       (str (str/join "\n" (map json/generate-string (:events next-world))) "\n"))
+        (swap! world assoc :events-dirty? false)
+        (catch Exception _ (log! "cannot save events.jsonl; will retry"))))
+    @world))
 
 (defn- poll-loop! [svc]
   (while (not (.isInterrupted (Thread/currentThread)))

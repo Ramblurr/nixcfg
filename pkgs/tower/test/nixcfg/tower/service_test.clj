@@ -76,6 +76,44 @@
             (:status (post svc "/looked" {:client "tui" :at "yesterday"}))
             (:looked (service/load-marks (:state-dir svc)))]))))
 
+(deftest a-failed-event-save-does-not-lose-the-tick-or-its-events
+  (fs/with-temp-dir [dir {}]
+    (let [blocked (fs/path dir "blocked")
+          svc (assoc (service nil) :state-dir (str (fs/path blocked "state"))
+                     :opts {} :read-raw (fn [_ _] calm))]
+      (spit (str blocked) "not a directory")
+      (let [first-tick (try (service/tick! svc) (catch Exception _ nil))]
+        (fs/delete blocked)
+        (service/tick! svc)
+        (is (= [true (count (:events @(:world svc)))]
+               [(pos? (count (:events first-tick))) (count (service/load-events (:state-dir svc)))]))))))
+
+(deftest concurrent-successful-marks-survive-restart
+  (let [svc (service nil)
+        at "2026-12-03T17:00:00Z"
+        clients (mapv #(str "tui" %) (range 16))
+        ready (promise)
+        writes (mapv (fn [client] (future @ready (:status (post svc "/looked" {:client client :at at})))) clients)]
+    (deliver ready true)
+    (is (= [(repeat 16 204) (zipmap clients (repeat at))]
+           [(mapv #(deref % 3000 :timeout) writes) (:looked (service/load-marks (:state-dir svc)))]))))
+
+(deftest a-damaged-marks-file-does-not-prevent-startup
+  (fs/with-temp-dir [dir {}]
+    (spit (str (fs/path dir "marks.edn")) "{:looked")
+    (is (= {:looked {} :dismissed {}}
+           (try (service/load-marks dir) (catch Exception _ :failed))))))
+
+(deftest a-failed-mark-write-does-not-commit-in-memory
+  (fs/with-temp-dir [dir {}]
+    (let [blocked (fs/path dir "blocked")
+          svc (assoc (service nil) :state-dir (str (fs/path blocked "state")))]
+      (spit (str blocked) "not a directory")
+      (is (= [503 {}]
+             [(try (:status (post svc "/looked" {:client "tui" :at "2026-12-03T17:00:00Z"}))
+                   (catch Exception _ :failed))
+              (:looked @(:marks svc))])))))
+
 (deftest a-restart-keeps-the-events-without-repeats
   (let [dir (str (fs/create-temp-dir))
         svc {:world (atom {:rev 0 :raw {} :events (service/load-events dir)}) :marks (atom {:looked {} :dismissed {}})
