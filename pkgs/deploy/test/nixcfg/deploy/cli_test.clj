@@ -3074,10 +3074,16 @@
 (def ^:private asks-nothing
   "The options of every SSH after the one that may ask."
   #{"BatchMode=yes" "PubkeyAcceptedAlgorithms=-sk-*" "HostbasedAcceptedAlgorithms=-sk-*" "KbdInteractiveAuthentication=no"
-    "PasswordAuthentication=no" "ControlMaster=auto" "ConnectTimeout=5"})
+    "PasswordAuthentication=no" "ConnectTimeout=5"})
 
-(defn- asks-nothing? [{:keys [opts tty in askpass]}]
+(defn- ping?
+  "Returns whether SSH `call` is a ping that keeps a control connection in use: it goes only through one."
+  [{:keys [opts]}]
+  (and (contains? opts "ControlMaster=no") (contains? opts "ProxyCommand=false")))
+
+(defn- asks-nothing? [{:keys [opts tty in askpass] :as call}]
   (and (every? opts asks-nothing) (some #(str/starts-with? % "ControlPath=") opts)
+       (or (contains? opts "ControlMaster=auto") (ping? call))
        (= "no" tty) (#{"null" "pipe"} in) (= "never" askpass)))
 
 (deftest every-ssh-but-the-first-asks-for-nothing
@@ -3132,3 +3138,117 @@
         (is (= 0 exit) out)
         (is (= ["succeeded"] (map :outcome (world/swamp-runs w "t-peirce"))))
         (is (= [new new] (systems-of w "t-peirce")))))))
+
+(defn- sessions
+  "Returns the SSH sessions open now through the control connections in `dir`, as the fake ssh marks them."
+  [dir]
+  (set (filter #(re-matches #"\.s-.+\.\d+" %) (map (comp str fs/file-name) (fs/list-dir dir)))))
+
+(deftest keeps-the-connection-in-use-with-short-pings-that-can-only-go-through-it
+  (let [{:keys [w new]} (world-with)
+        _    (spit (str (fs/path w "hold-build")) "")
+        proc (world/start w (into ["switch" "t-peirce"] direct) :env as-agent :persist-ms 1000 :ping-ms 300)]
+    (is (wait-for #(fs/exists? (fs/path w "build-held"))))
+    (let [dir   (:dir (first (world/ssh-calls w)))
+          early (sessions dir)]
+      (Thread/sleep 3000)
+      (is (= ["t-peirce"] (world/masters dir)) "the connection outlives its idle time while the build runs")
+      (is (not-any? early (sessions dir)) "no session through it lasts")
+      (let [pings (filter ping? (world/ssh-argv w))]
+        (is (<= 3 (count pings)) (pr-str pings))
+        (is (every? asks-nothing? pings) (pr-str (remove asks-nothing? pings))))
+      (testing "once the connection is gone, a ping fails and connects nothing"
+        (let [n (count (world/ssh-calls w))
+              m (count (filter ping? (world/ssh-argv w)))]
+          (run! fs/delete (fs/glob dir "cm-*"))
+          (Thread/sleep 1500)
+          (is (< m (count (filter ping? (world/ssh-argv w)))) "it went on pinging")
+          (is (= [] (world/masters dir)) "no ping opened a connection")
+          (is (= n (count (world/ssh-calls w))) "no ping reached the machine")))
+      (spit (str (fs/path w "release-build")) "")
+      (let [{:keys [exit out]} (finish-within proc 30000)]
+        (is (= 0 exit) out)
+        (is (= [new new] (systems-of w "t-peirce")) "the engine opened the connection again in batch mode")))))
+
+(deftest ends-each-ping-at-its-deadline-even-once-the-command-is-gone
+  (let [{:keys [w]} (world-with)
+        _      (spit (str (fs/path w "hold-build")) "")
+        proc   (world/start w (into ["switch" "t-peirce"] direct) :env as-agent :persist-ms 1000 :ping-ms 300)
+        pinging #(seq (filter (fn [c] (str/includes? c "ControlMaster=no")) (world/live-commands w)))]
+    (is (wait-for #(fs/exists? (fs/path w "build-held"))))
+    (spit (str (fs/path w "hang-t-peirce")) "")
+    (is (wait-for pinging) "a ping hangs")
+    (p/shell "kill" "-KILL" "--" (str "-" (.pid ^Process (:proc proc))))
+    (is (some? (finish-within proc 10000)))
+    (let [start (System/currentTimeMillis)]
+      (is (wait-for #(not (pinging))))
+      (is (< (- (System/currentTimeMillis) start) 8000) "the ping ends at its own deadline, without the command"))))
+
+(defn- unattended-casey-commands
+  "Returns each engine command of world `w` that may touch Casey's run r1 on t-peirce, with `extra`
+  arguments, as `[label args]`."
+  [w extra]
+  [["engine" (concat ["engine" "--target-json" (str (fs/path w "targets" "t-peirce.json")) "--action" "switch" "--run-id" "r2"
+                      "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"] extra)]
+   ["collect" (concat ["collect" "t-peirce" "--record-only" "--run-id" "r1"] extra)]
+   ["engine-clear" (concat ["engine-clear" "--machine" "t-peirce" "--run-id" "r1" "--approval" "casey"] extra)]
+   ["engine-fence" (concat ["engine-fence" "--machine" "t-peirce" "--run-id" "r2" "--approval" "casey"] extra)]])
+
+(deftest stays-unattended-at-a-terminal-when-told-so
+  (let [{:keys [w]} (world-with :target {:approval "casey"})
+        desc (activation w "switch" "t-peirce" "r1")]
+    (world/unit! w "t-peirce" desc :done 0)
+    (doseq [[label args] (unattended-casey-commands w ["--unattended"])]
+      (testing (str label " --unattended, at a terminal")
+        (let [result (world/deploy w args :env {"DEPLOY_BY" "casey"} :tty? true)]
+          (is (= ["needs-casey" 2] ((juxt first last) (answer result))) (:out result)))))
+    (is (not-any? #(str/starts-with? % "ssh ") (world/log-lines w)))
+    (is (= [desc "done"] (unit-files w "t-peirce")))
+    (is (= [] (fenced-runs w)))
+    (is (= [] (world/records w)))
+    (testing "told both, it refuses the command line and connects to nothing"
+      (doseq [[label args] (unattended-casey-commands w ["--attended" "--unattended"])]
+        (let [result (world/deploy w args :env {"DEPLOY_BY" "casey"})]
+          (is (= "failed" (first (answer result))) label)
+          (is (str/includes? (:out result) "--attended or --unattended, not both") (:out result))))
+      (is (not-any? #(str/starts-with? % "ssh ") (world/log-lines w))))))
+
+(defn- refused-then-hung-close
+  "Starts the engine for t-peirce, unshared, with `opts`, where the machine drops the submission before it
+  answers, and the close of the connection before the next try hangs. Waits until it hangs. Returns the
+  process."
+  [w & opts]
+  (spit (str (fs/path w "submit-t-peirce")) "refuse")
+  (spit (str (fs/path w "hang-exit")) "")
+  (let [proc (apply world/start w ["engine" "--target-json" (str (fs/path w "targets" "t-peirce.json")) "--action" "switch"
+                                   "--run-id" "r1" "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"]
+                    :env as-agent opts)]
+    (is (wait-for #(fs/exists? (fs/path w "exit-hung"))))
+    proc))
+
+(defn- hung-close-ms
+  "Returns how long the hung close of [[refused-then-hung-close]] ran, once it ended, or nil."
+  [w]
+  (when (wait-for #(fs/exists? (fs/path w "exit-ended")))
+    (let [at #(parse-long (str/trim (slurp (str (fs/path w %)))))]
+      (- (at "exit-ended") (at "exit-hung")))))
+
+(deftest ends-the-close-before-a-retry-at-the-call-s-deadline
+  (let [{:keys [w old]} (world-with)
+        proc   (refused-then-hung-close w :window-ms 1500)
+        result (finish-within proc 30000)
+        [_ _ record exit] (answer (assoc result :lines (str/split-lines (:out result))))]
+    (is (< (hung-close-ms w) 3000) "the close ends with the submission's window, not 5 s later")
+    (is (= [1 "failed-before-activation"] [exit (:outcome record)]) (:out result))
+    (is (= [old old] (systems-of w "t-peirce")))))
+
+(deftest ends-the-close-before-a-retry-on-ctrl-c
+  (let [{:keys [w old]} (world-with)
+        proc (refused-then-hung-close w)]
+    (Thread/sleep 300)
+    (p/shell "kill" "-INT" (str (.pid ^Process (:proc proc))))
+    (let [result (finish-within proc 30000)
+          [_ _ record exit] (answer (assoc result :lines (str/split-lines (:out result))))]
+      (is (< (hung-close-ms w) 2000) "the Ctrl-C ends the close")
+      (is (= [1 "failed-before-activation"] [exit (:outcome record)]) (:out result))
+      (is (= [old old] (systems-of w "t-peirce"))))))

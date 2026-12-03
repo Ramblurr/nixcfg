@@ -57,9 +57,10 @@ For the Swamp method, each ending with a JSON disposition line
                              and whether M shows T's system (persisted). --ssh ALIAS
                              [--approval casey] route it as the run recorded.
 On a target that needs Casey, each answers needs-casey and connects to
-nothing, unless given --attended (a deploy Casey approved at the terminal) or
-run at a terminal. engine-clear, engine-fence, and collect with --ssh, learn
-that the target needs Casey from --approval casey.
+nothing, unless given --attended (a deploy Casey approved at the terminal) or,
+without --unattended, run at a terminal. The Swamp method gives each one of
+the two. engine-clear, engine-fence, and collect with --ssh, learn that the
+target needs Casey from --approval casey.
 
 Options, before or after the command and targets; all after -- are targets
   --wait [DUR]    Wait up to DUR (default 10m; 90s, 10m, 1h) for a busy machine.
@@ -82,7 +83,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                   :format]
                  (repeat {:coerce :string}))
          {:max-jobs {} :cores {} :n {:coerce :long} :wait {:coerce :duration}
-          :direct {:coerce :boolean} :attended {:coerce :boolean} :record-only {:coerce :boolean} :show-trace {:coerce :boolean}
+          :direct {:coerce :boolean} :attended {:coerce :boolean} :unattended {:coerce :boolean} :record-only {:coerce :boolean} :show-trace {:coerce :boolean}
           :help {:alias :h :coerce :boolean}}))
 
 (defn run-id?
@@ -783,18 +784,21 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                              :err-term (human/terminal (output-terminal? 2) env))))))
 
 (defn- attended?
-  "Returns whether someone at a terminal started this: `--attended`, which the Swamp method passes on
-  from a deploy that Casey approved at the terminal, or a controlling terminal of its own, as when run
-  by hand. A scheduled sweep has neither."
-  [{:keys [attended]}]
-  (or (true? attended)
-      (try (.close (java.io.FileInputStream. "/dev/tty")) true (catch Exception _ false))))
+  "Returns whether someone at a terminal started this. The Swamp method says which: `--attended` for a
+  deploy that Casey approved at the terminal, else `--unattended`, whatever terminal it has. With
+  neither, as when run by hand, whether this process has a controlling terminal. Refuses both."
+  [{:keys [attended unattended]}]
+  (when (and (true? attended) (true? unattended))
+    (stop! 1 "error" "takes --attended or --unattended, not both"))
+  (cond (true? attended)   true
+        (true? unattended) false
+        :else              (try (.close (java.io.FileInputStream. "/dev/tty")) true (catch Exception _ false))))
 
 (defn- unattended-casey
   "Answers `needs-casey` for run `run-id` when `approval` is Casey's and nobody started this at a
   terminal ([[attended?]] of `opts`), as for a scheduled sweep. Returns nil otherwise."
   [approval what run-id opts]
-  (when (and (= "casey" approval) (not (attended? opts)))
+  (when (and (not (attended? opts)) (= "casey" approval))
     (say "refused" (str what " needs Casey"))
     (answer "needs-casey" run-id nil)))
 

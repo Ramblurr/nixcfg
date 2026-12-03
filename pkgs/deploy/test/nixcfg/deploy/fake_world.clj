@@ -67,8 +67,15 @@
                      "tty=no; (: < /dev/tty) 2>/dev/null && tty=yes\n"
                      "case $(readlink /proc/$$/fd/0) in /dev/null) in=null;; pipe:*) in=pipe;; /dev/pts/*|/dev/tty*) in=tty;; *) in=other;; esac\n"
                      "echo \"$host op=${op:--} tty=$tty in=$in askpass=${SSH_ASKPASS_REQUIRE:-unset} opts=${opts#,}\" >> $W/ssh-argv\n"
-                     "case $op in check) [ -n \"$cp\" ] && [ -e \"$master\" ] && exit 0; exit 255;; exit) [ -e \"$master\" ] || exit 255; rm -f \"$master\"; exit 0;; esac\n"
+                     ;; With `hang-exit`, the next `-O exit` hangs, and writes when it started and ended, by a
+                     ;; TERM, to `exit-hung` and `exit-ended`.
+                     "case $op in check) [ -n \"$cp\" ] && [ -e \"$master\" ] && exit 0; exit 255;;\n"
+                     "  exit) if [ -e $W/hang-exit ]; then rm -f $W/hang-exit; date +%s%3N > $W/exit-hung\n"
+                     "      trap 'date +%s%3N > $W/exit-ended; exit 143' TERM; sleep 600 & wait $!; fi\n"
+                     "    [ -e \"$master\" ] || exit 255; rm -f \"$master\"; exit 0;; esac\n"
                      "via=new; [ -z \"$cp\" ] || [ ! -e \"$master\" ] || [ \"$cm\" = yes ] || via=master\n"
+                     ;; With ProxyCommand=false SSH can only go through a control connection: without one, it connects nowhere.
+                     "[ $via = master ] || case ,${opts#,}, in *,ProxyCommand=false,*) echo 'kex_exchange_identification: Connection closed by remote host' >&2; exit 255;; esac\n"
                      "echo \"$host batch=$batch master=$cm tty=$tty via=$via dir=${cp%/*}\" >> $W/ssh-calls\n"
                      "if [ $via = new ]; then\n"
                      "  if [ -e $W/auth-$host ]; then\n"
@@ -77,14 +84,15 @@
                      "    read -r touch < /dev/tty || exit 255\n"
                      "  fi\n"
                      ;; A master ends `ControlPersist` after its last session, as OpenSSH's does, in a session of its own.
+                     ;; A session ending leaves `.s-$host`, which the master takes as a session, so it sees each one.
                      "  case $cm/$cp in yes/?*|auto/?*) : > \"$master\"\n"
                      "    s=${persist%s}; case $s in ''|no) s=0;; yes) s=999999;; esac\n"
-                     "    setsid sh -c 'i=0; while [ -e \"$1\" ]; do if ls \"$2\".* >/dev/null 2>&1; then i=0; else i=$((i + 1)); fi\n"
+                     "    setsid sh -c 'i=0; while [ -e \"$1\" ]; do if ls \"$2\".* >/dev/null 2>&1 || rm \"$2\" 2>/dev/null; then i=0; else i=$((i + 1)); fi\n"
                      "      [ $i -le $(($3 * 10)) ] || { rm -f \"$1\"; exit 0; }; sleep 0.1; done' sh \"$master\" \"${cp%/*}/.s-$host\" \"$s\""
                      " </dev/null >/dev/null 2>&1 &\n    ;;\n"
                      "  esac\n"
                      "fi\n"
-                     "[ -z \"$cp\" ] || { mark=${cp%/*}/.s-$host.$$; : > \"$mark\"; trap 'rm -f \"$mark\"' EXIT; trap 'exit 143' TERM; }\n"
+                     "[ -z \"$cp\" ] || { mark=${cp%/*}/.s-$host.$$; : > \"$mark\"; trap 'rm -f \"$mark\"; : 2>/dev/null > \"${mark%.*}\"' EXIT; trap 'exit 143' TERM; }\n"
                      "echo \"ssh $host $*\" >> $W/log\n"
                      "[ ! -e $W/hang-$host ] || { trap '' TERM; sleep 600; exit 255; }\n"
                      "n=$(cat $W/down-$host 2>/dev/null || echo 0)\n"
@@ -378,16 +386,16 @@
 
 (defn start
   "Starts the `deploy` command in the world's checkout, or `dir`, without waiting for it, in a
-  process group of its own. With `window-ms`, `settle-ms`, `boot-ms`, `read-ms`, `auth-ms` or
-  `persist-ms`, runs it from source with that SSH reconnect window, verify settle time, guest boot
-  wait, time it waits for the run records status and history read, wait for SSH to authenticate or
-  idle time of a control connection.
+  process group of its own. With `window-ms`, `settle-ms`, `boot-ms`, `read-ms`, `auth-ms`,
+  `persist-ms` or `ping-ms`, runs it from source with that SSH reconnect window, verify settle time,
+  guest boot wait, time it waits for the run records status and history read, wait for SSH to
+  authenticate, idle time of a control connection or time between the pings that keep one in use.
   With `tty?`, runs it on a terminal of its own, as a person at a terminal would; `stdin?` keeps
   its input open, as `:in` of what it returns, for typing at that terminal. With `out-file` and
   `err-file`, its output goes to those files as it comes, not to `:out` and `:err` of its result; with
   `tty?`, all it prints goes to `out-file`."
-  [w args & {:keys [env window-ms settle-ms boot-ms read-ms auth-ms persist-ms tty? dir stdin? out-file err-file]}]
-  (let [argv (concat (if (or window-ms settle-ms boot-ms read-ms auth-ms persist-ms)
+  [w args & {:keys [env window-ms settle-ms boot-ms read-ms auth-ms persist-ms ping-ms tty? dir stdin? out-file err-file]}]
+  (let [argv (concat (if (or window-ms settle-ms boot-ms read-ms auth-ms persist-ms ping-ms)
                        ["bb" "--config" "/dev/null" "--classpath" classpath "-e"
                         (str "(require 'nixcfg.deploy.main)"
                              (when window-ms (str "(alter-var-root #'nixcfg.deploy.remote/reconnect-ms (constantly " window-ms "))"))
@@ -398,6 +406,7 @@
                                (str "(alter-var-root #'nixcfg.deploy.main/status-read-ms (constantly " read-ms "))"
                                     "(alter-var-root #'nixcfg.deploy.main/history-read-ms (constantly " read-ms "))"))
                              (when persist-ms (str "(alter-var-root #'nixcfg.deploy.remote/persist-ms (constantly " persist-ms "))"))
+                             (when ping-ms (str "(some-> (resolve 'nixcfg.deploy.remote/ping-ms) (alter-var-root (constantly " ping-ms ")))"))
                              "(apply nixcfg.deploy.main/-main *command-line-args*)")]
                        [(System/getenv "DEPLOY")])
                      args)
@@ -495,6 +504,11 @@
                      (or (groups group)
                          (some #{marker} (some-> (proc-file pid "environ") (str/split #"\u0000")))))]
       pid)))
+
+(defn live-commands
+  "Returns the command line of each live process of world `w`, its arguments joined by spaces."
+  [w]
+  (keep #(some-> (proc-file % "cmdline") (str/replace "\u0000" " ") str/trim) (world-pids w)))
 
 (defn- gone-within?
   "Returns whether world `w` has had no live process for 200 ms in a row within `ms`, so that one

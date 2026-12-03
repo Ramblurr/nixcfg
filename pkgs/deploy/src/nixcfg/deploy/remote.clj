@@ -22,6 +22,10 @@
   itself this long after the run's SSH traffic stops."
   60000)
 
+(def ping-ms
+  "How often [[keep-open!]] uses each control connection while this process lives."
+  20000)
+
 (def transfer-ms
   "How long a copy to a machine, or a guest runner install, may run before it is stopped."
   1800000)
@@ -77,6 +81,14 @@
   "Keeps a connection through [[reconnect-ms]] of silence."
   ["-o" "ConnectTimeout=5" "-o" "ServerAliveInterval=5" "-o" (str "ServerAliveCountMax=" (quot reconnect-ms 5000))])
 
+(defn- batch-opts
+  "Returns the SSH options of an SSH that asks for nothing, with control connections at `path` and
+  ControlMaster `master`."
+  [path master]
+  (into ["-o" "BatchMode=yes" "-o" "PubkeyAcceptedAlgorithms=-sk-*" "-o" "HostbasedAcceptedAlgorithms=-sk-*"
+         "-o" "KbdInteractiveAuthentication=no" "-o" "PasswordAuthentication=no"]
+        (concat alive ["-o" (str "ControlMaster=" master) "-o" (str "ControlPath=" path) "-o" (persist)])))
+
 (defn ssh-opts
   "Returns the SSH options of every SSH a run makes after [[open!]], with control connections at
   `path`. SSH asks for nothing: no prompt, password, keyboard-interactive or security key, which
@@ -84,9 +96,7 @@
   one, which ends [[persist-ms]] after its last session. [[call!]] runs it with no terminal, no
   input to read from one and no askpass."
   [path]
-  (into ["-o" "BatchMode=yes" "-o" "PubkeyAcceptedAlgorithms=-sk-*" "-o" "HostbasedAcceptedAlgorithms=-sk-*"
-         "-o" "KbdInteractiveAuthentication=no" "-o" "PasswordAuthentication=no"]
-        (concat alive ["-o" "ControlMaster=auto" "-o" (str "ControlPath=" path) "-o" (persist)])))
+  (batch-opts path "auto"))
 
 (defn- ssh-target [alias] (str "root@" alias))
 
@@ -182,15 +192,17 @@
 
 (defn- exit-master!
   "Closes the control connection at control `path` to SSH alias `alias`. Returns the exit code, 124
-  after 5 s."
-  [path alias]
-  (:exit (call! (concat ["ssh"] (ssh-opts path) ["-O" "exit" (ssh-target alias)]) :until (+ (now-ms) 5000))))
+  after 5 s, at `until` when sooner, or once `give-up?` holds."
+  [path alias & {:keys [until give-up?] :or {until Long/MAX_VALUE}}]
+  (:exit (call! (concat ["ssh"] (ssh-opts path) ["-O" "exit" (ssh-target alias)])
+                :until (min until (+ (now-ms) 5000)) :give-up? (or give-up? (constantly false)))))
 
 (defn run
   "Runs `script` with bash on the machine and returns `{:exit :out :err}`. An attempt ends after 25 s;
-  over SSH a failed or stalled one (exit 255 or 124) is tried again unless `once?`. Nothing starts
-  past `deadline` ([[now-ms]], default 120 s from now) or after `give-up?` holds; then the result
-  is the last attempt's. With `dispatch!`,
+  over SSH a failed or stalled one (exit 255 or 124) is tried again unless `once?`, after closing the
+  connection's own control connection, which ends at `deadline` too. Nothing starts past `deadline`
+  ([[now-ms]], default 120 s from now) or after `give-up?` holds; then the result is the last
+  attempt's. With `dispatch!`,
   the script runs behind a gate and `dispatch!` is called just before it may start: an attempt that
   never got there is tried again even when `once?`, one that did never is, and the result has
   `:dispatched?`."
@@ -207,7 +219,8 @@
                         (pos? (left)) (not (give-up?)) (not @sent?) (or (not once?) dispatch))]
         (if again?
           (let [wake (+ (now-ms) (min 2000 (left)))]
-            (when-not (:shared? conn) (exit-master! (control-path (:control-dir conn)) (:alias conn)))
+            (when-not (:shared? conn)
+              (exit-master! (control-path (:control-dir conn)) (:alias conn) :until deadline :give-up? give-up?))
             (while (and (< (now-ms) wake) (not (give-up?))) (Thread/sleep 100))
             (recur result))
           (cond-> result dispatch (assoc :dispatched? @sent?)))))))
@@ -297,25 +310,44 @@
     (cond (nil? exit) (do (kill! proc) (format "no answer within %s s" (quot auth-ms 1000)))
           (pos? exit) (str "ssh exited " exit))))
 
-(def ^:private keepers
-  "The sessions [[keep-open!]] started, by control directory."
-  (atom {}))
+(def ^:private kept
+  "The control connections [[keep-open!]] keeps in use, as `[dir alias]`."
+  (atom #{}))
+
+(defn- ping!
+  "Runs `true` once through the control connection to SSH alias `alias` in `dir`, and only through it:
+  without one, SSH connects nowhere (ProxyCommand false) and opens none (ControlMaster no). It asks
+  for nothing ([[batch-opts]]), and ends within 5 s, by `timeout`, even when this process has ended."
+  [dir alias]
+  (call! (concat ["timeout" "-k" "1" "5" "ssh"] (batch-opts (control-path dir) "no")
+                 ["-o" "ProxyCommand=false" (ssh-target alias) "--" "true"])
+         :until (+ (now-ms) 7000)))
+
+(def ^:private pinger
+  "The thread that runs [[ping!]] on each connection [[kept]] every [[ping-ms]], while this process lives."
+  (delay (doto (Thread. ^Runnable (fn []
+                                    (loop []
+                                      (Thread/sleep (long ping-ms))
+                                      (doseq [[dir alias] @kept]
+                                        (try (ping! dir alias) (catch Exception _ nil)))
+                                      (recur))))
+           (.setDaemon true)
+           (.start))))
 
 (defn keep-open!
-  "Keeps the control connection to SSH alias `alias` in `dir` in use while this process lives: one
-  session through it that ends when [[close-all!]] closes it, or when this process ends and its input
-  closes. Then the connection ends [[persist-ms]] after the run's last other session."
+  "Keeps the control connection to SSH alias `alias` in `dir` in use while this process lives, with a
+  [[ping!]] every [[ping-ms]]. A ping that finds it gone fails, and nothing opens it again. Once this
+  process ends, or [[close-all!]] closes it, the pings stop, and a connection left open ends
+  [[persist-ms]] after the run's last session."
   [dir alias]
-  (let [proc (start (concat ["ssh"] (ssh-opts (control-path dir)) [(ssh-target alias) "--" "cat >/dev/null"]) {:pipe? true :stream? true})]
-    (swap! keepers update dir conj proc)))
+  (swap! kept conj [dir alias])
+  @pinger
+  nil)
 
 (defn close-all!
-  "Ends the sessions [[keep-open!]] started in `dir`, closes the control connections there, each
-  within 5 s, and removes `dir`."
+  "Stops the pings of [[keep-open!]] in `dir`, closes the control connections there, each within 5 s,
+  and removes `dir`."
   [dir]
-  (doseq [proc (get @keepers dir)]
-    (.close ^java.io.OutputStream (:in proc))
-    (when-not (deref proc 5000 nil) (kill! proc)))
-  (swap! keepers dissoc dir)
+  (swap! kept #(into #{} (remove (comp #{dir} first)) %))
   (doseq [path (fs/glob dir "cm-*")] (exit-master! (str path) "deploy"))
   (fs/delete-tree dir))

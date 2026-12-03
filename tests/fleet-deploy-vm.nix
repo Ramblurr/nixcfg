@@ -293,6 +293,7 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
+    import shlex
 
     targets = json.loads('${builtins.toJSON (lib.mapAttrs (_: target "target") systems)}')
     guest_targets = json.loads('${builtins.toJSON guestTargets}')
@@ -342,15 +343,17 @@ pkgs.testers.runNixOSTest {
         "HostbasedAcceptedAlgorithms=-sk-*",
         "KbdInteractiveAuthentication=no",
         "PasswordAuthentication=no",
-        "ControlMaster=auto",
         "ControlPersist=60s",
     ]
+
+    def ping(call):
+        return "ControlMaster=no" in call and "ProxyCommand=false" in call
 
     def after_the_first(calls):
         opened = [c for c in calls if "ControlMaster=yes" in c]
         assert len(opened) == 1 and "BatchMode=yes" not in opened[0], calls
         later = [c for c in calls if c not in opened]
-        assert later and all(all(o in c for o in asks_nothing) for c in later), calls
+        assert later and all(all(o in c for o in asks_nothing) and ("ControlMaster=auto" in c or ping(c)) for c in later), calls
         return later
 
     with subtest("a deploy authenticates once, and every later SSH goes through that connection in batch mode"):
@@ -419,6 +422,26 @@ pkgs.testers.runNixOSTest {
         assert records()[-1]["outcome"] == "succeeded", records()[-1]
         deployer.fail("pgrep -f 'nixcfg-deploy[.].*mux'")
         target.succeed("rm /run/release")
+
+    with subtest("while it runs, deploy uses its connection now and then, only through it; without it, that connects nowhere"):
+        use_target("target", targets["held"])
+        deployer.succeed("rm -f /tmp/ssh.log /tmp/background.exit")
+        before = accepted()
+        deploy("test target", background=True)
+        target.wait_until_succeeds("systemctl show -p ActiveState --value nixcfg-activate.service | grep -qx activating", timeout=120)
+        deployer.wait_until_succeeds("grep -q 'ControlMaster=no' /tmp/ssh.log", timeout=60)
+        target.succeed("touch /run/release")
+        deployer.wait_until_succeeds("test -e /tmp/background.exit", timeout=120)
+        assert deployer.succeed("cat /tmp/background.exit").strip() == "0", deployer.succeed("cat /tmp/background.log")
+        deployer.succeed("rm /tmp/background.exit")
+        target.succeed("rm /run/release")
+        pings = [c for c in after_the_first(deployer.succeed("cat /tmp/ssh.log").splitlines()) if ping(c)]
+        assert pings, "it pinged the connection"
+        assert accepted() == before + 1, f"{accepted() - before} connections authenticated"
+        deployer.fail("ls /dev/shm/nixcfg-deploy.*")
+        status, output = deployer.execute(f"timeout 10 ssh {' '.join(shlex.quote(a) for a in pings[0].split(' '))} 2>&1")
+        assert status == 255, (status, output)
+        assert accepted() == before + 1, "a ping without its connection authenticates nothing"
 
     with subtest("a second activation is refused while the first runs"):
         target.wait_for_unit("sshd.service")
