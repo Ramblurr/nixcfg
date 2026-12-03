@@ -73,7 +73,7 @@ exec \"$LAND_REAL_GIT\" \"$@\"
 (defn- env [{:keys [home fake bin]}]
   (merge identity-env
          {"HOME" home "LAND_FAKE" fake "LAND_TEST_CP" (cp/get-classpath) "LAND_REAL_GIT" (str (fs/which "git"))
-          "PATH" (str bin ":" (System/getenv "PATH"))}))
+          "PATH" (str bin ":" (System/getenv "PATH")) "T3CODE_THREAD_ID" ""}))
 
 (defn- land-argv
   "Returns the command that runs `land` from source with `args`, reading the ledger every 50 ms."
@@ -249,6 +249,18 @@ exec \"$LAND_REAL_GIT\" \"$@\"
         (is (= (git (:public w) "rev-parse" "main") (tip (:public w))))
         (is (= "untracked" (slurp (str (fs/path (:public w) "scratch"))))))
       (is (every? #(= (str (main-wt (:private w))) (:cwd %)) (calls w)) "Swamp runs in the private main worktree"))))
+
+(deftest names-the-t3-thread-that-lands
+  (let [w      (world)
+        thread "0b5c3c84-6f1e-4d7a-9a3e-2f4b8d1c9e70"
+        _      (commit! (:public w) "a" "a" "a: add")
+        _      (script! w [["begin"] ["landed"]])
+        {:keys [exit out]} (apply p/shell {:dir (str (:public w)) :extra-env (assoc (env w) "T3CODE_THREAD_ID" thread)
+                                           :out :string :err :string :continue true}
+                                  (land-argv []))
+        [input] (submits w)]
+    (is (= 0 exit) out)
+    (is (= (str "t3 " thread) (:by input)))))
 
 (deftest lands-a-pair-and-rebases-only-here
   (let [w     (world)

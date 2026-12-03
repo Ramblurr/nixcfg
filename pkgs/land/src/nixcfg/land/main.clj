@@ -19,7 +19,12 @@
 
 (def server "ws://127.0.0.1:9090")
 
-(def by "casey")
+(defn- by
+  "Returns who lands: the T3 thread this runs in, as `deploy` names it, or Casey."
+  []
+  (if-let [thread (not-empty (System/getenv "T3CODE_THREAD_ID"))]
+    (str "t3 " thread)
+    "casey"))
 
 (def main-ref "refs/heads/main")
 
@@ -398,7 +403,7 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
   (say "id" id)
   (reset! phase {:at :submit :id id})
   (swamp-step #(swamp! dir "behavior" "run" "land-queue" "submit" "--server" server
-                       "--input" (json/generate-string (core/submit-input id by branch tips)) "--json")
+                       "--input" (json/generate-string (core/submit-input id (by) branch tips)) "--json")
               "next" (str id " may have been submitted; land again is safe"))
   (reset! phase {:at :wait :id id})
   (let [ledger (swamp-step #(read-ledger dir) "next" "land shows the result")
@@ -486,7 +491,7 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
         _      (say "branch" branch)
         _      (lock! (:private repos))
         ledger (swamp-step #(read-ledger dir))
-        latest (core/latest-attempt ledger by branch heads)
+        latest (core/latest-attempt ledger (by) branch heads)
         s      (:submission latest)
         ended  (core/ended-states (:state s))
         ctx    {:repos repos :cwd cwd :side side :branch branch :heads heads :dir dir :ledger ledger}
