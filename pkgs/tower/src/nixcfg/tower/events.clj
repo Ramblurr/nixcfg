@@ -40,18 +40,19 @@
                        (get-in s [:checks :url]) (conj {:label "nixbot" :url (get-in s [:checks :url])}))})))
 
 (defn- stage-events [raw]
-  (let [run (:land-run raw)
-        sub (some #(when (= (:id run) (:runId %)) %) (get-in raw [:ledger :submissions]))]
-    (when sub
-      (for [{:keys [stage status finished]} (derive/pipeline run)
-            :when (and finished (#{"ok" "failed"} status))]
-        (event {:id      (str "land/" (:id sub) "/" (:id run) "/" stage)
-                :at      finished
-                :kind    "land"
-                :level   (if (= "ok" status) "ok" "fail")
-                :subject (:id sub)
-                :text    (str stage " " (if (= "ok" status) "passed" "failed"))
-                :by      (:by sub)})))))
+  (let [runs (into {} (map (juxt :id identity)) (concat (:land-runs raw) (when-let [run (:land-run raw)] [run])))]
+    (for [sub (get-in raw [:ledger :submissions])
+          id (derive/landing-run-ids sub)
+          :let [run (runs id)]
+          {:keys [stage status finished]} (derive/pipeline run)
+          :when (and finished (#{"ok" "failed"} status))]
+      (event {:id      (str "land/" (:id sub) "/" id "/" stage)
+              :at      finished
+              :kind    "land"
+              :level   (if (= "ok" status) "ok" "fail")
+              :subject (:id sub)
+              :text    (str stage " " (if (= "ok" status) "passed" "failed"))
+              :by      (:by sub)}))))
 
 (defn- pause-events [raw]
   (when-let [{:keys [reason detail by since]} (get-in raw [:ledger :queue :paused])]
@@ -90,7 +91,8 @@
          (conj (event (merge base {:id   (str "deploy/" (:id r) "/collected")
                                    :at   (get-in r [:collected :at])
                                    :text (str "run collected by " (get-in r [:collected :by]))}))))))
-   (:runs raw)))
+   (concat (keep #(when (= "inflight" (:spec %)) (get-in % [:attributes :run])) (:deploys raw))
+           (:runs raw))))
 
 (def phases
   "The engine labels that start a phase of a deploy."

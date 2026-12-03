@@ -5,6 +5,7 @@
    [cheshire.core :as json]
    [clojure.test :refer [deftest is]]
    [nixcfg.tower.derive :as derive]
+   [nixcfg.tower.events :as events]
    [nixcfg.tower.fixtures :as fixtures]
    [nixcfg.tower.sources :as sources]
    [org.httpkit.server :as http])
@@ -70,6 +71,40 @@
                                      :runtime-dir "/nonexistent" :read-timeout-ms 100 :tick-budget-ms 300} now)]
           (is (= [false nil true]
                  [(get-in raw [:sources :runner :ok?]) (:runner raw) (get-in raw [:sources :connects :ok?])])))))))
+
+(deftest recorded-phase-history-survives-a-polling-gap
+  (let [now (Instant/parse "2026-12-03T17:00:00Z")
+        prev {:ledger-id "lq"
+              :ledger {:submissions [{:id "s1" :runId "land-1" :state "landed"}]}
+              :seen {:ledger [] :deploys [] :runs []}}]
+    (with-server
+      (fn [req]
+        (let [{:keys [type]} (json/parse-string (slurp (:body req)) true)
+              content (case type
+                        "workflow.history.get" {:id "land-1" :status "succeeded"
+                                                :jobs [{:steps [{:name "promoted" :status "succeeded"
+                                                                 :completedAt (str now)}]}]}
+                        {:projected {:rows []}})]
+          {:status 200 :body (json/generate-string {:type type :payload {:data content}})}))
+      (fn [url]
+        (let [raw (sources/tick! prev {:serve url :runner "http://127.0.0.1:9" :repo "/nonexistent"
+                                       :runtime-dir "/nonexistent"} now)]
+          (is (= ["land/s1/land-1/promote"]
+                 (mapv :id (events/record-events raw (derive/state raw))))))))))
+
+(deftest retained-deploy-phases-are-not-limited-to-the-tail
+  (let [prefix "2026-12-03T16:36:58.075Z [INF] model·method·run·deploy-quine·deploy: "
+        lines  (vec (concat [(str prefix "run       r1") (str prefix "copy      started")]
+                            (repeat 25 (str prefix "line      progress"))
+                            [(str prefix "verify    done")]))]
+    (with-server
+      (fn [req]
+        (let [{:keys [type payload]} (json/parse-string (slurp (:body req)) true)
+              log (if-let [n (:tail payload)] (vec (take-last n lines)) lines)]
+          {:status 200 :body (json/generate-string {:type type :payload {:data {:type "log" :log {:lines log}}}})}))
+      (fn [url]
+        (let [read-log (sources/method-log! url "deploy-quine")]
+          (is (= #{"copy" "verify"} (into #{} (filter #{"copy" "verify"}) (map :label (derive/deploy-lines read-log "r1"))))))))))
 
 (deftest unresolved-commits-are-not-branch-deploys
   (fs/with-temp-dir [dir {}]

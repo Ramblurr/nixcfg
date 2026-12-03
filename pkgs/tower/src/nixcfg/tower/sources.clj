@@ -141,6 +141,8 @@
   "Reads land workflow run `run-id` with the status and times of each step."
   [url run-id]
   (let [run (request! url "workflow.history.get" {:workflowIdOrName run-id :exactRun true})]
+    (when-not (and (= run-id (:id run)) (string? (:status run)) (vector? (:jobs run)))
+      (throw (ex-info "invalid workflow run" {})))
     (-> (select-keys run [:id :status :startedAt :completedAt])
         (assoc :steps (vec (for [job (:jobs run) step (:steps job)]
                              (-> (select-keys step [:name :status :startedAt :completedAt])
@@ -155,9 +157,15 @@
        (mapv #(select-keys % [:runId :status :startedAt :completedAt]))))
 
 (defn method-log!
-  "Reads the last `n` log lines of the newest method run of definition `model`."
-  [url model n]
-  (vec (get-in (request! url "model.method.history.logs" {:outputIdOrModelName model :tail n}) [:log :lines])))
+  "Reads the retained log of the newest method run of definition `model`."
+  [url model]
+  (let [data (request! url "model.method.history.logs" {:outputIdOrModelName model})]
+    (case (:type data)
+      "log" (let [lines (get-in data [:log :lines])]
+              (when-not (vector? lines) (throw (ex-info "missing method log lines" {})))
+              lines)
+      ("empty_log" "no_log_file") []
+      (throw (ex-info "invalid method log" {})))))
 
 (defn runner!
   "Reads the land runner's status."
@@ -338,11 +346,33 @@
                (when (= "running" (get-in raw [:land-run :status])) (get-in raw [:land-run :id])))]
     (if id (read-source raw :land-run #(land-run! serve id)) raw)))
 
+(defn- read-land-history [raw serve now]
+  (let [active (landing-run-id raw)
+        ids    (->> (get-in raw [:ledger :submissions]) reverse (mapcat derive/landing-run-ids) distinct vec)
+        kept   (select-keys (into {} (map (juxt :id identity)) (:land-runs raw)) ids)
+        due    (->> ids
+                    (remove #{active})
+                    (remove #(contains? #{"succeeded" "failed" "cancelled" "interrupted"} (:status (kept %))))
+                    (filter #(older-than? (:checked-at (kept %)) 30 now))
+                    (take 2))]
+    (->> due
+         (reduce (fn [runs id]
+                   (if-not (pos? (remaining-ms))
+                     (reduced runs)
+                     (let [[run _] (attempt #(land-run! serve id))]
+                       (assoc runs id (assoc (if (= ::failed run) (get runs id {:id id}) run)
+                                             :checked-at (str now))))))
+                 kept)
+         vals
+         (sort-by :id)
+         vec
+         (assoc raw :land-runs))))
+
 (defn- in-flight-models [raw]
   (keep #(when (and (= "inflight" (:spec %)) (get-in % [:attributes :run])) (:model %)) (:deploys raw)))
 
 (defn- read-logs [raw {:keys [serve]}]
-  (read-source raw :logs #(vec (for [m (in-flight-models raw)] {:model m :lines (method-log! serve m 20)}))))
+  (read-source raw :logs #(vec (for [m (in-flight-models raw)] {:model m :lines (method-log! serve m)}))))
 
 (defn- read-git
   "Reads main and the commits behind it of each deployed commit, again only when main or the deployed
@@ -399,4 +429,5 @@
         (when-current :deploys :logs #(read-logs % config))
         (when-current :serve :sweeps #(read-every % :sweeps now (fn [] (sweeps! serve 20))))
         (cond-> prometheus (read-every :boots now #(boots! prometheus)))
+        (when-current :ledger :land-runs #(read-land-history % serve now))
         (read-agents t3 now))))

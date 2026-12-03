@@ -60,6 +60,12 @@
             ["hold/witt/r1/released" "ok" "released: checked"]]
            (mapv (juxt :id :level :text) (record-events raw))))))
 
+(deftest an-inflight-deploy-emits-its-start-before-a-result
+  (let [raw {:deploys [{:model "deploy-witt" :spec "inflight"
+                       :attributes {:run {:id "r1" :action "switch" :target "witt"
+                                          :startedAt "2026-12-03T16:06:00Z"}}}]}]
+    (is (= ["deploy/r1/started"] (mapv :id (record-events raw))))))
+
 (deftest collected-outcome-corrects-an-unknown-result
   (let [t "2026-12-03T16:07:30Z"
         unknown {:id "r1" :version 8 :target "witt" :action "switch" :outcome "unknown"

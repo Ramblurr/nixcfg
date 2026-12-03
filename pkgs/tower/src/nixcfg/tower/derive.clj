@@ -105,6 +105,14 @@
        :url (some->> (keep #(get-in % [:checks :url]) (reverse submissions)) first
                      (#(str/replace % #"/\d+$" (str "/" n))))})))
 
+(defn landing-run-ids
+  "Returns the workflow ids named by a submission and its recorded attempts."
+  [s]
+  (distinct (keep identity
+                  (cons (:runId s)
+                        (for [{:keys [to note]} (:history s) :when (= "landing" to)]
+                          (second (re-matches #"run ([0-9a-f-]{36})" (str note))))))))
+
 (defn- submission-view [raw s]
   {:id     (:id s)
    :by     (:by s)
@@ -146,12 +154,14 @@
 (defn deploy-lines
   "Returns the engine lines of run `run-id` in method log `lines`, each as `{:at :label :text}`."
   [lines run-id]
-  (->> lines
-       (keep #(when-let [[_ at line] (re-find log-prefix %)]
-                (let [[label text] (human/parse-line line)] {:at at :label label :text text})))
-       (drop-while #(not (and (= "run" (:label %)) (str/starts-with? (:text %) run-id))))
-       (remove #(quiet-labels (:label %)))
-       vec))
+  (let [parsed (keep #(when-let [[_ at line] (re-find log-prefix %)]
+                        (let [[label text] (human/parse-line line)] {:at at :label label :text text}))
+                     lines)
+        match? #(and (= "run" (:label %)) (= (first (str/split (:text %) #"\s+")) run-id))
+        [start & following] (drop-while (complement match?) parsed)]
+    (if start
+      (into [start] (comp (take-while #(not= "run" (:label %))) (remove #(quiet-labels (:label %)))) following)
+      [])))
 
 (defn- inflight-runs [raw]
   (keep #(when (= "inflight" (:spec %)) (some-> (get-in % [:attributes :run]) (assoc :model (:model %))))
