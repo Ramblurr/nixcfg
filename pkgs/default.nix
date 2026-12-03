@@ -167,6 +167,7 @@ inputs: [
       youtube-to-rss = prev.callPackage ./youtube-to-rss/package.nix { };
       cache-push = prev.callPackage ./cache-push.nix { };
       fleet-deploy = prev.callPackage ./deploy/package.nix { };
+      land = prev.callPackage ./land/package.nix { };
       swhkd = prev.callPackage ./swhkd { };
       qobuz-dl = prev.callPackage ./qobuz-dl.nix { };
       waytray = prev.callPackage ./waytray.nix { };
