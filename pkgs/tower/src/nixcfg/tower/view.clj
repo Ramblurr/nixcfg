@@ -17,7 +17,8 @@
    [charm.ansi.width :as width]
    [charm.style.core :as style]
    [clojure.string :as str]
-   [nixcfg.deploy.human :as human])
+   [nixcfg.deploy.human :as human]
+   [nixcfg.tower.derive :as derive])
   (:import
    [java.time Duration Instant ZoneId]
    [java.time.format DateTimeFormatter]))
@@ -320,6 +321,19 @@
     (:id agent)    (let [plain (str "t3 " (subs (:id agent) 0 (min 8 (count (:id agent)))))]
                      [plain (link ctx (:url agent) plain)])
     :else          (let [plain (clean (or label "?"))] [plain plain])))
+
+(defn- event-agent
+  "Returns the T3 thread event `e` names in its `:by`, with its title when tower knows it, or nil."
+  [ctx e]
+  (when-let [id (derive/thread-id (:by e))]
+    (or (some #(when (= id (:id %)) %) (:agents ctx)) {:id id})))
+
+(defn- event-text
+  "Returns the text of event `e` with the deployer label in it named as [[agent-text]] names it."
+  [ctx e]
+  (let [agent (event-agent ctx e)]
+    (cond-> (str (:text e))
+      agent (str/replace (:by e) (first (agent-text ctx (:by e) agent))))))
 
 (defn- by-text [ctx label agent]
   (let [[plain styled] (agent-text ctx label agent)]
@@ -659,10 +673,10 @@
 
 (defn- event-detail [ctx ui e]
   (detail-shell
-   ctx (vec (concat (wrap (str (:subject e) " — " (:text e)) (- (:w ctx) 8))
+   ctx (vec (concat (wrap (str (:subject e) " — " (event-text ctx e)) (- (:w ctx) 8))
                     [(paint ctx :dim (str (or (clock "yyyy-MM-dd HH:mm:ss" ui (human/instant (:at e))) "?")
                                           " · " (clean (:kind e)) " · " (clean (:level e))
-                                          (when (:by e) (str " · by " (first (agent-text ctx (:by e) nil))))))]
+                                          (when (:by e) (str " · by " (first (agent-text ctx (:by e) (event-agent ctx e)))))))]
                     (when (:command e) (command-lines ctx (:command e)))
                     (links-lines ctx (:links e))))))
 
@@ -672,7 +686,7 @@
                                  (apply str (repeat 24 "━"))) (:w ctx)))
     (let [subject-w (if (>= (:w ctx) 110) 30 20)
           kind-color (case (:level row) "ok" :ok "fail" :bad "warn" :warn :info)
-          text (str (:text row) (when (> (:n row 1) 1) (str " ×" (:n row))))
+          text (str (event-text ctx row) (when (> (:n row 1) 1) (str " ×" (:n row))))
           age-text (when (>= (:w ctx) 100) (or (ago ctx (:at row)) ""))
           text-w (max 0 (- (:w ctx) subject-w 20 (if age-text (+ 2 (count age-text)) 0)))]
       (str (if selected? (str (marker ctx ui :events true) " ") "  ")
@@ -774,7 +788,7 @@
   (let [[w h]      (:size ui)
         stale-info (stale state ui now)
         ctx        {:w (max 20 w) :color? (:color? ui) :links? (:links? ui) :tick (:tick ui 0)
-                    :stale? (some? stale-info)
+                    :agents (:agents state) :stale? (some? stale-info)
                     :now    (if (and stale-info (:as-of stale-info)) (:as-of stale-info) now)}]
     (if (nil? state)
       (finish (concat (top-line ctx state ui now stale-info)

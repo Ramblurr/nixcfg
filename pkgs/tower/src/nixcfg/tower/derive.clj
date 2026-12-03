@@ -290,4 +290,5 @@
    :waiting   (waiting raw)
    :deploys   (deploys raw)
    :fleet     (fleet raw)
+   :agents    (mapv #(select-keys % [:id :title :url]) (:agents raw))
    :needs-you []})

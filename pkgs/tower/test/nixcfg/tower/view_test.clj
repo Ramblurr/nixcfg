@@ -294,3 +294,17 @@
     (is (= [true "fleet: stale 22s"]
            [(str/includes? text (str "data as of " (subs (str as-of) 11 19) " (22s old)"))
             (view/title (:state calm) ui now)]))))
+
+(deftest events-name-agents-by-their-thread-title-or-a-short-id
+  (let [id    "97f51de6-5d28-45fb-8f71-a595bc964a32"
+        e     {:id "land/x/0-queued" :at "2026-12-03T16:47:00Z" :kind "land" :level "info"
+               :subject "20261203-x" :text (str "submitted by t3 " id) :by (str "t3 " id)}
+        ui    (assoc base-ui :size [120 40] :section :events :detail? true :sel {:events (:id e)})
+        text  (fn [state] (plain state (conj (:events calm) e) ui (now-of calm 4)))
+        named (text (:state calm))
+        bare  (text (assoc (:state calm) :agents []))]
+    (is (= [[true true false] [true true false]]
+           [[(str/includes? named "submitted by fleet queue") (str/includes? named "· by fleet queue")
+             (str/includes? named id)]
+            [(str/includes? bare "submitted by t3 97f51de6") (str/includes? bare "· by t3 97f51de6")
+             (str/includes? bare id)]]))))
