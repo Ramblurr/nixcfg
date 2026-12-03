@@ -3155,6 +3155,28 @@
                 "Swamp finishes the deploy without the command"))
           (is (wait-for #(empty? (world/masters dir))) "the connection ends by itself once nothing uses it"))))))
 
+(deftest cleans-up-when-terminated-before-its-end
+  (testing "a direct deploy closes its connections"
+    (let [{:keys [w]} (world-with)
+          _    (spit (str (fs/path w "hold-copy")) "")
+          proc (world/start w (into ["switch" "t-peirce"] direct) :env as-agent)]
+      (is (wait-for #(fs/exists? (fs/path w "copy-held"))))
+      (let [dir (:dir (first (world/ssh-calls w)))]
+        (is (fs/exists? dir))
+        (p/shell "kill" "-TERM" (str (.pid ^Process (:proc proc))))
+        (is (some? (finish-within proc 10000)))
+        (is (not (fs/exists? dir))))))
+  (testing "an engine removes its pid file"
+    (let [{:keys [w]} (world-with)
+          _    (spit (str (fs/path w "hold-copy")) "")
+          proc (world/start w ["engine" "--target-json" (str (fs/path w "targets" "t-peirce.json")) "--action" "switch"
+                               "--run-id" "r3" "--by" "t3 thread-2" "--revision" "{\"sha\":\"abc\"}"])]
+      (is (wait-for #(fs/exists? (fs/path w "copy-held"))))
+      (is (fs/exists? (pid-file w "r3")))
+      (p/shell "kill" "-TERM" (str (.pid ^Process (:proc proc))))
+      (is (some? (finish-within proc 10000)))
+      (is (not (fs/exists? (pid-file w "r3")))))))
+
 (deftest passes-casey-s-approval-to-the-engine-not-the-connection
   (let [{:keys [w new]} (swamp-world :target {:approval "casey"})
         _    (spit (str (fs/path w "hold-input")) "")

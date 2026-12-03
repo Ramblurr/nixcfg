@@ -386,17 +386,25 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
       (stop! 1 "refused" (str "could not reach " machine ": " why)))
     (remote/keep-open! remote/*control-dir* alias)))
 
+(defn- on-exit
+  "Runs `cleanup` when this process ends, and returns a function that cancels that, unless the process
+  is ending already."
+  [cleanup]
+  (let [hook (Thread. ^Runnable cleanup)]
+    (.addShutdownHook (Runtime/getRuntime) hook)
+    #(try (.removeShutdownHook (Runtime/getRuntime) hook) (catch IllegalStateException _ nil))))
+
 (defn- with-connections
   "Calls `f` with [[remote/*control-dir*]] bound to a new directory, and closes the connections opened
-  there when `f` returns, or with `on-exit?` when this command ends. Without it, a Swamp run this
+  there when `f` returns, or with `on-exit?` when this command ends first. Without it, a Swamp run this
   command leaves behind closes them once it ends ([[swamp/run-method!]]). A connection nobody closes
   ends [[remote/persist-ms]] after its last session."
   [on-exit? f]
-  (let [dir   (remote/control-dir!)
-        close #(remote/close-all! dir)]
-    (when on-exit? (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable close)))
+  (let [dir    (remote/control-dir!)
+        cancel (when on-exit? (on-exit #(remote/close-all! dir)))]
     (try (binding [remote/*control-dir* dir] (f))
-         (finally (close)))))
+         (finally (remote/close-all! dir)
+                  (when cancel (cancel))))))
 
 (defn- through-swamp!
   "Deploys `t` with `action` through its machine's Swamp definition and returns the exit code of the
@@ -824,23 +832,23 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 
 (defn- with-pid-file
   "Calls `f` with this process's pid in run `id`'s [[engine-pid-file]], and removes the file it wrote
-  when `f` returns or the process ends. A pid file it cannot write is a warning, as the fence still holds
-  the run, and one it cannot remove is a warning on stderr: neither changes what `f` returns."
+  when `f` returns or the process ends first. A pid file it cannot write is a warning, as the fence still
+  holds the run, and one it cannot remove is a warning on stderr: neither changes what `f` returns."
   [id f]
   (let [file   (engine-pid-file id)
-        remove #(try (fs/delete-if-exists file)
+        remove #(try (fs/delete-if-exists file) true
                      (catch Exception e
-                       (binding [*out* *err*] (println "warning: cannot remove the engine pid file" file (ex-message e)))))
-        wrote? (try
+                       (binding [*out* *err*] (println "warning: cannot remove the engine pid file" file (ex-message e)))
+                       false))
+        cancel (try
                  (fs/create-dirs (fs/parent file))
                  (let [tmp (fs/create-temp-file {:dir (fs/parent file) :prefix (str ".engine-" id ".") :suffix ".tmp"})]
                    (spit (str tmp) (str (.pid (java.lang.ProcessHandle/current)) "\n"))
                    (fs/move tmp file {:replace-existing true :atomic-move true}))
-                 (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable remove))
-                 true
-                 (catch Exception e (say "warning" (str "cannot write the engine pid file " file ": " (ex-message e))) false))]
+                 (on-exit remove)
+                 (catch Exception e (say "warning" (str "cannot write the engine pid file " file ": " (ex-message e))) nil))]
     (try (f)
-         (finally (when wrote? (remove))))))
+         (finally (when (and cancel (remove)) (cancel))))))
 
 (defn- engine-entry
   "Runs one target for the Swamp method. Prints JSON lines: events, `{progress}` with the run record
