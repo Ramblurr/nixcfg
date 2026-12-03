@@ -274,6 +274,7 @@ exists, prepends additional parent directories until unique."
     ;;(load! "+assistant.el")
     (load! "+lisp-editing.el")
     (load! "+langs.el")
+    (load! "+dust.el")
     (load! "+clojure.el")
     (load! "+emacs-wm.el")
     (load! "+bindings.el")))
