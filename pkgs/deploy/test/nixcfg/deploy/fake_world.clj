@@ -162,6 +162,7 @@
         "  q=$(ls $W/m/$MACHINE/units.*.json 2>/dev/null | head -n1)\n"
         "  if [ -n \"$q\" ]; then cat \"$q\"; rm \"$q\"; else cat $W/m/$MACHINE/units.json; fi\n"
         "  [ ! -e $W/m/$MACHINE/units-exit-1 ] || exit 1;;\n"
+        "'list-sockets '*) cat $W/m/$MACHINE/sockets.json 2>/dev/null || echo '[]';;\n"
         "'is-system-running '*) f=$W/m/$MACHINE/system-states\n"
         "  if [ -s $f ]; then head -n1 $f; sed -i 1d $f; else echo running; fi;;\n"
         "'stop '*) [ ! -e $W/m/$MACHINE/stop-fails ] || exit 1\n"

@@ -59,7 +59,6 @@ let
     '';
     stopsGuestManager = system "stops-guest-manager" "systemctl stop user@1001.service";
     failsGuestUnit = system "fails-guest-unit" "systemctl start guest-doomed.service || true";
-    stopsGuestWeb = system "stops-guest-web" "systemctl stop guest-web.service";
     timerFails = system "timer-fails" ''
       systemctl start guest-backup.timer
       until systemctl is-failed -q guest-backup.service; do sleep 0.2; done
@@ -117,7 +116,6 @@ let
     installFails = guestTarget "install-fails" systems.activationFails { installs = false; };
     stopsGuestManager = guestTarget "stops-guest-manager" systems.stopsGuestManager { };
     failsGuestUnit = guestTarget "fails-guest-unit" systems.failsGuestUnit { };
-    stopsGuestWeb = guestTarget "stops-guest-web" systems.stopsGuestWeb { };
     timerFails = guestTarget "timer-fails" systems.timerFails { };
   };
 
@@ -175,21 +173,27 @@ pkgs.testers.runNixOSTest {
       environment.etc."nixos-guest-target.json".text = builtins.toJSON (nixosTarget nodes);
     };
   nodes = {
-    deployer = {
-      environment.systemPackages = [
-        pkgs.fleet-deploy
-        pkgs.git
-        pkgs.jq
-      ];
-      nix.settings.experimental-features = [ "nix-command" ];
-      system.extraDependencies = extraDependencies;
-      programs.ssh.extraConfig = ''
-        Host target
-          IdentityFile /root/.ssh/id_ed25519
-          StrictHostKeyChecking no
-          UserKnownHostsFile /dev/null
-      '';
-    };
+    deployer =
+      { nodes, ... }:
+      let
+        oneshot = nodes.target.specialisation.oneshot.configuration.system.build.toplevel;
+      in
+      {
+        environment.systemPackages = [
+          pkgs.fleet-deploy
+          pkgs.git
+          pkgs.jq
+        ];
+        nix.settings.experimental-features = [ "nix-command" ];
+        system.extraDependencies = extraDependencies ++ [ oneshot ];
+        environment.etc."oneshot-target.json".text = builtins.toJSON (target "target" oneshot);
+        programs.ssh.extraConfig = ''
+          Host target
+            IdentityFile /root/.ssh/id_ed25519
+            StrictHostKeyChecking no
+            UserKnownHostsFile /dev/null
+        '';
+      };
     target = {
       services.openssh.enable = true;
       users.users.root.openssh.authorizedKeys.keys = [ sshKeys.snakeOilEd25519PublicKey ];
@@ -210,6 +214,17 @@ pkgs.testers.runNixOSTest {
         wantedBy = [ "multi-user.target" ];
         serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
       };
+      boot.loader.grub.enable = false;
+      systemd.services.retained = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = "${pkgs.coreutils}/bin/true";
+        };
+      };
+      specialisation.oneshot.configuration.systemd.services.retained.serviceConfig.RemainAfterExit =
+        lib.mkForce false;
       systemd.services.gate.serviceConfig = {
         Type = "oneshot";
         ExecStart = "${pkgs.bash}/bin/bash -c 'while [ ! -e /run/gate-open ]; do ${pkgs.coreutils}/bin/sleep 0.2; done'";
@@ -222,7 +237,7 @@ pkgs.testers.runNixOSTest {
             (pkgs.writeShellScript "reboot-guest" ''
               [ -e /run/reboot-guest ] || exit 0
               rm /run/reboot-guest
-              ssh() { ${pkgs.openssh}/bin/ssh -n -o ConnectTimeout=2 root@g "$@"; }
+              ssh() { ${pkgs.openssh}/bin/ssh -n -o ConnectTimeout=2 -o ServerAliveInterval=1 -o ServerAliveCountMax=3 root@g "$@"; }
               old=$(ssh cat /proc/sys/kernel/random/boot_id)
               ssh systemctl --no-block reboot || true
               until new=$(ssh cat /proc/sys/kernel/random/boot_id) && [ "$new" != "$old" ]; do
@@ -248,10 +263,6 @@ pkgs.testers.runNixOSTest {
       systemd.services.guest-doomed.serviceConfig = {
         Type = "oneshot";
         ExecStart = "${pkgs.coreutils}/bin/false";
-      };
-      systemd.services.guest-web = {
-        wantedBy = [ "multi-user.target" ];
-        serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
       };
       systemd.services.guest-backup.serviceConfig = {
         Type = "oneshot";
@@ -569,15 +580,6 @@ pkgs.testers.runNixOSTest {
         assert g.succeed("systemctl show -p LoadState,ActiveState worker@daily.service").split() == ["LoadState=loaded", "ActiveState=inactive"], "the template still loads the removed instance"
         g.succeed("systemctl is-active worker@hourly.service")
 
-    with subtest("a long-running guest service the activation stops without a stop line fails the run"):
-        use_target("g", guest_targets["stopsGuestWeb"])
-        status, output = deploy("switch g")
-        assert status == 1, output
-        assert "stopping the following units" not in output, output
-        assert "stopped units: g/guest-web.service" in output, output
-        assert records()[-1]["checks"]["stoppedUnits"] == ["g/guest-web.service"], records()[-1]
-        g.succeed("systemctl start guest-web.service")
-
     with subtest("a guest boot judges none of the old boot's units"):
         use_target("g", guest_targets["timerFails"])
         status, output = deploy("boot g")
@@ -613,5 +615,20 @@ pkgs.testers.runNixOSTest {
         checks = records()[-1]["checks"]
         assert (checks["newFailedUnits"], checks["incomplete"]) == (["g/boot-doomed.service"], []), checks
         g.succeed("rm /var/lib/doom-boot", "systemctl reset-failed boot-doomed.service")
+
+    with subtest("a host switch that turns a retained oneshot into one that runs and exits succeeds"):
+        target.succeed("ln -sfn $(readlink -f /run/booted-system) /run/current-system")
+        assert target.succeed("systemctl show -p ActiveState,SubState retained.service").split() == ["ActiveState=active", "SubState=exited"]
+        use_target("target", json.loads(deployer.succeed("cat /etc/oneshot-target.json")))
+        status, output = deploy("switch target")
+        assert status == 0, output
+        assert "retained.service" in output, output
+        assert "no new failed, stopped or broken units" in output, output
+        assert records()[-1]["checks"]["stoppedUnits"] == [], records()[-1]
+        shown = dict(p.split("=", 1) for p in target.succeed(
+            "systemctl show -p ActiveState,Type,Result,ExecMainExitTimestampMonotonic,ActiveExitTimestampMonotonic retained.service"
+        ).split())
+        assert (shown["ActiveState"], shown["Type"], shown["Result"]) == ("inactive", "oneshot", "success"), shown
+        assert int(shown["ExecMainExitTimestampMonotonic"]) > int(shown["ActiveExitTimestampMonotonic"]), shown
   '';
 }

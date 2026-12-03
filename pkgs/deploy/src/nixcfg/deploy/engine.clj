@@ -265,41 +265,40 @@
              :reboot? (contains? props "reboot") :units (parse-units (props "units"))}
             (keys paths))))
 
+(defn left-stopped
+  "Returns the units switch-to-configuration output `lines` report stopping and not starting again."
+  [lines]
+  (let [said #(set (for [line lines, :let [units (second (re-find % line))] :when units, u (str/split units #",\s*")] u))]
+    (set/difference (said #"^\s*stopping the following units: (.+)$") (said #"^\s*(?:re)?starting the following units: (.+)$"))))
+
 (def ^:private ignored #"^(session-[^.]+\.scope|nixcfg-activate\.service|run-[^.]+\.(service|scope))$")
 
-(defn- stop-candidates
-  "Returns the units active in `before` that are inactive, failed or gone in `after`, without devices,
-  scopes, slices and the units [[ignored]] names."
-  [before after]
-  (sort (for [[u s] before
-              :when (and (= "active" (:active s)) (not (re-find ignored u)) (not (re-find #"\.(device|scope|slice)$" u))
-                         (contains? #{"inactive" "failed" nil} (get-in after [u :active])))]
-          u)))
-
-(defn- stopped-units
-  "Returns the [[stop-candidates]] from `before` to `after` that `shown` reads as inactive or failed and
-  that the new system still wants: enabled, or wanted or required by a unit active in `after`. A unit
-  that is transient, removed or masked, or that an active socket, timer or path of `after` can start
-  again, is not a stopped unit. A unit not in `shown` is not judged."
-  [before after shown]
-  (let [active? #(= "active" (:active (or (get shown %) (get after %))))]
-    (sort (for [u     (stop-candidates before after)
-                :let  [s (get shown u)]
-                :when (and s (#{"inactive" "failed"} (:active s)) (not (:transient? s))
-                           (not (#{"not-found" "masked"} (:load s)))
-                           (or (#{"enabled" "enabled-runtime"} (:file-state s)) (some active? (:wanted-by s)))
-                           (not-any? active? (:triggered-by s)))]
-            u))))
+(defn- socket-starts?
+  "Returns whether a socket of `sockets` (`systemctl list-sockets` rows) is active in `units`
+  and activates unit `u`. An Accept=yes socket `foo.socket` starts `foo@<connection>.service`."
+  [sockets units u]
+  (some (fn [{:keys [unit activates]}]
+          (and (= "active" (get-in units [unit :active]))
+               (if activates
+                 (contains? (set (flatten [activates])) u)
+                 (and (str/starts-with? u (str/replace unit #"\.socket$" "@")) (str/ends-with? u ".service")))))
+        sockets))
 
 (defn unit-checks
   "Compares unit states `before` and `after` a change, flagging failures and bad unit files in `after`
-  and `earlier` samples, and the [[stopped-units]] of `shown`, the units' state as [[parse-shown]] reads it."
-  [before after shown & [earlier]]
+  and `earlier` samples. A unit of `left-stopped` that an active socket can start, or that `after`
+  marks `:done?` (a oneshot that ran to success after it stopped), is not flagged."
+  [before after left-stopped sockets & [earlier]]
   (let [watch  #(remove (fn [[u]] (re-find ignored u)) %)
         seen   (mapcat watch (cons after earlier))
         failed (fn [units] (set (for [[u s] units :when (= "failed" (:active s))] u)))]
     {:newFailedUnits (sort (set/difference (failed seen) (failed before)))
-     :stoppedUnits   (stopped-units before after shown)
+     :stoppedUnits   (sort (for [[u s] (watch after)
+                                 :when (and (left-stopped u) (= "inactive" (:active s))
+                                            (not (#{"not-found" "masked"} (:load s)))
+                                            (not (:done? s))
+                                            (not (socket-starts? sockets after u)))]
+                             u))
      :badLoadStates  (sort (set (for [[u s] seen
                                       :when (and (#{"bad-setting" "error"} (:load s))
                                                  (not= (:load s) (get-in before [u :load])))]
@@ -623,16 +622,21 @@
   "How long verify waits for a guest that runs a new boot to finish starting."
   120000)
 
-(def ^:private starting #{"initializing" "starting"})
+(def ^:private not-ready
+  "The `systemctl is-system-running` answers of a boot that has not finished starting, or that cannot
+  tell; nil is an empty or unread answer."
+  #{nil "unknown" "initializing" "starting"})
 
-(defn- fresh-boot?
-  "Returns whether the guest in snapshot `snap` runs another boot than `before`: its service did not
-  run before, or the boot ids differ."
+(defn- guest-boot
+  "Returns how the boot the guest runs in snapshot `snap` relates to `before`: `:new` when its service
+  did not run before or the boot ids differ, `:same`, `:none` when its service does not run, or nil
+  when a boot id of a running guest cannot be read."
   [before snap]
-  (boolean (and (:guest-boot snap)
-                (if (= "active" (:vm before))
-                  (some-> (:guest-boot before) (not= (:guest-boot snap)))
-                  true))))
+  (cond (not= "active" (:vm snap))   :none
+        (nil? (:guest-boot snap))    nil
+        (not= "active" (:vm before)) :new
+        (nil? (:guest-boot before))  nil
+        :else                        (if (= (:guest-boot before) (:guest-boot snap)) :same :new)))
 
 (defn- judges-guest?
   "Returns whether verify judges the guest's own units after `action`. A `boot` activates nothing in
@@ -658,119 +662,167 @@
                  (and judge-guest? (nil? (:guest-units snap)))
                  (and (guest? target) (= "active" (:vm snap)) (nil? (:current snap))))))))
 
-(defn- booting?
-  "Returns whether the guest in snapshot `snap` runs a new boot that is still starting."
-  [judge-guest? before snap]
-  (and judge-guest? (fresh-boot? before snap) (contains? starting (:guest-state snap))))
+(defn- ready?
+  "Returns whether verify can judge the guest in snapshot `snap`: it runs the boot it ran `before`, or a
+  new boot that has finished starting. A running guest whose boot before cannot be read is not ready;
+  one that does not answer now is left to [[settling?]]."
+  [before snap]
+  (case (guest-boot before snap)
+    :new (not (contains? not-ready (:guest-state snap)))
+    nil  (nil? (:guest-boot snap))
+    true))
 
 (def ^:private show-units
-  "systemctl show -p Id,LoadState,ActiveState,SubState,UnitFileState,WantedBy,RequiredBy,TriggeredBy,Transient -- ")
+  (str "systemctl show -p Id,LoadState,ActiveState,SubState,Type,Result,ExecMainExitTimestampMonotonic,"
+       "ActiveExitTimestampMonotonic,UnitFileState,WantedBy,RequiredBy -- "))
 
 (defn- parse-shown
-  "Returns the states [[show-units]] printed as `text`, `{unit {:load :active :sub :file-state :wanted-by
-  :triggered-by :transient?}}`. `:wanted-by` has the units that want or require it."
+  "Returns the states [[show-units]] printed as `text`, `{unit {:load :active :sub :done? :file-state
+  :wanted-by}}`. `:done?` is true for a oneshot whose main process exited with success after the unit
+  last left the active state: it ran again after a stop. `:wanted-by` has the units that want or
+  require it."
   [text]
   (into {} (for [block (str/split text #"\n\n")
                  :let  [p     (parse-props block)
-                        words #(remove str/blank? (str/split (str (p %)) #"\s+"))]
+                        words #(remove str/blank? (str/split (str (p %)) #"\s+"))
+                        ms    #(or (parse-long (str (p %))) 0)]
                  :when (p "Id")]
-             [(p "Id") {:load (p "LoadState") :active (p "ActiveState") :sub (p "SubState") :file-state (p "UnitFileState")
-                        :wanted-by (concat (words "WantedBy") (words "RequiredBy")) :triggered-by (words "TriggeredBy")
-                        :transient? (= "yes" (p "Transient"))}])))
+             [(p "Id") {:load       (p "LoadState") :active (p "ActiveState") :sub (p "SubState")
+                        :done?      (and (= "oneshot" (p "Type")) (= "success" (p "Result"))
+                                         (> (ms "ExecMainExitTimestampMonotonic") (ms "ActiveExitTimestampMonotonic")))
+                        :file-state (p "UnitFileState")
+                        :wanted-by  (concat (words "WantedBy") (words "RequiredBy"))}])))
 
-(defn- shown
-  "Reads the states of `units` on `target`'s machine, or with `in-guest?` in the guest, identity checked.
-  Returns `{}` for no units, nil when it cannot read them."
-  [conn target in-guest? units]
-  (if (empty? units)
-    {}
-    (let [cmd    (str show-units (str/join " " (map q units)))
-          {:keys [exit out]} (remote/run conn (if in-guest? (str (guest-cmd target cmd) " || exit 1") cmd))
-          states (parse-shown (str out))]
-      (when (and (zero? exit) (seq states)) states))))
+(defn- shown-units [conn units]
+  (when (seq units)
+    (parse-shown (remote/exec! conn (str show-units (str/join " " (map q units)))))))
 
-(defn- stop-states
-  "Reads the states of the [[stop-candidates]] from `before` to snapshot `snap`: of a host as `:shown`,
-  and of a guest it judges against `before` in the same boot as `:guest-shown`. Each is nil when it
-  cannot be read."
-  [conn target judge-guest? before snap]
-  (cond (not (guest? target))
-        {:shown (shown conn target false (stop-candidates (:units before) (:units snap)))}
-        (and judge-guest? (not (fresh-boot? before snap)) (:guest-units before) (:guest-units snap))
-        {:guest-shown (shown conn target true (stop-candidates (:guest-units before) (:guest-units snap)))}
-        :else {}))
+(defn- guest-unit-details
+  "Reads in guest `target`, identity checked, the states of `units` and its sockets, as
+  `{:units :sockets}`, or nil when it cannot."
+  [conn target units]
+  (let [{:keys [exit out]} (remote/run conn (str (guest-cmd target (str "{ s=$(systemctl list-sockets --all --output=json) || exit 1; "
+                                                                         "printf 'sockets=%s\\n' \"$s\"; "
+                                                                         show-units (str/join " " (map q units)) "; }"))
+                                                 " || exit 1"))
+        [head shown] (str/split (str out) #"\n" 2)
+        sockets (try (some-> (second (re-matches #"sockets=(.*)" (str head))) (json/parse-string true))
+                     (catch Exception _ nil))]
+    (when (and (zero? exit) (sequential? sockets))
+      {:units (parse-shown (str shown)) :sockets sockets})))
+
+(defn- reads-guest-details?
+  "Returns whether verify reads the [[guest-unit-details]] of the units a guest's switch `stopped`:
+  some stopped, and the guest's units in snapshot `snap` can be compared with `before`."
+  [judge-guest? stopped before snap]
+  (and judge-guest? (seq stopped) (:guest-units before) (:guest-units snap)
+       (not= :new (guest-boot before snap))))
+
+(def ^:private sample-keys [:units :guest-units :guest-boot :guest-state :vm])
 
 (defn- settled-snapshot
-  "Snapshots until nothing is [[settling?]], up to [[settle-ms]], and a guest it judges is not
-  [[booting?]], up to [[boot-ms]]. Then reads the [[stop-states]], again within [[settle-ms]] while one
-  cannot be read. Returns the last snapshot with the `:units`, `:guest-units` and `:guest-boot` of the
-  others as `:earlier`."
-  [conn target judge-guest? out before]
+  "Snapshots until nothing is [[settling?]], up to [[settle-ms]], and a guest it judges is [[ready?]],
+  up to [[boot-ms]]. Then reads the [[guest-unit-details]] of the units its switch `stopped`, again
+  within [[settle-ms]] while they cannot be read. Returns the last snapshot with the [[sample-keys]]
+  of the others as `:earlier`."
+  [conn target judge-guest? stopped out before]
   (let [start     (remote/now-ms)
         settle-by (+ start settle-ms)
         boot-by   (+ start boot-ms)]
     (loop [earlier []]
       (let [snap  (snapshot conn target out)
             wait? (or (and (< (remote/now-ms) settle-by) (settling? target judge-guest? before snap))
-                      (and (< (remote/now-ms) boot-by) (booting? judge-guest? before snap)))
-            snap  (cond-> snap (not wait?) (merge (stop-states conn target judge-guest? before snap)))]
-        (if (or wait? (and (< (remote/now-ms) settle-by)
-                           (some #(and (contains? snap %) (nil? (snap %))) [:shown :guest-shown])))
-          (do (Thread/sleep 3000) (recur (conj earlier (select-keys snap [:units :guest-units :guest-boot]))))
+                      (and judge-guest? (< (remote/now-ms) boot-by) (not (ready? before snap))))
+            snap  (cond-> snap
+                    (and (not wait?) (reads-guest-details? judge-guest? stopped before snap))
+                    (assoc :guest-details (guest-unit-details conn target stopped)))]
+        (if (or wait? (and (< (remote/now-ms) settle-by) (contains? snap :guest-details) (nil? (:guest-details snap))))
+          (do (Thread/sleep 3000) (recur (conj earlier (select-keys snap sample-keys))))
           (assoc snap :earlier earlier))))))
+
+(defn- still-wanted?
+  "Returns whether the new system wants unit state `s` of [[parse-shown]]: enabled, or wanted or
+  required by a unit active in `units`."
+  [units s]
+  (boolean (or (#{"enabled" "enabled-runtime"} (:file-state s))
+               (some #(= "active" (get-in units [% :active])) (:wanted-by s)))))
+
+(defn- merge-findings
+  "Merges guest check results `a` and `b` of [[guest-unit-checks]]."
+  [a b]
+  (merge-with #(if (map? %1) (merge-with (comp sort distinct concat) %1 %2) (vec (distinct (concat %1 %2)))) a b))
 
 (defn- guest-unit-checks
   "Returns the checks of guest `target`'s own units after `action` from `before` to `after`, named
   `<guest>/<unit>`, as `{:checks :incomplete :notes}`: `:incomplete` names the checks it could not make
   and `:notes` says why. A new boot is judged on its own: its failed units and bad unit files, once it
-  has finished starting. In the same boot, the units are compared with `before`."
-  [target action before after]
-  (let [g     (:name target)
-        named (fn [checks] (update-vals checks #(map (fn [u] (str g "/" u)) %)))
-        units (:guest-units after)
-        boot  (:guest-boot after)]
+  has finished starting. In the same boot, the units are compared with `before`, and a unit of `stopped`,
+  those its switch stopped, is a stopped unit only while the new system still wants it. When the last
+  unit list cannot be read, the findings of the last sample that could are kept."
+  [target action stopped before after]
+  (let [g       (:name target)
+        named   (fn [checks] (update-vals checks #(map (fn [u] (str g "/" u)) %)))
+        units   (:guest-units after)
+        boot    (guest-boot before after)
+        unknown (fn [why] {:incomplete ["guestUnits"] :notes [(str "guest units unknown: " why)]})]
     (cond
       (= "boot" action)
       {:notes [(str "guest units not checked: boot starts nothing in " g)]}
       (nil? units)
-      {:incomplete ["guestUnits"] :notes [(str "guest units unknown: cannot read them on " g)]}
-      (fresh-boot? before after)
-      (cond-> {:checks (named (unit-checks {} units {} (keep #(when (= boot (:guest-boot %)) (:guest-units %)) (:earlier after))))}
-        (contains? starting (:guest-state after))
-        (assoc :incomplete ["guestUnits"] :notes [(str "guest units unknown: " g " is still starting")]))
+      (let [earlier (:earlier after)
+            i       (last (keep-indexed #(when (:guest-units %2) %1) earlier))]
+        (cond-> (unknown (str "cannot read them on " g))
+          i (merge-findings (guest-unit-checks target action #{} before (assoc (nth earlier i) :earlier (subvec earlier 0 i))))))
+      (= :new boot)
+      (cond-> {:checks (named (unit-checks {} units #{} [] (keep #(when (= (:guest-boot after) (:guest-boot %)) (:guest-units %))
+                                                                 (:earlier after))))}
+        (contains? not-ready (:guest-state after))
+        (merge-findings (unknown (if (#{"initializing" "starting"} (:guest-state after))
+                                   (str g " is still starting")
+                                   (str "cannot tell whether " g " has finished starting")))))
       (nil? (:guest-units before))
-      {:incomplete ["guestUnits"] :notes [(str "guest units unknown: cannot read them on " g)]}
+      (unknown (str "cannot read them on " g))
       :else
-      (let [checks (named (unit-checks (:guest-units before) units (:guest-shown after) (map :guest-units (:earlier after))))]
-        (if (:guest-shown after)
-          {:checks checks}
-          {:checks     (assoc checks :stoppedUnits [])
-           :incomplete ["guestStoppedUnits"]
-           :notes      [(str "stopped units unknown: cannot read their state in " g)]})))))
+      (let [details (:guest-details after)
+            shown   (:units details)
+            left    (set (filter #(still-wanted? (merge shown units) (get shown %)) stopped))
+            checks  (named (unit-checks (:guest-units before) (merge-with merge shown units) left (:sockets details)
+                                        (map :guest-units (:earlier after))))]
+        (cond-> {:checks checks}
+          (nil? boot)                      (merge-findings (unknown (str "cannot tell which boot " g " runs")))
+          (and (seq stopped) (nil? details)) (merge-findings {:checks     {:stoppedUnits []}
+                                                              :incomplete ["guestStoppedUnits"]
+                                                              :notes      [(str "stopped units unknown: cannot read their state in " g)]}))))))
 
 (defn- verify!
   "Checks the machine after the activation against `before`, and for a guest also the guest's own units,
-  named `<guest>/<unit>`, as [[guest-unit-checks]] does. A stopped unit is one of [[stopped-units]]; on
-  a host, when their state cannot be read, the `stoppedUnits` check is incomplete. A guest's VM host
-  has no stopped units of the guest's deploy. A user manager of a lingering user that the change stopped
-  is a stopped unit, in a guest named `<guest>/user@<uid>.service`; when the managers cannot be read,
-  the `userManagers` check is incomplete. A guest `boot` judges none of the guest's units and managers.
-  An incomplete check never fails the run."
-  [conn target action before extra {:keys [say]} update!]
+  named `<guest>/<unit>`, as [[guest-unit-checks]] does. The units the target's system stopped come
+  from the activation's output `lines`: on a host its own, in a guest the guest's switch. Without them
+  that check is incomplete, which never fails the run. A guest's switch stops none of the VM host's
+  units. A user manager of a lingering user that the change stopped is a stopped unit, in a guest named
+  `<guest>/user@<uid>.service`; when the managers cannot be read, the `userManagers` check is
+  incomplete. A guest `boot` judges none of the guest's units and managers."
+  [conn target action before extra lines {:keys [say]} update!]
   (update! assoc :reached "verify")
   (let [host?        (not (guest? target))
         judge-guest? (judges-guest? target action)
         out          (get-in target [:system :out])
-        after        (settled-snapshot conn target judge-guest? (when (#{"switch" "boot" "rollback"} action) out) before)
-        unread?      (and host? (nil? (:shown after)))
-        guest        (when-not host? (guest-unit-checks target action before after))
+        stopped      (when lines (left-stopped lines))
+        after        (settled-snapshot conn target judge-guest? (when-not host? stopped)
+                                       (when (#{"switch" "boot" "rollback"} action) out) before)
+        on-host      (if host? stopped #{})
+        units        (merge-with merge (shown-units conn (remove #(= "active" (get-in after [:units % :active])) on-host))
+                                 (:units after))
+        guest        (when-not host? (guest-unit-checks target action (or stopped #{}) before after))
         managers     (cond (not (or host? judge-guest?)) []
                            (and (:managers before) (:managers after))
                            (cond->> (stopped-managers (:managers before) (:managers after))
                              (not host?) (map #(str (:name target) "/" %))))
+        sockets      (when (seq on-host)
+                       (json/parse-string (remote/exec! conn "systemctl list-sockets --all --output=json") true))
+        unread?      (and (nil? stopped) (or host? judge-guest?))
         checks       (cond-> (assoc (merge-with #(sort (distinct (concat %1 %2)))
-                                                (unit-checks (:units before) (:units after) (if host? (:shown after) {})
-                                                             (map :units (:earlier after)))
+                                                (unit-checks (:units before) units (or on-host #{}) sockets (map :units (:earlier after)))
                                                 (:checks guest))
                                     :rebootPending (boolean (and host? (#{"switch" "boot" "rollback"} action) (:reboot? after)))
                                     :incomplete (vec (concat (when unread? ["stoppedUnits"]) (:incomplete guest))))
@@ -794,7 +846,7 @@
                          " as expected"))
       (when (and (or host? judge-guest?) (not-any? #{"guestUnits"} (:incomplete checks)))
         (say "verify" (if (empty? (:incomplete checks)) "no new failed, stopped or broken units" "no new failed or broken units"))))
-    (when unread? (say "verify" (str "stopped units unknown: cannot read their state on " (:machine target))))
+    (when unread? (say "verify" "stopped units unknown: journal unavailable"))
     (doseq [n (:notes guest)] (say "verify" n))
     (when-not managers (say "verify" (str "user managers unknown: cannot read them on " (if host? (:machine target) (:name target)))))
     (doseq [c diff] (say "changes" c))
@@ -845,7 +897,7 @@
           (update! assoc-in [:systems :after] (facts-now conn target))
           (fail "failed" (str (format "%s ended %s (%s, exit %s)" unit (state "ActiveState") (state "Result") (state "ExecMainStatus"))
                               (some #(when (str/starts-with? % install-failed) (str "; " %)) (:lines state)))))
-        (verify! conn target action before extra io update!)))))
+        (verify! conn target action before extra (:lines state) io update!)))))
 
 (def ^:private unexplained-outcome
   "The outcome of a run that failed without naming one, by how far its activation got: `:none`
