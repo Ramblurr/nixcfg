@@ -25,7 +25,7 @@
                :ids         ["s1"]}]
     (is (= {:queue       {:paused nil}
             :submissions [{:id "s1" :by "casey" :state "queued" :public {:branch "b" :count 2} :private nil
-                              :reason nil :checks nil :history []}]
+                              :checks nil :history []}]
             :hosts       [{:name "addams" :owed nil
                            :hold {:since "2026-12-03T10:00:00Z" :reasons [(dissoc approval :codeHash)]}}]}
            (sources/ledger attrs)))))
@@ -50,12 +50,17 @@
         (is (= "HTTP 503" (get-in raw [:sources :serve :error])))
         (is (not (re-find #"fixture-secret" (json/generate-string raw))))))))
 
-(deftest raw-diagnostics-are-not-recorded
+(deftest the-runner-keeps-its-detail-and-not-its-delivery-token
   (with-server
     (fn [_]
-      {:status 200 :body (json/generate-string {:state "degraded" :detail "fixture-secret"
-                                               :last-run {:at "2026-12-03T17:00:00Z" :exit 1 :token "fixture-secret"}})})
-    (fn [url] (is (not (re-find #"fixture-secret" (json/generate-string (sources/runner! url))))))))
+      {:status 200 :body (json/generate-string {:state "degraded" :detail "git push: AWS_SECRET_ACCESS_KEY=x"
+                                               :current {:id "s1" :kind "land" :token "fixture-token"}
+                                               :last-run {:at "2026-12-03T17:00:00Z" :exit 1
+                                                          :input {:id "s0" :kind "land" :token "fixture-token"}}})})
+    (fn [url]
+      (let [runner (sources/runner! url)]
+        (is (= ["git push: AWS_SECRET_ACCESS_KEY=x" false]
+               [(:detail runner) (boolean (re-find #"fixture-token" (json/generate-string runner)))]))))))
 
 (deftest changed-versions-do-not-make-a-malformed-ledger-current
   (let [prev (assoc (fixtures/snapshot "calm") :ledger-id "lq")
@@ -128,31 +133,31 @@
                       (filter #(contains? #{"copy" "verify"} (:label %)))
                       (mapv (juxt :label :text))))))))))
 
-(deftest deploy-reasons-survive-without-their-credentials
-  (let [leak    "https://name:fixture-secret@cache.example/nar"
-        run     {:id "r1" :target "witt" :outcome "failed" :error (str "verify: 2 failed units, see " leak)}
-        hold    {:reason "failed" :run "r1" :since "2026-12-03T17:00:00Z" :note (str "copy failed from " leak)}
-        log     [(str "2026-12-03T16:36:58.075Z [INF] model·method·run·deploy-witt·deploy: verify    "
-                      "2 failed units: x.service at " leak)]]
+(deftest diagnostics-pass-as-the-sources-store-them
+  (let [error "verify: 2 failed units, see https://name:pw@cache.example/nar; AWS_SECRET_ACCESS_KEY=x"
+        label "t3 token-thread"
+        run   {:id "r1" :target "witt" :outcome "failed" :error error :by {:actor "agent" :label label}}
+        hold  {:reason "unknown" :run "r1" :since "2026-12-03T17:00:00Z" :note error}
+        sub   {:id "s1" :by "claude" :state "rejected" :reason "Lint failed: secret=x in hosts/witt"
+               :history [{:at "2026-12-03T17:00:00Z" :to "rejected" :note "lint said token=x"}]}
+        queue {:paused {:reason "push-pending" :detail "remote: password=x" :by "lane" :since "2026-12-03T17:00:00Z"}}]
     (with-server
       (fn [req]
         (let [{:keys [type payload]} (json/parse-string (slurp (:body req)) true)
-              data (cond
-                     (= "model.method.history.logs" type) {:type "log" :log {:lines log}}
-                     (re-find #"\"run\"" (:predicate payload)) {:projected {:rows [{:version 1 :attributes run}]}}
-                     :else {:projected {:rows [{:model "deploy-witt" :spec "hold" :version 1
-                                                :attributes {:hold hold}}]}})]
-          {:status 200 :body (json/generate-string {:type type :payload {:data data}})}))
+              rows (if (re-find #"\"run\"" (:predicate payload))
+                     [{:version 1 :attributes run}]
+                     [{:model "deploy-witt" :spec "hold" :version 1 :attributes {:hold hold}}])]
+          {:status 200 :body (json/generate-string {:type type :payload {:data {:projected {:rows rows}}}})}))
       (fn [url]
-        (let [read [(:error (first (sources/runs! url)))
-                    (get-in (first (sources/deploys! url)) [:attributes :hold :note])
-                    (:text (second (derive/deploy-lines (into [(str "2026-12-03T16:36:00Z [INF] "
-                                                                   "model·method·run·deploy-witt·deploy: run       r1")]
-                                                             (sources/method-log! url "deploy-witt"))
-                                                       "r1")))]]
-          (is (= ["verify: 2 failed units, see [link]" "copy failed from [link]"
-                  "2 failed units: x.service at [link]"]
-                 read)))))))
+        (let [run    (first (sources/runs! url))
+              ledger (sources/ledger {:queue queue :submissions [sub] :hosts []})]
+          (is (= [error label error "Lint failed: secret=x in hosts/witt" "lint said token=x" "remote: password=x"]
+                 [(:error run)
+                  (get-in run [:by :label])
+                  (get-in (first (sources/deploys! url)) [:attributes :hold :note])
+                  (get-in ledger [:submissions 0 :reason])
+                  (get-in ledger [:submissions 0 :history 0 :note])
+                  (get-in ledger [:queue :paused :detail])])))))))
 
 (deftest incomplete-http-bodies-do-not-exhaust-reader-slots
   (with-server

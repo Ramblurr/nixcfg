@@ -50,14 +50,6 @@
           (str (.getScheme u) "://" (.getRawAuthority u) (.getRawPath u))))
       (catch Exception _ nil))))
 
-(defn- public-text [s]
-  (when (string? s)
-    (let [s (-> s
-                (str/replace #"[\p{Cc}\p{Cf}]" " ")
-                (str/replace #"(?i)\b[a-z][a-z0-9+.-]*://\S+" "[link]"))]
-      (when-not (re-find #"(?i)\b(?:bearer|password|token|secret|authorization|api[_-]?key)\b" s)
-        (subs s 0 (min 500 (count s)))))))
-
 (defn- read-json! [body limit]
   (let [bytes (.readNBytes body (inc limit))]
     (when (> (alength bytes) limit)
@@ -118,17 +110,10 @@
 
 (defn- side [s] (some-> s (select-keys [:branch]) (assoc :count (get-in s [:commits :count]))))
 
-(def ^:private rejection-summaries
-  #"(?i)^(lint failed|nixbot failed|nixbot unreachable|nixbot broken|rebase conflict|local build failed|interrupted twice)\b")
-
 (defn- submission [s]
   (-> (select-keys s [:id :by :kind :state :submittedAt :finishedAt :runId :attempts :history :checks
                       :landed :reason])
-      (update :reason #(when (string? %) (second (re-find rejection-summaries %))))
-      (update :history #(mapv (fn [h]
-                               (update (select-keys h [:at :from :to :note]) :note
-                                       (fn [note] (when (string? note) (re-matches #"run [0-9a-f-]{36}" note)))))
-                             %))
+      (update :history #(mapv (fn [h] (select-keys h [:at :from :to :note])) %))
       (update :checks #(some-> % (select-keys [:kind :build :url]) (update :url public-url)))
       (assoc :public (side (:public s)) :private (side (:private s)))))
 
@@ -136,7 +121,7 @@
   "Returns the parts of ledger attributes `attrs` that tower uses, without approval code hashes."
   [{:keys [queue submissions hosts]}]
   {:queue       (cond-> (select-keys queue [:paused :intent :public :private])
-                  (:paused queue) (update :paused select-keys [:reason :by :since]))
+                  (:paused queue) (update :paused select-keys [:reason :detail :by :since]))
    :submissions (mapv submission submissions)
    :hosts       (walk/postwalk #(if (map? %) (dissoc % :codeHash) %)
                                (mapv #(select-keys % [:name :hold :owed]) hosts))})
@@ -152,21 +137,17 @@
       (throw (ex-info "missing ledger fields" {})))
     (assoc (ledger row) :version (:version row))))
 
-(defn- public-actor [by]
-  (some-> by (select-keys [:actor :label]) (update :label public-text)))
+(defn- actor [by] (some-> by (select-keys [:actor :label])))
 
 (defn- public-deploy [{:keys [spec] :as row}]
   (update row :attributes
           (fn [{:keys [run hold released]}]
             (case spec
               "inflight" {:run (some-> run (select-keys [:id :machine :target :action :reached :startedAt :by])
-                                       (update :by public-actor))}
-              "hold" {:hold (some-> hold (select-keys [:reason :run :since :note])
-                                    (update :reason public-text)
-                                    (update :note public-text))
+                                       (update :by actor))}
+              "hold" {:hold (some-> hold (select-keys [:reason :run :since :note]))
                       :released (some-> released (select-keys [:at :by :reason :was])
-                                        (update :by public-actor)
-                                        (update :reason public-text)
+                                        (update :by actor)
                                         (update :was select-keys [:run]))}))))
 
 (defn deploys!
@@ -180,8 +161,7 @@
   (-> attrs
       (select-keys [:id :target :machine :kind :action :by :startedAt :finishedAt :reached :outcome :collected
                     :amended :error])
-      (update :by public-actor)
-      (update :error public-text)
+      (update :by actor)
       (assoc :sha (get-in attrs [:revision :sha])
              :rebootPending (get-in attrs [:checks :rebootPending])
              :bootId (get-in attrs [:systems :before :bootId]))))
@@ -221,8 +201,7 @@
 (defn- public-log [line]
   (when-let [[_ prefix label text] (re-matches public-log-line line)]
     (when (or (not= "run" label) (re-matches #"[a-zA-Z0-9-]+" text))
-      (str prefix (format "%-10s" label)
-           (if (= "run" label) text (or (public-text text) "withheld"))))))
+      (str prefix (format "%-10s" label) text))))
 
 (defn method-log!
   "Reads the retained log of the newest method run of definition `model`."
@@ -241,7 +220,7 @@
   (let [s (http-json! {:method :get :uri (str url "/status")})]
     (when-not (string? (:state s))
       (throw (ex-info "missing runner state" {})))
-    (-> (select-keys s [:state :held? :generation])
+    (-> (select-keys s [:state :detail :held? :generation])
         (assoc :current (some-> (:current s) (select-keys [:id :kind])))
         (assoc :lastRun (some-> (:last-run s) (select-keys [:at :exit]) (assoc :id (get-in s [:last-run :input :id])))))))
 
@@ -302,7 +281,7 @@
   (let [{:keys [exit out]} (shell! t3 ["thread" "show" id "--messages" "0" "--json"])]
     (when-not (zero? exit) (throw (ex-info "t3 thread read failed" {:exit exit})))
     (let [thread (:thread (json/parse-string out true))]
-      {:id id :title (public-text (:title thread)) :url (public-url (:link thread))})))
+      {:id id :title (:title thread) :url (public-url (:link thread))})))
 
 (defn- alive? [pid] (fs/exists? (str "/proc/" pid)))
 
