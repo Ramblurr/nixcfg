@@ -168,6 +168,8 @@
 
 (def ^:private thread-a "0b6c1d2e-0000-4000-8000-00000000000a")
 
+(def ^:private thread-b "0b6c1d2e-0000-4000-8000-00000000000b")
+
 (defn- fake-t3
   "Writes an executable `t3` in `dir` that runs shell `body` and returns its path."
   [dir body]
@@ -193,6 +195,17 @@
           t3 (fake-t3 dir (str "echo $$ > " pid-file "\nexec sleep 30"))]
       (agent-tick {:runs [{:id "r" :by {:label (str "t3 " thread-a)}}]} t3)
       (is (= false (alive-after? (str/trim (slurp pid-file)) 2000))))))
+
+(deftest a-timed-out-thread-read-keeps-its-title-and-retries-next-tick
+  (fs/with-temp-dir [dir {}]
+    (let [known {:id thread-a :title "known" :url "https://t3.example/a" :read-at "2026-12-03T16:49:00Z"}
+          prev  {:runs   [{:id "r1" :by {:label (str "t3 " thread-a)}} {:id "r2" :by {:label (str "t3 " thread-b)}}]
+                 :agents [known]}
+          hung  (agent-tick prev (fake-t3 dir "exec sleep 30"))
+          read  (agent-tick hung (fake-t3 dir (str "printf '{\"thread\":{\"title\":\"thread %s\","
+                                                   "\"link\":\"https://t3.example/%s\"}}' \"$3\" \"$3\"")))]
+      (is (= [[known] [[thread-a (str "thread " thread-a)] [thread-b (str "thread " thread-b)]]]
+             [(:agents hung) (mapv (juxt :id :title) (:agents read))])))))
 
 (deftest unresolved-commits-are-not-branch-deploys
   (fs/with-temp-dir [dir {}]

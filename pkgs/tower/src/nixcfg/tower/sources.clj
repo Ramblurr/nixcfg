@@ -368,19 +368,21 @@
 
 (defn- read-agents
   "Reads each T3 thread a deployer label names, once when first seen and again every ten minutes. A
-  thread that cannot be read is tried again after the same wait, with no title."
+  thread that cannot be read keeps what tower last knew of it and is tried again on the next tick."
   [raw t3 now]
   (let [known (into {} (map (juxt :id identity)) (:agents raw))
         due   (filter #(older-than? (get-in known [% :read-at]) (:agents intervals) now) (t3-ids raw))]
     (reduce (fn [raw id]
-              (let [[v status] (attempt #(agent! t3 id))
-                    v          (if (= ::failed v) {:id id :title nil :url nil} v)]
-                (-> raw
-                    (update-in [:sources :t3] merge status)
-                    (update :agents #(->> (remove (comp #{id} :id) %)
-                                          (cons (assoc v :read-at (str now)))
-                                          (sort-by :id)
-                                          vec)))))
+              (if-not (pos? (remaining-ms))
+                (reduced raw)
+                (let [[v status] (attempt #(agent! t3 id))
+                      raw        (update-in raw [:sources :t3] merge status)]
+                  (if (= ::failed v)
+                    raw
+                    (update raw :agents #(->> (remove (comp #{id} :id) %)
+                                              (cons (assoc v :read-at (str now)))
+                                              (sort-by :id)
+                                              vec))))))
             raw due)))
 
 (defn- read-part
