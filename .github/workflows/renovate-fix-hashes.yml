@@ -25,7 +25,12 @@ jobs:
           # The script diffs against the base branch to pick the lockers to run.
           fetch-depth: 0
       - uses: DeterminateSystems/determinate-nix-action@v3
-      - run: scripts/renovate-fix-hashes "origin/${{ github.base_ref }}"
+      # Run the base branch's script, not the PR's copy: an older Renovate
+      # branch carries an older script, and a PR must not choose what runs
+      # with write access.
+      - run: |
+          git show "origin/${{ github.base_ref }}:scripts/renovate-fix-hashes" > "$RUNNER_TEMP/renovate-fix-hashes"
+          bash "$RUNNER_TEMP/renovate-fix-hashes" "origin/${{ github.base_ref }}"
       # Push what the script refreshed even when one package failed; the job
       # still fails on that package.
       - name: Push refreshed hashes
