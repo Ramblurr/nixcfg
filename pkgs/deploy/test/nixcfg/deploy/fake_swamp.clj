@@ -218,8 +218,7 @@
                    targetJson))
       (let [attended (when approval ["--attended"])
             answer   (engine-lines engine (concat ["engine" "--target-json" file "--action" action "--run-id" id
-                                                   "--by" (:label by) "--actor" (:actor by) "--revision" (json/generate-string revision)
-                                                   "--path" "swamp"]
+                                                   "--by" (:label by) "--actor" (:actor by) "--revision" (json/generate-string revision)]
                                                   (when reason ["--reason" reason])
                                                   attended))
             record   (some-> (:record answer) (assoc :approval approval))]

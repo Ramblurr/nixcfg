@@ -855,7 +855,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   "Runs one target for the Swamp method. Prints JSON lines: events, `{progress}` with the run record
   each time it is saved, and the disposition with the final record last. Names its pid in the run's
   [[engine-pid-file]] while it runs."
-  [{{:keys [target-json action run-id by actor revision path reason] :as opts} :opts}]
+  [{{:keys [target-json action run-id by actor revision reason] :as opts} :opts}]
   (need! "engine" opts :target-json :action :run-id :by :revision)
   (when-not (changes action) (stop! 1 "error" (str "engine cannot " action)))
   (let [rev (try (json/parse-string revision true) (catch Exception _ ::unread))]
@@ -869,7 +869,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
           (or (unattended-casey (:approval target) (:name target) run-id opts)
               (let [record (engine/new-record target action {:id run-id :by {:actor (or actor "agent") :label (engine/by-label by)}
                                                              :rev rev
-                                                             :path (or path "swamp") :reason reason})
+                                                             :path "swamp" :reason reason})
                     {:keys [record exit disposition]} (engine/run-target! target action record
                                                                           (make-io say #(println (json/generate-string {:progress %})) false))]
                 (answer (or disposition (if (= 75 exit) "busy" (outcome-dispositions (:outcome record)))) run-id record :exit exit))))))))
