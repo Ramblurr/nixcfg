@@ -168,6 +168,11 @@
         (is (some #(str/includes? % (str "?rev=" (world/git-rev w "main~1") "#deployTargets.t-peirce"))
                   (world/log-lines w)))))))
 
+(deftest builds-without-ssh
+  (let [{:keys [w]} (world-with)]
+    (is (= 0 (:exit (world/deploy w ["build" "t-peirce"]))))
+    (is (empty? (world/ssh-argv w)))))
+
 (deftest refuses-a-checkout-without-targets
   (let [{:keys [w]} (world-with)]
     (spit (str (fs/path w "no-targets")) "")

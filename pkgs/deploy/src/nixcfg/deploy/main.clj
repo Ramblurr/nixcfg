@@ -435,38 +435,40 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         back?    #(and swamp? (= "rollback" action) (not (engine/guest? %)))
         steps    (when (changes action) (mapv #(when-not (back? %) (engine/plan % action)) ts))
         _        (when swamp? (refuse-busy! repo ts again wait?))
-        approval (when by (mapv approve! ts))]
-    (with-connections (not swamp?)
-      #(do
-         (when-not (= "build" action) (reach! ts))
-         (when (and (changes action) direct)
-           (say "DIRECT" "no Swamp lock, no Swamp record")
-           (say "DIRECT" "the activation unit on each machine still guards it"))
-         (build! (distinct (mapcat (fn [t s] (map :drv (cond (back? t) [] s (engine/artifacts t s) :else [(:system t)])))
-                                   ts (or steps (repeat nil))))
-                 opts)
-         (cond
-           swamp?
-           (reduce (fn [_ [t ok]]
-                     (say "target" (str (:name t) (if (engine/guest? t) (str " (guest on " (:machine t) ")") " (host)")))
-                     (let [exit (through-swamp! repo t action {:rev rev :by by :approval ok :reason reason :wait-ms wait-ms
-                                                               :engine engine :again again})]
-                       (if (zero? exit) 0 (reduced exit))))
-                   0 (map vector ts approval))
-           (changes action)
-           (let [io (make-io say save-direct! true)]
+        approval (when by (mapv approve! ts))
+        drvs     (distinct (mapcat (fn [t s] (map :drv (cond (back? t) [] s (engine/artifacts t s) :else [(:system t)])))
+                                   ts (or steps (repeat nil))))]
+    (if (= "build" action)
+      (do (build! drvs opts) 0)
+      (with-connections (not swamp?)
+        #(do
+           (reach! ts)
+           (when (and (changes action) direct)
+             (say "DIRECT" "no Swamp lock, no Swamp record")
+             (say "DIRECT" "the activation unit on each machine still guards it"))
+           (build! drvs opts)
+           (cond
+             swamp?
              (reduce (fn [_ [t ok]]
-                       (say "target" (str (:name t) (when (engine/guest? t) (str " (guest on " (:machine t) ")"))))
-                       (let [id (run-id (:name t))
-                             {:keys [exit saved?]} (engine/run-target! t action (engine/new-record t action {:id id :rev rev :by by :approval ok
-                                                                                                             :path "direct" :reason reason})
-                                                                       io)]
-                         (say "run" id)
-                         (when saved? (say-saved id))
+                       (say "target" (str (:name t) (if (engine/guest? t) (str " (guest on " (:machine t) ")") " (host)")))
+                       (let [exit (through-swamp! repo t action {:rev rev :by by :approval ok :reason reason :wait-ms wait-ms
+                                                                 :engine engine :again again})]
                          (if (zero? exit) 0 (reduced exit))))
-                     0 (map vector ts approval)))
-           :else
-           (do (when (= action "diff") (doseq [t ts] (say "target" (:name t)) (engine/diff! t say))) 0))))))
+                     0 (map vector ts approval))
+             (changes action)
+             (let [io (make-io say save-direct! true)]
+               (reduce (fn [_ [t ok]]
+                         (say "target" (str (:name t) (when (engine/guest? t) (str " (guest on " (:machine t) ")"))))
+                         (let [id (run-id (:name t))
+                               {:keys [exit saved?]} (engine/run-target! t action (engine/new-record t action {:id id :rev rev :by by :approval ok
+                                                                                                               :path "direct" :reason reason})
+                                                                         io)]
+                           (say "run" id)
+                           (when saved? (say-saved id))
+                           (if (zero? exit) 0 (reduced exit))))
+                       0 (map vector ts approval)))
+             :else
+             (do (doseq [t ts] (say "target" (:name t)) (engine/diff! t say)) 0)))))))
 
 (defn- machines-named
   "Returns the machines of `names`: a name with a deploy definition is its machine, any other a target
