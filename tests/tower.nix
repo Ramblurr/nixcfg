@@ -15,9 +15,9 @@ pkgs.runCommand "tower"
         (when-not (= dev "${pkgs.tower.charm.rev}")
           (println "bb.edn charm sha" dev "differs from package.nix" "${pkgs.tower.charm.rev}")
           (System/exit 1)))'
-    bb --config /dev/null --classpath ${../pkgs/tower/src}:${../pkgs/tower/test}:${pkgs.tower.deploySrc}/src -e "
-      (require 'clojure.test 'nixcfg.tower.main-test 'nixcfg.tower.sources-test 'nixcfg.tower.derive-test 'nixcfg.tower.rules-test 'nixcfg.tower.events-test 'nixcfg.tower.service-test)
-      (let [r (clojure.test/run-tests 'nixcfg.tower.main-test 'nixcfg.tower.sources-test 'nixcfg.tower.derive-test 'nixcfg.tower.rules-test 'nixcfg.tower.events-test 'nixcfg.tower.service-test)]
+    bb --config /dev/null --classpath ${../pkgs/tower/src}:${../pkgs/tower/test}:${pkgs.tower.deploySrc}/src:${pkgs.tower.charm}/src -e "
+      (require 'clojure.test 'nixcfg.tower.main-test 'nixcfg.tower.sources-test 'nixcfg.tower.derive-test 'nixcfg.tower.rules-test 'nixcfg.tower.events-test 'nixcfg.tower.service-test 'nixcfg.tower.view-test)
+      (let [r (clojure.test/run-tests 'nixcfg.tower.main-test 'nixcfg.tower.sources-test 'nixcfg.tower.derive-test 'nixcfg.tower.rules-test 'nixcfg.tower.events-test 'nixcfg.tower.service-test 'nixcfg.tower.view-test)]
         (System/exit (if (and (zero? (:fail r)) (zero? (:error r))) 0 1)))"
     touch "$out"
   ''

@@ -1,0 +1,187 @@
+(ns nixcfg.tower.view-test
+  (:require
+   [babashka.fs :as fs]
+   [charm.ansi.sanitize :as san]
+   [charm.ansi.width :as width]
+   [clojure.java.io :as io]
+   [clojure.string :as str]
+   [clojure.test :refer [deftest is]]
+   [nixcfg.tower.fixtures :as fixtures]
+   [nixcfg.tower.service :as service]
+   [nixcfg.tower.view :as view])
+  (:import
+   [java.time Instant]))
+
+(defn- world [raw]
+  (:world (service/step {:rev 0 :events []} raw (Instant/parse (:at raw)) 30 {} #{})))
+
+(defn- scenario [name ticks]
+  (let [file   (str (io/file (io/resource (str "scenarios/" name ".edn"))))
+        reader (service/fake-reader file)
+        t0     (Instant/parse (:at (fixtures/snapshot "calm")))]
+    (reduce (fn [w _] (:world (service/step w (reader (:raw w) t0) t0 0 {} #{})))
+            {:rev 0 :raw {} :events []} (range ticks))))
+
+(def ^:private calm (world (fixtures/snapshot "calm")))
+
+(def ^:private landing (world (fixtures/snapshot "landing")))
+
+(def ^:private needs (scenario "needs-you" 3))
+
+(def ^:private down (scenario "fake-down-serve" 5))
+
+(def ^:private base-ui
+  (assoc (view/default-ui) :color? false :zone "UTC" :link {:connected? true}
+         :looked-at "2026-12-03T16:20:00Z"))
+
+(defn- now-of [world seconds]
+  (.plusSeconds (Instant/parse (get-in world [:state :sources :serve :read-at])) seconds))
+
+(defn- plain
+  ([world ui now] (san/strip (view/render-string (:state world) (:events world) ui now)))
+  ([state events ui now] (san/strip (view/render-string state events ui now))))
+
+(def ^:private golden-worlds
+  [["calm" calm 4] ["landing" landing 4] ["needs-you" needs 4] ["stale" down 42]])
+
+(defn- trimmed
+  "Returns `text` with the trailing spaces of each line removed: cell padding is invisible, and the
+  pre-commit hooks refuse trailing whitespace. Columns before it still must match."
+  [text]
+  (str/join "\n" (map #(str/replace % #" +$" "") (str/split-lines text))))
+
+(defn- golden [name text]
+  (let [file (io/file (io/resource (str "golden/" name ".txt")))
+        text (trimmed text)]
+    (if (System/getenv "TOWER_UPDATE_GOLDEN")
+      (do (spit file (str text "\n")) text)
+      (trimmed (str/trim-newline (slurp file))))))
+
+(deftest every-scenario-renders-as-its-golden-at-both-sizes
+  (doseq [[name w seconds] golden-worlds
+          size              [[120 40] [80 24]]
+          :let              [text (trimmed (plain w (assoc base-ui :size size) (now-of w seconds)))]]
+    (is (= (golden (str name "-" (first size) "x" (second size)) text) text))))
+
+(deftest no-line-is-wider-than-the-pane-and-the-screen-is-full
+  (is (= (vec (for [[_ w s] golden-worlds size [[120 40] [80 24]]] [true (second size)]))
+         (vec (for [[_ w s] golden-worlds size [[120 40] [80 24]]]
+                (let [lines (view/render (:state w) (:events w)
+                                         (assoc base-ui :size size :color? true) (now-of w s))]
+                  [(every? #(<= (width/string-width %) (first size)) lines) (count lines)]))))))
+
+(deftest without-colour-there-is-no-sgr
+  (is (not (str/includes? (view/render-string (:state needs) (:events needs)
+                                              (assoc base-ui :size [120 40]) (now-of needs 4))
+                          "\u001b["))))
+
+(deftest all-clear-is-one-dim-line
+  (let [state (assoc (:state calm) :needs-you [])
+        text  (plain state (:events calm) (assoc base-ui :size [120 40]) (now-of calm 4))]
+    (is (= [true false]
+           [(str/includes? text "ALL CLEAR · nothing needs you")
+            (str/includes? text "NEEDS YOU (")]))))
+
+(deftest a-command-shows-only-in-its-items-detail
+  (let [now    (now-of needs 4)
+        closed (plain needs (assoc base-ui :size [120 40] :section :needs) now)
+        open   (plain needs (assoc base-ui :size [120 40] :section :needs :detail? true) now)]
+    (is (= [false true]
+           [(str/includes? closed "land-queue freeze") (str/includes? open "land-queue freeze")]))))
+
+(deftest an-open-detail-follows-the-selection
+  (let [now  (now-of needs 4)
+        held (some #(when (= "held" (:rule %)) %) (get-in needs [:state :needs-you]))
+        ui   (assoc base-ui :size [120 40] :section :needs :detail? true :sel {:needs (:id held)})
+        text (plain needs ui now)]
+    (is (= [true false]
+           [(str/includes? text "deploy release quine") (str/includes? text "land-queue freeze")]))))
+
+(deftest the-fleet-is-alphabetical-with-guests-under-their-host
+  (let [names (mapv :name (view/fleet-items (:state calm)))]
+    (is (= [["addams" "debord" "ward" "dewey" "immich-home" "opencloud-home"] true]
+           [(subvec names 0 6)
+            (= (sort (map :name (:fleet (:state calm)))) (map :name (:fleet (:state calm))))]))))
+
+(deftest reboot-pending-has-its-own-icon-and-colour
+  (let [state   (update-in (:state calm) [:fleet 0 :reboot]
+                           merge {:pending? true :since-run "r1" :source "runs"})
+        ui      (assoc base-ui :size [120 40])
+        text    (plain state (:events calm) ui (now-of calm 4))
+        painted (view/render-string state (:events calm) (assoc ui :color? true) (now-of calm 4))]
+    (is (= [true true]
+           [(str/includes? text "↻ addams") (str/includes? painted "38;5;141")]))))
+
+(deftest events-run-newest-last-with-the-divider-where-you-left
+  (let [rows (view/event-rows (:events calm) base-ui)
+        text (plain calm (assoc base-ui :size [120 40]) (now-of calm 4))]
+    (is (= [(:id (last (:events calm))) true true]
+           [(:id (last (remove :divider rows)))
+            (boolean (some :divider rows))
+            (str/includes? text "since you last looked · 13 new")]))))
+
+(deftest the-problems-filter-keeps-only-warnings-and-failures
+  (is (every? #(#{"warn" "fail"} (:level %))
+              (remove :divider (view/event-rows (:events needs) (assoc base-ui :filter :problems))))))
+
+(deftest consecutive-repeats-collapse
+  (let [e    {:id "a" :at "2026-12-03T16:00:00Z" :kind "sweep" :level "ok"
+              :subject "sweep" :text "sweep succeeded"}
+        rows (view/event-rows [e (assoc e :id "b" :at "2026-12-03T16:01:00Z")
+                               (assoc e :id "c" :at "2026-12-03T16:02:00Z")] base-ui)]
+    (is (= [[3 "c"]] (mapv (juxt :n :id) rows)))))
+
+(deftest stale-greys-everything-under-the-bar
+  (let [painted (view/render-string (:state down) (:events down)
+                                    (assoc base-ui :size [120 40] :color? true) (now-of down 42))]
+    (is (= [true false false]
+           [(str/includes? painted "STALE")
+            (str/includes? painted "38;5;203")
+            (str/includes? painted "38;5;42m")]))))
+
+(deftest agent-and-build-names-are-osc-8-links
+  (let [state   (assoc-in (:state landing) [:landing :build] {:n 999 :url "https://example.com/builds/999"})
+        painted (view/render-string state (:events landing)
+                                    (assoc base-ui :size [120 40] :color? true) (now-of landing 4))]
+    (is (str/includes? painted "\u001b]8;;https://example.com/builds/999\u001b\\"))))
+
+(deftest the-title-mirrors-the-state
+  (is (= ["fleet: 2 need you" "fleet ok" "fleet: starting"]
+         [(view/title (:state needs) base-ui (now-of needs 4))
+          (view/title (assoc (:state calm) :needs-you []) base-ui (now-of calm 4))
+          (view/title nil base-ui (now-of calm 4))])))
+
+(deftest new-alerts-are-the-items-not-yet-alerted
+  (let [ids (mapv :id (get-in needs [:state :needs-you]))]
+    (is (= [(rest ids) []]
+           [(mapv :id (view/new-alerts #{(first ids)} (:state needs)))
+            (view/new-alerts (set ids) (:state needs))]))))
+
+(deftest nixbot-unknown-is-neither-ok-nor-down
+  (let [text (plain calm (assoc base-ui :size [120 40]) (now-of calm 4))]
+    (is (= [true false false]
+           [(str/includes? text "nixbot ?") (str/includes? text "nixbot ok")
+            (str/includes? text "nixbot DOWN")]))))
+
+(deftest behind-unavailable-is-not-a-count
+  (let [state (assoc-in (:state calm) [:fleet 0 :behind]
+                        {:n nil :more? false :off-main? nil :error "git ancestry unavailable"})
+        ui    (assoc base-ui :size [120 40] :section :fleet :detail? true)
+        text  (plain state (:events calm) ui (now-of calm 4))]
+    (is (= [true true]
+           [(str/includes? text "↓?")
+            (str/includes? text "behind main unavailable: git ancestry unavailable")]))))
+
+(deftest a-core-source-down-stales-the-whole-screen-by-name
+  (let [state (assoc-in (:state calm) [:sources :ledger :ok?] false)
+        text  (plain state (:events calm) (assoc base-ui :size [120 40]) (now-of calm 4))]
+    (is (= [["ledger"] true]
+           [(mapv name (:failed (view/stale state base-ui (now-of calm 4))))
+            (str/includes? text "STALE — ledger unavailable")]))))
+
+(deftest tower-starting-draws-starting
+  (is (str/includes? (plain nil [] (assoc base-ui :size [80 24] :link {:connected? true}) (now-of calm 4))
+                     "starting")))
+
+(deftest fit-cuts-a-styled-line-to-the-pane
+  (is (= 10 (width/string-width (view/fit (str "\u001b[31m" (apply str (repeat 30 "x")) "\u001b[0m") 10)))))

@@ -1,0 +1,24 @@
+ TOWER  land queue · deploys · fleet · read-only                       17:02:30
+ ALL CLEAR · nothing needs you
+ queue running · runner running · nixbot ? · serve ok · sweep 2m · as of 4s
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ IN FLIGHT   one landing at a time
+  ▸ ⠋ 20261203-agents-global-rules  by claude · elapsed 8s
+      start ✓ › rebase ✓ › pin ✓ › lint ✓ › [nixbot ⠋ 7s] › promote
+
+ FLEET   22 machines, alphabetical · ↳ guest · ✓age of last deploy · ↓n behind m
+ ▸✓ addams           1h ↓5  ✓ debord           2h ↓7  ✓ ↳ward           3h ↓15
+  · dewey                   · ↳immich-home            ✓ ↳opencloud-home 9h ↓32
+  ✓ james           5h ↓27  · ludwig                  · mali
+  · mootforge               · ↳anvil                  · ↳cinder
+  · octoprint               ✓ peirce           2h ↓7  ✓ quine              25m
+  · thingstead              · ↳homestead              · ↳outstead
+  ✓ ↳workstead      5h ↓23  · thinkpad1               ✓ witt            8h ↓30
+  · wyoming-satellite-bed…
+
+ EVENTS   filter: all
+  17:02:21  land   20261203-agents-glo… rebase passed
+  17:02:21  land   20261203-agents-glo… pin passed
+▸ 17:02:22  land   20261203-agents-glo… lint passed
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ q quit · tab section · j/k select · enter detail · esc close   now

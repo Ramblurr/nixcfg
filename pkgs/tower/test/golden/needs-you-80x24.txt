@@ -1,0 +1,24 @@
+ TOWER  land queue · deploys · fleet · read-only                       16:48:40
+ NEEDS YOU (2)
+  ▸ ✗ land queue           queue paused: frozen, frozen for maintenance (b…  8m
+    ✗ quine                activation finished; the run ended before its …  11m
+ queue PAUSED frozen 8m · runner idle · nixbot ? · serve ok · sweep 3m · as of 4
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ IN FLIGHT
+   ⏸ parked: landings wait while the queue is paused
+   nothing in flight
+
+ FLEET   22 machines, alphabetical · ↳ guest · ✓age of last deploy · ↓n behind m
+ ▸✓ addams          54m ↓5  ✓ debord           2h ↓7  ✓ ↳ward           3h ↓15
+  · dewey                   · ↳immich-home            ✓ ↳opencloud-home 8h ↓32
+  ✓ james           5h ↓27  · ludwig                  · mali
+  · mootforge               · ↳anvil                  · ↳cinder
+  · octoprint               ✓ peirce           1h ↓7  ✗ quine             HELD
+  · thingstead              · ↳homestead              · ↳outstead
+  ✓ ↳workstead      5h ↓23  · thinkpad1               ✓ witt            8h ↓30
+  · wyoming-satellite-bed…
+
+ EVENTS   filter: all
+▸ 16:45:00  sweep  sweep                sweep succeeded
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ q quit · tab section · j/k select · enter detail · esc close   now

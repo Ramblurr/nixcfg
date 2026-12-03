@@ -1,0 +1,40 @@
+ TOWER  land queue · deploys · fleet · read-only                                                               16:48:40
+ NEEDS YOU (2)
+  ▸ ✗ land queue                 queue paused: frozen, frozen for maintenance (by casey)  8m
+    ✗ quine                      activation finished; the run ended before its checks  11m
+ queue PAUSED frozen 8m ago · runner idle · nixbot ? · serve ok 21ms · sweep 3m ago · main @ 7026572 · as of 4s ago
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ IN FLIGHT
+   ⏸ parked: landings wait while the queue is paused
+   nothing in flight
+
+ FLEET   22 machines, alphabetical · ↳ guest · ✓age of last deploy · ↓n behind main · ↻ reboot pending
+ ▸✓ addams             54m ↓5  ✓ debord              2h ↓7  ✓ ↳ward              3h ↓15  · dewey
+  · ↳immich-home               ✓ ↳opencloud-home    8h ↓32  ✓ james              5h ↓27  · ludwig
+  · mali                       · mootforge                  · ↳anvil                     · ↳cinder
+  · octoprint                  ✓ peirce              1h ↓7  ✗ quine                HELD  · thingstead
+  · ↳homestead                 · ↳outstead                  ✓ ↳workstead         5h ↓23  · thinkpad1
+  ✓ witt               8h ↓30  · wyoming-satellite-bedroom
+
+ EVENTS   filter: all
+  16:18:17  land   20261203-cruft-land            landing, attempt 1  30m ago
+  16:19:21  deploy quine                          switch started  29m ago
+  16:19:29  deploy quine                          switch succeeded in 7 s  29m ago
+  ━━ since you last looked · 15 new ━━━━━━━━━━━━━━━━━━━━━━━━
+  16:24:13  land   20261203-cruft-land            landed  24m ago
+  16:24:26  land   20261203-hindsight-antigravit… submitted by claude  24m ago
+  16:24:29  land   20261203-hindsight-antigravit… landing, attempt 1  24m ago
+  16:30:00  sweep  sweep                          sweep succeeded  18m ago
+  16:30:16  land   20261203-hindsight-antigravit… landed  18m ago
+  16:30:52  land   20261203-local-pkgs-20261203-… submitted by claude  17m ago
+  16:30:54  land   20261203-local-pkgs-20261203-… landing, attempt 1  17m ago
+  16:31:07  deploy quine                          switch started  17m ago
+  16:31:14  deploy quine                          switch succeeded in 7 s  17m ago
+  16:36:11  land   20261203-local-pkgs-20261203-… landed  12m ago
+  16:36:58  deploy quine                          switch started  11m ago
+  16:37:04  deploy quine                          switch succeeded in 6 s  11m ago
+  16:37:05  deploy quine                          held: activation finished; the run ended before its checks  11m ago
+  16:40:00  queue  land queue                     paused: frozen, frozen for maintenance  8m ago
+▸ 16:45:00  sweep  sweep                          sweep succeeded  3m ago
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ q quit · tab section · j/k select · enter detail · esc close   now
