@@ -133,6 +133,22 @@
                       (filter #(contains? #{"copy" "verify"} (:label %)))
                       (mapv (juxt :label :text))))))))))
 
+(deftest activation-journal-lines-reach-the-live-deploy
+  (let [prefix "2026-12-03T16:36:58.075Z [INF] model·method·run·deploy-witt·deploy: "
+        lines  (mapv #(str prefix %) ["run       r1" "copy      2.1 s"
+                                      "log       stopping the following units: x.service"
+                                      "log       activating the configuration..."])
+        raw    {:deploys [{:model "deploy-witt" :spec "inflight" :attributes {:run {:id "r1" :target "witt"}}}]}]
+    (with-server
+      (fn [req]
+        (let [{:keys [type]} (json/parse-string (slurp (:body req)) true)]
+          {:status 200 :body (json/generate-string {:type type :payload {:data {:type "log" :log {:lines lines}}}})}))
+      (fn [url]
+        (let [raw (assoc raw :logs [{:model "deploy-witt" :lines (sources/method-log! url "deploy-witt")}])]
+          (is (= [["run" "r1"] ["copy" "2.1 s"] ["log" "stopping the following units: x.service"]
+                  ["log" "activating the configuration..."]]
+                 (mapv (juxt :label :text) (:lines (first (derive/deploys raw)))))))))))
+
 (deftest diagnostics-pass-as-the-sources-store-them
   (let [error "verify: 2 failed units, see https://name:pw@cache.example/nar; AWS_SECRET_ACCESS_KEY=x"
         label "t3 token-thread"

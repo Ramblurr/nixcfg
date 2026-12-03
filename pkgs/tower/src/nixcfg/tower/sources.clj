@@ -195,22 +195,15 @@
        (take n)
        (mapv #(select-keys % [:runId :status :startedAt :completedAt]))))
 
-(def ^:private public-log-line
-  #"^([0-9T:Z.+-]+ \[\w+\] model·method·run·[a-zA-Z0-9_.·-]+: )(run|copy|activate|verify|reboot|build|reach|result) +(.+)$")
-
-(defn- public-log [line]
-  (when-let [[_ prefix label text] (re-matches public-log-line line)]
-    (when (or (not= "run" label) (re-matches #"[a-zA-Z0-9-]+" text))
-      (str prefix (format "%-10s" label) text))))
-
 (defn method-log!
   "Reads the retained log of the newest method run of definition `model`."
   [url model]
   (let [data (request! url "model.method.history.logs" {:outputIdOrModelName model})]
     (case (:type data)
       "log" (let [lines (get-in data [:log :lines])]
-              (when-not (vector? lines) (throw (ex-info "missing method log lines" {})))
-              (into [] (keep public-log) lines))
+              (when-not (and (vector? lines) (every? string? lines))
+                (throw (ex-info "missing method log lines" {})))
+              lines)
       ("empty_log" "no_log_file") []
       (throw (ex-info "invalid method log" {})))))
 
