@@ -108,18 +108,15 @@
   controlling terminal, writes their pid to the file `$1`, and exits as they do once they have ended.
   Neither a Ctrl-C nor a hangup at the terminal reaches them, and nothing they start can stop on
   reading or writing it. When the `deploy` command that started it has ended by then, it closes the
-  SSH control connections that command opened in `$DEPLOY_SSH_CONTROL_DIR`, each within 5 s, which
-  that command closes otherwise. One that neither closes ends by itself ([[remote/persist-ms]])."
-  (let [opts (-> (str/join " " (map remote/quote-arg (remote/ssh-opts "@C@")))
-                 (str/replace (remote/quote-arg "ControlPath=@C@") "\"ControlPath=$c\""))]
-    (str "trap '' INT HUP; f=$1; shift; (trap - INT HUP; exec setsid \"$@\" < /dev/null) & echo $! > \"$f.new\"; mv \"$f.new\" \"$f\"; wait $!; s=$?\n"
-         "d=$DEPLOY_SSH_CONTROL_DIR\n"
-         "if [ -n \"$d\" ] && ! kill -0 \"$PPID\" 2>/dev/null; then\n"
-         "  for c in \"$d\"/cm-*; do [ ! -e \"$c\" ] || SSH_ASKPASS_REQUIRE=never timeout -k 1 5 setsid -w ssh " opts
-         " -O exit deploy < /dev/null > /dev/null 2>&1; done\n"
-         "  rm -rf \"$d\"\n"
-         "fi\n"
-         "exit $s")))
+  SSH control connections that command opened in `$DEPLOY_SSH_CONTROL_DIR` with
+  [[remote/close-dir-command]], as that command does otherwise. One that neither closes ends by itself
+  ([[remote/persist-ms]])."
+  (str "trap '' INT HUP; f=$1; shift; (trap - INT HUP; exec setsid \"$@\" < /dev/null) & echo $! > \"$f.new\"; mv \"$f.new\" \"$f\"; wait $!; s=$?\n"
+       "d=$DEPLOY_SSH_CONTROL_DIR\n"
+       "if [ -n \"$d\" ] && ! kill -0 \"$PPID\" 2>/dev/null; then\n"
+       "  " (str/join " " (map remote/quote-arg remote/close-dir-command)) " \"$d\"\n"
+       "fi\n"
+       "exit $s"))
 
 (defn- own-scope
   "Returns command `argv` run in a scope of its own, `<machine>` ([[remote/scoped]]). When the user's

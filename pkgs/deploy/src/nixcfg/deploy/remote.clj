@@ -403,10 +403,22 @@
   @pinger
   nil)
 
+(def close-dir-command
+  "The command line that closes the control connections in the directory given as its next argument,
+  each within 5 s, by `timeout`, with no terminal, input or askpass, then removes the directory. Both
+  owners of a run's connections run it: this command, and the shell a detached Swamp run outlives it in."
+  (let [opts (-> (str/join " " (map quote-arg (ssh-opts "@C@")))
+                 (str/replace (quote-arg "ControlPath=@C@") "\"ControlPath=$c\""))]
+    ["bash" "--noprofile" "--norc" "-c"
+     (str "for c in \"$1\"/cm-*; do [ ! -e \"$c\" ] || SSH_ASKPASS_REQUIRE=never timeout -k 1 5 setsid -w ssh " opts
+          " -O exit deploy < /dev/null > /dev/null 2>&1; done\n"
+          "rm -rf \"$1\"")
+     "close-dir"]))
+
 (defn close-all!
-  "Stops the pings of [[keep-open!]] in `dir`, closes the control connections there, each within 5 s,
-  and removes `dir`."
+  "Stops the pings of [[keep-open!]] in `dir`, then closes the control connections there and removes
+  `dir` with [[close-dir-command]]."
   [dir]
   (swap! kept #(into #{} (remove (comp #{dir} first)) %))
-  (doseq [path (fs/glob dir "cm-*")] (exit-master! (str path) "deploy"))
-  (fs/delete-tree dir))
+  (let [null (fs/file "/dev/null")]
+    @(apply p/process {:in null :out :write :out-file null :err :write :err-file null} (conj close-dir-command (str dir)))))
