@@ -131,7 +131,7 @@ pkgs.testers.runNixOSTest {
     target.succeed("nix-env -p /nix/var/nix/profiles/system --set $(readlink -f /run/current-system)")
     deployer.succeed(
         "mkdir -p /root/work /root/targets",
-        "cd /root/work && git init -q -b main && touch .swamp.yaml && git add .swamp.yaml && git -c user.name=t -c user.email=t@t commit -q -m 'work: one commit'",
+        "cd /root/work && git init -q -b main && touch .swamp.yaml && mkdir -p models/@ramblurr/fleet-deploy && touch models/@ramblurr/fleet-deploy/OPERATIONS.md && git add .swamp.yaml models && git -c user.name=t -c user.email=t@t commit -q -m 'work: one commit'",
     )
     deployer.wait_until_succeeds("ssh target true", timeout=60)
 

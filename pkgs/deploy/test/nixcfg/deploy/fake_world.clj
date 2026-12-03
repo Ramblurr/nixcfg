@@ -267,7 +267,8 @@
 (defn create
   "Creates a fake world and returns its directory. The checkout `repo` has a
   `main` with two commits and a branch `side` with one more, and is a Swamp
-  repository: `.swamp.yaml` is in every commit, as in nixcfg-private."
+  repository: `.swamp.yaml` and the fleet-deploy definitions directory are in every commit, as in
+  nixcfg-private."
   []
   (let [w    (str (fs/create-temp-dir {:prefix "deploy-world."}))
         _    (.addShutdownHook (Runtime/getRuntime) (Thread. #(fs/delete-tree w)))
@@ -280,7 +281,9 @@
     (spit (str (fs/path w "log")) "")
     (git "init" "-q" "-b" "main")
     (spit (str (fs/path repo ".swamp.yaml")) "")
-    (git "add" ".swamp.yaml")
+    (fs/create-dirs (fs/path repo "models/@ramblurr/fleet-deploy"))
+    (spit (str (fs/path repo "models/@ramblurr/fleet-deploy/OPERATIONS.md")) "")
+    (git "add" ".swamp.yaml" "models")
     (git "commit" "-q" "-m" "one")
     (git "commit" "-q" "--allow-empty" "-m" "two")
     (git "checkout" "-q" "-b" "side")

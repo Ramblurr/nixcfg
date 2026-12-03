@@ -140,12 +140,17 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         (stop! 2 "refused" (str n " was not confirmed")))
       {:by "casey" :via "terminal"})))
 
+(def ^:private private-marker
+  "The path, from the top of a checkout, that only a nixcfg-private checkout has: its fleet-deploy
+  definitions."
+  "models/@ramblurr/fleet-deploy")
+
 (defn- private-checkout!
-  "Stops unless this runs in a checkout of nixcfg-private: a git worktree with Swamp's `.swamp.yaml` at
-  its top."
+  "Stops unless this runs in a checkout of nixcfg-private: a git worktree with [[private-marker]] at its
+  top."
   []
   (let [{:keys [exit out]} (sh "git" "rev-parse" "--show-toplevel")]
-    (when-not (and (zero? exit) (fs/exists? (fs/path (str/trim out) ".swamp.yaml")))
+    (when-not (and (zero? exit) (fs/directory? (fs/path (str/trim out) private-marker)))
       (stop! 1 "refused" "run deploy from a nixcfg-private checkout"))))
 
 (defn- git [& args]

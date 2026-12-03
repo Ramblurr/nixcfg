@@ -2127,8 +2127,9 @@
     (fs/create-dirs plain)
     (fs/create-dirs other)
     (p/shell {:dir other :out :string :err :string} "git" "init" "-q")
-    (doseq [[where dir] [["not in a git checkout" plain] ["in a checkout without .swamp.yaml" other]]
-            args [["status"] ["switch" "t-peirce"]]]
+    (spit (str (fs/path other ".swamp.yaml")) "")
+    (doseq [[where dir] [["not in a git checkout" plain] ["in another Swamp checkout" other]]
+            args [["status"] ["import"] ["switch" "t-peirce"]]]
       (testing (str where ", " (str/join " " args))
         (let [{:keys [exit lines]} (world/deploy w args :env as-agent :dir dir)]
           (is (= 1 exit) (str/join "\n" lines))
