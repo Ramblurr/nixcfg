@@ -1,6 +1,6 @@
 (ns nixcfg.deploy.fake-swamp
-  "A fake `swamp` for the fake world: the `@ramblurr/fleet-deploy` methods, their data and the
-  `@ramblurr/deploy-history` report, as contract v2 has them, over files in `$W/swamp/deploy-<machine>/`.
+  "A fake `swamp` for the fake world: the `@ramblurr/fleet-deploy` methods and their data, as contract
+  v2 has them, over files in `$W/swamp/deploy-<machine>/`.
   `deploy` runs the real engine it is given. Each machine's lock is a directory naming its holder."
   (:require
    [babashka.fs :as fs]
@@ -276,30 +276,46 @@
 
 (defn- definitions [] (when (fs/exists? (fs/path w "swamp")) (sort (map (comp str fs/file-name) (fs/list-dir (fs/path w "swamp"))))))
 
+(defn- run-versions
+  "Returns the stored runs of `definition` as Swamp has their data: one data name for each target, a
+  version for each run of it, in the order stored."
+  [definition]
+  (for [[target rs] (group-by :target (runs definition))
+        [i r]       (map-indexed vector rs)]
+    {:model definition :name target :version (inc i) :content r}))
+
+(defn- data-query
+  "Answers a data query of the definitions `predicate` names: their run records, every version with
+  `version >= 0`, else the newest of each target; or their `inflight` and `hold`. A definition where the
+  test made `query-fails` fails it, and one where it made `query-hangs` makes it wait for ever, its pid in
+  `$W/query-pids`."
+  [predicate]
+  (let [definitions (distinct (re-seq #"deploy-[a-z0-9-]+" predicate))]
+    (when (some #(fs/exists? (fs/path (dir %) "query-fails")) definitions)
+      (exit! 1 (json/generate-string {:error "Failed to read data: boom"} {:pretty true})))
+    (when (some #(fs/exists? (fs/path (dir %) "query-hangs")) definitions)
+      (spit (str (fs/path w "query-pids")) (str (pid) "\n") :append true)
+      (while true (Thread/sleep 100)))
+    (println (json/generate-string
+              {:results (for [d definitions
+                              row (cond (str/includes? predicate "version >= 0")
+                                        (run-versions d)
+                                        (str/includes? predicate "specName == \"run\"")
+                                        (vals (into {} (map (juxt :name identity)) (run-versions d)))
+                                        :else
+                                        (for [[name file] [["inflight" "inflight.json"] ["hold" "hold.json"]]
+                                              :let [content (read-json (fs/path (dir d) file))]
+                                              :when content]
+                                          {:model d :name name :content content}))]
+                          row)}))))
+
 (defn- dispatch [args]
   (when (fs/exists? (fs/path w "swamp-broken")) (exit! 1 "Error: failed to load extension @ramblurr/fleet-deploy"))
   (let [[group command & more] args]
     (case [group command]
       ["behavior" "run"]    (when-let [code (run-method more)] (System/exit code))
       ["behavior" "search"] (println (json/generate-string {:results (for [d (definitions)] {:name d :type "@ramblurr/fleet-deploy"})}))
-      ["data" "query"]      (println (json/generate-string
-                                      {:results (for [d (distinct (re-seq #"deploy-[a-z0-9-]+" (first more)))
-                                                      row (if (str/includes? (first more) "specName == \"run\"")
-                                                            (for [r (vals (into {} (map (juxt :target identity)) (sort-by :id (runs d))))]
-                                                              {:model d :name (:target r) :content r})
-                                                            (for [[name file] [["inflight" "inflight.json"] ["hold" "hold.json"]]
-                                                                  :let [content (read-json (fs/path (dir d) file))]
-                                                                  :when content]
-                                                              {:model d :name name :content content}))]
-                                                  row)}))
-      ;; As Swamp a0b6d948 answers: a definition no method has run for has no report, a JSON error on stderr.
-      ["report" "get"]      (let [d (second (drop-while #(not= "--model" %) more))]
-                              (cond (fs/exists? (fs/path (dir d) "report-fails"))
-                                    (exit! 1 (json/generate-string {:error "Failed to read data: boom"} {:pretty true}))
-                                    (fs/exists? (fs/path (dir d) "runs.json"))
-                                    (println (json/generate-string {:json {:runs (reverse (sort-by :id (runs d)))}}))
-                                    :else
-                                    (exit! 1 (json/generate-string {:error (str "Report not found: " (first more))} {:pretty true}))))
+      ["data" "query"]      (data-query (first more))
       (exit! 2 (str "fake swamp cannot " group " " command)))
     (System/exit 0)))
 

@@ -328,18 +328,21 @@
 
 (defn start
   "Starts the `deploy` command in the world's checkout, or `dir`, without waiting for it, in a
-  process group of its own. With `window-ms` or `settle-ms`, runs it from source with that SSH reconnect
-  window or verify settle time.
+  process group of its own. With `window-ms`, `settle-ms` or `read-ms`, runs it from source with that SSH
+  reconnect window, verify settle time, or time it waits for the run records status and history read.
   With `tty?`, runs it on a terminal of its own, as a person at a terminal would; `stdin?` keeps
   its input open, as `:in` of what it returns, for typing at that terminal. With `out-file` and
   `err-file`, its output goes to those files as it comes, not to `:out` and `:err` of its result; with
   `tty?`, all it prints goes to `out-file`."
-  [w args & {:keys [env window-ms settle-ms tty? dir stdin? out-file err-file]}]
-  (let [argv (concat (if (or window-ms settle-ms)
+  [w args & {:keys [env window-ms settle-ms read-ms tty? dir stdin? out-file err-file]}]
+  (let [argv (concat (if (or window-ms settle-ms read-ms)
                        ["bb" "--config" "/dev/null" "--classpath" classpath "-e"
                         (str "(require 'nixcfg.deploy.main)"
                              (when window-ms (str "(alter-var-root #'nixcfg.deploy.remote/reconnect-ms (constantly " window-ms "))"))
                              (when settle-ms (str "(alter-var-root #'nixcfg.deploy.engine/settle-ms (constantly " settle-ms "))"))
+                             (when read-ms
+                               (str "(alter-var-root #'nixcfg.deploy.main/status-read-ms (constantly " read-ms "))"
+                                    "(alter-var-root #'nixcfg.deploy.main/history-read-ms (constantly " read-ms "))"))
                              "(apply nixcfg.deploy.main/-main *command-line-args*)")]
                        [(System/getenv "DEPLOY")])
                      args)

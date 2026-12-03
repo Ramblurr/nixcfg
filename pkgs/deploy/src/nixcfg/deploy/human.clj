@@ -10,10 +10,10 @@
 
 (defn terminal
   "Returns how to draw on an output: `:color?` when it is a terminal (`tty?`) and the environment `env`
-  has no `NO_COLOR` and no `TERM=dumb`; `:unicode?` unless `TERM=dumb`."
+  has `NO_COLOR` unset or empty and no `TERM=dumb`; `:unicode?` unless `TERM=dumb`."
   [tty? env]
   (let [dumb? (= "dumb" (get env "TERM"))]
-    {:color?   (boolean (and tty? (not dumb?) (str/blank? (get env "NO_COLOR"))))
+    {:color?   (boolean (and tty? (not dumb?) (empty? (get env "NO_COLOR"))))
      :unicode? (not dumb?)}))
 
 (def ^:private sgr {:bold "1" :dim "2" :red "31" :green "32" :yellow "33" :red-bold "1;31" :green-bold "1;32"
@@ -223,11 +223,16 @@
           {:last [] :other []}
           lines))
 
-(defn- state-cell [term {:keys [inflight hold problem]}]
-  (cond inflight [:yellow (str (sym term :active) " busy")]
-        hold     [:red (str (sym term :fail) " held")]
-        problem  [:red (str (sym term :unknown) " unread")]
-        :else    [:dim "idle"]))
+(defn- unread?
+  "Returns whether the status of a machine is incomplete: Swamp could not give it, or a signal cut it short."
+  [{:keys [problem cut?]}]
+  (boolean (or problem cut?)))
+
+(defn- state-cell [term {:keys [inflight hold] :as s}]
+  (cond inflight    [:yellow (str (sym term :active) " busy")]
+        hold        [:red (str (sym term :fail) " held")]
+        (unread? s) [:red (str (sym term :unknown) " unread")]
+        :else       [:dim "idle"]))
 
 (defn- attention
   "Returns the lines under machine `m` of status `s` that need a person: its deploy in flight, its hold,
@@ -261,16 +266,31 @@
 
 (defn- newest [runs] (first (sort-by :id #(compare %2 %1) runs)))
 
+(defn- when-of [r] (or (instant (:finishedAt r)) (instant (:startedAt r)) (run-id-instant (:id r))))
+
+(defn- unsettled-lines
+  "Returns a line for each last run of machine `m`'s targets but `shown` whose outcome is not a success."
+  [term now m runs shown records? indent]
+  (for [r (sort-by :target runs)
+        :when (and (not= shown r) (not= "succeeded" (:outcome r)))
+        :let [[style text] (last-cell term m r)]]
+    (str indent (paint term style text)
+         (when-let [a (and records? (age now (when-of r)))] (str ", " a))
+         (paint term :dim (str " (run " (:id r) ")")))))
+
+(def ^:private no-records "commit and age unavailable")
+
 (defn status-lines
-  "Returns the status of `machines`, each `{:machine :lines :runs :problem}`, as lines: a table with one
-  row each, or one machine's detail."
-  [term now machines]
-  (let [statuses (for [{:keys [machine lines runs problem]} machines]
-                   (let [s       (assoc (machine-status lines) :machine machine :problem problem)
-                         by-id   (into {} (map (juxt :id identity)) runs)
-                         enrich  #(merge % (select-keys (by-id (:id %)) [:revision :startedAt :finishedAt]))]
+  "Returns the status of `machines`, each `{:machine :lines :runs :problem :cut?}`, as lines: a table with
+  one row each, or one machine's detail. `:cut?` is a status a signal cut short. Without `records?`, the
+  run records could not be read: no commit and no age."
+  [term now machines & {:keys [records?] :or {records? true}}]
+  (let [statuses (for [{:keys [machine lines runs problem cut?]} machines]
+                   (let [s      (assoc (machine-status lines) :machine machine :problem problem :cut? cut?)
+                         by-id  (into {} (map (juxt :id identity)) runs)
+                         enrich #(merge % (select-keys (by-id (:id %)) [:revision :startedAt :finishedAt]))]
                      (update s :last #(mapv enrich %))))
-        when-of  #(or (instant (:finishedAt %)) (instant (:startedAt %)) (run-id-instant (:id %)))]
+        columns  (fn [n row] (if records? row (vec (take n row))))]
     (if (= 1 (count statuses))
       (let [{:keys [machine last] :as s} (first statuses)
             state (state-cell term s)]
@@ -278,12 +298,15 @@
          [(str (paint term :bold machine) "  " (paint term (first state) (second state)))]
          (attention term now machine s "  ")
          [""]
-         (if (empty? last)
-           [(paint term :dim "no deploys recorded")]
-           (table term (cons (header "TARGET" "LAST DEPLOY" "AGE" "COMMIT")
-                             (for [r (sort-by :target last)]
-                               [(:target r) (last-cell term (:target r) r) (or (age now (when-of r)) "")
-                                (commit-text (:revision r) true)]))))
+         (cond (seq last)
+               (concat (table term (map #(columns 2 %)
+                                        (cons (header "TARGET" "LAST DEPLOY" "AGE" "COMMIT")
+                                              (for [r (sort-by :target last)]
+                                                [(:target r) (last-cell term (:target r) r) (or (age now (when-of r)) "")
+                                                 (commit-text (:revision r) true)]))))
+                       (when-not records? [(paint term :dim no-records)]))
+               (unread? s) [(paint term :dim "last deploys not read")]
+               :else       [(paint term :dim "no deploys recorded")])
          ["" "Run 'deploy history <target>' for earlier runs."]))
       (let [rows    (for [{:keys [machine last] :as s} statuses
                           :let [r (newest last)]]
@@ -291,13 +314,18 @@
                        (if r (last-cell term machine r) [:dim "-"])
                        (or (some->> r when-of (age now)) "")
                        (commit-text (:revision r) false)])
-            lines   (table term (cons (header "MACHINE" "STATE" "LAST DEPLOY" "AGE" "COMMIT") rows))
+            lines   (table term (map #(columns 3 %) (cons (header "MACHINE" "STATE" "LAST DEPLOY" "AGE" "COMMIT") rows)))
             busy    (count (filter :inflight statuses))
             held    (count (filter :hold statuses))
-            unread  (count (filter :problem statuses))]
+            unread  (count (filter unread? statuses))]
         (concat
          [(first lines)]
-         (mapcat (fn [line s] (cons line (attention term now (:machine s) s "  "))) (rest lines) statuses)
+         (mapcat (fn [line {:keys [machine last] :as s}]
+                   (concat [line]
+                           (attention term now machine s "  ")
+                           (unsettled-lines term now machine last (newest last) records? "  ")))
+                 (rest lines) statuses)
+         (when-not records? [(paint term :dim no-records)])
          [""
           (str (plural (count statuses) "machine")
                (if (zero? (+ busy held unread))
@@ -321,6 +349,17 @@
                         (commit-text (:revision r) false) (by-text (get-in r [:by :label])) [:dim (:id r)]])))
    ["" "Run 'deploy history <run>' for one run's details."]))
 
+(def reboot-text
+  "What a run whose checks found a reboot pending says of it, as the engine says it live."
+  "needed for the new kernel")
+
+(def ^:private check-names {"stoppedUnits" "stopped units" "userManagers" "user managers"})
+
+(defn incomplete-text
+  "Returns which checks of run record `r` could not be made, by name."
+  [r]
+  (str "unknown: " (str/join ", " (map #(check-names % %) (get-in r [:checks :incomplete])))))
+
 (defn run-lines
   "Returns run record `r` as a card: its facts, then its package changes."
   [term now r]
@@ -337,7 +376,11 @@
                    (:rollback r)  (conj ["to" (str (get-in r [:rollback :to]) ", undoing run " (get-in r [:rollback :of]))])
                    (:reason r)    (conj ["reason" (:reason r)])
                    (:error r)     (conj ["error" [:red (:error r)]])
-                   (:collected r) (conj ["collected" (str "by " (get-in r [:collected :by]) " at " (get-in r [:collected :at]))]))]
+                   (:collected r) (conj ["collected" (str "by " (get-in r [:collected :by]) " at " (get-in r [:collected :at]))])
+                   (get-in r [:checks :rebootPending])
+                   (conj ["reboot" [:yellow (str (sym term :warn) " " reboot-text)]])
+                   (seq (get-in r [:checks :incomplete]))
+                   (conj ["checks" [:yellow (str (sym term :warn) " " (incomplete-text r))]]))]
     (concat [(paint term :bold (:id r))]
             (table term facts :indent "  ")
             (when (seq (:changes r)) (cons "" (changes-lines term (:changes r) ""))))))
@@ -367,6 +410,19 @@
       "unknown"   (paint term :yellow-bold (str (sym term :unknown) " " who "result unknown" rest))
       (str "result " text))))
 
+(defn- outcome-lines
+  "Returns the lines that show the outcome Swamp stored for run `id` of `target` in `state`, and the state
+  after. None when a result line of that run said it already, but for an `unknown` outcome the hold it
+  leaves on the machine and what to do next always show."
+  [{:keys [term verdict] :as state} id target outcome]
+  (let [m        (or (:machine state) target)
+        unknown? (= "unknown" outcome)
+        said?    (and (= id (first verdict)) (or (not unknown?) (= outcome (second verdict))))]
+    [(-> state (dissoc :indent) (assoc :verdict [id outcome]))
+     (cond-> []
+       (not said?) (into ["" (result-line term target outcome)])
+       unknown?    (conj (str (sym term :next) " " m " is held: check " m ", then deploy release " m " --reason \"...\"")))]))
+
 (defn- line-for
   "Returns the lines that show `label` and `text` in `state`, and the state after."
   [{:keys [term indent target] :as state} label text]
@@ -382,12 +438,13 @@
         (case label
           "revision" [state [(str "commit " text)]]
           "build"    [state [(if (timed? text) (paint term :green (str (sym term :ok) " built in " text)) (plain))]]
-          "target"   [(assoc state :indent "  " :target (first (str/split text #" ")))
-                      (cond-> [] (:started? state) (conj "") true (conj (paint term :bold text)))]
+          "target"   (let [[_ name machine] (re-matches #"(\S+)(?: \((?:host|guest on (\S+))\))?.*" text)]
+                       [(assoc state :indent "  " :target name :machine (or machine name))
+                        (cond-> [] (:started? state) (conj "") true (conj (paint term :bold text)))])
           "lock"     [state [(str indent (paint term :dim (str "lock " text)))]]
-          "run"      [state (if (re-matches #"\S+ \S+ \S+" text)
-                              []
-                              [(str indent (paint term :dim (str "run " text)))])]
+          "run"      (if-let [[_ id run-target outcome] (re-matches #"(\S+) (\S+) (\S+)(?: \(amends unknown\))?" text)]
+                       (outcome-lines state id run-target outcome)
+                       [(assoc state :run text) [(str indent (paint term :dim (str "run " text)))]])
           "copy"     [state [(str indent (if (timed? text) (paint term :green (str (sym term :ok) " copied in " text))
                                              (paint term :dim (str "copy " text))))]]
           "activate" [state [(str indent (if (str/ends-with? text " s")
@@ -398,7 +455,8 @@
           "verify"   [state [(str indent (verify-line term text))]]
           "running"  [state [(str indent (paint term :dim (str "running " (str/replace text #"^/nix/store/[a-z0-9]{32}-" ""))))]]
           "reboot"   [state [(str indent (paint term :yellow (str (sym term :warn) " reboot " text)))]]
-          "result"   [(dissoc state :indent) ["" (result-line term target text)]]
+          "result"   [(-> state (dissoc :indent) (assoc :verdict [(:run state) (first (str/split text #"[ ,]"))]))
+                      ["" (result-line term target text)]]
           "error"    [state [(str indent (paint term :red (str "error: " text)))]]
           "next"     [state [(str (if (:refusing state) "" indent) next " " text)]]
           ("busy" "held")

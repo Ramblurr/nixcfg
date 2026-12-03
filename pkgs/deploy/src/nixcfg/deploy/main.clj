@@ -484,20 +484,28 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
       (say "interrupt" (str method " of " machine " " text))
       true)))
 
-(defn- status-problem
-  "Returns what went wrong with status `run` of `machine`, nil when nothing did. Says on stderr how far a
-  run a signal cut short came."
+(def ^:private status-read-ms
+  "How long status waits for the run records it draws commit and age from, for a person."
+  3000)
+
+(def ^:private history-read-ms
+  "How long history waits for the runs of one machine."
+  30000)
+
+(defn- status-read
+  "Returns what became of status `run` of `machine`: `:problem`, what went wrong, nil when nothing did, and
+  `:cut?`, whether a signal cut it short. Says on stderr how far such a run came."
   [{:keys [machine error unread] :as run}]
-  (cond unread                                    (str "cannot read what Swamp printed: " unread)
-        (cut-short? say-err "status" machine run) nil
-        :else                                     error))
+  (cond unread                                    {:problem (str "cannot read what Swamp printed: " unread)}
+        (cut-short? say-err "status" machine run) {:cut? true}
+        :else                                     {:problem error}))
 
 (defn- last-runs
   "Returns the last run record of each target of `machines`, as [[swamp/last-runs]] does, to draw their
-  status for a person: none when Swamp cannot give them or a signal came."
+  status for a person, or nil when Swamp does not give them within [[status-read-ms]] or a signal came."
   [repo machines]
   (when-not (swamp/interrupted?)
-    (try (swamp/last-runs repo machines) (catch Exception _ {}))))
+    (try (swamp/last-runs repo machines status-read-ms) (catch Exception _ nil))))
 
 (defn- status!
   "Says the state of each machine of `names`, or of every machine without any, once every status run has
@@ -515,15 +523,21 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                                              {:unread (or (some-> (ex-message e) str/split-lines first) (str e))}))]
                             (assoc run :machine m :lines @lines)))
                         machines)
-        runs     (when human? (last-runs repo machines))
-        results  (mapv #(assoc % :problem (status-problem %) :runs (get runs (:machine %))) results)]
+        read     #(merge % (status-read %))]
     (if human?
-      (print-lines (human/status-lines (:term @drawing) (java.time.Instant/now) results))
-      (doseq [{:keys [machine lines problem]} results]
-        (say "machine" machine)
-        (run! say-line lines)
-        (when problem (say "swamp" problem))))
-    (if (some :problem results) 1 0)))
+      (let [results (mapv read results)
+            runs    (last-runs repo machines)]
+        (print-lines (human/status-lines (:term @drawing) (java.time.Instant/now)
+                                         (mapv #(assoc % :runs (get runs (:machine %))) results)
+                                         :records? (some? runs)))
+        (if (some :problem results) 1 0))
+      (reduce (fn [exit {:keys [machine lines] :as run}]
+                (say "machine" machine)
+                (run! say-line lines)
+                (if-let [problem (:problem (read run))]
+                  (do (say "swamp" problem) 1)
+                  exit))
+              0 results))))
 
 (defn- run-facts
   "Returns the facts of run record `r`, one per line, as label and text pairs."
@@ -546,16 +560,32 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   [name]
   (boolean (re-matches #"\d{8}T\d{6}Z-.+-[0-9a-f]{4}" (str name))))
 
+(defn- detail-facts
+  "Returns what the card of run record `r` adds to its [[run-facts]]: what its checks could not tell, and
+  a pending reboot, as label and text pairs."
+  [r]
+  (cond-> []
+    (seq (get-in r [:checks :incomplete])) (conj ["checks" (human/incomplete-text r)])
+    (get-in r [:checks :rebootPending])    (conj ["reboot" human/reboot-text])))
+
 (defn- history-of-run!
-  "Says the record of run `id`, which the deploy history of some machine has."
+  "Says the record of run `id`, which Swamp has stored for some machine. Looks in every machine it can
+  read, and names each it cannot."
   [repo id]
-  (let [runs (apply concat (swamp-read #(pmap! (fn [m] (swamp/runs repo m)) (swamp/machines repo))))
-        r    (or (some #(when (= id (:id %)) %) runs)
-                 (stop! 1 "error" (str "no run " id " in the history of any machine")))]
-    (if @drawing
-      (print-lines (human/run-lines (:term @drawing) (java.time.Instant/now) r))
-      (doseq [[label text] (concat (run-facts r) (map #(vector "changes" %) (:changes r)))] (say label text)))
-    0))
+  (let [reads (pmap! (fn [m] (try {:runs (swamp/runs repo m history-read-ms)}
+                                  (catch clojure.lang.ExceptionInfo e
+                                    (if (:swamp (ex-data e)) {:machine m :error (ex-message e)} (throw e)))))
+                     (swamp-read #(swamp/machines repo)))
+        r     (some (fn [{:keys [runs]}] (some #(when (= id (:id %)) %) runs)) reads)]
+    (cond
+      r       (do (if @drawing
+                    (print-lines (human/run-lines (:term @drawing) (java.time.Instant/now) r))
+                    (doseq [[label text] (concat (run-facts r) (detail-facts r) (map #(vector "changes" %) (:changes r)))]
+                      (say label text)))
+                  0)
+      :else   (let [unread (filter :error reads)]
+                (doseq [{:keys [machine error]} unread] (say "swamp" (str machine ": " error)))
+                (stop! 1 "error" (str "no run " id (if (seq unread) " on any machine Swamp could read" " on any machine")))))))
 
 (defn- history!
   "Says the newest `n` runs of target `name`, or of every machine without one, or the record of the run
@@ -567,7 +597,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (if (run-named? name)
       (history-of-run! repo name)
       (let [machines (if name (machines-named repo [name]) (swamp-read #(swamp/machines repo)))
-            runs     (->> (swamp-read #(pmap! (fn [m] (swamp/runs repo m)) machines))
+            runs     (->> (swamp-read #(pmap! (fn [m] (swamp/runs repo m history-read-ms)) machines))
                           (apply concat)
                           (filter #(or (nil? name) (= name (:target %))))
                           (sort-by :id #(compare %2 %1))

@@ -55,16 +55,21 @@
        (catch java.io.IOException e
          (throw (ex-info (str "cannot run swamp: " (ex-message e)) {:swamp true})))))
 
+(defn- answer-of
+  "Returns the JSON output `out` of a read-only Swamp command that exited with `exit`. Throws what Swamp
+  says went wrong otherwise: the `error` of the JSON it prints on stderr `err`, else its last error line."
+  [exit out err]
+  (if (zero? exit)
+    (json/parse-string out true)
+    (throw (ex-info (or (:error (try (json/parse-string err true) (catch Exception _ nil))) (error-of err))
+                    {:swamp true}))))
+
 (defn- read!
-  "Runs read-only Swamp command `args` in `repo` and returns its JSON output. Throws what Swamp says
-  went wrong otherwise: the `error` of the JSON it prints on stderr, else its last error line."
+  "Runs read-only Swamp command `args` in `repo` and returns its JSON output, as [[answer-of]] does."
   [repo & args]
   (let [{:keys [exit out err]} (apply swamp (partial p/shell {:dir repo :env (env {}) :out :string :err :string :continue true})
                                       (concat args ["--repo-dir" repo "--json"]))]
-    (if (zero? exit)
-      (json/parse-string out true)
-      (throw (ex-info (or (:error (try (json/parse-string err true) (catch Exception _ nil))) (error-of err))
-                      {:swamp true})))))
+    (answer-of exit out err)))
 
 (defn machines
   "Returns the machines that have a deploy definition, sorted."
@@ -91,27 +96,6 @@
                   state)))
             (zipmap machines (repeat {}))
             rows)))
-
-(defn last-runs
-  "Returns the stored run record of each target of `machines`, the newest of each, as `{machine [record]}`.
-  Takes no lock."
-  [repo machines]
-  (let [rows (:results (read! repo "data" "query"
-                              (str "modelName in " (json/generate-string (map definition machines)) " && specName == \"run\"")
-                              "--select" "{\"model\": modelName, \"content\": content}"))]
-    (reduce (fn [runs {:keys [model content]}] (update runs (subs model (count "deploy-")) (fnil conj []) content))
-            {}
-            rows)))
-
-(def ^:private history-report "@ramblurr/deploy-history")
-
-(defn runs
-  "Returns the newest runs of `machine`, newest first, as its deploy history report has them: none when
-  no method of its definition has written the report yet."
-  [repo machine]
-  (try (vec (get-in (read! repo "report" "get" history-report "--model" (definition machine)) [:json :runs]))
-       (catch clojure.lang.ExceptionInfo e
-         (if (= (str "Report not found: " history-report) (ex-message e)) [] (throw e)))))
 
 (def ^:private chrome
   "Lines of a method's own log that the command does not show: where the log is and the method's end,
@@ -256,6 +240,77 @@
   [proc]
   @proc
   (locking foreground (swap! foreground update :procs disj (:proc proc))))
+
+(def ^:private stop-grace-ms
+  "How long a Swamp read that ran out of time has to end after SIGTERM, before SIGKILL."
+  1000)
+
+(defn- ended-within?
+  "Waits until process `jp` has ended, at most `timeout-ms` and only until a signal comes, and returns
+  whether it has ended."
+  [^Process jp timeout-ms]
+  (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
+    (loop []
+      (cond (.waitFor jp 50 java.util.concurrent.TimeUnit/MILLISECONDS) true
+            (or (interrupted?) (<= deadline (System/currentTimeMillis))) false
+            :else (recur)))))
+
+(defn- read-within!
+  "Runs read-only Swamp command `args` in `repo` and returns its JSON output, as [[read!]] does, but
+  waits at most `timeout-ms` for it, and only until a signal comes. Then it stops it, SIGTERM and after
+  [[stop-grace-ms]] SIGKILL, and waits until it has ended. A SIGTERM that reaches this command goes on to
+  it, as to a method run (see [[handle-signals!]]). Throws a Swamp error when it did not end in time, when
+  a signal came, or as [[answer-of]] does."
+  [repo timeout-ms & args]
+  (let [dir (fs/create-temp-dir {:prefix "deploy-swamp-read."})
+        [out err] (for [n ["out" "err"]] (fs/file dir n))]
+    (try
+      ;; Files as output, unlike strings, start no thread after the process, as [[launch!]] needs.
+      (let [proc (or (launch! #(apply swamp (partial p/process {:dir repo :env (env {}) :in (fs/file "/dev/null")
+                                                                :out :write :out-file out :err :write :err-file err})
+                                      (concat args ["--repo-dir" repo "--json"])))
+                     (throw (ex-info "not read: a signal came first" {:swamp true})))
+            ^Process jp (:proc proc)
+            done? (try (ended-within? jp timeout-ms)
+                       (finally
+                         (when (.isAlive jp)
+                           (.destroy jp)
+                           (when-not (.waitFor jp stop-grace-ms java.util.concurrent.TimeUnit/MILLISECONDS)
+                             (.destroyForcibly jp)))
+                         (ended! proc)))]
+        (when-not done?
+          (throw (ex-info (if (interrupted?)
+                            "not read: a signal came"
+                            (format "Swamp did not answer within %.1f s" (/ timeout-ms 1000.0)))
+                          {:swamp true})))
+        (answer-of (.exitValue jp) (slurp out) (slurp err)))
+      (finally (fs/delete-tree dir)))))
+
+(defn last-runs
+  "Returns the stored run record of each target of `machines`, the newest of each, as `{machine [record]}`.
+  Reads within `timeout-ms`, as [[read-within!]] does. Takes no lock."
+  [repo machines timeout-ms]
+  (let [rows (:results (read-within! repo timeout-ms "data" "query"
+                                     (str "modelName in " (json/generate-string (map definition machines)) " && specName == \"run\"")
+                                     "--select" "{\"model\": modelName, \"content\": content}"))]
+    (reduce (fn [runs {:keys [model content]}] (update runs (subs model (count "deploy-")) (fnil conj []) content))
+            {}
+            rows)))
+
+(defn runs
+  "Returns every run of `machine` Swamp has stored, newest first: the newest version of each run, as a run
+  stored `unknown` and settled later has two. Reads within `timeout-ms`, as [[read-within!]] does. Takes
+  no lock."
+  [repo machine timeout-ms]
+  (let [rows (:results (read-within! repo timeout-ms "data" "query"
+                                     (str "modelName == " (json/generate-string (definition machine))
+                                          " && specName == \"run\" && version >= 0")
+                                     "--select" "{\"version\": version, \"content\": content}"))]
+    (->> (sort-by :version #(compare %2 %1) rows)
+         (reduce (fn [runs {r :content}] (if (contains? runs (:id r)) runs (assoc runs (:id r) r))) {})
+         vals
+         (sort-by :id #(compare %2 %1))
+         vec)))
 
 (defn fate
   "Returns what became of a method run that a signal reached, from what [[run-method!]] returned, by what

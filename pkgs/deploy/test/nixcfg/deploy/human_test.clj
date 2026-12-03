@@ -22,6 +22,7 @@
   (is (= {:color? false :unicode? true} (human/terminal false {"TERM" "xterm"})))
   (is (= {:color? false :unicode? true} (human/terminal true {"TERM" "xterm" "NO_COLOR" "1"})))
   (is (= {:color? true :unicode? true} (human/terminal true {"NO_COLOR" ""})) "an empty NO_COLOR is unset")
+  (is (= {:color? false :unicode? true} (human/terminal true {"NO_COLOR" " "})) "any other NO_COLOR is set")
   (is (= {:color? false :unicode? false} (human/terminal true {"TERM" "dumb"})))
   (is (= "\u001b[32mok\u001b[0m" (human/paint (human/terminal true {}) :green "ok")))
   (is (= "ok" (human/paint plain :green "ok"))))
@@ -78,6 +79,28 @@
          (drop 1 (draw ["target    t-peirce" "result    failed-before-activation"]))))
   (is (= ["mystery   kept as it is"] (draw ["mystery   kept as it is"])) "a line it does not know passes unchanged"))
 
+(def ^:private held-next "→ t-dewey is held: check t-dewey, then deploy release t-dewey --reason \"...\"")
+
+(deftest shows-every-outcome-swamp-stores
+  (testing "an outcome a result line of the same run said already is not said again"
+    (is (= ["" "✓ t-peirce succeeded in 1.0 s"]
+           (drop 2 (draw ["target    t-peirce (host)" "run       r1" "result    succeeded in 1.0 s" "run       r1 t-peirce succeeded"])))))
+  (testing "a run Swamp finished without the engine's result shows its outcome"
+    (is (= ["  run r1" "  engine    gave no record of run r1" "" "✗ t-peirce failed"]
+           (rest (draw ["target    t-peirce (host)" "run       r1" "engine    gave no record of run r1"
+                        "run       r1 t-peirce failed"])))))
+  (testing "an unknown outcome always shows, with the hold it leaves on the machine"
+    (is (= ["" "? immich-home result unknown" held-next]
+           (drop 3 (draw ["target    immich-home (guest on t-dewey)" "run       r1" "fence     no activation of this run can start now"
+                          "run       r1 immich-home unknown"]))))
+    (is (= ["" "? immich-home result unknown" held-next]
+           (drop 2 (draw ["target    immich-home (guest on t-dewey)" "run       r1" "result    unknown"
+                          "run       r1 immich-home unknown"])))
+        "after the engine's own unknown, only the hold is added")
+    (is (= ["" "✗ t-dewey failed" "" "? t-dewey result unknown" held-next]
+           (drop 2 (draw ["target    t-dewey (host)" "run       r1" "result    failed" "run       r1 t-dewey unknown"])))
+        "an unknown the result did not say shows in full")))
+
 (deftest shows-a-refusal-with-what-to-do-next
   (is (= ["✗ t-peirce is busy"
           "    holder    t3 thread-9 (agent)"
@@ -117,6 +140,55 @@
             "4 machines: 1 busy, 1 held"]
            lines))))
 
+(deftest shows-a-failed-target-behind-a-newer-success
+  (is (= ["MACHINE  STATE  LAST DEPLOY  AGE     COMMIT"
+          "t-dewey  idle   ✓ switch     1h ago  e4a9daf2"
+          "  ✗ switch immich-home failed, 1h ago (run 20261203T074912Z-immich-home-3aee)"
+          "  ? test paperless-home unknown, 1d ago (run 20261202T074912Z-paperless-home-1111)"
+          "t-quine  idle   -"
+          ""
+          "2 machines, all idle"]
+         (human/status-lines
+          plain now
+          [{:machine "t-dewey"
+            :lines   (into idle ["last      immich-home 20261203T074912Z-immich-home-3aee switch failed"
+                                 "last      paperless-home 20261202T074912Z-paperless-home-1111 test unknown"
+                                 "last      t-ok 20261203T070000Z-t-ok-0001 switch succeeded"
+                                 "last      t-dewey 20261203T081000Z-t-dewey-0001 switch succeeded"])
+            :runs    [{:id "20261203T081000Z-t-dewey-0001" :revision {:short "e4a9daf2"} :finishedAt "2026-12-03T08:20:00Z"}]}
+           {:machine "t-quine" :lines idle}]))))
+
+(deftest shows-a-machine-it-could-not-read-as-unread
+  (testing "a status a signal cut short is unread, with the facts that came"
+    (is (= ["MACHINE   STATE     LAST DEPLOY  AGE  COMMIT"
+            "t-dewey   ? unread  -"
+            "t-peirce  ● busy    -"
+            "  switch t-peirce by t3 thread-9 (run r1)"
+            "t-quine   idle      -"
+            ""
+            "3 machines: 1 busy, 2 unread"]
+           (human/status-lines plain now [{:machine "t-dewey" :lines ["inflight  none" "hold      none"] :cut? true}
+                                          {:machine "t-peirce" :lines ["inflight  r1 switch t-peirce by t3 thread-9"] :cut? true}
+                                          {:machine "t-quine" :lines idle}]))))
+  (testing "one machine's status cut short does not say it has no deploys"
+    (is (= ["t-dewey  ? unread" "" "last deploys not read" "" "Run 'deploy history <target>' for earlier runs."]
+           (human/status-lines plain now [{:machine "t-dewey" :lines ["inflight  none"] :cut? true}])))))
+
+(deftest shows-status-without-the-run-records
+  (is (= ["MACHINE   STATE  LAST DEPLOY"
+          "t-dewey   idle   ✓ switch"
+          "t-peirce  idle   -"
+          "commit and age unavailable"
+          ""
+          "2 machines, all idle"]
+         (human/status-lines plain now [{:machine "t-dewey" :lines (conj idle "last      t-dewey 20261203T081000Z-t-dewey-0001 switch succeeded")}
+                                        {:machine "t-peirce" :lines idle}]
+                             :records? false)))
+  (is (= ["t-dewey  idle" "" "TARGET   LAST DEPLOY" "t-dewey  ✓ switch" "commit and age unavailable" ""
+          "Run 'deploy history <target>' for earlier runs."]
+         (human/status-lines plain now [{:machine "t-dewey" :lines (conj idle "last      t-dewey 20261203T081000Z-t-dewey-0001 switch succeeded")}]
+                             :records? false))))
+
 (deftest shows-one-machine-by-target
   (is (= ["t-dewey  idle"
           ""
@@ -131,7 +203,7 @@
                                                     "last      immich-home 20261203T074912Z-immich-home-3aee test failed"])
                                :runs    [{:id "20261203T074912Z-immich-home-3aee" :revision {:short "e4a9daf2" :subject "immich: 2.3.1"}}]}])))
   (testing "a status Swamp could not give is a problem, named"
-    (is (= ["t-dewey  ? unread" "  swamp: Lock timed out" "" "no deploys recorded" "" "Run 'deploy history <target>' for earlier runs."]
+    (is (= ["t-dewey  ? unread" "  swamp: Lock timed out" "" "last deploys not read" "" "Run 'deploy history <target>' for earlier runs."]
            (human/status-lines plain now [{:machine "t-dewey" :lines [] :problem "Lock timed out"}])))))
 
 (deftest shows-history-one-run-a-line
@@ -150,4 +222,9 @@
         (is (= "20261203T081152Z-t-witt-fe0f" (first lines)))
         (is (some #{"  result   ✓ succeeded in 37.5 s"} lines) (str/join "\n" lines))
         (is (some #{"  by       t3 97f51de6-5d28-45fb-8f71-a595bc964a32 (agent)"} lines))
-        (is (= ["1 package changed, +1.0 KiB" "  hello  1.0  →  1.1  +1.0 KiB"] (take-last 2 lines)))))))
+        (is (= ["1 package changed, +1.0 KiB" "  hello  1.0  →  1.1  +1.0 KiB"] (take-last 2 lines)))))
+    (testing "a card says what the checks could not tell and a pending reboot"
+      (let [lines (human/run-lines plain now (assoc r :checks {:rebootPending true :incomplete ["stoppedUnits" "userManagers"]}))]
+        (is (= ["  reboot   ! needed for the new kernel" "  checks   ! unknown: stopped units, user managers"]
+               (filter #(re-find #"^  (reboot|checks) " %) lines))
+            (str/join "\n" lines))))))

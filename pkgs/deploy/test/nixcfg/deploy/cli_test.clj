@@ -2419,14 +2419,14 @@
     (world/swamp-put! w "t-dewey" "runs.json"
                       [(assoc (history-run "20261201T100000Z-t-dewey-0001" "t-dewey" "switch" "succeeded" "/a" "/b") :machine "t-dewey")])
     (world/swamp-put! w "t-mali" "runs.json" [])
-    (testing "history of every machine shows the runs there are, t-peirce having no report and t-mali no runs"
+    (testing "history of every machine shows the runs there are, t-peirce and t-mali having none"
       (let [{:keys [exit lines]} (world/deploy w ["history"] :env as-agent)]
         (is (= 0 exit) (str/join "\n" lines))
         (is (= ["20261201T100000Z-t-dewey-0001"] (keep #(second (re-matches #"run +(\S+)" %)) lines)))))
-    (testing "history of a machine with no report is empty"
+    (testing "history of a machine with no runs is empty"
       (is (= {:exit 0 :lines ["history   no runs"]} (select-keys (world/deploy w ["history" "t-peirce"] :env as-agent) [:exit :lines]))))
-    (testing "a report Swamp cannot read still fails the command"
-      (spit (str (world/swamp-file w "t-dewey" "report-fails")) "")
+    (testing "runs Swamp cannot read still fail the command"
+      (spit (str (world/swamp-file w "t-dewey" "query-fails")) "")
       (let [{:keys [exit lines]} (world/deploy w ["history"] :env as-agent)]
         (is (= 1 exit))
         (is (= "Failed to read data: boom" (line lines "swamp")) (str/join "\n" lines))))))
@@ -2495,7 +2495,7 @@
                (map #(nth lines %) [0 2 3]))))
       (let [{:keys [exit lines]} (world/deploy w ["history" "20261201T100000Z-t-dewey-ffff"] :env as-agent)]
         (is (= 1 exit))
-        (is (= ["error     no run 20261201T100000Z-t-dewey-ffff in the history of any machine"] lines))))
+        (is (= ["error     no run 20261201T100000Z-t-dewey-ffff on any machine"] lines))))
     (testing "an unknown format is refused"
       (is (= {:exit 1 :lines ["error     --format takes human or plain"]}
              (select-keys (world/deploy w ["status" "--format" "fancy"] :env as-agent) [:exit :lines]))))))
@@ -2532,8 +2532,107 @@
         (is (escapes? out) out)))
     (testing "NO_COLOR and TERM=dumb take the colour away, TERM=dumb the symbols too"
       (is (not (escapes? (status {"TERM" "xterm" "NO_COLOR" "1"}))))
+      (is (not (escapes? (status {"TERM" "xterm" "NO_COLOR" " "}))) "any NO_COLOR but an empty one")
       (let [out (status {"TERM" "dumb"})]
         (is (not (escapes? out)) out)
         (is (str/includes? out "Run 'deploy history <target>'") out)))
     (testing "--format plain keeps the plain format at a terminal"
       (is (str/includes? (:out (world/deploy w ["status" "--format" "plain"] :env as-agent :tty? true)) "machine   t-peirce")))))
+
+(defn- query-pids
+  "Returns the pid of each run record query of world `w` that the fake Swamp made wait."
+  [w]
+  (let [f (fs/path w "query-pids")] (if (fs/exists? f) (str/split-lines (slurp (str f))) [])))
+
+(defn- start-human
+  "Starts the command `args` in world `w` in the human format, as an agent, its output going to
+  `$W/cli-out` and `$W/cli-err` as it comes."
+  [w args & opts]
+  (apply world/start w (into args ["--format" "human"]) :env as-agent :out-file (fs/path w "cli-out")
+         :err-file (fs/path w "cli-err") opts))
+
+(deftest draws-status-without-the-run-records-swamp-does-not-give-in-time
+  (let [{:keys [w]} (swamp-world)]
+    (world/swamp-put! w "t-peirce" "runs.json" [(history-run "20261201T100000Z-t-peirce-0001" "t-peirce" "switch" "succeeded" "/a" "/b")])
+    (spit (str (world/swamp-file w "t-peirce" "query-hangs")) "")
+    (testing "the query is stopped at the end of its time, and status drawn from what the status method said"
+      (let [{:keys [exit lines]} (world/deploy w ["status" "--format" "human"] :env as-agent :read-ms 1000)]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (= ["t-peirce  idle" "" "TARGET    LAST DEPLOY" "t-peirce  ✓ switch" "commit and age unavailable" ""
+                "Run 'deploy history <target>' for earlier runs."]
+               lines))
+        (is (= 1 (count (query-pids w))))
+        (is (not-any? world/alive? (query-pids w)) "the query has ended")))
+    (testing "a SIGTERM goes on to the query, and the command ends without waiting out its time"
+      (fs/delete (fs/path w "query-pids"))
+      (let [proc (start-human w ["status"] :read-ms 60000)]
+        (is (wait-for #(seq (query-pids w))))
+        (kill! "TERM" proc)
+        (let [{:keys [exit]} (finish-within proc 20000)
+              [pid] (query-pids w)]
+          (is (= 143 exit) (str (printed w :out) (printed w :err)))
+          (is (some #{[pid "TERM"]} (world/swamp-signals w)) "the query had the SIGTERM")
+          (is (not (world/alive? pid)) "the query has ended")
+          (is (str/includes? (printed w :out) "commit and age unavailable") (printed w :out)))))))
+
+(deftest draws-a-machine-a-signal-cut-short-as-unread
+  (let [{:keys [w]} (swamp-world)]
+    (hold-both-statuses! w)
+    (let [proc (start-human w ["status"])]
+      (is (wait-for #(both-statuses-held? w)))
+      (doseq [n [1 2]]
+        (kill! "TERM" proc)
+        (is (wait-for #(every? (fn [d] (= n (count (signals-to w d)))) both)) (str "Swamp had SIGTERM " n)))
+      (let [{:keys [exit]} (finish-within proc 20000)]
+        (is (= 143 exit) (str (printed w :out) (printed w :err)))
+        (is (= ["MACHINE   STATE     LAST DEPLOY" "t-peirce  ? unread  -" "t-quine   ? unread  -" "commit and age unavailable" ""
+                "2 machines: 2 unread"]
+               (str/split-lines (printed w :out))))))))
+
+(deftest says-each-machine-then-how-its-status-was-cut-short
+  (let [{:keys [w]} (swamp-world)]
+    (hold-both-statuses! w)
+    (let [proc (start-as :terminal w ["status"])]
+      (is (wait-for #(both-statuses-held? w)))
+      (doseq [n [1 2]]
+        (ctrl-c proc)
+        (is (wait-for #(every? (fn [d] (= n (count (signals-to w d)))) both)) (str "Swamp had Ctrl-C " n)))
+      (let [{:keys [exit]} (finish-within proc 20000)
+            lines (out-lines w)]
+        (is (= 130 exit) (str/join "\n" lines))
+        (is (= ["machine   t-peirce" "interrupt status of t-peirce may have completed; check deploy status t-peirce"
+                "machine   t-quine" "interrupt status of t-quine may have completed; check deploy status t-quine"]
+               (filter #(re-find #"^machine |^interrupt status " %) lines))
+            "on one stream, each machine's notice follows its block")))))
+
+(deftest reads-history-from-the-stored-runs
+  (let [{:keys [w]} (swamp-world)
+        first-run (history-run "20261201T090000Z-t-peirce-0001" "t-peirce" "switch" "succeeded" "/a" "/b")
+        second-run (assoc (history-run "20261201T100000Z-t-peirce-0002" "t-peirce" "switch" "succeeded" "/b" "/c")
+                          :checks {:rebootPending true :incomplete ["stoppedUnits"]})]
+    (world/definitions! w "t-dewey")
+    ;; As the sweep imports runs: stored by Swamp, with no method that writes a report.
+    (world/swamp-put! w "t-peirce" "runs.json" [(assoc first-run :outcome "unknown") first-run second-run])
+    (testing "history of a machine has each run Swamp stored, once, as its newest version has it"
+      (let [{:keys [exit lines]} (world/deploy w ["history" "t-peirce"] :env as-agent)]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (= [["20261201T100000Z-t-peirce-0002" "succeeded"] ["20261201T090000Z-t-peirce-0001" "succeeded"]]
+               (map vector (keep #(second (re-matches #"run +(\S+)" %)) lines)
+                    (keep #(second (re-matches #"outcome +(\S+)" %)) lines)))
+            (str/join "\n" lines)))
+      (let [{:keys [lines]} (world/deploy w ["history" "t-peirce" "--format" "human"] :env as-agent)]
+        (is (= 2 (count (filter #(re-find #"t-peirce-000[12]$" %) lines))) (str/join "\n" lines)))
+      (is (not-any? #(str/includes? % "report get") (world/log-lines w)) "no report is read"))
+    (testing "a run is found while another machine cannot be read"
+      (spit (str (world/swamp-file w "t-dewey" "query-fails")) "")
+      (let [{:keys [exit lines]} (world/deploy w ["history" "20261201T100000Z-t-peirce-0002"] :env as-agent)]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (= ["checks    unknown: stopped units" "reboot    needed for the new kernel"]
+               (filter #(re-find #"^(checks|reboot) " %) lines))
+            "its card says what the checks could not tell and a pending reboot")))
+    (testing "a run no machine Swamp could read has is not found, and the machine it could not read is named"
+      (let [{:keys [exit lines]} (world/deploy w ["history" "20261201T100000Z-t-peirce-ffff"] :env as-agent)]
+        (is (= 1 exit))
+        (is (= ["swamp     t-dewey: Failed to read data: boom"
+                "error     no run 20261201T100000Z-t-peirce-ffff on any machine Swamp could read"]
+               lines))))))
