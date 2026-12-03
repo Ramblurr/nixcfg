@@ -156,15 +156,15 @@ self-binds. Do not reuse this unmount loop after migration, when passwd/group/sh
 are symlinks. The new Userborn unit only unmounts its **new** location and cannot
 remove the old `/etc` mounts for the initial activation.
 
-From `~/nixcfg-private` on the workstation, after target-specific approval:
+From a checkout of private `main` on the workstation, after target-specific approval:
 
 ```bash
-swamp model method run host-HOST deploy --json
+deploy switch HOST
 ```
 
-Use the actual definition name. Save the model's deployment record and verify its
-system/profile identities. Do not continue after partial activation: inspect the
-actual files, links, mounts, and units before choosing recovery.
+Save the run id it prints. Verify on the target that `/run/current-system` and the
+system profile both name the new system. Do not continue after partial activation:
+inspect the actual files, links, mounts, and units before choosing recovery.
 
 ## Verify before and after the separately approved reboot
 
@@ -230,8 +230,15 @@ Removing only those exact names from `.clean` is essential: `setup-etc` otherwis
 unconditionally deletes them as obsolete managed files, even after they have been
 replaced with ordinary copies. Preserve every unrelated entry.
 
-Restore the exact previous system profile and activate its system using the
-model-recorded rollback commands. Recheck IDs, subordinate mappings, authentication,
+Restore the exact previous system recorded in `$backup/system-profile`, on the target:
+
+```bash
+old=$(cat "$backup/system-profile")
+nix-env -p /nix/var/nix/profiles/system --set "$old"
+"$old/bin/switch-to-configuration" switch
+```
+
+Recheck IDs, subordinate mappings, authentication,
 and applications. Keep persistent state and backups for investigation. The old
 configuration still lacks account persistence: **do not reboot it casually** or
 reuse stale seeded files for another forward migration.
