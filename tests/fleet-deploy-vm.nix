@@ -47,6 +47,7 @@ let
       systemd-run --wait --collect --unit=doomed false || exit 4
     '';
     stopsManager = system "stops-manager" "systemctl stop user@1000.service";
+    stopsGuestManager = system "stops-guest-manager" "systemctl stop user@1001.service";
   };
 
   guestTarget =
@@ -83,7 +84,7 @@ let
       program = null;
       system = built system;
       guest = {
-        vsock = "localhost";
+        vsock = "g";
         stateDir = "/var/lib/microvms";
         switch = built switch;
         install = built install;
@@ -92,7 +93,7 @@ let
 
   guestTargets = {
     activationFails = guestTarget "activation-fails" systems.activationFails;
-    stopsManager = guestTarget "stops-manager" systems.stopsManager;
+    stopsGuestManager = guestTarget "stops-guest-manager" systems.stopsGuestManager;
   };
 
   target = name: system: {
@@ -154,7 +155,7 @@ pkgs.testers.runNixOSTest {
       nix.settings.experimental-features = [ "nix-command" ];
       system.extraDependencies = extraDependencies;
       programs.ssh.extraConfig = ''
-        Host localhost
+        Host localhost g
           IdentityFile /root/.ssh/id_ed25519
           StrictHostKeyChecking no
           UserKnownHostsFile /dev/null
@@ -174,6 +175,16 @@ pkgs.testers.runNixOSTest {
           ExecStartPre = pkgs.writeShellScript "set-booted" ''ln -sfn "$(readlink current)" booted'';
           ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
         };
+      };
+    };
+    g = {
+      services.openssh.enable = true;
+      users.users.root.openssh.authorizedKeys.keys = [ sshKeys.snakeOilEd25519PublicKey ];
+      system.extraDependencies = extraDependencies;
+      users.users.guestling = {
+        isNormalUser = true;
+        uid = 1001;
+        linger = true;
       };
     };
   };
@@ -196,6 +207,7 @@ pkgs.testers.runNixOSTest {
         "cd /root/work && git init -q -b main && touch .swamp.yaml && mkdir -p models/@ramblurr/fleet-deploy && touch models/@ramblurr/fleet-deploy/OPERATIONS.md && git add .swamp.yaml models && git -c user.name=t -c user.email=t@t commit -q -m 'work: one commit'",
     )
     deployer.wait_until_succeeds("ssh target true", timeout=60)
+    g.wait_for_unit("sshd.service")
 
     def use_target(name, body):
         deployer.succeed(f"echo '{json.dumps([name])}' > /root/targets/names.json")
@@ -367,7 +379,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a guest switch whose activation fails still installs the runner of the system it activated"):
         activated = guest_targets["activationFails"]["system"]["out"]
-        target.succeed("hostname g")
+        target.wait_until_succeeds("ssh g true", timeout=60)
         use_target("g", guest_targets["activationFails"])
         status, output = deploy("switch g")
         assert status == 1, output
@@ -380,12 +392,14 @@ pkgs.testers.runNixOSTest {
         assert_no_unit(target)
 
     with subtest("a guest switch that stops a lingering user's manager in the guest fails the run"):
+        g.wait_for_unit("user@1001.service")
         target.wait_for_unit("user@1000.service")
-        use_target("g", guest_targets["stopsManager"])
+        use_target("g", guest_targets["stopsGuestManager"])
         status, output = deploy("switch g")
         assert status == 1, output
-        assert "stopped units: g/user@1000.service" in output, output
-        assert records()[-1]["checks"]["stoppedUnits"] == ["g/user@1000.service"], records()[-1]
-        target.succeed("systemctl start user@1000.service")
+        assert "stopped units: g/user@1001.service" in output, output
+        assert records()[-1]["checks"]["stoppedUnits"] == ["g/user@1001.service"], records()[-1]
+        target.succeed("systemctl is-active user@1000.service")
+        g.succeed("systemctl start user@1001.service")
   '';
 }
