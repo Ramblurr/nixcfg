@@ -69,7 +69,7 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
   "Returns who lands: the T3 thread this runs in, as `deploy` names it, or Casey."
   []
   (let [thread (System/getenv "T3CODE_THREAD_ID")]
-    (if (empty? thread)
+    (if (str/blank? thread)
       "casey"
       (or (core/t3-label thread)
           (stop! 1 "error" "T3CODE_THREAD_ID holds whitespace; land names a T3 thread by an id without any")))))
@@ -336,9 +336,11 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
             (do (Thread/sleep (long poll-ms)) (recur nil state now 0))
             (do (reset! phase {:at :finished :id id :state state}) s)))))))
 
-(def ^:private next-after-end
-  "What to do after a submission was rejected or withdrawn and no side of the branch has moved since."
-  "land --retry, or commit a fix")
+(defn- next-after-end
+  "Returns what to do after submission `s` of `branch` was rejected or withdrawn and no side of the
+  branch has moved since."
+  [s branch]
+  (if (core/land-made? branch (:id s)) "land --retry, or commit a fix" "commit a fix and land"))
 
 (defn- follow!
   "Waits for submission `id`, starting from `ledger`, says how it ended, rebases after a landing and
@@ -357,7 +359,7 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
             (rebased-exit ok)))
 
       (do (say (:state s) (or (:reason s) "no reason given"))
-          (say "next" next-after-end)
+          (say "next" (next-after-end s branch))
           1))))
 
 (defn- follow-open!
@@ -382,9 +384,10 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
                   (str "commit to " branch " and land"))))
 
 (defn- check-capture!
-  "Stops when the tips submission `s` of `branch` recorded are not the ones its id names."
+  "Stops when submission `s` has an id `land` made for `branch` and the tips it recorded are not the
+  ones the id names."
   [branch s]
-  (when-not (core/names-its-tips? branch s)
+  (when (and (core/land-made? branch (:id s)) (not (core/names-its-tips? branch s)))
     (bad-capture! branch s (for [[side tip] (:tips s)]
                              [side (str "the queue holds " (core/short-sha tip) ", land read other commits")]))))
 
@@ -425,6 +428,9 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
 
     (core/open-states (:state s))
     (follow-open! ctx s)
+
+    (not (core/land-made? branch (:id s)))
+    (stop! 1 "error" (str "land --retry submits again only what land submitted; " (:id s) " is not") "next" "land")
 
     (not (core/ended-states (:state s)))
     (stop! 1 "error" (str "land --retry submits a rejected or withdrawn attempt again; " (:id s) " is " (:state s))
@@ -488,7 +494,7 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
         _      (say "branch" branch)
         _      (lock! (:private repos))
         ledger (swamp-step #(read-ledger dir))
-        latest (core/latest-attempt ledger branch heads)
+        latest (core/latest-attempt ledger by branch heads)
         s      (:submission latest)
         ended  (core/ended-states (:state s))
         ctx    {:repos repos :cwd cwd :side side :branch branch :heads heads :dir dir :ledger ledger :by by}
@@ -515,7 +521,7 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
 
       held
       (stop! 1 (:state s) (str (:id s) ": " (or (:reason s) "no reason given"))
-             "next" next-after-end)
+             "next" (next-after-end s branch))
 
       :else
       (land-new! ctx s))))

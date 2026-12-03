@@ -70,19 +70,26 @@
   (or (:by (submission ledger id)) by))
 
 (defn t3-label
-  "Returns the `by` label of T3 thread `thread`, `t3 <thread>`, or nil when `thread` is not one run of
-  non-whitespace characters."
+  "Returns the `by` label of T3 thread `thread`, `t3 <thread>`, or nil when `thread`, trimmed, is not
+  one run of non-whitespace characters."
   [thread]
-  (when (re-matches #"\S+" (str thread)) (str "t3 " thread)))
+  (let [thread (str/trim (str thread))]
+    (when (re-matches #"\S+" thread) (str "t3 " thread))))
 
 (defn tips
   "Returns `{side oid}`, the tips submission `s` recorded."
   [s]
   (into {} (for [side sides :let [tip (get-in s [side :tip])] :when tip] [side tip])))
 
-(defn- of-branch? [branch s]
+(defn- lander?
+  "Returns whether `by` names someone `land` submits for: Casey, or a T3 thread."
+  [by]
+  (or (= "casey" by) (some? (re-matches #"t3 \S+" (str by)))))
+
+(defn- of-branch? [by branch s]
   (let [named (keep #(get-in s [% :branch]) sides)]
-    (and (land-made? branch (:id s)) (seq named) (every? #{branch} named))))
+    (and (seq named) (every? #{branch} named)
+         (or (= by (:by s)) (and (lander? (:by s)) (land-made? branch (:id s)))))))
 
 (defn- subsets [heads]
   (for [chosen [[:public] [:private] [:public :private]]
@@ -94,15 +101,15 @@
     (some #(= base (land-id branch %)) (subsets heads))))
 
 (defn latest-attempt
-  "Returns the latest attempt of `land` to land `branch` in `ledger`, newest id first, whoever ran it:
-  `{:submission s}` for a kept submission with an id `land` made for `branch` and whose branches are all
-  `branch`, `{:archived id}` for an archived id that `land` made from tips of `heads`, `{side oid}`, or
+  "Returns the latest attempt to land `branch` in `ledger`, newest id first: `{:submission s}` for a
+  kept submission whose branches are all `branch` and that `by` made, or that `land` made for Casey or a
+  T3 thread, `{:archived id}` for an archived id that `land` made from tips of `heads`, `{side oid}`, or
   nil."
-  [ledger branch heads]
+  [ledger by branch heads]
   (let [kept (into {} (map (juxt :id identity)) (:submissions ledger))]
     (some (fn [id]
             (if-let [s (kept id)]
-              (when (of-branch? branch s) {:submission (assoc s :tips (tips s))})
+              (when (of-branch? by branch s) {:submission (assoc s :tips (tips s))})
               (when (archived-attempt? branch heads id) {:archived id})))
           (reverse (:ids ledger)))))
 

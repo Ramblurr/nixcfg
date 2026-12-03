@@ -156,7 +156,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   T3CODE_THREAD_ID that holds whitespace."
   []
   (let [by     (System/getenv "DEPLOY_BY")
-        thread (System/getenv "T3CODE_THREAD_ID")]
+        thread (some-> (System/getenv "T3CODE_THREAD_ID") str/trim)]
     (cond
       (and (seq by) (str/blank? by)) (stop! 1 "refused" "DEPLOY_BY is blank; set it to who is deploying")
       (seq by)     {:actor (engine/actor-of by) :label (engine/by-label by)}

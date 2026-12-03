@@ -161,6 +161,10 @@
         thread "thread:delegated-task:command%3A4f1c9e2a-deploy"]
     (is (= 0 (:exit (world/deploy w (into ["switch" "t-peirce"] direct) :env {"T3CODE_THREAD_ID" thread}))))
     (is (= {:actor "agent" :label (str "t3 " thread)} (:by (first (world/records w))))))
+  (let [{:keys [w]} (world-with)
+        thread "4f1c9e2a-1111-4222-8333-944455556666"]
+    (is (= 0 (:exit (world/deploy w (into ["switch" "t-peirce"] direct) :env {"T3CODE_THREAD_ID" (str thread "\n")}))))
+    (is (= {:actor "agent" :label (str "t3 " thread)} (:by (first (world/records w)))) "a trailing newline is trimmed"))
   (let [{:keys [w]} (world-with)]
     (is (= {:exit 1 :lines ["refused   T3CODE_THREAD_ID holds whitespace; set DEPLOY_BY"]}
            (select-keys (world/deploy w (into ["switch" "t-peirce"] direct) :env {"T3CODE_THREAD_ID" "thread one"})

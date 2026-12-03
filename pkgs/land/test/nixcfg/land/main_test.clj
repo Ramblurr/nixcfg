@@ -272,6 +272,14 @@ exec \"$LAND_REAL_GIT\" \"$@\"
       (is (= 0 exit) out)
       (is (= (str "t3 " thread-a) (:by (first (submits w))))))))
 
+(deftest trims-the-thread-id
+  (let [w (world)]
+    (commit! (:public w) "a" "a" "a: add")
+    (script! w [["begin"] ["landed"]])
+    (let [{:keys [exit out]} (land-as w (str thread-a "\n") (:public w))]
+      (is (= 0 exit) out)
+      (is (= (str "t3 " thread-a) (:by (first (submits w))))))))
+
 (deftest refuses-a-thread-id-with-whitespace
   (let [w (world)]
     (commit! (:public w) "a" "a" "a: add")
@@ -618,6 +626,16 @@ exec \"$LAND_REAL_GIT\" \"$@\"
       (is (= 0 exit) out)
       (is (= [{:id (str id "-r1") :by "casey" :public "operator"}] (submits w))))))
 
+(deftest follows-an-open-request-casey-made-by-hand
+  (let [w   (world)
+        sha (commit! (:public w) "a" "a" "a: add")]
+    (ended! w "20261203-operator" sha :state "parked" :reason "queue paused: frozen")
+    (script! w [["begin"] ["landed"]])
+    (let [{:keys [exit out]} (land w (:public w))]
+      (is (= 0 exit) out)
+      (is (= "20261203-operator (landing, submitted before)" (said out "id")))
+      (is (empty? (submits w))))))
+
 (deftest attempts-of-others-stay-out
   (let [w   (world)
         sha (commit! (:public w) "a" "a" "a: add")]
@@ -644,7 +662,7 @@ exec \"$LAND_REAL_GIT\" \"$@\"
       (ended! w "fix-thing" sha :localOnly {:reason "nixbot down"})
       (let [{:keys [exit out]} (land w (:public w) "--retry")]
         (is (= 1 exit) out)
-        (is (= "the ledger holds no submission of operator to retry" (said out "error")))
+        (is (= "land --retry submits again only what land submitted; fix-thing is not" (said out "error")))
         (is (empty? (submits w)))))
     (testing "a land id whose recorded tips are not the ones it names"
       (let [id (core/land-id "operator" {:public (apply str (repeat 40 "e"))})]
