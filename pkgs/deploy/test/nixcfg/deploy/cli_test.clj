@@ -3439,23 +3439,29 @@
                  [(:outcome record) (:error record)]))
           (is (booted-again? record "t-peirce") (pr-str (:systems record))))))))
 
-(deftest holds-the-machine-until-the-reboot-has-verified-its-new-boot
-  (let [{:keys [w]} (world-with)
+(deftest fails-a-reboot-when-an-activation-starts-during-its-checks
+  (let [{:keys [w]} (world-with :new-opts {:hold? true})
         _      (spit (str (fs/path w "m" "t-peirce" "on-boot")) "touch $W/hold-units\n")
         reboot (world/start w (into ["reboot" "t-peirce"] direct) :env as-agent)]
     (while (and (not (fs/exists? (fs/path w "units-held"))) (.isAlive (:proc reboot))) (Thread/sleep 100))
-    (let [{:keys [exit lines]} (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent)]
-      (is (= 75 exit) (str/join "\n" lines))
-      (is (re-matches #"t-peirce is busy: run \S+ reboots it" (str (line lines "error"))) (str/join "\n" lines)))
-    (is (not (fs/exists? (fs/path w "activations"))) "the switch activated nothing")
-    (spit (str (fs/path w "release-units")) "")
-    (is (= 0 (:exit @reboot)) (:out @reboot))
-    (is (= 0 (:exit (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent))) "the reboot let go of the machine")))
+    (let [switch (world/start w (into ["switch" "t-peirce"] direct) :env as-agent)]
+      (while (and (not (fs/exists? (fs/path w "started"))) (.isAlive (:proc switch))) (Thread/sleep 100))
+      (spit (str (fs/path w "release-units")) "")
+      (let [{:keys [exit out]} @reboot
+            record (record-of w out)]
+        (is (= 1 exit) out)
+        (is (= ["failed" "an activation started on t-peirce during the reboot's checks"] [(:outcome record) (:error record)])))
+      (spit (str (fs/path w "release")) "")
+      (is (= 0 (:exit @switch)) (:out @switch)))))
 
-(deftest a-reboot-that-never-let-go-lapses
-  (let [{:keys [w]} (world-with)]
-    (fs/create-dirs (fs/path w "m" "t-peirce" "deploy"))
-    (spit (str (fs/path w "m" "t-peirce" "deploy" "reboot")) (str "r0 " (- (quot (System/currentTimeMillis) 1000) 1) "\n"))
+(deftest leaves-nothing-on-the-machine-that-refuses-a-deploy-after-a-reboot-ends-unknown
+  (let [{:keys [w]} (world-with)
+        m (fs/path w "m" "t-peirce")]
+    (spit (str (fs/path m "stays-down")) "")
+    (is (= 1 (:exit (world/deploy w (into ["reboot" "t-peirce"] direct) :env as-agent :reboot-ms 4000))))
+    (fs/delete (fs/path m "stays-down"))
+    (spit (str (fs/path w "down-t-peirce")) "0")
+    (spit (str (fs/path m "boot_id")) "boot-t-peirce-2\n")
     (let [{:keys [exit lines]} (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent)]
       (is (= 0 exit) (str/join "\n" lines)))))
 

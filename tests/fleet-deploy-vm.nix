@@ -548,7 +548,6 @@ pkgs.testers.runNixOSTest {
         assert new != boot, "the target rebooted"
         assert (record["systems"]["before"]["bootId"], record["systems"]["after"]["bootId"]) == (boot, new), record
         assert_no_unit(target)
-        target.fail("test -e /nix/var/nixcfg-deploy/reboot")
         deployer.wait_until_succeeds("ssh target true", timeout=60)
 
     with subtest("a fenced run cannot start an activation, even after a reboot"):
