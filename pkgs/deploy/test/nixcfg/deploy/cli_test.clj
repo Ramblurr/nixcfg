@@ -2636,3 +2636,27 @@
         (is (= ["swamp     t-dewey: Failed to read data: boom"
                 "error     no run 20261201T100000Z-t-peirce-ffff on any machine Swamp could read"]
                lines))))))
+
+(deftest takes-options-anywhere-on-the-command-line
+  (testing "an option after the targets counts"
+    (let [{:keys [w]} (world-with)
+          {:keys [exit lines]} (world/deploy w ["--direct" "dry-activate" "t-peirce" "--reason" "swamp is down"] :env as-agent)]
+      (is (= 0 exit) (str/join "\n" lines))
+      (is (nil? (line lines "refused")) (str/join "\n" lines))
+      (is (= "no Swamp lock, no Swamp record" (line lines "DIRECT")) (str/join "\n" lines))))
+  (testing "the command a refusal says to run next runs"
+    (let [{:keys [w]} (swamp-world)
+          argv #(-> (str/replace % #"^(if Swamp is broken: )?deploy " "") (str/replace "\"...\"" "checked") (str/split #" "))]
+      (spit (str (fs/path w "swamp-broken")) "")
+      (let [hint (line (:lines (world/deploy w ["switch" "t-peirce"] :env as-agent)) "next")
+            {:keys [exit lines]} (world/deploy w (argv hint) :env as-agent)]
+        (is (= ["switch" "t-peirce" "--direct" "--reason" "checked"] (argv hint)))
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (= "no Swamp lock, no Swamp record" (line lines "DIRECT")) (str/join "\n" lines)))
+      (fs/delete (fs/path w "swamp-broken"))
+      (world/swamp-put! w "t-peirce" "inflight.json" {:run (in-flight "r1")})
+      (let [hint (line (:lines (world/deploy w ["switch" "t-peirce"] :env as-agent)) "next")
+            {:keys [exit lines]} (world/deploy w (argv hint) :env as-agent)]
+        (is (= ["switch" "t-peirce" "--wait"] (argv hint)))
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (= "t-peirce, run r1; waiting for it" (line lines "busy")) (str/join "\n" lines))))))

@@ -676,6 +676,19 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                                                                  (stop! 1 "error" "--wait takes a duration such as 90s, 10m or 1h")))
             :else                            (recur more (conj out a) wait)))))
 
+(defn- parse-anywhere
+  "Returns the command line `args` parsed by [[spec]] as `{:args :opts}`, each option wherever it stands,
+  before, between or after the command and its targets. All after `--` are arguments."
+  [args]
+  (loop [[a & more :as left] args positional [] opts {}]
+    (cond (empty? left)            {:args positional :opts opts}
+          (= "--" a)               {:args (into positional more) :opts opts}
+          (re-matches #"-.+" a)    (let [parsed (cli/parse-args left {:spec spec :restrict (keys spec)})]
+                                     (if (= left (:args parsed))
+                                       (recur more (conj positional a) opts)
+                                       (recur (:args parsed) positional (merge opts (:opts parsed)))))
+          :else                    (recur more (conj positional a) opts))))
+
 (defn- output-terminal?
   "Returns whether this process's output `fd`, 1 or 2, is a terminal."
   [fd]
@@ -870,7 +883,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
       (exit-code
        (try
          (let [[args wait]         (take-wait args)
-               {:keys [args opts]} (cli/parse-args args {:spec spec :restrict (keys spec)})
+               {:keys [args opts]} (parse-anywhere args)
                opts                (assoc opts :wait? (some? wait) :wait-ms (or wait 1000))
                [command & names]   args]
            (draw-for! (:format opts))
