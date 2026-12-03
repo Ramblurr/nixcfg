@@ -99,14 +99,25 @@
            [(get-in (key (assoc-in m [:ui :section] :events) "f") [:ui :filter])
             (get-in (key (assoc-in m [:ui :section] :fleet) "f") [:ui :filter])]))))
 
-(deftest a-keypress-and-a-blur-move-the-divider-unless-toggled-off
-  (let [m  (with-state (model) (:state world) (:events world))
-        m2 (key (assoc-in m [:ui :looked-at] nil) "j")
-        m3 (first (tui/update-model (assoc-in m [:ui :looked-at] nil) (msg/blur) now))
-        off (with-state (model :notify {:focus-marks-looked false}) (:state world) (:events world))]
-    (is (= [(str now) (str now) nil]
-           [(get-in m2 [:ui :looked-at]) (get-in m3 [:ui :looked-at])
-            (get-in (key (assoc-in off [:ui :looked-at] nil) "j") [:ui :looked-at])]))))
+(deftest the-divider-moves-on-focus-to-where-casey-left
+  (let [looked  "2026-12-03T16:00:00Z"
+        left    (.plusSeconds now 60)
+        back    (.plusSeconds now 600)
+        start   (fn [opts] (-> (tui/initial-model (merge {:url "http://127.0.0.1:1" :inbox (LinkedBlockingQueue.)} opts))
+                               (tui/update-model {:type :inbox
+                                                  :msgs [{:type :sse :event "snapshot"
+                                                          :data {:rev 1 :state (:state world) :events (:events world)
+                                                                 :looked {:tui looked}}}]}
+                                                 now)
+                               first))
+        step    (fn [m message at] (first (tui/update-model m message at)))
+        m       (start {})
+        keyed   (key m "j")
+        blurred (step keyed (msg/blur) left)
+        focused (step blurred (msg/focus) back)
+        off     (-> (start {:notify {:focus-marks-looked false}}) (step (msg/blur) left) (step (msg/focus) back))]
+    (is (= [looked looked looked (str left) looked]
+           (mapv #(get-in % [:ui :looked-at]) [m keyed blurred focused off])))))
 
 (def ^:private dismissable-state
   (assoc (:state world) :needs-you [{:id "rejected/r1" :rule "rejected-mine" :subject "r1"

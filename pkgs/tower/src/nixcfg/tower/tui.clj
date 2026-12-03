@@ -52,7 +52,7 @@
    :first?       true
    :title        nil
    :fx           {}
-   :looked-sent  nil
+   :left-at      nil
    :ui           (assoc (view/default-ui) :color? (boolean color?))})
 
 (def silence-seconds
@@ -102,18 +102,20 @@
        (when type {:type type :ok? (boolean (and reply (< (:status reply) 300)))
                    :status (:status reply) :id (:id body)})))))
 
-(defn- mark-looked
-  "Returns `model` with the divider moved to `now`, and its command: the service is told at a blur,
-  a quit, or once in a while between keypresses, not on every key."
-  [model ^Instant now always?]
-  (if-not (get-in model [:notify :focus-marks-looked])
-    [model nil]
-    (let [model (assoc-in model [:ui :looked-at] (str now))
-          due?  (or always? (nil? (:looked-sent model))
-                    (> (.getSeconds (Duration/between (:looked-sent model) now)) 5))]
-      (if due?
-        [(assoc model :looked-sent now) (post-cmd model "/looked" {:client (:client model) :at (str now)} nil)]
-        [model nil]))))
+(defn- leave
+  "Returns `model` and its command after Casey leaves at `now`, by a blur or a quit: the service keeps
+  the time, and the divider moves there when he comes back."
+  [model ^Instant now]
+  (if (get-in model [:notify :focus-marks-looked])
+    [(assoc model :left-at (str now)) (post-cmd model "/looked" {:client (:client model) :at (str now)} nil)]
+    [model nil]))
+
+(defn- come-back
+  "Returns `model` after the terminal gains focus: the divider moves to when Casey left."
+  [model]
+  (cond-> model
+    (and (get-in model [:notify :focus-marks-looked]) (:left-at model))
+    (assoc-in [:ui :looked-at] (:left-at model))))
 
 (defn- prune-pending [model]
   (let [ids (into #{} (map :id) (get-in model [:state :needs-you]))]
@@ -233,34 +235,29 @@
       [model nil])))
 
 (defn- quit [model now]
-  (let [[model _] (mark-looked model now true)]
+  (let [[model looked-cmd] (leave model now)]
     [model (program/sequence-cmds (when (and (get-in model [:notify :title]) (:title model))
                                     (effects-cmd model {:title ""}))
-                                  (when (and (get-in model [:notify :focus-marks-looked])
-                                             (get-in model [:ui :looked-at]))
-                                    (post-cmd model "/looked" {:client (:client model)
-                                                               :at     (get-in model [:ui :looked-at])} nil))
+                                  looked-cmd
                                   program/quit-cmd)]))
 
 (defn- key-update [model m ^Instant now]
-  (let [section (get-in model [:ui :section])
-        [model looked-cmd] (mark-looked model now false)]
+  (let [section (get-in model [:ui :section])]
     (cond
       (or (msg/key-match? m "q") (msg/key-match? m "ctrl+c")) (quit model now)
-      (msg/key-match? m "shift+tab") [(cycle-section model -1) looked-cmd]
-      (msg/key-match? m "tab") [(cycle-section model 1) looked-cmd]
-      (or (msg/key-match? m "j") (msg/key-match? m "down")) [(move model 1) looked-cmd]
-      (or (msg/key-match? m "k") (msg/key-match? m "up")) [(move model -1) looked-cmd]
-      (msg/key-match? m "pgdown") [(move model 8) looked-cmd]
-      (msg/key-match? m "pgup") [(move model -8) looked-cmd]
-      (msg/key-match? m "enter") [(assoc-in model [:ui :detail?] true) looked-cmd]
-      (msg/key-match? m "esc") [(assoc-in model [:ui :detail?] false) looked-cmd]
-      (and (= :events section) (msg/key-match? m "f")) [(cycle-filter model) looked-cmd]
+      (msg/key-match? m "shift+tab") [(cycle-section model -1) nil]
+      (msg/key-match? m "tab") [(cycle-section model 1) nil]
+      (or (msg/key-match? m "j") (msg/key-match? m "down")) [(move model 1) nil]
+      (or (msg/key-match? m "k") (msg/key-match? m "up")) [(move model -1) nil]
+      (msg/key-match? m "pgdown") [(move model 8) nil]
+      (msg/key-match? m "pgup") [(move model -8) nil]
+      (msg/key-match? m "enter") [(assoc-in model [:ui :detail?] true) nil]
+      (msg/key-match? m "esc") [(assoc-in model [:ui :detail?] false) nil]
+      (and (= :events section) (msg/key-match? m "f")) [(cycle-filter model) nil]
       (and (= :events section) (msg/key-match? m "g"))
-      [(-> model (assoc-in [:ui :paused?] false) (assoc-in [:ui :sel :events] nil)) looked-cmd]
-      (msg/key-match? m "d") (let [[model cmd] (dismiss model)]
-                               [model (program/batch looked-cmd cmd)])
-      :else [model looked-cmd])))
+      [(-> model (assoc-in [:ui :paused?] false) (assoc-in [:ui :sel :events] nil)) nil]
+      (msg/key-match? m "d") (dismiss model)
+      :else [model nil])))
 
 (defn- poll-cmd [inbox]
   (program/cmd
@@ -273,8 +270,9 @@
                                (if msg (recur (conj msgs msg)) msgs)))))}))))
 
 (defn update-model
-  "Returns `[model command]` after message `m` at instant `now`: keys move the selection, the detail
-  and the divider; stream messages replace the state; a blur settles the divider where Casey left."
+  "Returns `[model command]` after message `m` at instant `now`: keys move the selection and the detail;
+  stream messages replace the state; a blur records when Casey left and the next focus moves the
+  divider there."
   [model m ^Instant now]
   (cond
     (= :inbox (:type m))
@@ -285,7 +283,10 @@
     [(assoc-in model [:ui :size] [(:width m) (:height m)]) nil]
 
     (msg/blur? m)
-    (mark-looked model now true)
+    (leave model now)
+
+    (msg/focus? m)
+    [(come-back model) nil]
 
     (= :dismiss-result (:type m))
     [(cond-> model (not (:ok? m)) (update-in [:ui :pending-dismiss] disj (:id m))) nil]
