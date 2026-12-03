@@ -282,8 +282,8 @@
           :else                 "fleet ok")))
 
 (defn- wrap
-  "Returns plain `text` wrapped at `w` cells, at most `max-lines` lines, the last cut with an ellipsis."
-  [text w max-lines]
+  "Returns plain `text` wrapped at `w` cells, whole: a detail shows what its row cuts."
+  [text w]
   (let [words (str/split (clean text) #" +")
         lines (loop [[word & more] words lines [] line ""]
                 (cond
@@ -296,9 +296,7 @@
                                (recur more (conj lines line) word)
                                (recur more lines (str line " " word)))
                   :else (recur more lines word)))]
-    (vec (if (> (count lines) max-lines)
-           (concat (subvec lines 0 (dec max-lines)) [(trunc (nth lines (dec max-lines)) w)])
-           lines))))
+    lines))
 
 (defn- rule-line [ctx] (paint ctx :faint (apply str (repeat (max 1 (dec (:w ctx))) "━"))))
 
@@ -339,11 +337,11 @@
    ctx (vec (concat [(paint ctx :dim (str (clean (:rule item)) " · since "
                                            (or (ago ctx (:since item)) "?")
                                            (when (:dismissable? item) " · d dismisses")))]
-                    (map #(clean %) (wrap (:why item) (- (:w ctx) 8) 3))
+                    (wrap (:why item) (- (:w ctx) 8))
                     (when (:command item)
                       (map-indexed (fn [i line]
                                      (str (if (zero? i) (paint ctx :info "→ ") "  ") (clean line)))
-                                   (wrap (:command item) (- (:w ctx) 10) 4)))
+                                   (wrap (:command item) (- (:w ctx) 10))))
                     (links-lines ctx (:links item))))))
 
 (defn- needs-block [ctx state ui]
@@ -374,7 +372,7 @@
                                                (paint ctx nil (trunc (:why item)
                                                                          (max 0 (- (:w ctx) subject-w 10 (count age)))))
                                                (paint ctx :faint (str "  " age)))]
-                                         (when (and on? (:detail? ui))
+                                         (when (and on? (:detail? ui) (= :needs (:section ui)))
                                            (needs-detail ctx item)))))
                              items)))))))
 
@@ -447,6 +445,8 @@
       "skipped" (paint ctx :faint (str (second name) " –"))
       (paint ctx :faint (second name)))))
 
+(defn- detail-open? [ui section on?] (and on? (:detail? ui) (= section (:section ui))))
+
 (defn- landing-lines [ctx ui item sel]
   (let [l      (:data item)
         [_ by] (by-text ctx (:by l) (:agent l))
@@ -459,7 +459,7 @@
                                        (when (and (:attempt l) (> (:attempt l) 1))
                                          (str " · attempt " (:attempt l))))))
              (str "      " (str/join (paint ctx :faint " › ") (map #(stage-text ctx % l) (:stages l))))]
-            (when (and on? (:detail? ui))
+            (when (detail-open? ui :now on?)
               (detail-shell ctx (vec (concat [(paint ctx :dim (str "branch " (clean (:branch l))
                                                                     " · run " (clean (:run l))
                                                                     " · landing since "
@@ -472,22 +472,29 @@
                                                (links-lines ctx [{:label (str "t3: " (clean (get-in l [:agent :title])))
                                                                   :url   (get-in l [:agent :url])}])))))))))
 
+(defn- deploy-line [ctx line open?]
+  (let [prefix (str "      " (paint ctx :faint "| ") (paint ctx :dim (str (field (:label line) 9) " ")))
+        text-w (max 1 (- (:w ctx) 18))]
+    (if open?
+      (map-indexed (fn [i part] (str (if (zero? i) prefix (str "      " (paint ctx :faint "| ") (pad "" 10)))
+                                     (paint ctx :dim part)))
+                   (wrap (:text line) text-w))
+      [(str prefix (paint ctx :dim (trunc (:text line) text-w)))])))
+
 (defn- deploy-lines [ctx ui item sel]
   (let [d      (:data item)
         [_ by] (by-text ctx (get-in d [:by :label]) (:agent d))
         on?    (= item sel)
-        shown  (if (and on? (:detail? ui)) 6 4)]
+        open?  (detail-open? ui :now on?)
+        shown  (if open? 6 4)]
     (concat [(str "  " (marker ctx ui :now on?) " " (paint ctx :warn (spin ctx)) " "
                   (field (:target d) 18)
                   (paint ctx :dim (str (clean (:action d)) " · " (clean (or (:reached d) "started")) " · "
                                        (or (dur (human/instant (:started d)) (:now ctx)) "?") " · "))
                   by)]
             (when on?
-              (concat (for [line (take-last shown (:lines d))]
-                        (str "      " (paint ctx :faint "| ")
-                             (paint ctx :dim (str (field (:label line) 9) " "
-                                                  (trunc (:text line) (max 0 (- (:w ctx) 18)))))))
-                      (when (:detail? ui)
+              (concat (mapcat #(deploy-line ctx % open?) (take-last shown (:lines d)))
+                      (when open?
                         (detail-shell ctx (vec (concat [(paint ctx :dim (str "run " (clean (:run d))
                                                                               " · machine " (clean (:machine d))
                                                                               " · started "
@@ -504,7 +511,7 @@
                   (paint ctx :dim (str (clean (:state w)) " "))
                   (trunc (:id w) 34) "  " by
                   (paint ctx :faint (str "  " (or (ago ctx (:since w)) ""))))]
-            (when (and on? (:detail? ui))
+            (when (detail-open? ui :now on?)
               (detail-shell ctx (vec (concat [(paint ctx :dim (str "branch " (clean (:branch w))
                                                                     " · " (clean (:state w)) " since "
                                                                     (or (clock "HH:mm:ss" ui (human/instant (:since w))) "?")))]
@@ -584,10 +591,11 @@
                                                    (when (:sha last) (str " @ " (subs (:sha last) 0 7))))))]
                         [(paint ctx :dim "no deploy recorded")])
                       (when (:hold m)
-                        [(paint ctx :bad (str "HELD since " (or (ago ctx (get-in m [:hold :since])) "?")
-                                              " · run " (clean (get-in m [:hold :run])) ": "
-                                              (trunc (or (get-in m [:hold :note]) (get-in m [:hold :reason]))
-                                                     60)) :bold true)])
+                        (cons (paint ctx :bad (str "HELD since " (or (ago ctx (get-in m [:hold :since])) "?")
+                                                   " · run " (clean (get-in m [:hold :run])))
+                                     :bold true)
+                              (map #(paint ctx :bad %)
+                                   (wrap (or (get-in m [:hold :note]) (get-in m [:hold :reason])) (- (:w ctx) 8)))))
                       (when (get-in m [:reboot :pending?])
                         [(paint ctx :reboot (str "↻ reboot pending since run "
                                                  (clean (get-in m [:reboot :since-run]))
@@ -621,13 +629,13 @@
 
 (defn- event-detail [ctx ui e]
   (detail-shell
-   ctx (vec (concat (map #(clean %) (wrap (str (:subject e) " — " (:text e)) (- (:w ctx) 8) 3))
+   ctx (vec (concat (wrap (str (:subject e) " — " (:text e)) (- (:w ctx) 8))
                     [(paint ctx :dim (str (or (clock "yyyy-MM-dd HH:mm:ss" ui (human/instant (:at e))) "?")
                                           " · " (clean (:kind e)) " · " (clean (:level e))
                                           (when (:by e) (str " · by " (first (agent-text ctx (:by e) nil))))))]
                     (when (:command e)
                       (map-indexed (fn [i line] (str (if (zero? i) (paint ctx :info "→ ") "  ") (clean line)))
-                                   (wrap (:command e) (- (:w ctx) 10) 3)))
+                                   (wrap (:command e) (- (:w ctx) 10))))
                     (links-lines ctx (:links e))))))
 
 (defn- event-line [ctx ui row selected?]

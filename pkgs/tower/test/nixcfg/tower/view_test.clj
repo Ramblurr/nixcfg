@@ -228,3 +228,22 @@
     (is (= [true true]
            [(str/includes? paused "⏸ queue paused: frozen · frozen for maintenance")
             (str/includes? runner "runner degraded: push to origin failed")]))))
+
+(def ^:private long-why
+  (str "activation failed: " (str/join " " (repeat 30 "unit-failed.service")) " END-OF-REASON"))
+
+(deftest long-text-is-cut-in-its-row-and-whole-in-the-detail
+  (let [state  (assoc (:state needs) :needs-you [{:id "held/x/r" :rule "held" :subject "x" :why long-why
+                                                  :command "deploy release x" :since "2026-12-03T16:40:00Z"}])
+        ui     (assoc base-ui :size [120 40] :section :needs)
+        closed (plain state (:events needs) ui (now-of needs 4))
+        open   (plain state (:events needs) (assoc ui :detail? true) (now-of needs 4))]
+    (is (= [false true true]
+           [(str/includes? closed "END-OF-REASON") (str/includes? closed "…")
+            (str/includes? open "END-OF-REASON")]))))
+
+(deftest a-detail-opens-only-in-the-section-that-has-the-focus
+  (let [ui   (assoc base-ui :size [120 40] :detail? true)
+        text (fn [section] (plain needs (assoc ui :section section) (now-of needs 4)))]
+    (is (= [true false]
+           [(str/includes? (text :needs) "land-queue freeze") (str/includes? (text :fleet) "land-queue freeze")]))))
