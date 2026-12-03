@@ -211,6 +211,10 @@
             help = "Report Nix comments in new code, staged changes, all files, or explicit paths";
           }
           {
+            package = pkgs.land;
+            help = "Land the commits of the current branch through the land queue";
+          }
+          {
             package = pkgs.cache-push;
             help = "Build and push Nix closures to an Attic cache";
           }
