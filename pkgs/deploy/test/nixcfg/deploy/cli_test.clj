@@ -1908,7 +1908,7 @@
 
 (deftest leaves-a-deploy-to-swamp-on-ctrl-c
   (let [{:keys [w new]} (swamp-world :new-opts {:hold? true})
-        proc   (world/start w ["switch" "t-peirce"] :env as-agent :tty? true :stdin? true)
+        proc   (world/start w ["switch" "t-peirce" "--format" "plain"] :env as-agent :tty? true :stdin? true)
         ctrl-c #(doto ^java.io.OutputStream (:in proc) (.write 3) (.flush))]
     (is (wait-for #(fs/exists? (fs/path w "started"))))
     (ctrl-c)
@@ -1929,7 +1929,7 @@
 (deftest leaves-a-deploy-to-swamp-on-ctrl-c-before-swamp-reads-its-input
   (let [{:keys [w new]} (swamp-world)
         _    (spit (str (fs/path w "hold-input")) "")
-        proc (world/start w ["switch" "t-peirce"] :env as-agent :tty? true :stdin? true)]
+        proc (world/start w ["switch" "t-peirce" "--format" "plain"] :env as-agent :tty? true :stdin? true)]
     (is (wait-for #(fs/exists? (fs/path w "input-held"))))
     (ctrl-c proc)
     (Thread/sleep 1500)
@@ -1946,7 +1946,7 @@
 (deftest promises-no-deploy-that-a-ctrl-c-stopped-before-swamp
   (let [{:keys [w old]} (swamp-world)
         _    (spit (str (fs/path w "hold-wrapper")) "")
-        proc (world/start w ["switch" "t-peirce"] :env as-agent :tty? true :stdin? true)]
+        proc (world/start w ["switch" "t-peirce" "--format" "plain"] :env as-agent :tty? true :stdin? true)]
     (is (wait-for #(fs/exists? (fs/path w "wrapper-held"))))
     (ctrl-c proc)
     (let [{:keys [exit out]} (finish-within proc 10000)]
@@ -2121,10 +2121,10 @@
 
 (defn- start-as
   "Starts the command `args` as `caller` in world `w`, its output going to `$W/cli-out` and `$W/cli-err`
-  as it comes."
+  as it comes, in the plain format also at a terminal."
   [caller w args]
-  (apply world/start w args :env as-agent :out-file (fs/path w "cli-out") :err-file (fs/path w "cli-err")
-         (:start (callers caller))))
+  (apply world/start w (into args ["--format" "plain"]) :env as-agent :out-file (fs/path w "cli-out")
+         :err-file (fs/path w "cli-err") (:start (callers caller))))
 
 (defn- printed
   "Returns what the command [[start-as]] started in world `w` has printed on `stream`, `:out` or `:err`."
@@ -2455,3 +2455,85 @@
                 "commit    aaaaaaaa 2026-12-01 change a" "by        casey" "path      swamp" "started   2026-12-01T00:00:00Z" ""]
                (take 9 lines))))
       (is (= 1 (count (filter #(str/starts-with? % "run ") (:lines (world/deploy w ["history" "-n" "1"] :env as-agent)))))))))
+
+(defn- escapes? [s] (str/includes? s "\u001b["))
+
+(deftest draws-status-and-history-for-a-person
+  (let [{:keys [w]} (swamp-world)
+        human ["--format" "human"]]
+    (world/definitions! w "t-dewey")
+    (world/swamp-put! w "t-dewey" "runs.json"
+                      [(assoc (history-run "20261201T100000Z-t-dewey-0001" "t-dewey" "switch" "succeeded" "/a" "/b") :machine "t-dewey")])
+    (world/swamp-put! w "t-peirce" "inflight.json" {:run (in-flight "r1")})
+    (testing "status of every machine is a table, one row each, with the deploy in flight under its machine"
+      (let [{:keys [exit lines]} (world/deploy w (into ["status"] human) :env as-agent)]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (re-matches #"MACHINE +STATE +LAST DEPLOY +AGE +COMMIT" (first lines)) (str/join "\n" lines))
+        (is (re-matches #"t-dewey +idle +✓ switch +\S+ ago +aaaaaaaa" (second lines)) (str/join "\n" lines))
+        (is (re-matches #"t-peirce +● busy +-" (nth lines 2)) (str/join "\n" lines))
+        (is (= "  switch t-peirce by t3 thread-9 (run r1)" (nth lines 3)))
+        (is (= ["" "2 machines: 1 busy"] (take-last 2 lines)))
+        (is (not-any? escapes? lines) "a pipe gets no colour")))
+    (testing "status of one machine lists its targets"
+      (let [{:keys [lines]} (world/deploy w (into ["status" "t-dewey"] human) :env as-agent)]
+        (is (= "t-dewey  idle" (first lines)) (str/join "\n" lines))
+        (is (some #(re-matches #"t-dewey +✓ switch +\S+ ago +aaaaaaaa change a" %) lines) (str/join "\n" lines))))
+    (testing "history is one run a line"
+      (let [{:keys [exit lines]} (world/deploy w (into ["history"] human) :env as-agent)]
+        (is (= 0 exit))
+        (is (re-matches #"AGE +TARGET +ACTION +RESULT +COMMIT +BY +RUN" (first lines)) (str/join "\n" lines))
+        (is (re-matches #"\S+ ago +t-dewey +switch +✓ succeeded +aaaaaaaa +casey +20261201T100000Z-t-dewey-0001" (second lines))
+            (str/join "\n" lines))))
+    (testing "history of a run shows that run, in either format"
+      (let [{:keys [exit lines]} (world/deploy w (into ["history" "20261201T100000Z-t-dewey-0001"] human) :env as-agent)]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (= "20261201T100000Z-t-dewey-0001" (first lines)))
+        (is (some #{"  result   ✓ succeeded in 1m 00s"} lines) (str/join "\n" lines)))
+      (let [{:keys [exit lines]} (world/deploy w ["history" "20261201T100000Z-t-dewey-0001"] :env as-agent)]
+        (is (= 0 exit))
+        (is (= ["run       20261201T100000Z-t-dewey-0001" "action    switch" "outcome   succeeded"]
+               (map #(nth lines %) [0 2 3]))))
+      (let [{:keys [exit lines]} (world/deploy w ["history" "20261201T100000Z-t-dewey-ffff"] :env as-agent)]
+        (is (= 1 exit))
+        (is (= ["error     no run 20261201T100000Z-t-dewey-ffff in the history of any machine"] lines))))
+    (testing "an unknown format is refused"
+      (is (= {:exit 1 :lines ["error     --format takes human or plain"]}
+             (select-keys (world/deploy w ["status" "--format" "fancy"] :env as-agent) [:exit :lines]))))))
+
+(deftest draws-a-deploy-and-a-diff-for-a-person
+  (let [{:keys [w]} (swamp-world)
+        human ["--format" "human"]]
+    (testing "a diff is a summary and a table, with no label on each change"
+      (let [{:keys [exit lines]} (world/deploy w (into ["diff" "t-peirce"] human) :env as-agent)]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (some #{"  1 package changed"} lines) (str/join "\n" lines))
+        (is (some #{"    hello  1.0  →  1.1"} lines) (str/join "\n" lines))
+        (is (not-any? #(str/starts-with? % "changes") lines))))
+    (testing "a deploy through Swamp ends with one result line"
+      (let [{:keys [exit lines]} (world/deploy w (into ["switch" "t-peirce"] human) :env as-agent)]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (str/starts-with? (first lines) "commit "))
+        (is (some #{"t-peirce (host)"} lines) (str/join "\n" lines))
+        (is (some #{"  lock deploy-t-peirce taken"} lines) (str/join "\n" lines))
+        (is (re-matches #"✓ t-peirce succeeded in .*" (last lines)) (str/join "\n" lines))))
+    (testing "a busy machine is refused with who holds it and what to do"
+      (world/swamp-put! w "t-peirce" "inflight.json" {:run (in-flight "r1")})
+      (let [{:keys [exit lines]} (world/deploy w (into ["switch" "t-peirce"] human) :env as-agent)]
+        (is (= 75 exit))
+        (is (= ["✗ t-peirce is busy" "    holder    t3 thread-9 (agent)"] (take 2 (rest lines))) (str/join "\n" lines))
+        (is (= "→ deploy switch t-peirce --wait" (last lines)))))))
+
+(deftest draws-for-a-person-at-a-terminal
+  (let [{:keys [w]} (swamp-world)
+        status #(:out (world/deploy w ["status"] :env (merge as-agent %) :tty? true))]
+    (testing "a terminal gets the human format in colour"
+      (let [out (status {"TERM" "xterm"})]
+        (is (str/includes? out "Run 'deploy history <target>'") out)
+        (is (escapes? out) out)))
+    (testing "NO_COLOR and TERM=dumb take the colour away, TERM=dumb the symbols too"
+      (is (not (escapes? (status {"TERM" "xterm" "NO_COLOR" "1"}))))
+      (let [out (status {"TERM" "dumb"})]
+        (is (not (escapes? out)) out)
+        (is (str/includes? out "Run 'deploy history <target>'") out)))
+    (testing "--format plain keeps the plain format at a terminal"
+      (is (str/includes? (:out (world/deploy w ["status" "--format" "plain"] :env as-agent :tty? true)) "machine   t-peirce")))))

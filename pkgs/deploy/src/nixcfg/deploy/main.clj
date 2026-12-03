@@ -9,6 +9,7 @@
    [cheshire.core :as json]
    [clojure.string :as str]
    [nixcfg.deploy.engine :as engine]
+   [nixcfg.deploy.human :as human]
    [nixcfg.deploy.swamp :as swamp])
   (:import
    [java.time Instant ZoneOffset]
@@ -32,6 +33,7 @@ Commands
   status [T...]   Each machine's deploy in flight, hold, last runs and direct
                   records; all machines without targets.
   history [T] [-n N]   The newest runs, of target T or of every machine.
+  history RUN     One run's record.
   release M --reason TEXT    Clear machine M's hold.
   import          Import the direct records waiting, into Swamp.
   --direct collect M    Finish the record of an activation a dead run left on M.
@@ -63,6 +65,10 @@ Options
   --reason TEXT   Why Swamp is bypassed. Required with --direct.
   --rev SHA       Deploy this commit of main instead of its tip.
   --max-jobs N --cores N --show-trace    Passed to nix build.
+  --format F      human: tables and progress for a person; plain: one labelled
+                  fact per line, for agents and scripts. Default: human when
+                  output is a terminal, else plain. NO_COLOR and TERM=dumb
+                  turn colour off.
 
 Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 2 needs Casey, 75 busy.")
@@ -70,7 +76,8 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (def changes #{"switch" "boot" "test" "dry-activate" "install" "rollback"})
 
 (def spec
-  (merge (zipmap [:reason :rev :target-json :action :run-id :by :actor :revision :path :machine :ssh :approval :target]
+  (merge (zipmap [:reason :rev :target-json :action :run-id :by :actor :revision :path :machine :ssh :approval :target
+                  :format]
                  (repeat {:coerce :string}))
          {:max-jobs {} :cores {} :n {:coerce :long}
           :direct {:coerce :boolean} :record-only {:coerce :boolean} :show-trace {:coerce :boolean}
@@ -85,11 +92,35 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   "True in an engine command, whose output is JSON lines for the Swamp method."
   false)
 
+(def ^:private drawing
+  "The [[human/printer]] state while this command draws for a person, else nil."
+  (atom nil))
+
+(defn- print-lines [lines]
+  (when (seq lines)
+    (print (str (str/join "\n" lines) "\n"))
+    (flush)))
+
 (defn say
-  "Prints `text` labelled `label` as one line, in one write, so that no other line can split it."
+  "Prints `text` labelled `label` as one line, in one write, so that no other line can split it. Drawing
+  for a person, prints what [[human/emit]] makes of it instead."
   [label text]
-  (print (str (if *json-events* (json/generate-string {:label label :text text}) (str (format "%-9s" label) " " text)) "\n"))
-  (flush))
+  (if (and @drawing (not *json-events*))
+    (locking drawing
+      (let [[state lines] (human/emit @drawing label text)]
+        (reset! drawing state)
+        (print-lines lines)))
+    (do (print (str (if *json-events* (json/generate-string {:label label :text text}) (str (format "%-9s" label) " " text)) "\n"))
+        (flush))))
+
+(defn- finish-drawing!
+  "Prints what the drawing still holds back."
+  []
+  (when @drawing
+    (locking drawing
+      (let [[state lines] (human/finish @drawing)]
+        (reset! drawing state)
+        (print-lines lines)))))
 
 (def dispositions
   "The exit code of each answer an engine command ends with."
@@ -331,7 +362,12 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
           (say "next" (str again " --wait"))))
     75))
 
-(defn- say-line [line] (println line) (flush))
+(defn- say-line
+  "Prints `line` of a Swamp method's log, as [[say]] would its label and text when drawing for a person."
+  [line]
+  (if @drawing
+    (apply say (human/parse-line line))
+    (do (println line) (flush))))
 
 (defn- through-swamp!
   "Deploys `t` with `action` through its machine's Swamp definition and returns the exit code of the
@@ -430,7 +466,10 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn- say-err
   "Says `text` on stderr, apart from the output a command reads."
   [label text]
-  (binding [*out* *err*] (say label text)))
+  (binding [*out* *err*]
+    (if-let [{:keys [err-term]} @drawing]
+      (print-lines (second (human/emit (human/printer err-term) label text)))
+      (say label text))))
 
 (defn- cut-short?
   "Says with `say`, when a signal reached this command and Swamp printed no result of `run` of `method`
@@ -445,11 +484,27 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
       (say "interrupt" (str method " of " machine " " text))
       true)))
 
+(defn- status-problem
+  "Returns what went wrong with status `run` of `machine`, nil when nothing did. Says on stderr how far a
+  run a signal cut short came."
+  [{:keys [machine error unread] :as run}]
+  (cond unread                                    (str "cannot read what Swamp printed: " unread)
+        (cut-short? say-err "status" machine run) nil
+        :else                                     error))
+
+(defn- last-runs
+  "Returns the last run record of each target of `machines`, as [[swamp/last-runs]] does, to draw their
+  status for a person: none when Swamp cannot give them or a signal came."
+  [repo machines]
+  (when-not (swamp/interrupted?)
+    (try (swamp/last-runs repo machines) (catch Exception _ {}))))
+
 (defn- status!
   "Says the state of each machine of `names`, or of every machine without any, once every status run has
   ended."
   [names]
   (let [repo     (swamp-repo)
+        human?   (some? @drawing)
         machines (if (seq names) (machines-named repo names) (swamp-read #(swamp/machines repo)))
         results  (pmap! (fn [m]
                           (let [lines (atom [])
@@ -459,15 +514,16 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                                            (catch Exception e
                                              {:unread (or (some-> (ex-message e) str/split-lines first) (str e))}))]
                             (assoc run :machine m :lines @lines)))
-                        machines)]
-    (reduce (fn [exit {:keys [machine lines error unread] :as run}]
-              (say "machine" machine)
-              (run! say-line lines)
-              (cond unread                                    (do (say "swamp" (str "cannot read what Swamp printed: " unread)) 1)
-                    (cut-short? say-err "status" machine run) exit
-                    error                                     (do (say "swamp" error) 1)
-                    :else                                     exit))
-            0 results)))
+                        machines)
+        runs     (when human? (last-runs repo machines))
+        results  (mapv #(assoc % :problem (status-problem %) :runs (get runs (:machine %))) results)]
+    (if human?
+      (print-lines (human/status-lines (:term @drawing) (java.time.Instant/now) results))
+      (doseq [{:keys [machine lines problem]} results]
+        (say "machine" machine)
+        (run! say-line lines)
+        (when problem (say "swamp" problem))))
+    (if (some :problem results) 1 0)))
 
 (defn- run-facts
   "Returns the facts of run record `r`, one per line, as label and text pairs."
@@ -485,24 +541,44 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (:error r)     (conj ["error" (:error r)])
     (:collected r) (conj ["collected" (str "by " (get-in r [:collected :by]) " at " (get-in r [:collected :at]))])))
 
+(defn- run-named?
+  "Returns whether `name` names a run, as its id does, not a target."
+  [name]
+  (boolean (re-matches #"\d{8}T\d{6}Z-.+-[0-9a-f]{4}" (str name))))
+
+(defn- history-of-run!
+  "Says the record of run `id`, which the deploy history of some machine has."
+  [repo id]
+  (let [runs (apply concat (swamp-read #(pmap! (fn [m] (swamp/runs repo m)) (swamp/machines repo))))
+        r    (or (some #(when (= id (:id %)) %) runs)
+                 (stop! 1 "error" (str "no run " id " in the history of any machine")))]
+    (if @drawing
+      (print-lines (human/run-lines (:term @drawing) (java.time.Instant/now) r))
+      (doseq [[label text] (concat (run-facts r) (map #(vector "changes" %) (:changes r)))] (say label text)))
+    0))
+
 (defn- history!
-  "Says the newest `n` runs of target `name`, or of every machine without one."
+  "Says the newest `n` runs of target `name`, or of every machine without one, or the record of the run
+  `name` names."
   [names n]
   (when (< 1 (count names)) (stop! 1 "error" "history takes at most one target"))
   (let [repo     (swamp-repo)
-        [name]   names
-        machines (if name (machines-named repo [name]) (swamp-read #(swamp/machines repo)))
-        runs     (->> (swamp-read #(pmap! (fn [m] (swamp/runs repo m)) machines))
-                      (apply concat)
-                      (filter #(or (nil? name) (= name (:target %))))
-                      (sort-by :id #(compare %2 %1))
-                      (take (or n 20)))]
-    (if (empty? runs)
-      (say "history" "no runs")
-      (doseq [[i r] (map-indexed vector runs)]
-        (when (pos? i) (println))
-        (doseq [[label text] (run-facts r)] (say label text))))
-    0))
+        [name]   names]
+    (if (run-named? name)
+      (history-of-run! repo name)
+      (let [machines (if name (machines-named repo [name]) (swamp-read #(swamp/machines repo)))
+            runs     (->> (swamp-read #(pmap! (fn [m] (swamp/runs repo m)) machines))
+                          (apply concat)
+                          (filter #(or (nil? name) (= name (:target %))))
+                          (sort-by :id #(compare %2 %1))
+                          (take (or n 20)))]
+        (cond
+          (empty? runs) (say "history" "no runs")
+          @drawing      (print-lines (human/history-lines (:term @drawing) (java.time.Instant/now) runs))
+          :else         (doseq [[i r] (map-indexed vector runs)]
+                          (when (pos? i) (println))
+                          (doseq [[label text] (run-facts r)] (say label text))))
+        0))))
 
 (defn- release! [names {:keys [reason wait-ms]}]
   (when-not (= 1 (count names)) (stop! 1 "error" "use deploy release <machine> --reason \"...\""))
@@ -569,6 +645,22 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
             (str/starts-with? a "--wait=")   (recur more out (or (ms (subs a 7))
                                                                  (stop! 1 "error" "--wait takes a duration such as 90s, 10m or 1h")))
             :else                            (recur more (conj out a) wait)))))
+
+(defn- output-terminal?
+  "Returns whether this process's output `fd`, 1 or 2, is a terminal."
+  [fd]
+  (zero? (:exit (p/shell {:out :inherit :err :inherit :continue true} "test" "-t" (str fd)))))
+
+(defn- draw-for!
+  "Starts drawing for a person when `format` is `human`, or, without one, when output is a terminal.
+  Refuses any other format."
+  [format]
+  (when-not (contains? #{nil "human" "plain"} format)
+    (stop! 1 "error" "--format takes human or plain"))
+  (when (or (= "human" format) (and (nil? format) (output-terminal? 1)))
+    (let [env (System/getenv)]
+      (reset! drawing (assoc (human/printer (human/terminal (output-terminal? 1) env))
+                             :err-term (human/terminal (output-terminal? 2) env))))))
 
 (defn- attended?
   "Returns whether this process has a controlling terminal, as it has when started at one, even
@@ -751,6 +843,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                {:keys [args opts]} (cli/parse-args args {:spec spec :restrict (keys spec)})
                opts                (assoc opts :wait? (some? wait) :wait-ms (or wait 1000))
                [command & names]   args]
+           (draw-for! (:format opts))
            (when-not (or (:help opts) (nil? command)) (private-checkout!))
            (reset! remind? (not (or (:help opts) (nil? command))))
            (if (waiting-commands command) (swamp/handle-signals! say-err) (swamp/end-on-sigint!))
@@ -770,7 +863,8 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
            (when-not (:said (ex-data e)) (say "error" (ex-message e)))
            (:exit (ex-data e) 1))
          (finally
-           (when @remind? (remind-direct!))))))))
+           (when @remind? (remind-direct!))
+           (finish-drawing!)))))))
 
 (defn -main [& args]
   ;; Accepted gap: a SIGINT that comes while the JVM starts, before this line, goes to babashka's own

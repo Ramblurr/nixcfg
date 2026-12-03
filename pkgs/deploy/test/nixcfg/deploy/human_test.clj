@@ -1,0 +1,153 @@
+(ns nixcfg.deploy.human-test
+  (:require
+   [clojure.string :as str]
+   [clojure.test :refer [deftest is testing]]
+   [nixcfg.deploy.human :as human]))
+
+(def plain (human/terminal false {}))
+
+(def now (java.time.Instant/parse "2026-12-03T09:30:00Z"))
+
+(defn- draw
+  "Returns what a person sees of the plain-format `lines`."
+  [lines]
+  (loop [state (human/printer plain) [line & more] lines out []]
+    (if line
+      (let [[state drawn] (apply human/emit state (human/parse-line line))]
+        (recur state more (into out drawn)))
+      (into out (second (human/finish state))))))
+
+(deftest colours-only-a-terminal-that-takes-colour
+  (is (= {:color? true :unicode? true} (human/terminal true {"TERM" "xterm"})))
+  (is (= {:color? false :unicode? true} (human/terminal false {"TERM" "xterm"})))
+  (is (= {:color? false :unicode? true} (human/terminal true {"TERM" "xterm" "NO_COLOR" "1"})))
+  (is (= {:color? true :unicode? true} (human/terminal true {"NO_COLOR" ""})) "an empty NO_COLOR is unset")
+  (is (= {:color? false :unicode? false} (human/terminal true {"TERM" "dumb"})))
+  (is (= "\u001b[32mok\u001b[0m" (human/paint (human/terminal true {}) :green "ok")))
+  (is (= "ok" (human/paint plain :green "ok"))))
+
+(deftest reads-closure-diff-lines
+  (is (= {:package "claude-code" :old "2.1.332" :new "2.1.334" :bytes (* 14.1 1024 1024)}
+         (human/parse-change "claude-code: 2.1.332 → 2.1.334, \u001b[31;1m14.1 MiB\u001b[0m")))
+  (is (= {:package "foo" :old nil :new "1.0" :bytes nil} (human/parse-change "foo: ∅ → 1.0")))
+  (is (= {:package "bar" :old "2.0, 3.0" :new nil :bytes -1024.0} (human/parse-change "bar: 2.0, 3.0 → ∅, -1.0 KiB")))
+  (is (nil? (human/parse-change "unavailable"))))
+
+(deftest shows-package-changes-as-one-table
+  (is (= ["commit abc"
+          ""
+          "t-peirce"
+          "  running nixos-system-t-peirce"
+          ""
+          "  2 packages changed, 1 added, +3.0 MiB"
+          "    claude-code  2.1.332  →  2.1.334    +2.0 MiB"
+          "    swamp        1        →  2        -512.0 KiB"
+          "    foo          (added)  →  1.0        +1.5 MiB"
+          ""]
+         (draw ["revision  abc" "target    t-peirce" "running   /nix/store/00000000000000000000000000000000-nixos-system-t-peirce"
+                "changes   claude-code: 2.1.332 → 2.1.334, 2.0 MiB" "changes   swamp: 1 → 2, -512.0 KiB"
+                "changes   foo: ∅ → 1.0, 1.5 MiB"])))
+  (is (= ["  no package changes" ""] (drop 2 (draw ["target    t-peirce" "changes   none"]))))
+  (is (= ["  ! package changes unavailable" ""] (drop 2 (draw ["target    t-peirce" "changes   unavailable"])))))
+
+(deftest shows-a-deploy-as-phases-and-one-result
+  (is (= ["commit abcdef12 2026-12-02 t-peirce: raise memory" "✓ built in 1.0 s"]
+         (draw ["revision  abcdef12 2026-12-02 t-peirce: raise memory" "build     1.0 s"])))
+  (is (= ["ok built in 1.0 s"]
+         (second (human/emit (human/printer (human/terminal false {"TERM" "dumb"})) "build" "1.0 s")))
+      "a dumb terminal gets plain symbols")
+  (let [lines (draw ["target    t-peirce (host)" "lock      deploy-t-peirce taken" "copy      0.2 s" "log       activating"
+                     "activate  1.1 s" "verify    no new failed, stopped or broken units" "verify    stopped units: a.service"
+                     "changes   hello: 1.0 → 1.1" "result    failed" "next      deploy --direct collect t-peirce"])]
+    (is (= ["t-peirce (host)"
+            "  lock deploy-t-peirce taken"
+            "  ✓ copied in 0.2 s"
+            "    │ activating"
+            "  ✓ activated in 1.1 s"
+            "  ✓ no new failed, stopped or broken units"
+            "  ✗ stopped units: a.service"
+            ""
+            "  1 package changed"
+            "    hello  1.0  →  1.1"
+            ""
+            "✗ t-peirce failed"
+            "→ deploy --direct collect t-peirce"]
+           lines)))
+  (is (= ["" "? t-peirce result unknown"] (drop 1 (draw ["target    t-peirce" "result    unknown"]))))
+  (is (= ["" "✗ t-peirce failed before activation; nothing was activated"]
+         (drop 1 (draw ["target    t-peirce" "result    failed-before-activation"]))))
+  (is (= ["mystery   kept as it is"] (draw ["mystery   kept as it is"])) "a line it does not know passes unchanged"))
+
+(deftest shows-a-refusal-with-what-to-do-next
+  (is (= ["✗ t-peirce is busy"
+          "    holder    t3 thread-9 (agent)"
+          "    run       r1"
+          "→ deploy switch t-peirce --wait"]
+         (draw ["busy      t-peirce" "holder    t3 thread-9 (agent)" "run       r1" "next      deploy switch t-peirce --wait"])))
+  (is (= ["✗ t-peirce is held" "    why       lost t-peirce" "→ deploy release t-peirce --reason \"...\""]
+         (draw ["held      t-peirce" "why       lost t-peirce" "next      deploy release t-peirce --reason \"...\""]))))
+
+(def ^:private idle ["inflight  none" "hold      none" "direct    0 not imported, 0 unfinished, 0 invalid"])
+
+(deftest shows-every-machine-in-one-table
+  (let [lines (human/status-lines
+               plain now
+               [{:machine "t-dewey" :lines (conj idle "last      immich-home 20261203T074912Z-immich-home-3aee switch succeeded")
+                 :runs    [{:id "20261203T074912Z-immich-home-3aee" :revision {:short "e4a9daf2"}
+                            :finishedAt "2026-12-03T07:50:00Z"}]}
+                {:machine "t-mali"
+                 :lines   ["inflight  none"
+                           "hold      since 2026-12-03T05:01:40Z by run 20261203T050102Z-t-mali-77aa: lost t-mali"
+                           "last      t-mali 20261203T050102Z-t-mali-77aa switch unknown"
+                           "direct    2 not imported, 0 unfinished, 0 invalid"]}
+                {:machine "t-peirce"
+                 :lines   ["inflight  r1 switch t-peirce by t3 thread-9, activate, since 2026-12-03T09:28:00Z" "hold      none"
+                           "direct    0 not imported, 0 unfinished, 0 invalid"]}
+                {:machine "t-quine" :lines idle}])]
+    (is (= ["MACHINE   STATE   LAST DEPLOY           AGE     COMMIT"
+            "t-dewey   idle    ✓ switch immich-home  1h ago  e4a9daf2"
+            "t-mali    ✗ held  ? switch unknown      4h ago"
+            "  held since 4h ago by run 20261203T050102Z-t-mali-77aa: lost t-mali"
+            "  → check t-mali, then deploy release t-mali --reason \"...\""
+            "  ! 2 direct runs not imported → deploy import"
+            "t-peirce  ● busy  -"
+            "  switch t-peirce by t3 thread-9, at activate, started 2m ago (run r1)"
+            "t-quine   idle    -"
+            ""
+            "4 machines: 1 busy, 1 held"]
+           lines))))
+
+(deftest shows-one-machine-by-target
+  (is (= ["t-dewey  idle"
+          ""
+          "TARGET       LAST DEPLOY    AGE     COMMIT"
+          "immich-home  ✗ test failed  1h ago  e4a9daf2 immich: 2.3.1"
+          "t-dewey      ✓ switch       2d ago"
+          ""
+          "Run 'deploy history <target>' for earlier runs."]
+         (human/status-lines plain now
+                             [{:machine "t-dewey"
+                               :lines   (into idle ["last      t-dewey 20261201T074912Z-t-dewey-0001 switch succeeded"
+                                                    "last      immich-home 20261203T074912Z-immich-home-3aee test failed"])
+                               :runs    [{:id "20261203T074912Z-immich-home-3aee" :revision {:short "e4a9daf2" :subject "immich: 2.3.1"}}]}])))
+  (testing "a status Swamp could not give is a problem, named"
+    (is (= ["t-dewey  ? unread" "  swamp: Lock timed out" "" "no deploys recorded" "" "Run 'deploy history <target>' for earlier runs."]
+           (human/status-lines plain now [{:machine "t-dewey" :lines [] :problem "Lock timed out"}])))))
+
+(deftest shows-history-one-run-a-line
+  (let [r {:id "20261203T081152Z-t-witt-fe0f" :target "t-witt" :machine "t-witt" :kind "host" :action "switch"
+           :outcome "succeeded" :revision {:short "f810395e" :date "2026-12-03" :subject "flake: update"}
+           :by {:actor "agent" :label "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"} :path "swamp"
+           :startedAt "2026-12-03T08:11:52.681Z" :finishedAt "2026-12-03T08:12:30.181Z"
+           :changes ["hello: 1.0 → 1.1, 1.0 KiB"]}]
+    (is (= ["AGE     TARGET  ACTION  RESULT       COMMIT    BY           RUN"
+            "1h ago  t-witt  switch  ✓ succeeded  f810395e  t3 97f51de6  20261203T081152Z-t-witt-fe0f"
+            ""
+            "Run 'deploy history <run>' for one run's details."]
+           (human/history-lines plain now [r])))
+    (testing "one run's card has every fact and its changes"
+      (let [lines (human/run-lines plain now r)]
+        (is (= "20261203T081152Z-t-witt-fe0f" (first lines)))
+        (is (some #{"  result   ✓ succeeded in 37.5 s"} lines) (str/join "\n" lines))
+        (is (some #{"  by       t3 97f51de6-5d28-45fb-8f71-a595bc964a32 (agent)"} lines))
+        (is (= ["1 package changed, +1.0 KiB" "  hello  1.0  →  1.1  +1.0 KiB"] (take-last 2 lines)))))))

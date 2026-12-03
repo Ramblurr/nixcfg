@@ -284,10 +284,14 @@
       ["behavior" "search"] (println (json/generate-string {:results (for [d (definitions)] {:name d :type "@ramblurr/fleet-deploy"})}))
       ["data" "query"]      (println (json/generate-string
                                       {:results (for [d (distinct (re-seq #"deploy-[a-z0-9-]+" (first more)))
-                                                      [name file] [["inflight" "inflight.json"] ["hold" "hold.json"]]
-                                                      :let [content (read-json (fs/path (dir d) file))]
-                                                      :when content]
-                                                  {:model d :name name :content content})}))
+                                                      row (if (str/includes? (first more) "specName == \"run\"")
+                                                            (for [r (vals (into {} (map (juxt :target identity)) (sort-by :id (runs d))))]
+                                                              {:model d :name (:target r) :content r})
+                                                            (for [[name file] [["inflight" "inflight.json"] ["hold" "hold.json"]]
+                                                                  :let [content (read-json (fs/path (dir d) file))]
+                                                                  :when content]
+                                                              {:model d :name name :content content}))]
+                                                  row)}))
       ;; As Swamp a0b6d948 answers: a definition no method has run for has no report, a JSON error on stderr.
       ["report" "get"]      (let [d (second (drop-while #(not= "--model" %) more))]
                               (cond (fs/exists? (fs/path (dir d) "report-fails"))

@@ -92,6 +92,17 @@
             (zipmap machines (repeat {}))
             rows)))
 
+(defn last-runs
+  "Returns the stored run record of each target of `machines`, the newest of each, as `{machine [record]}`.
+  Takes no lock."
+  [repo machines]
+  (let [rows (:results (read! repo "data" "query"
+                              (str "modelName in " (json/generate-string (map definition machines)) " && specName == \"run\"")
+                              "--select" "{\"model\": modelName, \"content\": content}"))]
+    (reduce (fn [runs {:keys [model content]}] (update runs (subs model (count "deploy-")) (fnil conj []) content))
+            {}
+            rows)))
+
 (def ^:private history-report "@ramblurr/deploy-history")
 
 (defn runs
