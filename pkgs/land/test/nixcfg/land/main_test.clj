@@ -627,14 +627,16 @@ exec \"$LAND_REAL_GIT\" \"$@\"
       (is (= [{:id (str id "-r1") :by "casey" :public "operator"}] (submits w))))))
 
 (deftest follows-an-open-request-casey-made-by-hand
-  (let [w   (world)
-        sha (commit! (:public w) "a" "a" "a: add")]
-    (ended! w "20261203-operator" sha :state "parked" :reason "queue paused: frozen")
-    (script! w [["begin"] ["landed"]])
-    (let [{:keys [exit out]} (land w (:public w))]
-      (is (= 0 exit) out)
-      (is (= "20261203-operator (landing, submitted before)" (said out "id")))
-      (is (empty? (submits w))))))
+  (doseq [[label run] [["run by Casey" #(land %1 %2)] ["run in a T3 thread" #(land-as %1 thread-a %2)]]]
+    (testing label
+      (let [w   (world)
+            sha (commit! (:public w) "a" "a" "a: add")]
+        (ended! w "20261203-operator" sha :state "parked" :reason "queue paused: frozen")
+        (script! w [["begin"] ["landed"]])
+        (let [{:keys [exit out]} (run w (:public w))]
+          (is (= 0 exit) out)
+          (is (= "20261203-operator (landing, submitted before)" (said out "id")))
+          (is (empty? (submits w))))))))
 
 (deftest attempts-of-others-stay-out
   (let [w   (world)

@@ -89,7 +89,7 @@
 (defn- of-branch? [by branch s]
   (let [named (keep #(get-in s [% :branch]) sides)]
     (and (seq named) (every? #{branch} named)
-         (or (= by (:by s)) (and (lander? (:by s)) (land-made? branch (:id s)))))))
+         (or (= by (:by s)) (= "casey" (:by s)) (and (lander? (:by s)) (land-made? branch (:id s)))))))
 
 (defn- subsets [heads]
   (for [chosen [[:public] [:private] [:public :private]]
@@ -102,8 +102,8 @@
 
 (defn latest-attempt
   "Returns the latest attempt to land `branch` in `ledger`, newest id first: `{:submission s}` for a
-  kept submission whose branches are all `branch` and that `by` made, or that `land` made for Casey or a
-  T3 thread, `{:archived id}` for an archived id that `land` made from tips of `heads`, `{side oid}`, or
+  kept submission whose branches are all `branch` and that `by` or Casey made, or that `land` made for
+  a T3 thread, `{:archived id}` for an archived id that `land` made from tips of `heads`, `{side oid}`, or
   nil."
   [ledger by branch heads]
   (let [kept (into {} (map (juxt :id identity)) (:submissions ledger))]
