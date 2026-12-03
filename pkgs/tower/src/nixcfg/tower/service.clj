@@ -1,0 +1,216 @@
+(ns nixcfg.tower.service
+  "Runs `tower serve`: one thread polls the sources, works out the state and the events, keeps them, and
+  pushes each change to every client over server-sent events. Clients only read, except to say when
+  Casey last looked and to dismiss an item that allows it."
+  (:require
+   [babashka.fs :as fs]
+   [cheshire.core :as json]
+   [clojure.edn :as edn]
+   [clojure.string :as str]
+   [nixcfg.tower.derive :as derive]
+   [nixcfg.tower.events :as events]
+   [nixcfg.tower.rules :as rules]
+   [nixcfg.tower.sources :as sources]
+   [org.httpkit.server :as http])
+  (:import
+   [java.time Duration Instant]))
+
+(def snapshot-events
+  "How many of the newest events a client gets when it connects."
+  500)
+
+(def ping-seconds 15)
+
+(def dismiss-days
+  "How long tower remembers a dismissal."
+  7)
+
+(defn state-of
+  "Returns the state of the raw reads `raw` at `now`, with what needs Casey. `dismissed` holds the ids of
+  the items he dismissed."
+  [raw now opts dismissed]
+  (let [state (derive/state raw)]
+    (assoc state :needs-you (rules/needs-you raw state now opts dismissed))))
+
+(defn step
+  "Returns the world after a tick that read `raw` at `now` in `ms` milliseconds, and the events it added.
+  The world is `{:rev :raw :state :events}`."
+  [world raw now ms opts dismissed]
+  (let [state               (assoc (state-of raw now opts dismissed) :tower {:tick-ms ms})
+        {:keys [log added]} (events/merge-events (:events world)
+                                                 (concat (events/record-events raw state)
+                                                         (events/diff-events (:state world) state now)))]
+    {:world (assoc world :rev (inc (:rev world 0)) :raw raw :state state :events log)
+     :added added}))
+
+(defn- sse [event data] (str "event: " event "\ndata: " (json/generate-string data) "\n\n"))
+
+(defn snapshot
+  "Returns what a client gets first: the state, the newest events and the marks of when each client last
+  looked. A nil state means tower has not finished its first tick."
+  [world marks]
+  {:rev    (:rev world 0)
+   :state  (:state world)
+   :events (vec (take-last snapshot-events (:events world)))
+   :looked (:looked marks {})})
+
+(defn- files [state-dir]
+  {:events (str (fs/path state-dir "events.jsonl"))
+   :marks  (str (fs/path state-dir "marks.edn"))})
+
+(defn load-events
+  "Reads the kept events, in time order, without repeats."
+  [state-dir]
+  (let [f (:events (files state-dir))]
+    (if (fs/exists? f)
+      (:log (events/merge-events [] (keep #(try (json/parse-string % true) (catch Exception _ nil))
+                                          (fs/read-all-lines f))))
+      [])))
+
+(defn- save-events!
+  "Appends `added` to the events file, and rewrites it from `log` once it holds twice the log's capacity."
+  [state-dir log added]
+  (let [f (:events (files state-dir))]
+    (when (seq added)
+      (fs/create-dirs state-dir)
+      (if (> (+ (count added) (if (fs/exists? f) (count (fs/read-all-lines f)) 0)) (* 2 events/capacity))
+        (fs/write-lines f (map json/generate-string log))
+        (fs/write-lines f (map json/generate-string added) {:append (fs/exists? f)})))))
+
+(defn load-marks
+  "Reads when each client last looked and which items Casey dismissed."
+  [state-dir]
+  (let [f (:marks (files state-dir))]
+    (merge {:looked {} :dismissed {}} (when (fs/exists? f) (edn/read-string (slurp f))))))
+
+(defn- save-marks! [state-dir marks]
+  (fs/create-dirs state-dir)
+  (spit (:marks (files state-dir)) (pr-str marks)))
+
+(defn- prune [dismissed now]
+  (into {} (filter #(.isAfter (Instant/parse (val %)) (.minus now (Duration/ofDays dismiss-days)))) dismissed))
+
+(defn- broadcast! [clients text]
+  (doseq [ch @clients] (http/send! ch text false)))
+
+(defn- json-response [status body]
+  {:status status :headers {"Content-Type" "application/json"} :body (json/generate-string body)})
+
+(defn- body-json [req]
+  (try (json/parse-string (slurp (:body req)) true) (catch Exception _ nil)))
+
+(defn- stream [{:keys [world marks clients]} req]
+  (http/as-channel req
+                   {:on-open  (fn [ch]
+                                (http/send! ch {:status  200
+                                                :headers {"Content-Type"  "text/event-stream"
+                                                          "Cache-Control" "no-cache"}
+                                                :body    (sse "snapshot" (snapshot @world @marks))}
+                                            false)
+                                (swap! clients conj ch))
+                    :on-close (fn [ch _] (swap! clients disj ch))}))
+
+(defn- looked! [{:keys [marks state-dir]} req]
+  (let [{:keys [client at]} (body-json req)]
+    (if (and (string? client) (not (str/blank? client)) (inst? (try (Instant/parse at) (catch Exception _ nil))))
+      (do (save-marks! state-dir (swap! marks assoc-in [:looked client] at))
+          {:status 204})
+      (json-response 400 {:error "send {\"client\": \"<name>\", \"at\": \"<ISO instant>\"}"}))))
+
+(defn- dismiss! [{:keys [world marks state-dir]} req]
+  (let [{:keys [id]} (body-json req)
+        item         (some #(when (= id (:id %)) %) (get-in @world [:state :needs-you]))]
+    (cond
+      (nil? item)                (json-response 404 {:error (str "no item " id " needs you")})
+      (not (:dismissable? item)) (json-response 409 {:error (str id " clears only when its cause does")})
+      :else                      (do (save-marks! state-dir (swap! marks assoc-in [:dismissed id] (str (Instant/now))))
+                                     {:status 202}))))
+
+(defn handler
+  "Returns the HTTP handler of service `svc`."
+  [svc]
+  (fn [{:keys [request-method uri] :as req}]
+    (case [request-method uri]
+      [:get "/stream"]   (stream svc req)
+      [:get "/state"]    (json-response 200 (snapshot @(:world svc) @(:marks svc)))
+      [:post "/looked"]  (looked! svc req)
+      [:post "/dismiss"] (dismiss! svc req)
+      (json-response 404 {:error "GET /stream, GET /state, POST /looked, POST /dismiss"}))))
+
+(defn- log! [& parts] (binding [*out* *err*] (println (str (Instant/now)) (str/join " " parts))))
+
+(defn tick!
+  "Reads the sources once with `read-raw`, updates the world, keeps the new events and pushes the change."
+  [{:keys [world marks clients state-dir opts read-raw]}]
+  (let [start     (System/nanoTime)
+        now       (Instant/now)
+        raw       (read-raw (:raw @world) now)
+        ms        (quot (- (System/nanoTime) start) 1000000)
+        dismissed (set (keys (:dismissed (swap! marks update :dismissed prune now))))
+        {next-world :world added :added} (step @world raw now ms opts dismissed)]
+    (reset! world next-world)
+    (save-events! state-dir (:events next-world) added)
+    (broadcast! clients (sse "state" {:rev (:rev next-world) :state (:state next-world)}))
+    (when (seq added) (broadcast! clients (sse "events" {:events added})))
+    next-world))
+
+(defn- poll-loop! [svc]
+  (loop [last-ping (System/nanoTime)]
+    (try (tick! svc) (catch Exception e (log! "tick failed:" (str e))))
+    (let [ping? (> (- (System/nanoTime) last-ping) (* ping-seconds 1000000000))]
+      (when ping? (broadcast! (:clients svc) ": ping\n\n"))
+      (Thread/sleep (long (* 1000 (:poll-seconds svc))))
+      (recur (if ping? (System/nanoTime) last-ping)))))
+
+(defn start!
+  "Starts the service on `port` of 127.0.0.1 and its poll thread. `read-raw` takes the last raw reads and
+  the time and returns the new ones. Returns the service, which `stop!` ends."
+  [{:keys [port state-dir read-raw opts poll-seconds]}]
+  (let [svc    {:world        (atom {:rev 0 :raw {} :state nil :events (load-events state-dir)})
+                :marks        (atom (load-marks state-dir))
+                :clients      (atom #{})
+                :state-dir    state-dir
+                :read-raw     read-raw
+                :opts         opts
+                :poll-seconds poll-seconds}
+        server (http/run-server (handler svc) {:ip "127.0.0.1" :port port :legacy-return-value? false})
+        thread (doto (Thread. #(poll-loop! svc)) (.setDaemon true) (.start))]
+    (log! "tower serving on 127.0.0.1:" (http/server-port server))
+    (assoc svc :server server :thread thread)))
+
+(defn stop!
+  "Stops service `svc`."
+  [{:keys [server thread]}]
+  (.interrupt thread)
+  @(http/server-stop! server))
+
+(defn live-reader
+  "Returns a reader of the live sources with settings `config`."
+  [config]
+  (fn [prev now] (sources/tick! prev config now)))
+
+(defn- refresh
+  "Returns recorded raw reads `raw` as if read at `now`: every source that did not fail was read now."
+  [raw now]
+  (-> raw
+      (assoc :at (str now))
+      (update :sources update-vals #(if (:ok? %) (assoc % :read-at (str now)) %))))
+
+(defn- scenario-tick [base {:keys [set fail]}]
+  (reduce (fn [raw k] (update-in raw [:sources k] assoc :ok? false :error "fake: connection refused"))
+          (reduce (fn [raw [path v]] (assoc-in raw path v)) base set)
+          fail))
+
+(defn fake-reader
+  "Returns a reader that replays scenario file `file`: `{:base \"<snapshot>.json\" :ticks [{:set {path v}
+  :fail [source]}]}`, one tick per poll, staying on the last. The base path is relative to the file."
+  [file]
+  (let [{:keys [base ticks]} (edn/read-string (slurp file))
+        base                 (json/parse-string (slurp (str (fs/path (fs/parent file) base))) true)
+        n                    (atom -1)]
+    (fn [prev now]
+      (let [i    (min (swap! n inc) (dec (count ticks)))
+            tick (nth ticks i)
+            raw  (refresh (scenario-tick base tick) now)]
+        (reduce (fn [raw k] (assoc-in raw [:sources k :read-at] (get-in prev [:sources k :read-at])))
+                raw (:fail tick))))))

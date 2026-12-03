@@ -230,7 +230,7 @@
     (try
       [(f) {:ok? true :read-at (now-text) :error nil :ms (elapsed-ms start)}]
       (catch Exception e
-        [::failed {:ok? false :error (ex-message e) :ms (elapsed-ms start)}]))))
+        [::failed {:ok? false :error (or (ex-message e) (str e)) :ms (elapsed-ms start)}]))))
 
 (defn- older-than? [read-at seconds now]
   (or (nil? read-at)
@@ -290,7 +290,7 @@
               (read-part :ledger (of #(= "ledger" (:spec %))) #(ledger! serve ledger-id))
               (read-part :deploys (of #(#{"inflight" "hold"} (:spec %))) #(deploys! serve))
               (read-part :runs (of #(= "run" (:spec %))) #(runs! serve)))))
-      raw)))
+      (update-in raw [:sources :serve] merge (dissoc (get-in raw [:sources :ledger-id]) :read-at)))))
 
 (defn- landing-run-id [raw]
   (some #(when (= "landing" (:state %)) (:runId %)) (get-in raw [:ledger :submissions])))

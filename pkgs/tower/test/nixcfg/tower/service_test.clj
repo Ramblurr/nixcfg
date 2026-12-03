@@ -1,0 +1,74 @@
+(ns nixcfg.tower.service-test
+  (:require
+   [babashka.fs :as fs]
+   [cheshire.core :as json]
+   [clojure.java.io :as io]
+   [clojure.test :refer [deftest is testing]]
+   [nixcfg.tower.fixtures :as fixtures]
+   [nixcfg.tower.service :as service])
+  (:import
+   [java.io ByteArrayInputStream]
+   [java.time Instant]))
+
+(def ^:private calm (fixtures/snapshot "calm"))
+
+(def ^:private now (Instant/parse (:at calm)))
+
+(deftest a-second-tick-of-the-same-reads-adds-no-event
+  (let [{w1 :world a1 :added} (service/step {:rev 0 :events []} calm now 30 {} #{})
+        {w2 :world a2 :added} (service/step w1 calm now 30 {} #{})]
+    (is (= [1 2 true [] (:state w1)]
+           [(:rev w1) (:rev w2) (pos? (count a1)) a2 (:state w2)]))))
+
+(defn- scenario [name] (str (io/file (io/resource (str "scenarios/" name ".edn")))))
+
+(defn- run-ticks [read-raw n]
+  (reduce (fn [w _] (:world (service/step w (read-raw (:raw w) now) now 0 {} #{})))
+          {:rev 0 :raw {} :events []} (range n)))
+
+(deftest a-fake-serve-that-stops-answering-goes-stale
+  (let [w (run-ticks (service/fake-reader (scenario "fake-down-serve")) 5)]
+    (is (= [false "fake: connection refused" true ["tower/serve-down"]]
+           [(get-in w [:state :sources :serve :ok?])
+            (get-in w [:state :sources :serve :error])
+            (some? (get-in w [:state :sources :serve :read-at]))
+            (mapv #(subs (:id %) 0 16) (filter #(= "diff" (:from %)) (:events w)))]))))
+
+(deftest the-needs-you-scenario-ends-with-a-frozen-queue-and-a-held-machine
+  (let [w (run-ticks (service/fake-reader (scenario "needs-you")) 3)]
+    (is (= ["queue-casey" "held" "agent-abandoned"] (mapv :rule (get-in w [:state :needs-you]))))))
+
+(defn- post [svc uri body]
+  ((service/handler svc) {:request-method :post :uri uri
+                          :body           (ByteArrayInputStream. (.getBytes (json/generate-string body)))}))
+
+(defn- service [state]
+  {:world (atom {:rev 1 :state state :events []}) :marks (atom {:looked {} :dismissed {}})
+   :clients (atom #{}) :state-dir (str (fs/create-temp-dir))})
+
+(deftest dismiss-takes-only-a-dismissable-item
+  (let [svc (service {:needs-you [{:id "rejected/r1" :rule "rejected-mine" :dismissable? true}
+                                  {:id "held/addams/r" :rule "held" :dismissable? false}]})]
+    (is (= [404 409 202 ["rejected/r1"]]
+           [(:status (post svc "/dismiss" {:id "nope"}))
+            (:status (post svc "/dismiss" {:id "held/addams/r"}))
+            (:status (post svc "/dismiss" {:id "rejected/r1"}))
+            (keys (:dismissed (service/load-marks (:state-dir svc))))]))))
+
+(deftest looked-keeps-each-clients-mark
+  (let [svc (service nil)]
+    (is (= [204 400 {"tui" "2026-12-03T17:00:00Z"}]
+           [(:status (post svc "/looked" {:client "tui" :at "2026-12-03T17:00:00Z"}))
+            (:status (post svc "/looked" {:client "tui" :at "yesterday"}))
+            (:looked (service/load-marks (:state-dir svc)))]))))
+
+(deftest a-restart-keeps-the-events-without-repeats
+  (let [dir (str (fs/create-temp-dir))
+        svc {:world (atom {:rev 0 :raw {} :events (service/load-events dir)}) :marks (atom {:looked {} :dismissed {}})
+             :clients (atom #{}) :state-dir dir :opts {} :read-raw (fn [_ _] calm)}
+        n   (count (:events (service/tick! svc)))
+        svc (assoc svc :world (atom {:rev 0 :raw {} :events (service/load-events dir)}))]
+    (testing "the first tick after the restart finds every record event already kept"
+      (is (= [n n n] [(count (:events @(:world svc)))
+                      (count (:events (service/tick! svc)))
+                      (count (fs/read-all-lines (fs/path dir "events.jsonl")))])))))

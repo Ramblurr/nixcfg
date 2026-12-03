@@ -1,0 +1,9 @@
+{:base  "../snapshots/calm.json"
+ :ticks [{}
+         {:set {[:ledger :queue :paused] {:reason "frozen" :detail "frozen for maintenance" :by "casey"
+                                          :since  "2026-12-03T16:40:00Z"}}}
+         {:set {[:ledger :queue :paused] {:reason "frozen" :detail "frozen for maintenance" :by "casey"
+                                          :since  "2026-12-03T16:40:00Z"}
+                [:deploys 4 :attributes :hold] {:reason "unknown" :run "20261203T163657Z-quine-935b"
+                                                :since  "2026-12-03T16:37:05Z"
+                                                :note   "activation finished; the run ended before its checks"}}}]}
