@@ -403,23 +403,30 @@
   @pinger
   nil)
 
-(def plain-bash
-  "Bash as `-c`, with none of the caller's shell settings or startup files: no `SHELLOPTS`,
-  `BASHOPTS`, `BASH_ENV` or `ENV` reach it, so its own script runs as written."
-  ["env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "-u" "BASH_ENV" "-u" "ENV" "bash" "--noprofile" "--norc" "-c"])
+(defn shell-setting?
+  "Returns whether environment variable `k` changes how a shell runs a script: its options, startup
+  files or exported functions."
+  [k]
+  (or (#{"SHELLOPTS" "BASHOPTS" "BASH_ENV" "ENV"} k) (str/starts-with? k "BASH_FUNC_")))
+
+(defn plain-env
+  "Returns this process's environment without any [[shell-setting?]], so a shell it starts runs its
+  script as written."
+  []
+  (into {} (remove (comp shell-setting? key)) (System/getenv)))
 
 (def close-dir-command
   "The command line that closes the control connections in the directory given as its next argument,
-  each within 5 s, by `timeout`, with no terminal, input or askpass, then removes the directory, in
-  [[plain-bash]]. Both owners of a run's connections run it: this command, and the shell a detached
-  Swamp run outlives it in."
+  each within 5 s, by `timeout`, with no terminal, input or askpass, then removes the directory. It
+  runs in [[plain-env]]. Both owners of a run's connections run it: this command, and the shell a
+  detached Swamp run outlives it in."
   (let [opts (-> (str/join " " (map quote-arg (ssh-opts "@C@")))
                  (str/replace (quote-arg "ControlPath=@C@") "\"ControlPath=$c\""))]
-    (conj plain-bash
+    ["bash" "--noprofile" "--norc" "-c"
      (str "for c in \"$1\"/cm-*; do [ ! -e \"$c\" ] || SSH_ASKPASS_REQUIRE=never timeout -k 1 5 setsid -w ssh " opts
           " -O exit deploy < /dev/null > /dev/null 2>&1; done\n"
           "rm -rf \"$1\"")
-     "close-dir")))
+     "close-dir"]))
 
 (defn close-all!
   "Stops the pings of [[keep-open!]] in `dir`, then closes the control connections there and removes
@@ -427,4 +434,5 @@
   [dir]
   (swap! kept #(into #{} (remove (comp #{dir} first)) %))
   (let [null (fs/file "/dev/null")]
-    @(apply p/process {:in null :out :write :out-file null :err :write :err-file null} (conj close-dir-command (str dir)))))
+    @(apply p/process {:env (plain-env) :in null :out :write :out-file null :err :write :err-file null}
+            (conj close-dir-command (str dir)))))

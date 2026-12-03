@@ -1974,7 +1974,7 @@
         (let [{:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
           (is (= 0 exit) (str/join "\n" lines))
           (is (nil? (line lines "warning")) (str/join "\n" lines))))
-      (is (= ["timeout" "env" "timeout" "env"] (world/scopes w)) "the connection, its prompt bounded, then Swamp")
+      (is (= ["timeout" "bash" "timeout" "bash"] (world/scopes w)) "the connection, its prompt bounded, then Swamp")
       (is (= ["succeeded" "succeeded"] (map :outcome (world/swamp-runs w "t-peirce"))))))
   (doseq [[manager file] [["does not answer" "no-manager"] ["hangs" "manager-hangs"]]]
     (testing (str "when the user manager " manager ", even with a user bus left behind, the deploy says what that risks once and runs as before")
@@ -2993,12 +2993,14 @@
         (is (not (fs/exists? (:dir opened))) "it is closed when the deploy ends")))))
 
 (defn- shell-settings
-  "Returns `env` with the shell settings a caller's shell can pass on: errexit and noglob, and a startup
-  file that marks in world `w` when the shell that closes connections reads it."
+  "Returns `env` with the shell settings a caller's shell can pass on: errexit and noglob, a startup
+  file that marks in world `w` when the shell that closes connections reads it, and an exported `rm`
+  that refuses `-rf`."
   [w env]
   (let [startup (str (fs/path w "bash-env"))]
     (spit startup (str "case \"$BASH_EXECUTION_STRING\" in *cm-*) touch " w "/close-read-bash-env;; esac\n"))
-    (assoc env "SHELLOPTS" "errexit:noglob" "BASH_ENV" startup)))
+    (assoc env "SHELLOPTS" "errexit:noglob" "BASH_ENV" startup
+           "BASH_FUNC_rm%%" "() {  case \"$1\" in -rf) return 1;; esac; command rm \"$@\"\n}")))
 
 (deftest closes-the-connection-when-swamp-ends-after-the-command
   (doseq [[label settings] [["" (fn [_ env] env)] [", whatever shell settings its caller had" shell-settings]]]

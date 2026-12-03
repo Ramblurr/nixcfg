@@ -43,10 +43,10 @@
 
 (defn- swamp-env
   "Returns the environment Swamp runs in: this process's without any `SWAMP_*` setting but [[kept]], as
-  one could send it to another repository, server or lock, and without shell startup files, then `extra`."
+  one could send it to another repository, server or lock, and with no shell settings
+  ([[remote/plain-env]]), then `extra`."
   [extra]
-  (merge (into {} (remove (fn [[k]] (or (#{"BASH_ENV" "ENV"} k) (and (str/starts-with? k "SWAMP_") (not (kept k))))))
-               (System/getenv))
+  (merge (into {} (remove (fn [[k]] (and (str/starts-with? k "SWAMP_") (not (kept k))))) (remote/plain-env))
          extra))
 
 (defn- swamp
@@ -427,7 +427,7 @@
             (if detach?
               (let [[exit cut] (watching say started
                                          (fn [promised]
-                                           (let [proc (try (start (own-scope say machine (concat remote/plain-bash [own-session "bash" (str started)] argv)))
+                                           (let [proc (try (start (own-scope say machine (concat ["bash" "--noprofile" "--norc" "-c" own-session "bash" (str started)] argv)))
                                                            (catch Throwable e (deliver promised nil) (throw e)))]
                                              (deliver promised proc)
                                              (follow proc))))]
