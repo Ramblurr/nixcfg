@@ -103,6 +103,7 @@ let
     fleet-deploy = import ../tests/fleet-deploy.nix { inherit pkgs; };
     fleet-deploy-vm = import ../tests/fleet-deploy-vm.nix { inherit pkgs; };
     land = import ../tests/land.nix { inherit pkgs; };
+    tower = import ../tests/tower.nix { inherit pkgs; };
     deploy-user = import ../tests/deploy-user.nix { inherit inputs pkgs; };
     userborn-persistence = import ../tests/userborn-persistence.nix { inherit pkgs; };
     userborn-persistence-stable = import ../tests/userborn-persistence.nix {

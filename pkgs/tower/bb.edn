@@ -1,0 +1,2 @@
+{:paths ["src" "test" "../deploy/src"]
+ :deps  {io.github.TimoKramer/charm.clj {:git/sha "2116edb562624f726348380f893b0df5be77cd26"}}}

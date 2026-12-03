@@ -168,6 +168,7 @@ inputs: [
       cache-push = prev.callPackage ./cache-push.nix { };
       fleet-deploy = prev.callPackage ./deploy/package.nix { };
       land = prev.callPackage ./land/package.nix { };
+      tower = prev.callPackage ./tower/package.nix { };
       swhkd = prev.callPackage ./swhkd { };
       qobuz-dl = prev.callPackage ./qobuz-dl.nix { };
       waytray = prev.callPackage ./waytray.nix { };
