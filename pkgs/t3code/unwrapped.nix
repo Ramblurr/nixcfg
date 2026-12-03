@@ -29,14 +29,14 @@
 
 let
   pname = "t3code";
-  version = "0.1.14-nightly.20261202.5624";
+  version = "0.1.14-nightly.20261203.5637";
   pnpm = pnpm_11;
 
   src = fetchFromGitHub {
     owner = "pingdotgg";
     repo = "t3code";
     tag = "v${version}";
-    hash = "sha256-HY0eAL97B3m4L8e3ZEHAA4s68NZMXyDglp/5qxoFBsw=";
+    hash = "sha256-NIGKSWx+8gqaqYQX3Gy6AL3iMbuaQEuQ37tM/BOqm30=";
   };
 
   # The web build's third-party-licenses vite plugin downloads SPDX license
@@ -129,7 +129,7 @@ stdenv.mkDerivation {
       pnpmWorkspaces
       ;
     fetcherVersion = 4;
-    hash = "sha256-9o4QGQYXOVEKDy7WNgMojrY4Q9RB2pQjOaO4yDLXuWM=";
+    hash = "sha256-g8dx2dZFZS5WkgtKHd4Wzgr0Nn+X5wkUlgHvYOjLMGs=";
   };
 
   nativeBuildInputs = [
