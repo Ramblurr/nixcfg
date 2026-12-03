@@ -122,10 +122,36 @@
           {:status 200 :body (json/generate-string {:type type :payload {:data {:type "log" :log {:lines log}}}})}))
       (fn [url]
         (let [read-log (sources/method-log! url "deploy-quine")]
-          (is (= [["copy" "reported"] ["verify" "reported"]]
+          (is (= [["copy" "started"] ["verify" "arbitrary upstream diagnostic"]]
                  (->> (derive/deploy-lines read-log "r1")
                       (filter #(contains? #{"copy" "verify"} (:label %)))
                       (mapv (juxt :label :text))))))))))
+
+(deftest deploy-reasons-survive-without-their-credentials
+  (let [leak    "https://name:fixture-secret@cache.example/nar"
+        run     {:id "r1" :target "witt" :outcome "failed" :error (str "verify: 2 failed units, see " leak)}
+        hold    {:reason "failed" :run "r1" :since "2026-12-03T17:00:00Z" :note (str "copy failed from " leak)}
+        log     [(str "2026-12-03T16:36:58.075Z [INF] model·method·run·deploy-witt·deploy: verify    "
+                      "2 failed units: x.service at " leak)]]
+    (with-server
+      (fn [req]
+        (let [{:keys [type payload]} (json/parse-string (slurp (:body req)) true)
+              data (cond
+                     (= "model.method.history.logs" type) {:type "log" :log {:lines log}}
+                     (re-find #"\"run\"" (:predicate payload)) {:projected {:rows [{:version 1 :attributes run}]}}
+                     :else {:projected {:rows [{:model "deploy-witt" :spec "hold" :version 1
+                                                :attributes {:hold hold}}]}})]
+          {:status 200 :body (json/generate-string {:type type :payload {:data data}})}))
+      (fn [url]
+        (let [read [(:error (first (sources/runs! url)))
+                    (get-in (first (sources/deploys! url)) [:attributes :hold :note])
+                    (:text (second (derive/deploy-lines (into [(str "2026-12-03T16:36:00Z [INF] "
+                                                                   "model·method·run·deploy-witt·deploy: run       r1")]
+                                                             (sources/method-log! url "deploy-witt"))
+                                                       "r1")))]]
+          (is (= ["verify: 2 failed units, see [link]" "copy failed from [link]"
+                  "2 failed units: x.service at [link]"]
+                 read)))))))
 
 (deftest incomplete-http-bodies-do-not-exhaust-reader-slots
   (with-server

@@ -161,7 +161,9 @@
             (case spec
               "inflight" {:run (some-> run (select-keys [:id :machine :target :action :reached :startedAt :by])
                                        (update :by public-actor))}
-              "hold" {:hold (some-> hold (select-keys [:reason :run :since]) (update :reason public-text))
+              "hold" {:hold (some-> hold (select-keys [:reason :run :since :note])
+                                    (update :reason public-text)
+                                    (update :note public-text))
                       :released (some-> released (select-keys [:at :by :reason :was])
                                         (update :by public-actor)
                                         (update :reason public-text)
@@ -177,8 +179,9 @@
 (defn- run-summary [attrs]
   (-> attrs
       (select-keys [:id :target :machine :kind :action :by :startedAt :finishedAt :reached :outcome :collected
-                    :amended])
+                    :amended :error])
       (update :by public-actor)
+      (update :error public-text)
       (assoc :sha (get-in attrs [:revision :sha])
              :rebootPending (get-in attrs [:checks :rebootPending])
              :bootId (get-in attrs [:systems :before :bootId]))))
@@ -219,9 +222,7 @@
   (when-let [[_ prefix label text] (re-matches public-log-line line)]
     (when (or (not= "run" label) (re-matches #"[a-zA-Z0-9-]+" text))
       (str prefix (format "%-10s" label)
-           (if (or (= "run" label) (re-matches #"\d+(?:\.\d+)? (?:ms|s)" text))
-             text
-             "reported")))))
+           (if (= "run" label) text (or (public-text text) "withheld"))))))
 
 (defn method-log!
   "Reads the retained log of the newest method run of definition `model`."
