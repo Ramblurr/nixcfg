@@ -372,20 +372,6 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (apply say (human/parse-line line))
     (do (println line) (flush))))
 
-(defn- reach!
-  "Opens a control connection in [[remote/*control-dir*]] to the machine of each of targets `ts`, a
-  guest's VM host, but this host. SSH may ask here for a key touch or show a check URL, once per
-  deploy: nothing later can ask. Stops, before any lock or run, when it cannot open one within
-  [[remote/auth-ms]]. This command keeps each in use while it runs ([[remote/keep-open!]]) and closes
-  them at its end; one it leaves behind ends by itself once the run's SSH traffic stops."
-  [ts]
-  (doseq [[machine alias] (distinct (map (juxt :machine :ssh) ts))
-          :when (not (remote/local? machine))]
-    (say "connect" (str machine " as root@" alias))
-    (when-let [why (remote/open! remote/*control-dir* machine alias)]
-      (stop! 1 "refused" (str "could not reach " machine ": " why)))
-    (remote/keep-open! remote/*control-dir* alias)))
-
 (defn- on-exit
   "Runs `cleanup` when this process ends, and returns a function that cancels that, unless the process
   is ending already."
@@ -393,6 +379,46 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   (let [hook (Thread. ^Runnable cleanup)]
     (.addShutdownHook (Runtime/getRuntime) hook)
     #(try (.removeShutdownHook (Runtime/getRuntime) hook) (catch IllegalStateException _ nil))))
+
+(defn- with-runtime-file
+  "Calls `f` with `content` written atomically to `file`, which warnings call `what`, and removes the file
+  when `f` returns or the process ends first. A file it cannot write is a warning, and one it cannot
+  remove is a warning on stderr: neither changes what `f` returns."
+  [what file content f]
+  (let [remove #(try (fs/delete-if-exists file) true
+                     (catch Exception e
+                       (binding [*out* *err*] (println "warning: cannot remove" what (str file) (ex-message e)))
+                       false))
+        cancel (try
+                 (fs/create-dirs (fs/parent file))
+                 (let [tmp (fs/create-temp-file {:dir (fs/parent file) :prefix (str "." (fs/file-name file) ".") :suffix ".tmp"})]
+                   (spit (str tmp) content)
+                   (fs/move tmp file {:replace-existing true :atomic-move true}))
+                 (on-exit remove)
+                 (catch Exception e (say "warning" (str "cannot write " what " " file ": " (ex-message e))) nil))]
+    (try (f)
+         (finally (when (and cancel (remove)) (cancel))))))
+
+(defn- pid [] (.pid (java.lang.ProcessHandle/current)))
+
+(defn- reach!
+  "Opens a control connection in [[remote/*control-dir*]] to the machine of each of targets `ts`, a
+  guest's VM host, but this host, for `action` by `by`. SSH may ask here for a key touch or show a
+  check URL, once per deploy: nothing later can ask. While it may, tower reads who waits from this
+  process's connect file in the runtime directory. Stops, before any lock or run, when it cannot open
+  one within [[remote/auth-ms]]. This command keeps each in use while it runs ([[remote/keep-open!]]) and closes
+  them at its end; one it leaves behind ends by itself once the run's SSH traffic stops."
+  [ts action by]
+  (doseq [[machine alias] (distinct (map (juxt :machine :ssh) ts))
+          :when (not (remote/local? machine))]
+    (say "connect" (str machine " as root@" alias))
+    (when-let [why (with-runtime-file "the connect file"
+                     (fs/path (swamp/runtime-dir) "nixcfg-deploy" (str "connect-" (pid) ".json"))
+                     (json/generate-string {:machine machine :alias alias :by (:label by) :action action
+                                            :since (str (java.time.Instant/now))})
+                     #(remote/open! remote/*control-dir* machine alias))]
+      (stop! 1 "refused" (str "could not reach " machine ": " why)))
+    (remote/keep-open! remote/*control-dir* alias)))
 
 (defn- with-connections
   "Calls `f` with [[remote/*control-dir*]] bound to a new directory, and closes the connections opened
@@ -451,7 +477,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
       (do (build! drvs opts) 0)
       (with-connections (not swamp?)
         #(do
-           (reach! ts)
+           (reach! ts action by)
            (when (and (changes action) direct)
              (say "DIRECT" "no Swamp lock, no Swamp record")
              (say "DIRECT" "the activation unit on each machine still guards it"))
@@ -833,24 +859,10 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   (str (fs/path (swamp/runtime-dir) "nixcfg-deploy" (str "engine-" id ".pid"))))
 
 (defn- with-pid-file
-  "Calls `f` with this process's pid in run `id`'s [[engine-pid-file]], and removes the file it wrote
-  when `f` returns or the process ends first. A pid file it cannot write is a warning, as the fence still
-  holds the run, and one it cannot remove is a warning on stderr: neither changes what `f` returns."
+  "Calls `f` with this process's pid in run `id`'s [[engine-pid-file]], removed when `f` returns or the
+  process ends first ([[with-runtime-file]])."
   [id f]
-  (let [file   (engine-pid-file id)
-        remove #(try (fs/delete-if-exists file) true
-                     (catch Exception e
-                       (binding [*out* *err*] (println "warning: cannot remove the engine pid file" file (ex-message e)))
-                       false))
-        cancel (try
-                 (fs/create-dirs (fs/parent file))
-                 (let [tmp (fs/create-temp-file {:dir (fs/parent file) :prefix (str ".engine-" id ".") :suffix ".tmp"})]
-                   (spit (str tmp) (str (.pid (java.lang.ProcessHandle/current)) "\n"))
-                   (fs/move tmp file {:replace-existing true :atomic-move true}))
-                 (on-exit remove)
-                 (catch Exception e (say "warning" (str "cannot write the engine pid file " file ": " (ex-message e))) nil))]
-    (try (f)
-         (finally (when (and cancel (remove)) (cancel))))))
+  (with-runtime-file "the engine pid file" (fs/path (engine-pid-file id)) (str (pid) "\n") f))
 
 (defn- engine-entry
   "Runs one target for the Swamp method. Prints JSON lines: events, `{progress}` with the run record
@@ -886,12 +898,12 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         (answer (case result (:cleared :absent :foreign) "cleared" :running "busy" :kept "failed" "unknown") run-id nil))))
 
 (defn- collect [machine]
-  (let [_      (who)
+  (let [by     (who)
         rev    (revision nil)
         [host] (targets rev [machine])
         _      (approve! host)
         {:keys [records exit]} (with-connections true
-                                 #(do (reach! [host])
+                                 #(do (reach! [host] "collect" by)
                                       (engine/collect! host {:target-for (fn [t r] (first (targets r [t] true)))
                                                              :record-for read-direct
                                                              :unfinished (fn [] (unfinished-direct machine))}

@@ -2933,6 +2933,13 @@
   [w n]
   (mapv #(select-keys % [:batch :master :tty]) (drop n (world/ssh-calls w))))
 
+(defn- connect-files
+  "Returns the connect files in world `w`'s runtime directory, each read as JSON with its pid."
+  [w]
+  (vec (for [f (sort (fs/glob (fs/path w "runtime" "nixcfg-deploy") "connect-*.json"))]
+         (assoc (json/parse-string (slurp (str f)) true)
+                :pid (parse-long (second (re-find #"connect-(\d+)\.json$" (str f))))))))
+
 (deftest refuses-a-machine-it-cannot-reach-before-taking-its-lock
   (doseq [[label opts why] [["at a terminal, nobody touches the key" [:tty? true :stdin? true] "no answer within 2 s"]
                             ["without a terminal, SSH cannot ask" [] "ssh exited 255"]]]
@@ -2950,7 +2957,8 @@
         (is (nil? (world/swamp-get w "t-peirce" "inflight.json")))
         (is (= [old old] (systems-of w "t-peirce")))
         (is (= [{:batch "no" :master "yes" :tty (if (seq opts) "yes" "no")}] (connections-after w 0))
-            "only the connection that may ask was tried")))))
+            "only the connection that may ask was tried")
+        (is (= [] (connect-files w)) "the connect file is gone")))))
 
 (deftest asks-at-the-terminal-first-and-never-in-the-background
   (let [{:keys [w new]} (swamp-world)
@@ -2958,6 +2966,12 @@
         proc (world/start w ["switch" "t-peirce"] :env from-source :auth-ms 20000 :tty? true :stdin? true)]
     (is (wait-for #(seq (world/ssh-calls w))))
     (is (empty? (method-calls w)) "Swamp waits for the touch")
+    (let [[c :as cs] (connect-files w)]
+      (is (= [{:machine "t-peirce" :alias "t-peirce" :by "t3 thread-1" :action "switch"}]
+             (map #(select-keys % [:machine :alias :by :action]) cs))
+          "a connect file names the machine that asks while it asks")
+      (is (some? (java.time.Instant/parse (:since c))))
+      (is (fs/exists? (fs/path "/proc" (str (:pid c)))) "it names a live process"))
     (doto ^java.io.OutputStream (:in proc) (.write (.getBytes "\n")) (.flush))
     (let [{:keys [exit out]} (finish-within proc 30000)
           [opened & later] (world/ssh-calls w)]
@@ -2971,7 +2985,8 @@
           "every later connection is in batch mode, with no terminal to ask at")
       (is (every? #(= (:dir opened) (:dir %)) later) "the engine uses the connection opened at the terminal")
       (is (= ["0"] (map #(nth % 5) (world/swamp-groups w))) "Swamp runs with no controlling terminal")
-      (is (not (fs/exists? (:dir opened))) "the connection is closed when the deploy ends"))))
+      (is (not (fs/exists? (:dir opened))) "the connection is closed when the deploy ends")
+      (is (= [] (connect-files w)) "the connect file is gone once the connection opened"))))
 
 (deftest authenticates-once-per-deploy
   (doseq [[label make args machine]
