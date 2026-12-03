@@ -69,10 +69,10 @@
                      "echo \"$host op=${op:--} tty=$tty in=$in askpass=${SSH_ASKPASS_REQUIRE:-unset} opts=${opts#,}\" >> $W/ssh-argv\n"
                      ;; With `hang-exit`, the next `-O exit` hangs, and writes when it started and ended, by a
                      ;; TERM, to `exit-hung` and `exit-ended`.
-                     "case $op in check) [ -n \"$cp\" ] && [ -e \"$master\" ] && exit 0; exit 255;;\n"
-                     "  exit) if [ -e $W/hang-exit ]; then rm -f $W/hang-exit; date +%s%3N > $W/exit-hung\n"
+                     "case $op in '') ;; exit) if [ -e $W/hang-exit ]; then rm -f $W/hang-exit; date +%s%3N > $W/exit-hung\n"
                      "      trap 'date +%s%3N > $W/exit-ended; exit 143' TERM; sleep 600 & wait $!; fi\n"
-                     "    [ -e \"$master\" ] || exit 255; rm -f \"$master\"; exit 0;; esac\n"
+                     "    [ -e \"$master\" ] || exit 255; rm -f \"$master\"; exit 0;;\n"
+                     "  *) echo \"fake ssh: unexpected -O $op\" >&2; exit 255;; esac\n"
                      "via=new; [ -z \"$cp\" ] || [ ! -e \"$master\" ] || [ \"$cm\" = yes ] || via=master\n"
                      ;; With ProxyCommand=false SSH can only go through a control connection: without one, it connects nowhere.
                      "[ $via = master ] || case ,${opts#,}, in *,ProxyCommand=false,*) echo 'kex_exchange_identification: Connection closed by remote host' >&2; exit 255;; esac\n"
