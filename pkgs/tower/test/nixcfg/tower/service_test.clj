@@ -97,6 +97,34 @@
                 (is (= ["events" ["sweep/s1"]] [events-kind (mapv :id (:events events))]))))))
         (finally @(http/server-stop! server))))))
 
+(deftest a-tick-during-connect-comes-after-the-snapshot
+  (fs/with-temp-dir [dir {}]
+    (let [entered (promise)
+          release (promise)
+          derefs  (atom 0)
+          marks   (reify clojure.lang.IDeref
+                    (deref [_]
+                      (when (= 1 (swap! derefs inc))
+                        (deliver entered true)
+                        @release)
+                      {:looked {} :dismissed {}}))
+          svc     (assoc (service nil) :marks marks :state-dir (str dir) :opts {}
+                         :read-raw (fn [_ at] (assoc calm :at (str at))))
+          server  (http/run-server (service/handler svc) {:ip "127.0.0.1" :port 0 :legacy-return-value? false})
+          url     (str "http://127.0.0.1:" (http/server-port server))]
+      (try
+        (let [body (future (:body (client/get (str url "/stream") {:as :stream :timeout 3000})))]
+          (deref entered 2000 nil)
+          (let [tick (future (service/tick! svc))]
+            (Thread/sleep 200)
+            (deliver release true)
+            @tick
+            (with-open [r (io/reader (deref body 3000 nil))]
+              (let [[kind snap] (read-frame! r)
+                    [next-kind next] (read-frame! r)]
+                (is (= ["snapshot" 1 "state" 2] [kind (:rev snap) next-kind (:rev next)]))))))
+        (finally @(http/server-stop! server))))))
+
 (deftest heartbeat-continues-without-pretending-a-blocked-poll-is-current
   (fs/with-temp-dir [dir {}]
     (let [blocked (promise)
