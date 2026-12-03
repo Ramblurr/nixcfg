@@ -459,11 +459,13 @@
     pin))
 
 (defn- changes
-  "Returns the closure diff's version lines from `from` to `to`. A failed diff throws if `strict?`."
+  "Returns the closure diff's version lines from `from` to `to`, without the colour nix gives sizes even
+  in a pipe. A failed diff throws if `strict?`."
   [conn from to strict?]
   (when (and from to (not= from to))
     (let [{:keys [exit out err]} (remote/run conn (str "nix store diff-closures " (q from) " " (q to)))]
-      (cond (zero? exit) (vec (filter #(str/includes? % "→") (str/split-lines out)))
+      (cond (zero? exit) (vec (for [line (str/split-lines out) :when (str/includes? line "→")]
+                                (str/replace line #"\u001b\[[0-9;]*m" "")))
             strict?      (fail "failed" (str "nix store diff-closures failed: " (last (str/split-lines (str/trim err)))))
             :else        ["unavailable"]))))
 
