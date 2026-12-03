@@ -21,6 +21,11 @@
                       :runner (get-in s [:health :runner :state])
                       :fleet (mapv (juxt :name #(mapv :name (:guests %))) (:fleet s))))))))
 
+(deftest thread-id-is-any-run-of-non-whitespace-after-t3
+  (is (= "97f51de6-5d28-45fb-8f71-a595bc964a32" (derive/thread-id "t3 97f51de6-5d28-45fb-8f71-a595bc964a32")))
+  (is (= "thread:delegated-task:command%3A4f1c9e2a" (derive/thread-id "t3 thread:delegated-task:command%3A4f1c9e2a")))
+  (is (= [nil nil nil nil] (map derive/thread-id ["casey" "t3 " "t3 a b" nil]))))
+
 (deftest behind-counts-landings-after-the-deployed-commit
   (let [fleet (into {} (map (juxt :name identity)) (:fleet (derive/state calm)))]
     (is (= {"addams" {:n 5 :more? false :off-main? false}

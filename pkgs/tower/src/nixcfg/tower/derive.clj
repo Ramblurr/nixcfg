@@ -30,7 +30,7 @@
 (defn thread-id
   "Returns the T3 thread id that deployer label `label` names, or nil."
   [label]
-  (second (re-find #"^t3 ([0-9a-f-]{36})$" (str label))))
+  (second (re-matches #"t3 (\S+)" (str label))))
 
 (defn- after? [a b] (let [a (human/instant a) b (human/instant b)] (boolean (and a b (.isAfter a b)))))
 
