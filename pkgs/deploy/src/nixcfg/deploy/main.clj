@@ -166,7 +166,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn- approve!
   "Refuses a deploy of a target that needs Casey without a terminal. Such a target asks for a hardware
   key touch, which is the real check; this only keeps background runs from raising that prompt."
-  [target _by]
+  [target]
   (when (= "casey" (:approval target))
     (let [n (:name target)]
       (when-not (terminal?)
@@ -435,7 +435,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         back?    #(and swamp? (= "rollback" action) (not (engine/guest? %)))
         steps    (when (changes action) (mapv #(when-not (back? %) (engine/plan % action)) ts))
         _        (when swamp? (refuse-busy! repo ts again wait?))
-        approval (when by (mapv #(approve! % by) ts))]
+        approval (when by (mapv approve! ts))]
     (with-connections (not swamp?)
       #(do
          (when-not (= "build" action) (reach! ts))
@@ -874,10 +874,10 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         (answer (case result (:cleared :absent :foreign) "cleared" :running "busy" :kept "failed" "unknown") run-id nil))))
 
 (defn- collect [machine]
-  (let [by     (who)
+  (let [_      (who)
         rev    (revision nil)
         [host] (targets rev [machine])
-        _      (approve! host by)
+        _      (approve! host)
         {:keys [records exit]} (with-connections true
                                  #(do (reach! [host])
                                       (engine/collect! host {:target-for (fn [t r] (first (targets r [t] true)))
