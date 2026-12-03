@@ -43,8 +43,8 @@ worktree's branch onto main when it has no uncommitted changes.
 
 Run land again at any time. While a submission of the branch is open, land
 follows it and submits nothing. After a rejection or a withdrawal, land says
-why and submits nothing while a side is still at its rejected tip: commit a fix
-and run land, or run land --retry to submit the same commits again. Ctrl-C
+why and submits nothing until a side has new commits: commit a fix and run
+land, or run land --retry to submit the same commits again. Ctrl-C
 stops waiting; the landing goes on.
 
 Options:
@@ -429,6 +429,10 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
     (stop! 1 "error" (str "land --retry submits a rejected or withdrawn attempt again; " (:id s) " is " (:state s))
            "next" "land")
 
+    (some #(let [v (get s %)] (if (coll? v) (seq v) v)) [:deploy :manual :highImpact :localOnly])
+    (stop! 1 "error" (str "land --retry submits again only what land submitted; " (:id s) " has settings land never sends")
+           "next" "submit it again by hand with those settings")
+
     (not (core/same-tips? s heads))
     (stop! 1 "error" (str branch " moved since " (:id s) "; land --retry submits only the same commits")
            "next" "land submits the branch as it is now")
@@ -448,7 +452,8 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
         _      (check-merges! ctx heads since)
         counts (into {} (for [[side tip] heads] [side (unlanded (repos side) tip (get since side))]))
         todo   (into {} (for [[side n] counts :when (pos? n)] [side (heads side)]))]
-    (doseq [[side tip] since :when (todo side)]
+    ;; A landed tip that main itself holds is no rewritten copy, and later commits on it land as usual.
+    (doseq [[side tip] since :when (and (todo side) (not (ancestor? (repos side) tip main-ref)))]
       (stop! 1 "error" (str branch " in " (tilde (repos side)) " still holds the commits " (:id latest) " landed")
              "next" (str (rebase-next repos side branch tip) ", then land")))
     (if (empty? todo)
@@ -487,12 +492,13 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
         ctx    {:repos repos :cwd cwd :side side :branch branch :heads heads :dir dir :ledger ledger}
         ;; After a rejection, a side with commits made since the attempt is new work, and the branch
         ;; lands as it is now; with none, the attempt would only repeat.
-        held   (and ended (not= "landed" (:state s)) (seq (core/unchanged s heads))
+        held   (and ended (not= "landed" (:state s))
+                    (some (fn [[side tip]] (pos? (unlanded (repos side) tip nil))) heads)
                     (not-any? (fn [[side tip]]
                                 (let [was (get-in s [:tips side])]
                                   (and (not= tip was) (pos? (unlanded (repos side) tip was)))))
                               heads))]
-    (when (and s (or retry? (not ended) held))
+    (when (and s (not= "landed" (:state s)) (or retry? (not ended) held))
       (check-capture! branch s))
     (cond
       (:archived latest)

@@ -560,6 +560,34 @@ exec \"$LAND_REAL_GIT\" \"$@\"
           (is (= "operator moved between land reading it and the queue reading it" (said out "error")))
           (is (empty? (submits w))))))))
 
+(deftest retries-no-request-with-settings-land-never-sends
+  (let [w   (world)
+        sha (commit! (:public w) "a" "a" "a: add")
+        id  (str (core/land-id "operator" {:public sha}) "-r1")]
+    (ended! w id sha :localOnly true)
+    (script! w [["begin"] ["landed"]])
+    (let [{:keys [exit out]} (land w (:public w) "--retry")]
+      (is (= 1 exit) out)
+      (is (= (str "land --retry submits again only what land submitted; " id " has settings land never sends")
+             (said out "error")))
+      (is (empty? (submits w))))))
+
+(deftest a-landed-bad-capture-blocks-nothing-new
+  (let [w (world)]
+    (commit! (:public w) "a" "a" "a: add")
+    (touch! w "move-before-submit" (:public w))
+    (is (= 1 (:exit (land w (:public w)))))
+    (let [held (get-in (ledger w) [:submissions 0 :public :tip])]
+      (git (main-wt (:public w)) "cherry-pick" "--allow-empty" "--keep-redundant-commits" (str "refs/heads/main.." held))
+      (ledger! w (update-in (ledger w) [:submissions 0] assoc :state "landed" :reason "Landed."))
+      (git (:public w) "reset" "-q" "--hard" "refs/heads/main"))
+    (let [z (commit! (:public w) "z" "z" "z: add")]
+      (script! w [["begin"] ["landed"]])
+      (let [{:keys [exit out]} (land w (:public w))]
+        (is (= 0 exit) out)
+        (is (= 2 (count (submits w))))
+        (is (= {:public z} (core/tips (last (:submissions (ledger w))))) out)))))
+
 (deftest a-bad-capture-stays-reported
   (let [w (world)]
     (commit! (:public w) "a" "a" "a: add")
