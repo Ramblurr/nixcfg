@@ -227,7 +227,7 @@
                                      (when read-at
                                        [source (.getSeconds (Duration/between (Instant/parse read-at) now))])))
                           (:sources state))
-              frame (str ": ping " (json/generate-string {:at (str now) :as-of (:as-of state) :source-age-s ages}) "\n\n")]
+              frame (sse "ping" {:at (str now) :as-of (:as-of state) :source-age-s ages})]
           (doseq [ch @clients] (send! clients ch frame)))))
     (recur)))
 

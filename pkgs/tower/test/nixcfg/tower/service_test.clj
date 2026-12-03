@@ -107,9 +107,9 @@
       (try
         (let [r (io/reader body)
               [kind _] (read-frame! r)
-              line (deref (future (.readLine r)) 1000 "")
-              ping (when (.startsWith line ": ping ") (json/parse-string (subs line 7) true))]
-          (is (= ["snapshot" true nil {}] [kind (string? (:at ping)) (:as-of ping) (:source-age-s ping)])))
+              [ping-kind ping] (read-frame! r)]
+          (is (= ["snapshot" "ping" true nil {}]
+                 [kind ping-kind (string? (:at ping)) (:as-of ping) (:source-age-s ping)])))
         (finally
           (service/stop! svc)
           (.close body)
