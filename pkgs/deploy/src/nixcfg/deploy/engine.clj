@@ -111,19 +111,22 @@
          " && [ \"$(" (guest-system-cmd target) ")\" = \"$sys\" ] || systemctl restart " service)))
 
 (defn- hot-switch-script
-  "Returns shell that hot-switches guest `target` with `action`. A switch that fails once the guest
-  runs the target's system sets $switched to its exit status and goes on, so that the next steps
-  install the runner that boots that system, as a host's boot profile is set before it activates."
+  "Returns shell that hot-switches guest `target` with `action`. A switch that fails, and that moved the
+  guest from another system to the target's, sets $switched to its exit status and goes on, so that
+  the next steps install the runner that boots that system, as a host's boot profile is set before it
+  activates. A switch that fails while the guest already ran the target's system exits."
   [target action]
-  (let [switch (str (q (str (get-in target [:guest :switch :out]) "/bin/microvm-switch"))
+  (let [out    (q (get-in target [:system :out]))
+        switch (str (q (str (get-in target [:guest :switch :out]) "/bin/microvm-switch"))
                     " " (q (str "root@" (get-in target [:guest :vsock]))) " " action)]
     (str (guest-cmd target "true") " || { echo "
          (q (str (get-in target [:guest :vsock]) " does not answer as " (:name target)))
          " >&2; exit 1; }\n"
          (if (= "switch" action)
-           (str "switched=0\n" switch " || switched=$?\n"
-                "[ \"$switched\" = 0 ] || [ \"$(" (guest-system-cmd target) ")\" = " (q (get-in target [:system :out]))
-                " ] || exit \"$switched\"")
+           (str "before=$(" (guest-system-cmd target) ") || true\n"
+                "switched=0\n" switch " || switched=$?\n"
+                "[ \"$switched\" = 0 ] || { [ -n \"$before\" ] && [ \"$before\" != " out " ]"
+                " && [ \"$(" (guest-system-cmd target) ")\" = " out " ]; } || exit \"$switched\"")
            switch))))
 
 (defn unit-script

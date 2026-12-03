@@ -47,6 +47,9 @@ let
       systemd-run --wait --collect --unit=doomed false || exit 4
     '';
     stopsManager = system "stops-manager" "systemctl stop user@1000.service";
+    refusesSwitch = system "refuses-switch" ''
+      [ "$1" != switch ] || { echo "cannot take the switch lock" >&2; exit 1; }
+    '';
     stopsGuestManager = system "stops-guest-manager" "systemctl stop user@1001.service";
   };
 
@@ -93,6 +96,7 @@ let
 
   guestTargets = {
     activationFails = guestTarget "activation-fails" systems.activationFails;
+    refusesSwitch = guestTarget "refuses-switch" systems.refusesSwitch;
     stopsGuestManager = guestTarget "stops-guest-manager" systems.stopsGuestManager;
   };
 
@@ -389,6 +393,20 @@ pkgs.testers.runNixOSTest {
         assert target.succeed("readlink /var/lib/microvms/g/current").strip() == "/root/runners/activation-fails"
         assert record["systems"]["after"]["runner"]["current"] == "/root/runners/activation-fails", record
         assert record["systems"]["after"]["current"] == activated, record
+        assert_no_unit(target)
+
+    with subtest("a guest switch that fails while the guest already runs its system leaves the runner alone"):
+        refused = guest_targets["refusesSwitch"]["system"]["out"]
+        use_target("g", guest_targets["refusesSwitch"])
+        status, output = deploy("test g")
+        assert status == 0, output
+        assert g.succeed("readlink -e /run/current-system").strip() == refused
+        status, output = deploy("switch g")
+        assert status == 1, output
+        assert "cannot take the switch lock" in output, output
+        record = records()[-1]
+        assert (record["outcome"], record["unit"]["exitStatus"]) == ("failed", 1), record
+        assert target.succeed("readlink /var/lib/microvms/g/current").strip() == "/root/runners/activation-fails"
         assert_no_unit(target)
 
     with subtest("a guest switch that stops a lingering user's manager in the guest fails the run"):
