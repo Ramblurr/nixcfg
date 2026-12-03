@@ -47,6 +47,13 @@ let
       systemd-run --wait --collect --unit=doomed false || exit 4
     '';
     stopsManager = system "stops-manager" "systemctl stop user@1000.service";
+    heldManager = system "held-manager" ''
+      mkdir -p /run/systemd/system/user@1000.service.d
+      printf '[Unit]\nWants=gate.service\nAfter=gate.service\n' > /run/systemd/system/user@1000.service.d/gate.conf
+      systemctl daemon-reload
+      systemctl stop user@1000.service
+      systemctl start --no-block user@1000.service
+    '';
     refusesSwitch = system "refuses-switch" ''
       [ "$1" != switch ] || { echo "cannot take the switch lock" >&2; exit 1; }
     '';
@@ -133,6 +140,11 @@ let
     esac
   '';
 
+  sshProbe = pkgs.writeShellScriptBin "ssh" ''
+    printf '%s\n' "$*" >> /tmp/ssh.log
+    exec ${pkgs.openssh}/bin/ssh "$@"
+  '';
+
   extraDependencies =
     builtins.attrValues systems
     ++ lib.concatMap (g: [
@@ -177,6 +189,10 @@ pkgs.testers.runNixOSTest {
       systemd.services.victim = {
         wantedBy = [ "multi-user.target" ];
         serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+      };
+      systemd.services.gate.serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${pkgs.bash}/bin/bash -c 'while [ ! -e /run/gate-open ]; do ${pkgs.coreutils}/bin/sleep 0.2; done'";
       };
       systemd.services."microvm@" = {
         serviceConfig = {
@@ -223,7 +239,7 @@ pkgs.testers.runNixOSTest {
         deployer.succeed(f"cat > /root/targets/{name}.json <<'EOF'\n{json.dumps(body)}\nEOF")
 
     def deploy(args, background=False):
-        command = f"cd /root/work && T3CODE_THREAD_ID=vm PATH=${fakeNix}/bin:$PATH deploy {args} --direct --reason 'vm test'"
+        command = f"cd /root/work && T3CODE_THREAD_ID=vm PATH=${fakeNix}/bin:${sshProbe}/bin:$PATH deploy {args} --direct --reason 'vm test'"
         if background:
             deployer.succeed(f"({command} > /tmp/background.log 2>&1; echo $? > /tmp/background.exit) > /dev/null 2>&1 < /dev/null &")
             return None
@@ -348,6 +364,29 @@ pkgs.testers.runNixOSTest {
         assert "stopped units: user@1000.service" in output, output
         assert records()[-1]["checks"]["stoppedUnits"] == ["user@1000.service"], records()[-1]
         target.succeed("systemctl start user@1000.service")
+
+    with subtest("a lingering user's manager whose start waits on a queued job is not a stopped manager"):
+        target.wait_for_unit("user@1000.service")
+        deployer.succeed("rm -f /tmp/ssh.log")
+        use_target("target", targets["heldManager"])
+        deploy("test target", background=True)
+        target.wait_until_succeeds("systemctl show -p Job --value user@1000.service | grep -q .", timeout=120)
+        assert target.succeed("systemctl show -p ActiveState --value user@1000.service").strip() == "inactive"
+        reads = int(deployer.succeed("grep -c systemd/linger /tmp/ssh.log").strip())
+        deployer.wait_until_succeeds(
+            f"! pgrep -f 'nixcfg[.]deploy[.]main' || [ $(grep -c systemd/linger /tmp/ssh.log) -ge {reads + 2} ]", timeout=120)
+        target.succeed("touch /run/gate-open")
+        deployer.wait_until_succeeds("! pgrep -f 'nixcfg[.]deploy[.]main'", timeout=180)
+        output = deployer.succeed("cat /tmp/background.log")
+        print(output)
+        assert "result    succeeded" in output, output
+        assert "no new failed, stopped or broken units" in output, output
+        assert records()[-1]["checks"]["stoppedUnits"] == [], records()[-1]
+        target.succeed(
+            "systemctl is-active user@1000.service",
+            "rm -r /run/systemd/system/user@1000.service.d /run/gate-open",
+            "systemctl daemon-reload",
+        )
 
     with subtest("a guest rollback restarts onto the pinned runner, a repeat does nothing, and another guest's answer counts for nothing"):
         running = target.succeed("readlink -e /run/current-system").strip()

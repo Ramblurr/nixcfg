@@ -48,7 +48,8 @@
 (def ^:private rewrite
   "Maps a machine's paths into its directory `$W/m/$m`, undoing the map of the machine a script came through."
   (let [paths {"/run/" "run/" "/nix/var/nix/profiles/" "profiles/" "/nix/var/nixcfg-deploy/" "deploy/"
-               "/proc/sys/kernel/random/boot_id" "boot_id" "/proc/sys/kernel/hostname" "hostname"}]
+               "/proc/sys/kernel/random/boot_id" "boot_id" "/proc/sys/kernel/hostname" "hostname"
+               "/var/lib/systemd/linger/" "linger/"}]
     (str "sed \""
          (str/join (for [[real mapped] paths] (str "s#$W/m/[^/]*/" mapped "#" real "#g; ")))
          (str/join (for [[real mapped] paths] (str "s#" real "#$W/m/$m/" mapped "#g; ")))
@@ -62,6 +63,7 @@
                      "echo \"ssh $host $*\" >> $W/log\n"
                      "[ ! -e $W/hang-$host ] || { trap '' TERM; exec sleep 600; }\n"
                      "n=$(cat $W/down-$host 2>/dev/null || echo 0)\n"
+                     "case \"$*\" in *\"$(cat $W/down-$host-when 2>/dev/null)\"*) ;; *) n=0;; esac\n"
                      "if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > $W/down-$host; exit 255; fi\n"
                      "case $host in *-lan) m=${host%-lan};; *) m=$host;; esac\n"
                      "export MACHINE=$m PATH=$W/remote-bin:$PATH\n"
@@ -135,6 +137,8 @@
         "    *) printf 'ActiveState=failed\\nResult=exit-code\\nExecMainStatus=%s\\n' \"$(cat $d/status)\";;\n"
         "  esac\n"
         "}\n"
+        "case \"$1 $2 $3 $4 $5\" in 'show -p '*' --value user@'*)\n"
+        "  f=$W/m/$MACHINE/managers/$5; [ -e $f ] || f=/dev/null; sed -n \"s/^$3=//p\" $f; exit 0;; esac\n"
         "case \"$1 $2 $3\" in\n"
         "'show -p Id,LoadState,ActiveState,SubState') shift 4; for u; do printf 'Id=%s\\nLoadState=not-found\\nActiveState=inactive\\nSubState=dead\\n\\n' \"$u\"; done;;\n"
         "'show -p '*)\n"
@@ -323,16 +327,18 @@
 
 (defn start
   "Starts the `deploy` command in the world's checkout, or `dir`, without waiting for it, in a
-  process group of its own. With `window-ms`, runs it from source with that SSH reconnect window.
+  process group of its own. With `window-ms` or `settle-ms`, runs it from source with that SSH reconnect
+  window or verify settle time.
   With `tty?`, runs it on a terminal of its own, as a person at a terminal would; `stdin?` keeps
   its input open, as `:in` of what it returns, for typing at that terminal. With `out-file` and
   `err-file`, its output goes to those files as it comes, not to `:out` and `:err` of its result; with
   `tty?`, all it prints goes to `out-file`."
-  [w args & {:keys [env window-ms tty? dir stdin? out-file err-file]}]
-  (let [argv (concat (if window-ms
+  [w args & {:keys [env window-ms settle-ms tty? dir stdin? out-file err-file]}]
+  (let [argv (concat (if (or window-ms settle-ms)
                        ["bb" "--config" "/dev/null" "--classpath" classpath "-e"
                         (str "(require 'nixcfg.deploy.main)"
-                             "(alter-var-root #'nixcfg.deploy.remote/reconnect-ms (constantly " window-ms "))"
+                             (when window-ms (str "(alter-var-root #'nixcfg.deploy.remote/reconnect-ms (constantly " window-ms "))"))
+                             (when settle-ms (str "(alter-var-root #'nixcfg.deploy.engine/settle-ms (constantly " settle-ms "))"))
                              "(apply nixcfg.deploy.main/-main *command-line-args*)")]
                        [(System/getenv "DEPLOY")])
                      args)

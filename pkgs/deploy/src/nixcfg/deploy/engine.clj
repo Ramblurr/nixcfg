@@ -79,14 +79,20 @@
   (str "ssh -n -o BatchMode=yes -o ConnectTimeout=5 " (q (str "root@" (get-in target [:guest :vsock]))) " "
        (q (str "[ \"$(cat /proc/sys/kernel/hostname)\" = " (q (:name target)) " ] && " cmd))))
 
+(defn- guest-read-cmd
+  "Returns shell for the VM host that runs `cmd` in guest `target` when it answers as itself, prints
+  `<prefix>answers-as:<host name>` when another guest answers at its address, and nothing when none does."
+  [target cmd prefix]
+  (str "ssh -n -o BatchMode=yes -o ConnectTimeout=5 " (q (str "root@" (get-in target [:guest :vsock]))) " "
+       (q (str "h=$(cat /proc/sys/kernel/hostname); if [ \"$h\" = " (q (:name target)) " ]; "
+               "then " cmd "; else echo \"" prefix "answers-as:$h\"; fi"))
+       " 2>/dev/null"))
+
 (defn- guest-system-cmd
   "Returns shell for the VM host that prints the system guest `target` runs, `answers-as:<host name>`
   when another guest answers at its address, or nothing when none does."
   [target]
-  (str "ssh -n -o BatchMode=yes -o ConnectTimeout=5 " (q (str "root@" (get-in target [:guest :vsock]))) " "
-       (q (str "h=$(cat /proc/sys/kernel/hostname); if [ \"$h\" = " (q (:name target)) " ]; "
-               "then readlink -e /run/current-system; else echo \"answers-as:$h\"; fi"))
-       " 2>/dev/null"))
+  (guest-read-cmd target "readlink -e /run/current-system" ""))
 
 (defn- rollback-script
   "Moves the runner links from `from` to `to` once `to` can boot a system. First saves the pin on the
@@ -174,22 +180,29 @@
 (def ^:private boot-id-file "/proc/sys/kernel/random/boot_id")
 
 (def ^:private managers-cmd
-  "Shell that prints `ok`, then ` user@<uid>.service=<state>` for the user manager of each lingering user."
+  "Shell that prints `ok`, then ` user@<uid>.service=<ActiveState>/<Job>` for the user manager of each
+  lingering user. `Job` is the id of its queued or running job, or empty."
   (str "{ printf ok; for f in /var/lib/systemd/linger/*; do [ -e \"$f\" ] || continue; "
        "u=$(id -u -- \"${f##*/}\" 2>/dev/null) || continue; "
-       "printf ' user@%s.service=%s' \"$u\" \"$(systemctl is-active \"user@$u.service\")\"; done; }"))
+       "printf ' user@%s.service=%s/%s' \"$u\" \"$(systemctl show -p ActiveState --value \"user@$u.service\")\" "
+       "\"$(systemctl show -p Job --value \"user@$u.service\")\"; done; }"))
 
 (defn- parse-managers
-  "Returns the `{unit state}` of the user managers [[managers-cmd]] printed as `text`, or nil when it
-  did not run."
+  "Returns the `{unit {:active :job}}` of the user managers [[managers-cmd]] printed as `text`, or nil
+  when it did not run."
   [text]
   (when (str/starts-with? (str text) "ok")
-    (into {} (for [kv (rest (str/split text #" ")) :let [[u s] (str/split kv #"=" 2)]] [u s]))))
+    (into {} (for [kv (rest (str/split text #" "))
+                   :let [[u s] (str/split kv #"=" 2)
+                         [active job] (str/split (str s) #"/" 2)]]
+               [u {:active active :job (not-empty job)}]))))
 
 (defn snapshot
-  "Reads the systems and units of `target`'s machine, and as `:managers` the states of the user managers
-  of lingering users where the target's system runs, in a guest only when it answers as itself. With
-  `out`, also reads whether booting `out` needs a reboot. Throws when the units cannot be read."
+  "Reads the systems and units of `target`'s machine, and as `:managers` the user managers of lingering
+  users where the target's system runs. A guest's running system and managers come from one read, only
+  when it answers as itself; a guest whose service is not active runs none. `:managers` is nil when
+  they cannot be read. With `out`, also reads whether booting `out` needs a reboot. Throws when the
+  units cannot be read."
   [conn target out]
   (let [paths (if (guest? target)
                 (into {[:runner :pin]   (str "cat " (q (str (state-dir target) "/rollback-pin")) " 2>/dev/null")
@@ -205,8 +218,11 @@
                                               (str "printf '" (str/join "." (map name path)) "=%s\\n' \"$(" cmd ")\"\n")))
                                   (when (guest? target)
                                     (str "vm=$(systemctl is-active " (guest-service target) "); printf 'vm=%s\\n' \"$vm\"\n"
-                                         "[ \"$vm\" != active ] || printf 'current=%s\\n' \"$(" (guest-system-cmd target) ")\"\n"
-                                         "[ \"$vm\" != active ] || printf 'managers=%s\\n' \"$(" (guest-cmd target managers-cmd) ")\"\n"))
+                                         "if [ \"$vm\" = active ]; then "
+                                         (guest-read-cmd target (str "printf 'current=%s\\n' \"$(readlink -e /run/current-system)\"; "
+                                                                     "printf 'managers=%s\\n' \"$(" managers-cmd ")\"")
+                                                         "current=")
+                                         "; else echo managers=ok; fi\n"))
                                   (when-not (guest? target)
                                     (str "printf 'managers=%s\\n' \"$(" managers-cmd ")\"\n"))
                                   (when out
@@ -261,9 +277,11 @@
 
 (defn stopped-managers
   "Returns the user managers that are active in `before` and inactive or failed in `after`, both
-  `{unit state}` as [[snapshot]] reads them. A manager not in `after` is not flagged."
+  `{unit {:active}}` as [[snapshot]] reads them. A manager not in `after` is not flagged."
   [before after]
-  (sort (for [[u s] before :when (and (= "active" s) (#{"inactive" "failed"} (get after u)))] u)))
+  (sort (for [[u s] before
+              :when (and (= "active" (:active s)) (#{"inactive" "failed"} (get-in after [u :active])))]
+          u)))
 
 (defn verify-failures
   "Returns a line for each expectation the snapshot `after` does not meet."
@@ -565,19 +583,31 @@
       (say "activate" (seconds start))
       state)))
 
+(def settle-ms
+  "How long verify waits for units and user managers to settle and for the user managers to be read."
+  90000)
+
+(defn- settling?
+  "Returns whether snapshot `snap` must be taken again: a unit that ran `before` is in transition, a user
+  manager active `before` is in transition or has a job, the user managers cannot be read, or a running
+  guest does not answer."
+  [target before snap]
+  (or (some #(transitional (get-in snap [:units % :active]))
+            (for [[u s] (:units before) :when (= "running" (:sub s))] u))
+      (some #(let [{:keys [active job]} (get-in snap [:managers %])] (or job (transitional active)))
+            (for [[u s] (:managers before) :when (= "active" (:active s))] u))
+      (and (nil? (:answers-as snap))
+           (or (nil? (:managers snap))
+               (and (guest? target) (= "active" (:vm snap)) (nil? (:current snap)))))))
+
 (defn- settled-snapshot
-  "Snapshots until units that ran before settle and a running guest answers, up
-  to 90 s. Returns the last snapshot with the units of the others as `:earlier`."
+  "Snapshots until nothing is [[settling?]], up to [[settle-ms]]. Returns the last snapshot with the
+  units of the others as `:earlier`."
   [conn target out before]
-  (let [deadline (+ (remote/now-ms) 90000)]
+  (let [deadline (+ (remote/now-ms) settle-ms)]
     (loop [earlier []]
       (let [snap (snapshot conn target out)]
-        (if (and (< (remote/now-ms) deadline)
-                 (or (some #(transitional (get-in snap [:units % :active]))
-                           (for [[u s] (:units before) :when (= "running" (:sub s))] u))
-                     (some #(transitional (get-in snap [:managers %]))
-                           (for [[u s] (:managers before) :when (= "active" s)] u))
-                     (and (guest? target) (= "active" (:vm snap)) (nil? (:current snap)) (nil? (:answers-as snap)))))
+        (if (and (< (remote/now-ms) deadline) (settling? target before snap))
           (do (Thread/sleep 3000) (recur (conj earlier (:units snap))))
           (assoc snap :earlier earlier))))))
 
@@ -593,7 +623,7 @@
   "Checks the machine after the activation against `before`. A host's stopped units come from the
   activation's output `lines`; without them that check is incomplete, which never fails the run.
   A user manager of a lingering user that the change stopped is a stopped unit, in a guest named
-  `<guest>/user@<uid>.service`."
+  `<guest>/user@<uid>.service`; when the managers cannot be read, the `userManagers` check is incomplete."
   [conn target action before extra lines {:keys [say]} update!]
   (update! assoc :reached "verify")
   (let [host?    (not (guest? target))
@@ -601,15 +631,17 @@
         after    (settled-snapshot conn target (when (#{"switch" "boot" "rollback"} action) out) before)
         stopped  (cond (not host?) #{} lines (left-stopped lines))
         units    (merge (:units after) (shown-units conn (remove (:units after) stopped)))
-        managers (cond->> (stopped-managers (:managers before) (:managers after))
-                   (not host?) (map #(str (:name target) "/" %)))
+        managers (when (and (:managers before) (:managers after))
+                   (cond->> (stopped-managers (:managers before) (:managers after))
+                     (not host?) (map #(str (:name target) "/" %))))
         sockets  (when (seq stopped)
                    (json/parse-string (remote/exec! conn "systemctl list-sockets --all --output=json") true))
         checks   (cond-> (assoc (unit-checks (:units before) units (or stopped #{}) sockets (:earlier after))
                                 :rebootPending (boolean (and host? (#{"switch" "boot" "rollback"} action) (:reboot? after)))
                                 :incomplete [])
-                   (nil? stopped) (assoc :stoppedUnits nil :incomplete ["stoppedUnits"])
-                   (seq managers) (update :stoppedUnits #(sort (distinct (concat % managers)))))
+                   (nil? stopped)  (assoc :stoppedUnits nil :incomplete ["stoppedUnits"])
+                   (nil? managers) (update :incomplete conj "userManagers")
+                   (seq managers)  (update :stoppedUnits #(sort (distinct (concat % managers)))))
         diff     (if (and (= action "rollback") (not host?))
                    (changes conn (get-in before [:runner :toplevel]) (get-in after [:runner :toplevel]) false)
                    (when-not (= action "dry-activate") (changes conn (:current before) out false)))
@@ -625,8 +657,9 @@
     (when (empty? failures)
       (say "verify" (str (str/join ", " (map (comp path-names first) (get-in expectations [(if host? :host :guest) action])))
                          " as expected"))
-      (say "verify" (if stopped "no new failed, stopped or broken units" "no new failed or broken units")))
+      (say "verify" (if (empty? (:incomplete checks)) "no new failed, stopped or broken units" "no new failed or broken units")))
     (when-not stopped (say "verify" "stopped units unknown: journal unavailable"))
+    (when-not managers (say "verify" (str "user managers unknown: cannot read them on " (if host? (:machine target) (:name target)))))
     (doseq [c diff] (say "changes" c))
     (when (:rebootPending checks) (say "reboot" "needed for the new kernel"))
     (when (seq failures) (fail "failed" (first failures)))))

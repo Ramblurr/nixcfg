@@ -66,15 +66,15 @@
                          "run-u12.service" ["loaded" "failed" "failed"]})
                  [] []))))
 
+(defn- managers [m] (update-vals m (fn [active] {:active active :job nil})))
+
 (deftest flags-user-managers-the-change-stopped
   (is (= ["user@1000.service" "user@3100.service"]
-         (engine/stopped-managers {"user@3100.service" "active" "user@1000.service" "active" "user@1001.service" "active"}
-                                  {"user@3100.service" "inactive" "user@1000.service" "failed" "user@1001.service" "active"})))
+         (engine/stopped-managers (managers {"user@3100.service" "active" "user@1000.service" "active" "user@1001.service" "active"})
+                                  (managers {"user@3100.service" "inactive" "user@1000.service" "failed" "user@1001.service" "active"}))))
   (testing "a manager inactive before, starting again, or no longer lingering is not flagged"
-    (is (= [] (engine/stopped-managers {"user@1000.service" "inactive" "user@1001.service" "active" "user@1002.service" "active"}
-                                       {"user@1000.service" "inactive" "user@1001.service" "activating"}))))
-  (testing "managers that cannot be read after the change are not flagged"
-    (is (= [] (engine/stopped-managers {"user@3100.service" "active"} nil)))))
+    (is (= [] (engine/stopped-managers (managers {"user@1000.service" "inactive" "user@1001.service" "active" "user@1002.service" "active"})
+                                       (managers {"user@1000.service" "inactive" "user@1001.service" "activating"}))))))
 
 (deftest plans-each-action
   (is (= [:hot-switch :install] (engine/plan {:name "g" :kind "guest" :activation "microvm-hot"} "switch")))

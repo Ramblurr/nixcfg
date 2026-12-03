@@ -1318,6 +1318,38 @@
           (is (= {:outcome "unknown" :systems {:after {:current (world current) :runner {:current runner-b :old runner-a}}}}
                  (select-keys (first (world/records w)) [:outcome :systems]))))))))
 
+(defn- stops-guest-manager-unread!
+  "Makes root linger in guest `g` with its manager active, and the guest's test switch stop that manager,
+  after which the guest does not answer the next `misses` reads of its managers."
+  [w sys-b misses]
+  (let [vm (fs/path w "m" "vm-g")]
+    (fs/create-dirs (fs/path vm "linger"))
+    (spit (str (fs/path vm "linger" "root")) "")
+    (fs/create-dirs (fs/path vm "managers"))
+    (spit (str (fs/path vm "managers" "user@0.service")) "ActiveState=active\nJob=\n")
+    (world/system! w (str (fs/file-name sys-b))
+                   :sh (str "printf 'ActiveState=inactive\\nJob=\\n' > $W/m/vm-g/managers/user@0.service\n"
+                            "echo " misses " > $W/down-vm-g; echo linger > $W/down-vm-g-when"))))
+
+(deftest reads-a-guest-user-managers-again-until-they-answer
+  (testing "a read that fails once is read again"
+    (let [{:keys [w sys-b]} (guest-world)]
+      (stops-guest-manager-unread! w sys-b 1)
+      (let [{:keys [exit lines]} (world/deploy w (into ["test" "g"] direct) :env as-agent)]
+        (is (= 1 exit) (str/join "\n" lines))
+        (is (= "stopped units: g/user@0.service" (line lines "error")))
+        (is (= {:stoppedUnits ["g/user@0.service"] :incomplete []}
+               (select-keys (:checks (first (world/records w))) [:stoppedUnits :incomplete]))))))
+  (testing "managers that never answer leave the check incomplete"
+    (let [{:keys [w sys-b]} (guest-world)]
+      (stops-guest-manager-unread! w sys-b 1000)
+      (let [{:keys [exit lines]} (world/deploy w (into ["test" "g"] direct) :env as-agent :settle-ms 4000)
+            verify (filter #(str/starts-with? % "verify ") lines)]
+        (is (= 1 exit) (str/join "\n" lines))
+        (is (some #{"verify    user managers unknown: cannot read them on g"} verify) (str/join "\n" lines))
+        (is (not-any? #(str/includes? % "no new failed") verify))
+        (is (= ["userManagers"] (get-in (first (world/records w)) [:checks :incomplete])))))))
+
 (deftest infers-no-failure-before-activation-when-it-recovers-a-run
   (let [{:keys [w new]} (world-with)
         dir   (fs/path w "state" "nixcfg-deploy" "direct")
