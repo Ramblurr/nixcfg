@@ -5,7 +5,7 @@
  queue PAUSED frozen 8m·runner idle·nixbot ?·serve ok·sweep 3m·as of 4s
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  IN FLIGHT
-   ⏸ parked: landings wait while the queue is paused
+   ⏸ queue paused: frozen · frozen for maintenance
    nothing in flight
 
  FLEET   22 machines, alphabetical · ↳ guest · ✓age of last deploy · ↓n behind m

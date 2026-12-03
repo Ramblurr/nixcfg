@@ -219,3 +219,12 @@
             (str/includes? (text (probe true 45)) "nixbot ? ok 45m ago")
             (str/includes? old "nixbot ? ok 1h ago")
             (str/includes? old "nixbot ok")]))))
+
+(deftest in-flight-says-why-the-queue-is-paused-and-what-the-runner-reports
+  (let [ui     (assoc base-ui :size [120 40])
+        paused (plain needs ui (now-of needs 4))
+        state  (assoc-in (:state calm) [:health :runner] {:state "degraded" :detail "push to origin failed"})
+        runner (plain state (:events calm) ui (now-of calm 4))]
+    (is (= [true true]
+           [(str/includes? paused "⏸ queue paused: frozen · frozen for maintenance")
+            (str/includes? runner "runner degraded: push to origin failed")]))))

@@ -519,8 +519,12 @@
                           (when (:landing state) "one landing at a time")
                           (when (seq (:waiting state)) (str (count (:waiting state)) " waiting"))
                           (when (seq (:deploys state)) (str (count (:deploys state)) " deploying")))]
-                 (when (get-in state [:health :queue :paused])
-                   [(str "   " (paint ctx :warn "⏸ parked: landings wait while the queue is paused" :bold true))])
+                 (when-let [{:keys [reason detail]} (get-in state [:health :queue :paused])]
+                   [(str "   " (paint ctx :warn (str "⏸ queue paused: " (trunc reason 24)) :bold true)
+                         (when detail (paint ctx :warn (str " · " (trunc detail (max 0 (- (:w ctx) 48)))))))])
+                 (when-let [detail (get-in state [:health :runner :detail])]
+                   [(str "   " (paint ctx :dim (str "runner " (trunc (get-in state [:health :runner :state]) 12) ": "
+                                                (trunc detail (max 0 (- (:w ctx) 30))))))])
                  (if (empty? items)
                    [(str "   " (paint ctx :dim "nothing in flight"))]
                    (mapcat (fn [item] (case (:kind item)

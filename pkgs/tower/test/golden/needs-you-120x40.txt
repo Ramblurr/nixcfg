@@ -5,7 +5,7 @@
  queue PAUSED frozen 8m ago · runner idle · nixbot ? · serve ok 21ms · sweep 3m ago · main @ 7026572 · as of 4s ago
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  IN FLIGHT
-   ⏸ parked: landings wait while the queue is paused
+   ⏸ queue paused: frozen · frozen for maintenance
    nothing in flight
 
  FLEET   22 machines, alphabetical · ↳ guest · ✓age of last deploy · ↓n behind main · ↻ reboot pending
