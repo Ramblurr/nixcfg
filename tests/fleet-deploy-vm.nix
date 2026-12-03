@@ -59,6 +59,11 @@ let
     '';
     stopsGuestManager = system "stops-guest-manager" "systemctl stop user@1001.service";
     failsGuestUnit = system "fails-guest-unit" "systemctl start guest-doomed.service || true";
+    stopsGuestWeb = system "stops-guest-web" "systemctl stop guest-web.service";
+    timerFails = system "timer-fails" ''
+      systemctl start guest-backup.timer
+      until systemctl is-failed -q guest-backup.service; do sleep 0.2; done
+    '';
   };
 
   guestTarget =
@@ -112,7 +117,11 @@ let
     installFails = guestTarget "install-fails" systems.activationFails { installs = false; };
     stopsGuestManager = guestTarget "stops-guest-manager" systems.stopsGuestManager { };
     failsGuestUnit = guestTarget "fails-guest-unit" systems.failsGuestUnit { };
+    stopsGuestWeb = guestTarget "stops-guest-web" systems.stopsGuestWeb { };
+    timerFails = guestTarget "timer-fails" systems.timerFails { };
   };
+
+  nixosTarget = nodes: guestTarget "nixos" nodes.g.system.build.toplevel { };
 
   target = name: system: {
     schema = 1;
@@ -156,6 +165,15 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "fleet-deploy";
+  defaults =
+    { config, nodes, ... }:
+    lib.mkIf (config.networking.hostName != "g") {
+      system.extraDependencies = [
+        (nixosTarget nodes).guest.switch.out
+        (nixosTarget nodes).guest.install.out
+      ];
+      environment.etc."nixos-guest-target.json".text = builtins.toJSON (nixosTarget nodes);
+    };
   nodes = {
     deployer = {
       environment.systemPackages = [
@@ -199,7 +217,20 @@ pkgs.testers.runNixOSTest {
       systemd.services."microvm@" = {
         serviceConfig = {
           WorkingDirectory = "/var/lib/microvms/%i";
-          ExecStartPre = pkgs.writeShellScript "set-booted" ''ln -sfn "$(readlink current)" booted'';
+          ExecStartPre = [
+            (pkgs.writeShellScript "set-booted" ''ln -sfn "$(readlink current)" booted'')
+            (pkgs.writeShellScript "reboot-guest" ''
+              [ -e /run/reboot-guest ] || exit 0
+              rm /run/reboot-guest
+              ssh() { ${pkgs.openssh}/bin/ssh -n -o ConnectTimeout=2 root@g "$@"; }
+              old=$(ssh cat /proc/sys/kernel/random/boot_id)
+              ssh systemctl --no-block reboot || true
+              until new=$(ssh cat /proc/sys/kernel/random/boot_id) && [ "$new" != "$old" ]; do
+                ${pkgs.coreutils}/bin/sleep 1
+              done
+            '')
+          ];
+          TimeoutStartSec = 300;
           ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
         };
       };
@@ -208,6 +239,7 @@ pkgs.testers.runNixOSTest {
       services.openssh.enable = true;
       users.users.root.openssh.authorizedKeys.keys = [ sshKeys.snakeOilEd25519PublicKey ];
       system.extraDependencies = extraDependencies;
+      boot.loader.grub.enable = false;
       users.users.guestling = {
         isNormalUser = true;
         uid = 1001;
@@ -216,6 +248,32 @@ pkgs.testers.runNixOSTest {
       systemd.services.guest-doomed.serviceConfig = {
         Type = "oneshot";
         ExecStart = "${pkgs.coreutils}/bin/false";
+      };
+      systemd.services.guest-web = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+      };
+      systemd.services.guest-backup.serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${pkgs.coreutils}/bin/false";
+      };
+      systemd.timers.guest-backup.timerConfig.OnActiveSec = "1s";
+      systemd.services."worker@".serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+      systemd.services."worker@hourly" = {
+        overrideStrategy = "asDropin";
+        wantedBy = [ "multi-user.target" ];
+      };
+      systemd.services.boot-doomed = {
+        wantedBy = [ "multi-user.target" ];
+        unitConfig.ConditionPathExists = "/var/lib/doom-boot";
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = pkgs.writeShellScript "boot-doomed" "${pkgs.coreutils}/bin/sleep 20; exit 1";
+        };
+      };
+      specialisation.daily.configuration.systemd.services."worker@daily" = {
+        overrideStrategy = "asDropin";
+        wantedBy = [ "multi-user.target" ];
       };
     };
   };
@@ -226,6 +284,7 @@ pkgs.testers.runNixOSTest {
     targets = json.loads('${builtins.toJSON (lib.mapAttrs (_: target "target") systems)}')
     guest_targets = json.loads('${builtins.toJSON guestTargets}')
 
+    g.start(allow_reboot=True)
     start_all()
     target.wait_for_unit("sshd.service")
     target.wait_for_unit("victim.service")
@@ -494,5 +553,65 @@ pkgs.testers.runNixOSTest {
         target.fail("systemctl cat guest-doomed.service")
         assert target.succeed("readlink /var/lib/microvms/g/current").strip() == "/root/runners/fails-guest-unit"
         g.succeed("systemctl reset-failed guest-doomed.service")
+
+    with subtest("a guest switch that removes a template instance and keeps the template succeeds"):
+        g.succeed(
+            "ln -sfn $(readlink -f /run/booted-system) /run/current-system",
+            "/run/booted-system/specialisation/daily/bin/switch-to-configuration test",
+        )
+        g.succeed("systemctl is-active worker@daily.service worker@hourly.service")
+        use_target("g", json.loads(deployer.succeed("cat /etc/nixos-guest-target.json")))
+        status, output = deploy("switch g")
+        assert status == 0, output
+        assert "stopping the following units: worker@daily.service" in output, output
+        assert "no new failed, stopped or broken units" in output, output
+        assert records()[-1]["checks"]["stoppedUnits"] == [], records()[-1]
+        assert g.succeed("systemctl show -p LoadState,ActiveState worker@daily.service").split() == ["LoadState=loaded", "ActiveState=inactive"], "the template still loads the removed instance"
+        g.succeed("systemctl is-active worker@hourly.service")
+
+    with subtest("a long-running guest service the activation stops without a stop line fails the run"):
+        use_target("g", guest_targets["stopsGuestWeb"])
+        status, output = deploy("switch g")
+        assert status == 1, output
+        assert "stopping the following units" not in output, output
+        assert "stopped units: g/guest-web.service" in output, output
+        assert records()[-1]["checks"]["stoppedUnits"] == ["g/guest-web.service"], records()[-1]
+        g.succeed("systemctl start guest-web.service")
+
+    with subtest("a guest boot judges none of the old boot's units"):
+        use_target("g", guest_targets["timerFails"])
+        status, output = deploy("boot g")
+        assert status == 0, output
+        assert "guest units not checked: boot starts nothing in g" in output, output
+        checks = records()[-1]["checks"]
+        assert not any(u.startswith("g/") for k in ["newFailedUnits", "stoppedUnits", "badLoadStates"] for u in checks[k]), checks
+        assert checks["incomplete"] == [], checks
+        assert g.succeed("systemctl show -p ActiveState --value guest-backup.service").strip() == "failed"
+        assert target.succeed("readlink /var/lib/microvms/g/current").strip() == "/root/runners/timer-fails"
+        g.succeed("systemctl stop guest-backup.timer", "systemctl reset-failed guest-backup.service")
+
+    with subtest("a guest restart judges the new boot once it has finished starting, not once the guest answers"):
+        system = g.succeed("readlink -f /run/booted-system").strip()
+        boot = g.succeed("cat /proc/sys/kernel/random/boot_id").strip()
+        for runner in ["reboot-a", "reboot-b"]:
+            target.succeed(
+                f"mkdir -p /root/runners/{runner}/bin",
+                f"echo 'exec qemu -append \"init={system}/init\"' > /root/runners/{runner}/bin/microvm-run",
+            )
+        target.succeed(
+            "cd /var/lib/microvms/g && rm -f rollback-pin && ln -sfnT /root/runners/reboot-b current && ln -sfnT /root/runners/reboot-a old",
+            "touch /run/reboot-guest",
+        )
+        g.succeed("touch /var/lib/doom-boot")
+        use_target("g", guest_targets["timerFails"])
+        status, output = deploy("rollback g")
+        g.connected = False
+        g.wait_for_unit("multi-user.target")
+        assert g.succeed("cat /proc/sys/kernel/random/boot_id").strip() != boot, "the rollback restarted the guest"
+        assert status == 1, output
+        assert "error     new failed units: g/boot-doomed.service" in output, output
+        checks = records()[-1]["checks"]
+        assert (checks["newFailedUnits"], checks["incomplete"]) == (["g/boot-doomed.service"], []), checks
+        g.succeed("rm /var/lib/doom-boot", "systemctl reset-failed boot-doomed.service")
   '';
 }

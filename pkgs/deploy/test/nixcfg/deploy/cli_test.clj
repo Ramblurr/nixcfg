@@ -263,28 +263,43 @@
       (is (= 0 exit) (str/join "\n" lines))
       (is (nil? (line lines "approval")) "it asks for nothing; the machine's key touch is the check"))))
 
+(def ^:private web-running (assoc world/healthy "web.service" ["loaded" "active" "running"]))
+
 (deftest fails-a-switch-that-breaks-units
   (doseq [[label opts expected]
           [["a unit file turned bad"
-            {:units (assoc world/healthy "user@3007.service" ["bad-setting" "active" "running"])}
+            {:units (assoc web-running "user@3007.service" ["bad-setting" "active" "running"])}
             "bad unit files: user@3007.service"]
-           ["a running unit the switch stopped"
-            {:lines ["stopping the following units: user@3007.service"]
-             :units (assoc world/healthy "user@3007.service" ["loaded" "inactive" "dead"])}
-            "stopped units: user@3007.service"]]]
+           ["a running unit the change stopped, with no stop line, that the new system still wants"
+            {:units (assoc world/healthy "web.service" ["loaded" "inactive" "dead"])}
+            "stopped units: web.service"]]]
     (testing label
-      (let [{:keys [w]} (world-with :new-opts opts)
-            {:keys [exit lines]} (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent)]
-        (is (= 1 exit))
-        (is (= expected (line lines "error")))
-        (is (= "failed" (:outcome (first (world/records w)))))))))
+      (let [{:keys [w]} (world-with :units web-running :new-opts opts)]
+        (world/shown! w "t-peirce" {"web.service" {"UnitFileState" "enabled"}})
+        (let [{:keys [exit lines]} (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent)]
+          (is (= 1 exit))
+          (is (= expected (line lines "error")))
+          (is (= "failed" (:outcome (first (world/records w))))))))))
+
+(deftest takes-no-intended-removal-for-a-stopped-unit
+  (doseq [[label states] [["a removed template instance" {"web.service" {"UnitFileState" "static"}}]
+                          ["a unit the new system no longer has" {"web.service" {"LoadState" "not-found"}}]
+                          ["a unit wanted only by a stopped unit" {"web.service" {"UnitFileState" "static" "WantedBy" "gone.service"}}]]]
+    (testing label
+      (let [{:keys [w]} (world-with :units web-running
+                                    :new-opts {:lines ["stopping the following units: web.service"]
+                                               :units (assoc world/healthy "web.service" ["loaded" "inactive" "dead"])})]
+        (world/shown! w "t-peirce" states)
+        (let [{:keys [exit lines]} (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent)]
+          (is (= 0 exit) (str/join "\n" lines))
+          (is (some #{"verify    no new failed, stopped or broken units"} lines) (str/join "\n" lines)))))))
 
 (deftest ignores-a-stop-that-a-live-socket-undoes
-  (let [{:keys [w]} (world-with :new-opts {:lines ["stopping the following units: cups.service"]
-                                           :units (assoc world/healthy
+  (let [{:keys [w]} (world-with :units (assoc world/healthy "cups.service" ["loaded" "active" "running"])
+                                :new-opts {:units (assoc world/healthy
                                                          "cups.service" ["loaded" "inactive" "dead"]
                                                          "cups.socket" ["loaded" "active" "listening"])})]
-    (spit (str (fs/path w "m" "t-peirce" "sockets.json")) "[{\"unit\":\"cups.socket\",\"activates\":\"cups.service\"}]")
+    (world/shown! w "t-peirce" {"cups.service" {"UnitFileState" "enabled" "TriggeredBy" "cups.socket"}})
     (is (= 0 (:exit (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent))))))
 
 (deftest rides-out-ssh-drops
@@ -912,12 +927,13 @@
     (is (= "new failed units: web.service" (line lines "error")))))
 
 (deftest needs-a-listening-socket-to-excuse-a-stopped-service
-  (let [{:keys [w]} (world-with :new-opts {:lines ["stopping the following units: cups.service"
+  (let [{:keys [w]} (world-with :units (assoc world/healthy "cups.service" ["loaded" "active" "running"])
+                                :new-opts {:lines ["stopping the following units: cups.service"
                                                    "starting the following units: cups.socket"]
                                            :units (assoc world/healthy
                                                          "cups.service" ["loaded" "inactive" "dead"]
                                                          "cups.socket" ["loaded" "inactive" "dead"])})]
-    (spit (str (fs/path w "m" "t-peirce" "sockets.json")) "[{\"unit\":\"cups.socket\",\"activates\":\"cups.service\"}]")
+    (world/shown! w "t-peirce" {"cups.service" {"UnitFileState" "enabled" "TriggeredBy" "cups.socket"}})
     (let [{:keys [exit lines]} (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent)]
       (is (= 1 exit) (str/join "\n" lines))
       (is (= "stopped units: cups.service" (line lines "error"))))))
@@ -1006,17 +1022,30 @@
       (is (= ["deploy switch t-peirce run r1 by casey via direct" "activating"] (unit-files w "t-peirce"))))))
 
 (deftest takes-the-unit-state-without-its-journal
-  (let [{:keys [w]} (world-with :new-opts {:sh    "touch $W/m/$MACHINE/journal-hangs"
-                                           :lines ["stopping the following units: user@3007.service"]
-                                           :units (assoc world/healthy "user@3007.service" ["loaded" "inactive" "dead"])})
+  (let [{:keys [w]} (world-with :units web-running
+                                :new-opts {:sh    "touch $W/m/$MACHINE/journal-hangs"
+                                           :units (assoc world/healthy "web.service" ["loaded" "inactive" "dead"])})
+        _ (world/shown! w "t-peirce" {"web.service" {"UnitFileState" "enabled"}})
         {:keys [exit out]} (finish-within (world/start w (into ["switch" "t-peirce"] direct) :env as-agent :window-ms 3000) 30000)
         lines (str/split-lines out)]
-    (is (= 0 exit) out)
-    (is (= ["running system, boot profile as expected" "no new failed or broken units" "stopped units unknown: journal unavailable"]
-           (keep #(second (re-matches #"verify +(.*)" %)) lines)))
-    (is (= {:outcome "succeeded"
-            :checks  {:newFailedUnits [] :stoppedUnits nil :badLoadStates [] :rebootPending false :incomplete ["stoppedUnits"]}}
+    (is (= 1 exit) out)
+    (is (= ["stopped units: web.service"] (keep #(second (re-matches #"verify +(.*)" %)) lines))
+        "the units a change stopped need no journal")
+    (is (= {:outcome "failed"
+            :checks  {:newFailedUnits [] :stoppedUnits ["web.service"] :badLoadStates [] :rebootPending false :incomplete []}}
            (select-keys (first (world/records w)) [:outcome :checks])))))
+
+(deftest leaves-the-stopped-units-unknown-when-it-cannot-read-their-state
+  (let [{:keys [w]} (world-with :units web-running
+                                :new-opts {:units (assoc world/healthy "web.service" ["loaded" "inactive" "dead"])})]
+    (spit (str (fs/path w "m" "t-peirce" "shown-fails")) "1000")
+    (let [{:keys [exit lines]} (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent :settle-ms 4000)]
+      (is (= 0 exit) (str/join "\n" lines))
+      (is (= ["running system, boot profile as expected" "no new failed or broken units"
+              "stopped units unknown: cannot read their state on t-peirce"]
+             (keep #(second (re-matches #"verify +(.*)" %)) lines)))
+      (is (= {:stoppedUnits nil :incomplete ["stoppedUnits"]}
+             (select-keys (:checks (first (world/records w))) [:stoppedUnits :incomplete]))))))
 
 (deftest gives-up-when-the-unit-state-lacks-a-field
   (let [{:keys [w]} (world-with :new-opts {:sh "touch $W/m/$MACHINE/show-partial"})
@@ -1368,27 +1397,36 @@
         (is (not-any? #(str/includes? % "stopped") verify) "it claims nothing about stopped units")
         (is (= ["userManagers"] (get-in (first (world/records w)) [:checks :incomplete])))))))
 
+(defn- guest-web-world
+  "A [[guest-world]] whose guest runs `web.service` before the deploy."
+  []
+  (let [{:keys [w] :as world} (guest-world)]
+    (spit (str (fs/path w "m" "vm-g" "units.json"))
+          (world/units-json (assoc world/healthy "web.service" ["loaded" "active" "running"])))
+    world))
+
+(def ^:private web-dead (assoc world/healthy "web.service" ["loaded" "inactive" "dead"]))
+
+(defn- verify-lines [lines] (keep #(second (re-matches #"verify +(.*)" %)) lines))
+
 (deftest checks-the-units-of-a-guest-it-switched
-  (doseq [[label opts expected]
+  (doseq [[label opts shown expected]
           [["a unit that fails in the guest"
-            {:units (assoc world/healthy "web.service" ["loaded" "failed" "failed"])}
+            {:units (assoc world/healthy "web.service" ["loaded" "failed" "failed"])} {}
             {:newFailedUnits ["g/web.service"]}]
-           ["a unit the guest's switch stopped and left stopped"
-            {:lines ["stopping the following units: web.service"]
-             :units (assoc world/healthy "web.service" ["loaded" "inactive" "dead"])}
+           ["a long-running unit the change stopped, with no stop line, that the guest still wants"
+            {:units (assoc web-dead "multi-user.target" ["loaded" "active" "active"])}
+            {"web.service" {"WantedBy" "multi-user.target" "UnitFileState" "static"}}
             {:stoppedUnits ["g/web.service"]}]
-           ["a unit the guest's switch stopped that is gone from the guest's unit list"
-            {:lines ["stopping the following units: gone.service"]
-             :sh    (str "mkdir -p $W/m/vm-g/shown; printf 'Id=gone.service\\nLoadState=loaded\\nActiveState=inactive\\n"
-                         "SubState=dead\\n\\n' > $W/m/vm-g/shown/gone.service")}
-            {:stoppedUnits ["g/gone.service"]}]
+           ["a unit the change stopped that is gone from the guest's unit list"
+            {:units world/healthy} {"web.service" {"UnitFileState" "enabled"}}
+            {:stoppedUnits ["g/web.service"]}]
            ["a unit file in the guest turned bad"
-            {:units (assoc world/healthy "web.service" ["bad-setting" "active" "running"])}
+            {:units (assoc world/healthy "web.service" ["bad-setting" "active" "running"])} {}
             {:badLoadStates ["g/web.service"]}]]]
     (testing label
-      (let [{:keys [w sys-b]} (guest-world)]
-        (spit (str (fs/path w "m" "vm-g" "units.json"))
-              (world/units-json (assoc world/healthy "web.service" ["loaded" "active" "running"])))
+      (let [{:keys [w sys-b]} (guest-web-world)]
+        (world/shown! w "vm-g" shown)
         (apply world/system! w (str (fs/file-name sys-b)) (mapcat identity opts))
         (let [{:keys [exit lines]} (world/deploy w (into ["test" "g"] direct) :env as-agent)
               [k units] (first expected)
@@ -1399,22 +1437,93 @@
           (is (= expected (select-keys checks [k])))
           (is (every? #(str/starts-with? % "g/") (mapcat checks [:newFailedUnits :stoppedUnits :badLoadStates]))
               "no finding names a unit of the VM host")))))
-  (testing "a unit the guest's switch restarts is not a stopped unit"
-    (let [{:keys [w sys-b]} (guest-world)]
-      (world/system! w (str (fs/file-name sys-b))
-                     :lines ["stopping the following units: sshd.service" "starting the following units: sshd.service"])
+  (doseq [[label shown units]
+          [["a removed template instance" {"web.service" {"UnitFileState" "static"}} web-dead]
+           ["a unit an active socket starts again" {"web.service" {"UnitFileState" "enabled" "TriggeredBy" "web.socket"}}
+            (assoc web-dead "web.socket" ["loaded" "active" "listening"])]
+           ["a unit the guest's switch restarts" {} (assoc world/healthy "web.service" ["loaded" "active" "running"])]]]
+    (testing (str label " is not a stopped unit")
+      (let [{:keys [w sys-b]} (guest-web-world)]
+        (world/shown! w "vm-g" shown)
+        (world/system! w (str (fs/file-name sys-b)) :lines ["stopping the following units: web.service"] :units units)
+        (let [{:keys [exit lines]} (world/deploy w (into ["test" "g"] direct) :env as-agent)]
+          (is (= 0 exit) (str/join "\n" lines))
+          (is (some #{"verify    no new failed, stopped or broken units"} lines) (str/join "\n" lines))
+          (is (= {:newFailedUnits [] :stoppedUnits [] :badLoadStates [] :incomplete []}
+                 (select-keys (:checks (first (world/records w))) [:newFailedUnits :stoppedUnits :badLoadStates :incomplete]))))))))
+
+(deftest leaves-a-guest-check-incomplete-when-a-read-fails
+  (doseq [[label sh] [["a guest unit list it cannot read" "touch $W/m/vm-g/units-fail"]
+                      ["an active guest's unit list that exits nonzero" "touch $W/m/vm-g/units-exit-1"]
+                      ["an active guest's empty unit list" "echo '[]' > $W/m/vm-g/units.json"]]]
+    (testing label
+      (let [{:keys [w sys-b]} (guest-world)]
+        (world/system! w (str (fs/file-name sys-b)) :sh sh)
+        (let [{:keys [exit lines]} (world/deploy w (into ["test" "g"] direct) :env as-agent :settle-ms 4000)
+              verify (verify-lines lines)]
+          (is (= 0 exit) (str/join "\n" lines))
+          (is (some #{"guest units unknown: cannot read them on g"} verify) (str/join "\n" lines))
+          (is (not-any? #(str/includes? % "no new failed") verify) (str/join "\n" lines))
+          (is (= ["guestUnits"] (get-in (first (world/records w)) [:checks :incomplete])))))))
+  (testing "a state read of the stopped units that fails once is read again"
+    (let [{:keys [w sys-b]} (guest-web-world)]
+      (world/shown! w "vm-g" {"web.service" {"UnitFileState" "enabled"}})
+      (spit (str (fs/path w "m" "vm-g" "shown-fails")) "1")
+      (world/system! w (str (fs/file-name sys-b)) :lines ["stopping the following units: web.service"] :units web-dead)
       (let [{:keys [exit lines]} (world/deploy w (into ["test" "g"] direct) :env as-agent)]
+        (is (= 1 exit) (str/join "\n" lines))
+        (is (= {:stoppedUnits ["g/web.service"] :incomplete []}
+               (select-keys (:checks (first (world/records w))) [:stoppedUnits :incomplete]))))))
+  (testing "a state read of the stopped units that never answers leaves them unknown and keeps the other findings"
+    (let [{:keys [w sys-b]} (guest-web-world)]
+      (world/shown! w "vm-g" {"web.service" {"UnitFileState" "enabled"}})
+      (spit (str (fs/path w "m" "vm-g" "shown-fails")) "1000")
+      (world/system! w (str (fs/file-name sys-b)) :lines ["stopping the following units: web.service"]
+                     :units (assoc web-dead "bad.service" ["loaded" "failed" "failed"]))
+      (let [{:keys [exit lines]} (world/deploy w (into ["test" "g"] direct) :env as-agent :settle-ms 4000)]
+        (is (= 1 exit) (str/join "\n" lines))
+        (is (= "new failed units: g/bad.service" (line lines "error")) (str/join "\n" lines))
+        (is (some #{"stopped units unknown: cannot read their state in g"} (verify-lines lines)) (str/join "\n" lines))
+        (is (= {:newFailedUnits ["g/bad.service"] :stoppedUnits [] :incomplete ["guestStoppedUnits"]}
+               (select-keys (:checks (first (world/records w))) [:newFailedUnits :stoppedUnits :incomplete])))))))
+
+(defn- on-boot!
+  "Makes guest `g`'s next boot list `samples` of units, one per read, then `units`, and report
+  `states` of `systemctl is-system-running`, one per read, then `running`."
+  [w & {:keys [samples units states]}]
+  (let [vm (fs/path w "m" "vm-g")]
+    (doseq [[i sample] (map-indexed vector samples)]
+      (spit (str (fs/path w (str "boot-units." i ".json"))) (world/units-json sample)))
+    (when units (spit (str (fs/path w "boot-units.json")) (world/units-json units)))
+    (spit (str (fs/path vm "on-boot"))
+          (str (str/join (for [i (range (count samples))] (str "cp $W/boot-units." i ".json $W/m/vm-g/units." i ".json\n")))
+               (when units "cp $W/boot-units.json $W/m/vm-g/units.json\n")
+               "printf '" (str/join (map #(str % "\\n") states)) "' > $W/m/vm-g/system-states\n"))))
+
+(deftest judges-a-new-guest-boot-on-its-own
+  (testing "a unit failed in both boots fails the new boot"
+    (let [{:keys [w]} (guest-world)]
+      (spit (str (fs/path w "m" "vm-g" "units.json"))
+            (world/units-json (assoc world/healthy "old.service" ["loaded" "failed" "failed"])))
+      (let [{:keys [exit lines]} (world/deploy w (into ["rollback" "g"] direct) :env as-agent)]
+        (is (= ["restart g"] (str/split-lines (slurp (str (fs/path w "vm-starts"))))))
+        (is (= 1 exit) (str/join "\n" lines))
+        (is (= "new failed units: g/old.service" (line lines "error")) (str/join "\n" lines)))))
+  (testing "a boot unit that fails late is judged once the boot has finished starting"
+    (let [{:keys [w]} (guest-world)]
+      (on-boot! w :samples [(assoc world/healthy "web-init.service" ["loaded" "activating" "start"])]
+                :units (assoc world/healthy "web-init.service" ["loaded" "failed" "failed"])
+                :states ["starting"])
+      (let [{:keys [exit lines]} (world/deploy w (into ["rollback" "g"] direct) :env as-agent)]
+        (is (= 1 exit) (str/join "\n" lines))
+        (is (= "new failed units: g/web-init.service" (line lines "error")) (str/join "\n" lines)))))
+  (testing "a boot still starting at the bound leaves the guest units unknown, never clean"
+    (let [{:keys [w]} (guest-world)]
+      (on-boot! w :states (repeat 1000 "starting"))
+      (let [{:keys [exit lines]} (world/deploy w (into ["rollback" "g"] direct) :env as-agent :boot-ms 4000)
+            verify (verify-lines lines)]
         (is (= 0 exit) (str/join "\n" lines))
-        (is (some #{"verify    no new failed, stopped or broken units"} lines) (str/join "\n" lines))
-        (is (= {:newFailedUnits [] :stoppedUnits [] :badLoadStates [] :incomplete []}
-               (select-keys (:checks (first (world/records w))) [:newFailedUnits :stoppedUnits :badLoadStates :incomplete]))))))
-  (testing "a guest unit list it cannot read leaves the check incomplete"
-    (let [{:keys [w sys-b]} (guest-world)]
-      (world/system! w (str (fs/file-name sys-b)) :sh "touch $W/m/vm-g/units-fail")
-      (let [{:keys [exit lines]} (world/deploy w (into ["test" "g"] direct) :env as-agent :settle-ms 4000)
-            verify (filter #(str/starts-with? % "verify ") lines)]
-        (is (= 0 exit) (str/join "\n" lines))
-        (is (some #{"verify    guest units unknown: cannot read them on g"} verify) (str/join "\n" lines))
+        (is (some #{"guest units unknown: g is still starting"} verify) (str/join "\n" lines))
         (is (not-any? #(str/includes? % "no new failed") verify) (str/join "\n" lines))
         (is (= ["guestUnits"] (get-in (first (world/records w)) [:checks :incomplete])))))))
 

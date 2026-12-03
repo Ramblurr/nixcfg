@@ -141,7 +141,9 @@
         "  [ ! -e $W/m/$MACHINE/managers-fail ] || exit 1\n"
         "  f=$W/m/$MACHINE/managers/$6; if [ -e $f ]; then grep -E '^(ActiveState|Job)=' $f; else printf 'ActiveState=inactive\\nJob=\\n'; fi; exit 0;; esac\n"
         "case \"$1 $2 $3\" in\n"
-        "'show -p Id,LoadState,ActiveState,SubState') shift 4; for u; do if [ -e $W/m/$MACHINE/shown/$u ]; then cat $W/m/$MACHINE/shown/$u; else\n"
+        "'show -p Id,'*) f=$W/m/$MACHINE/shown-fails; n=$(cat $f 2>/dev/null || echo 0)\n"
+        "  if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > $f; exit 1; fi\n"
+        "  shift 4; for u; do if [ -e $W/m/$MACHINE/shown/$u ]; then cat $W/m/$MACHINE/shown/$u; else\n"
         "  printf 'Id=%s\\nLoadState=not-found\\nActiveState=inactive\\nSubState=dead\\n\\n' \"$u\"; fi; done;;\n"
         "'show -p '*)\n"
         "  [ ! -e $W/m/$MACHINE/show-fails ] || exit 1\n"
@@ -158,8 +160,10 @@
         "  [ ! -e $W/m/$MACHINE/units-hook ] || sh $W/m/$MACHINE/units-hook\n"
         "  if [ -e $W/hold-units ]; then rm $W/hold-units; touch $W/units-held; while [ ! -e $W/release-units ] && [ -d $W ]; do sleep 0.1; done; fi\n"
         "  q=$(ls $W/m/$MACHINE/units.*.json 2>/dev/null | head -n1)\n"
-        "  if [ -n \"$q\" ]; then cat \"$q\"; rm \"$q\"; else cat $W/m/$MACHINE/units.json; fi;;\n"
-        "'list-sockets '*) cat $W/m/$MACHINE/sockets.json 2>/dev/null || echo '[]';;\n"
+        "  if [ -n \"$q\" ]; then cat \"$q\"; rm \"$q\"; else cat $W/m/$MACHINE/units.json; fi\n"
+        "  [ ! -e $W/m/$MACHINE/units-exit-1 ] || exit 1;;\n"
+        "'is-system-running '*) f=$W/m/$MACHINE/system-states\n"
+        "  if [ -s $f ]; then head -n1 $f; sed -i 1d $f; else echo running; fi;;\n"
         "'stop '*) [ ! -e $W/m/$MACHINE/stop-fails ] || exit 1\n"
         "  for f in fails empty; do [ ! -e $W/m/$MACHINE/show-$f-after-stop ] || touch $W/m/$MACHINE/show-$f; done\n"
         "  [ ! -e $d/pid ] || kill -TERM -- -$(cat $d/pid) 2>/dev/null; rm -rf $d;;\n"
@@ -168,6 +172,7 @@
         "'restart '*|'start '*) [ \"$(cat $W/interrupt-at 2>/dev/null)\" != restart ] || { rm $W/interrupt-at; exit 1; }\n"
         "  n=${2#microvm@}; n=${n%.service}; cd $W/microvms/$n;"
         " ln -sfn \"$(readlink current)\" booted; ln -sfn \"$(readlink toplevel)\" $W/m/vm-$n/run/current-system;"
+        " echo \"boot-vm-$n-$$\" > $W/m/vm-$n/boot_id; [ ! -e $W/m/vm-$n/on-boot ] || sh $W/m/vm-$n/on-boot;"
         " echo \"$1 $n\" >> $W/vm-starts;;\n"
         "esac")})
 
@@ -228,6 +233,18 @@
     (doseq [link ["run/current-system" "run/booted-system" "profiles/system"]]
       (fs/create-sym-link (fs/path dir link) system))
     (spit (str (fs/path dir "units.json")) (units-json units))))
+
+(defn shown!
+  "Makes `systemctl show` on machine `m` answer for each unit of `states`, `{unit {property value}}`:
+  a loaded, inactive unit with those properties."
+  [w m states]
+  (let [dir (fs/path w "m" m "shown")]
+    (fs/create-dirs dir)
+    (doseq [[u props] states]
+      (spit (str (fs/path dir u))
+            (str (str/join (for [[k v] (merge {"Id" u "LoadState" "loaded" "ActiveState" "inactive" "SubState" "dead"} props)]
+                             (str k "=" v "\n")))
+                 "\n")))))
 
 (defn reboot!
   "Reboots machine `m`: a new boot id, an empty /run with the boot profile running, and no transient units."
@@ -329,18 +346,20 @@
 
 (defn start
   "Starts the `deploy` command in the world's checkout, or `dir`, without waiting for it, in a
-  process group of its own. With `window-ms`, `settle-ms` or `read-ms`, runs it from source with that SSH
-  reconnect window, verify settle time, or time it waits for the run records status and history read.
+  process group of its own. With `window-ms`, `settle-ms`, `boot-ms` or `read-ms`, runs it from source
+  with that SSH reconnect window, verify settle time, guest boot wait, or time it waits for the run
+  records status and history read.
   With `tty?`, runs it on a terminal of its own, as a person at a terminal would; `stdin?` keeps
   its input open, as `:in` of what it returns, for typing at that terminal. With `out-file` and
   `err-file`, its output goes to those files as it comes, not to `:out` and `:err` of its result; with
   `tty?`, all it prints goes to `out-file`."
-  [w args & {:keys [env window-ms settle-ms read-ms tty? dir stdin? out-file err-file]}]
-  (let [argv (concat (if (or window-ms settle-ms read-ms)
+  [w args & {:keys [env window-ms settle-ms boot-ms read-ms tty? dir stdin? out-file err-file]}]
+  (let [argv (concat (if (or window-ms settle-ms boot-ms read-ms)
                        ["bb" "--config" "/dev/null" "--classpath" classpath "-e"
                         (str "(require 'nixcfg.deploy.main)"
                              (when window-ms (str "(alter-var-root #'nixcfg.deploy.remote/reconnect-ms (constantly " window-ms "))"))
                              (when settle-ms (str "(alter-var-root #'nixcfg.deploy.engine/settle-ms (constantly " settle-ms "))"))
+                             (when boot-ms (str "(some-> (resolve 'nixcfg.deploy.engine/boot-ms) (alter-var-root (constantly " boot-ms ")))"))
                              (when read-ms
                                (str "(alter-var-root #'nixcfg.deploy.main/status-read-ms (constantly " read-ms "))"
                                     "(alter-var-root #'nixcfg.deploy.main/history-read-ms (constantly " read-ms "))"))
