@@ -215,6 +215,21 @@ in
         };
       };
       pi.extensions = [ pkgs.epimetheus ];
+      antigravity.hooks.hindsight =
+        lib.mapAttrs
+          (_: entry: [
+            {
+              command = "${pkgs.writeShellScript "hindsight-${entry}" ''
+                [ -n "''${HINDSIGHT_API_TOKEN:-}" ] || exit 0
+                exec ${node} ${share}/dist/${entry}.js
+              ''}";
+              timeout = 30;
+            }
+          ])
+          {
+            PreInvocation = "antigravity-hook";
+            Stop = "antigravity-stop-hook";
+          };
     };
 
     environment.etc."codex/skills/hindsight-coding-agent".source =

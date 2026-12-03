@@ -23,6 +23,15 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     runHook postInstall
   '';
 
+  postInstall = ''
+    for f in $out/share/hindsight-coding-agents/dist/*.js; do
+      substituteInPlace "$f" --replace-quiet \
+        'hindsight_knowledge|hindsight_knowledge_refresh)\b' \
+        'hindsight_knowledge|hindsight_knowledge_refresh|t3_code_instructions|runtime_info)\b'
+    done
+    grep -q 't3_code_instructions|runtime_info)' $out/share/hindsight-coding-agents/dist/antigravity-hook.js
+  '';
+
   passthru.updateScript = writeShellScriptBin "update-hindsight-coding-agents" ''
     set -euo pipefail
     cd "$(${lib.getExe git} rev-parse --show-toplevel)"

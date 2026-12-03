@@ -73,6 +73,11 @@ in
         description = "Shared instruction text supplied by the consuming NixOS configuration.";
       };
     };
+    antigravity.hooks = lib.mkOption {
+      inherit (json) type;
+      default = { };
+      description = "Antigravity hooks.json bundles keyed by name. The agy launcher links them into the GEMINI_HOME that T3 gives Antigravity.";
+    };
     launchEnv = lib.mkOption {
       type = lib.types.lines;
       default = "";

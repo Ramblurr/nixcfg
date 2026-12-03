@@ -10,6 +10,26 @@ let
   models = import ./models.nix;
   packages = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system};
   agentConfigHome = "${config.modules.users.primaryUser.homeDirectory}/.config";
+  antigravityHooks = (pkgs.formats.json { }).generate "antigravity-hooks.json" cfg.antigravity.hooks;
+  antigravityPackage =
+    if cfg.launchEnv == "" && cfg.antigravity.hooks == { } then
+      packages.antigravity-cli
+    else
+      pkgs.writeShellScriptBin "agy" ''
+        ${cfg.launchEnv}
+        ${lib.optionalString (cfg.antigravity.hooks != { }) ''
+          if [ -n "''${GEMINI_HOME:-}" ]; then
+            hooks="$GEMINI_HOME/config/hooks.json"
+            if [ ! -e "$hooks" ] || [ -L "$hooks" ]; then
+              mkdir -p "$GEMINI_HOME/config"
+              ln -sfn ${antigravityHooks} "$hooks"
+            else
+              echo "agy: $hooks is not a link to the Nix hooks, so they were not installed" >&2
+            fi
+          fi
+        ''}
+        exec ${lib.getExe packages.antigravity-cli} "$@"
+      '';
   opRead =
     if cfg.onepasswordConnect.tokenFile == null then
       "${lib.getExe pkgs._1password-cli} read"
@@ -139,7 +159,7 @@ let
       antigravity = {
         driver = "antigravity";
         enabled = true;
-        config.binaryPath = lib.getExe packages.antigravity-cli;
+        config.binaryPath = lib.getExe antigravityPackage;
       };
     };
   };
@@ -170,7 +190,7 @@ in
 
   config = lib.mkIf cfg.profile.enable {
     myhm = {
-      home.packages = [ packages.antigravity-cli ];
+      home.packages = [ antigravityPackage ];
       # Stops the modern-web-guidance CLI sending search queries to Google. The
       # t3code copy changes its unit, so the deploy that adds the skill also
       # restarts T3, and the agents it starts never run without the opt-out.
