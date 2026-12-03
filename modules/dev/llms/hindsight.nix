@@ -110,7 +110,10 @@ let
       "reload"
       "compact"
     ];
-    autoFlushPendingOn = [ "quit" ];
+    autoFlushPendingOn = [
+      "startup"
+      "quit"
+    ];
     retainContent = {
       assistant = [ "text" ];
       user = [ "text" ];
@@ -173,15 +176,23 @@ in
 
     modules.dev.llms = {
       launchEnv = ''
-        if [ -z "''${HINDSIGHT_API_TOKEN:-}" ]; then
-          if HINDSIGHT_API_TOKEN=$(${lib.getExe' pkgs.coreutils "timeout"} 10 ${lib.getExe cfg.onepasswordConnect.package} ${lib.escapeShellArg hcfg.credential} 2>/dev/null) && [ -n "$HINDSIGHT_API_TOKEN" ]; then
-            unset HINDSIGHT_DISABLED EPIMETHEUS_ENABLED
-          else
-            unset HINDSIGHT_API_TOKEN
+        case "''${T3CODE_THREAD_ID:-}" in
+          thread:delegated-task:*)
+            unset HINDSIGHT_API_TOKEN HINDSIGHT_API_KEY
             export HINDSIGHT_DISABLED=1 EPIMETHEUS_ENABLED=false
-            echo "hindsight: could not read the API key, memory is off for this session" >&2
-          fi
-        fi
+            ;;
+          *)
+            if [ -z "''${HINDSIGHT_API_TOKEN:-}" ]; then
+              if HINDSIGHT_API_TOKEN=$(${lib.getExe' pkgs.coreutils "timeout"} 10 ${lib.getExe cfg.onepasswordConnect.package} ${lib.escapeShellArg hcfg.credential} 2>/dev/null) && [ -n "$HINDSIGHT_API_TOKEN" ]; then
+                unset HINDSIGHT_DISABLED EPIMETHEUS_ENABLED
+              else
+                unset HINDSIGHT_API_TOKEN
+                export HINDSIGHT_DISABLED=1 EPIMETHEUS_ENABLED=false
+                echo "hindsight: could not read the API key, memory is off for this session" >&2
+              fi
+            fi
+            ;;
+        esac
         if [ -n "''${HINDSIGHT_API_TOKEN:-}" ]; then
           export HINDSIGHT_API_TOKEN HINDSIGHT_API_KEY="$HINDSIGHT_API_TOKEN" HINDSIGHT_API_URL=${lib.escapeShellArg hcfg.apiUrl}
         fi
