@@ -112,6 +112,17 @@
       groupName: 'ts-plug Go modules',
     },
     {
+      description: 'Tailscale tags release candidates as plain versions (v1.106.0 to v1.106.2 before v1.106.3), so the Go proxy cannot tell them from stable. Only stable versions get a GitHub release.',
+      matchDatasources: [
+        'go',
+      ],
+      matchPackageNames: [
+        'tailscale.com',
+      ],
+      overrideDatasource: 'github-releases',
+      overridePackageName: 'tailscale/tailscale',
+    },
+    {
       matchDatasources: [
         'docker',
       ],
