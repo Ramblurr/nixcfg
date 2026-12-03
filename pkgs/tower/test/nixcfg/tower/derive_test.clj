@@ -137,24 +137,29 @@
            [(get-in (derive/state rejected) [:health :nixbot])
             (:status (last (derive/pipeline (:land-run rejected))))]))))
 
-(deftest nixbot-health-follows-the-latest-evidence
-  (let [broken {:id "b" :state "rejected" :finishedAt "2026-12-03T16:40:00Z" :history []
-                :reason "Nixbot broken" :checks nil}
-        built  {:id "land-2" :status "succeeded"
-                :steps [{:name "nixbot" :status "succeeded" :completedAt "2026-12-03T16:50:00Z"
-                         :artifacts ["build-540"]}]}
-        nixbot #(get-in (derive/state %) [:health :nixbot])]
-    (is (= [{:ok? true :as-of "2026-12-03T16:36:12.003Z"}
-            {:ok? false :as-of "2026-12-03T16:40:00Z"}
-            {:ok? true :as-of "2026-12-03T16:50:00Z"}
-            {:ok? false :as-of "2026-12-03T16:55:00Z"}]
+(deftest nixbot-health-is-the-newest-probe-or-pause
+  (let [broken  {:id "b" :state "rejected" :finishedAt "2026-12-03T16:40:00Z" :history []
+                 :reason "Nixbot broken" :checks nil}
+        built   {:id "land-2" :status "succeeded"
+                 :steps [{:name "nixbot" :status "succeeded" :completedAt "2026-12-03T16:50:00Z"
+                          :artifacts ["build-540"]}]}
+        probe   (fn [reachable at] {:reachable reachable :at at})
+        pause   {:reason "nixbot-unreachable" :by "lane" :since "2026-12-03T16:55:00Z"}
+        nixbot  #(get-in (derive/state %) [:health :nixbot])
+        history (-> calm (update-in [:ledger :submissions] conj broken) (assoc :land-runs [built]))]
+    (is (= [{:ok? nil :as-of nil}
+            {:ok? true :as-of "2026-12-03T16:58:00Z"}
+            {:ok? false :as-of "2026-12-03T16:56:00Z"}
+            {:ok? false :as-of "2026-12-03T16:55:00Z"}
+            {:ok? true :as-of "2026-12-03T17:10:00Z"}]
            (mapv nixbot
-                 [calm
-                  (update-in calm [:ledger :submissions] conj broken)
-                  (-> calm (update-in [:ledger :submissions] conj broken) (assoc :land-runs [built]))
-                  (-> calm (assoc :land-runs [built])
-                      (assoc-in [:ledger :queue :paused] {:reason "nixbot-unreachable" :by "lane"
-                                                          :since "2026-12-03T16:55:00Z"}))])))))
+                 [history
+                  (assoc history :nixbot (probe true "2026-12-03T16:58:00Z"))
+                  (assoc calm :nixbot (probe false "2026-12-03T16:56:00Z"))
+                  (-> calm (assoc :nixbot (probe true "2026-12-03T16:30:00Z"))
+                      (assoc-in [:ledger :queue :paused] pause))
+                  (-> calm (assoc :nixbot (probe true "2026-12-03T17:10:00Z"))
+                      (assoc-in [:ledger :queue :paused] pause))])))))
 
 (deftest state-survives-json
   (let [s (derive/state calm)]

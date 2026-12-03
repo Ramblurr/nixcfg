@@ -116,6 +116,21 @@
           (is (= ["land/s1/land-1/promote"]
                  (mapv :id (events/record-events raw (derive/state raw))))))))))
 
+(deftest a-tick-reads-the-land-queues-nixbot-probe
+  (let [now  (Instant/parse "2026-12-03T17:00:00Z")
+        prev {:ledger-id "lq" :seen {:ledger [] :deploys [] :runs []}}]
+    (with-server
+      (fn [req]
+        (let [{:keys [type payload]} (json/parse-string (slurp (:body req)) true)
+              rows (if (re-find #"lq-nixbot" (str (:predicate payload)))
+                     [{:reachable true :at "2026-12-03T16:58:00Z"}]
+                     [])]
+          {:status 200 :body (json/generate-string {:type type :payload {:data {:projected {:rows rows}}}})}))
+      (fn [url]
+        (let [raw (sources/tick! prev {:serve url :runner "http://127.0.0.1:9" :repo "/nonexistent"
+                                       :runtime-dir "/nonexistent"} now)]
+          (is (= {:ok? true :as-of "2026-12-03T16:58:00Z"} (get-in (derive/state raw) [:health :nixbot]))))))))
+
 (deftest retained-deploy-phases-are-not-limited-to-the-tail
   (let [prefix "2026-12-03T16:36:58.075Z [INF] model·method·run·deploy-quine·deploy: "
         lines  (vec (concat [(str prefix "run       r1") (str prefix "copy      started")]

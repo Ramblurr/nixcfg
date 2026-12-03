@@ -48,7 +48,8 @@
     (if (:url a) [{:label (str "t3: " (or (:title a) (:id a))) :url (:url a)}] [])))
 
 (defn- source-status [raw]
-  (into {} (for [k [:serve :ledger :deploys :runs :land-run :logs :runner :main :git :inventory :boots :t3 :connects :sweeps]
+  (into {} (for [k [:serve :ledger :deploys :runs :land-run :logs :runner :main :git :inventory :boots :t3 :connects
+                    :sweeps :nixbot]
                  :let [s (get-in raw [:sources k])]
                  :when s]
              [k (select-keys s [:ok? :read-at :error])])))
@@ -254,30 +255,18 @@
            (assoc (machine-entry raw "host" h ctx)
                   :guests (mapv #(machine-entry raw "guest" (:name %) ctx) (sort-by :name (guests h))))))))
 
-(defn- nixbot-evidence
-  "Returns what the records say of nixbot, each as `{:ok? :as-of}`: a build a landing got, and a landing
-  rejected because nixbot was broken or unreachable."
-  [raw]
-  (concat
-   (for [s     (get-in raw [:ledger :submissions])
-         :let  [ok? (cond (re-find #"(?i)^nixbot (?:broken|unreachable)" (str (:reason s))) false
-                          (get-in s [:checks :build]) true)]
-         :when (and (some? ok?) (human/instant (:finishedAt s)))]
-     {:ok? ok? :as-of (:finishedAt s)})
-   (for [run   (cons (:land-run raw) (:land-runs raw))
-         step  (:steps run)
-         :when (and (= "nixbot" (:name step)) (human/instant (:completedAt step))
-                    (some #(re-matches #"build-\d+" %) (:artifacts step)))]
-     {:ok? true :as-of (:completedAt step)})))
-
 (defn- nixbot-health
-  "Returns nixbot's health: down while the queue is paused for it, else the latest evidence, else unknown."
+  "Returns nixbot's health from the newest direct observation: the land queue's last probe of nixbot, or a
+  pause because a landing could not reach it. Builds and rejections are landing history, not health. With
+  neither observation, health is unknown."
   [raw]
-  (let [paused (get-in raw [:ledger :queue :paused])]
-    (if (= "nixbot-unreachable" (:reason paused))
-      {:ok? false :as-of (:since paused)}
-      (or (last (sort-by (comp human/instant :as-of) (nixbot-evidence raw)))
-          {:ok? nil :as-of nil}))))
+  (let [{:keys [reachable at]} (:nixbot raw)
+        paused                 (get-in raw [:ledger :queue :paused])]
+    (or (last (sort-by (comp human/instant :as-of)
+                       (cond-> []
+                         (= "nixbot-unreachable" (:reason paused)) (conj {:ok? false :as-of (:since paused)})
+                         at (conj {:ok? reachable :as-of at}))))
+        {:ok? nil :as-of nil})))
 
 (defn health
   "Returns the one-line health facts: queue, land runner, nixbot, serve, last sweep and main."

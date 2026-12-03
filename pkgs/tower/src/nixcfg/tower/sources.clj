@@ -32,7 +32,7 @@
 
 (def intervals
   "The least time between two reads of each source that has no change signal, in seconds."
-  {:sweeps 30 :boots 60 :agents 600})
+  {:sweeps 30 :nixbot 30 :boots 60 :agents 600})
 
 (defn- elapsed-ms [start] (quot (- (System/nanoTime) start) 1000000))
 
@@ -206,6 +206,16 @@
               lines)
       ("empty_log" "no_log_file") []
       (throw (ex-info "invalid method log" {})))))
+
+(defn nixbot!
+  "Reads the newest probe of nixbot by the land queue's `lq-nixbot` definition: whether nixbot answered,
+  and when."
+  [url]
+  (let [[probe] (rows! url "modelName == \"lq-nixbot\" && specName == \"probe\""
+                       "{\"reachable\": attributes.reachable, \"at\": attributes.at}")]
+    (when (and probe (not (and (boolean? (:reachable probe)) (string? (:at probe)))))
+      (throw (ex-info "invalid nixbot probe" {})))
+    probe))
 
 (defn runner!
   "Reads the land runner's status."
@@ -485,6 +495,7 @@
         (when-current :ledger :land-run #(read-land-run % config))
         (when-current :deploys :logs #(read-logs % config))
         (when-current :serve :sweeps #(read-every % :sweeps now (fn [] (sweeps! serve 20))))
+        (when-current :serve :nixbot #(read-every % :nixbot now (fn [] (nixbot! serve))))
         (cond-> prometheus (read-every :boots now #(boots! prometheus)))
         (when-current :ledger :land-runs #(read-land-history % serve now))
         (read-agents t3 now))))
