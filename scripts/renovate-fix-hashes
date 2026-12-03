@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
 # Refresh the Nix dependency hashes and Clojure lockfiles that Renovate cannot
 # update itself. Run from the repository root; it edits files in place.
+# With a base ref, such as origin/main, it relocks only the Clojure packages
+# whose deps.edn or bb.edn changed since that base. A failed package does not
+# stop the others; the script exits 1 at the end if any failed.
 set -euo pipefail
+
+base=${1:-}
+failed=()
+
+changed() {
+  [[ -z $base ]] || ! git diff --quiet "$base...HEAD" -- "$@"
+}
 
 fake=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 
@@ -30,5 +40,11 @@ for entry in "${go_packages[@]}"; do
 done
 
 for attr in "${clojure_packages[@]}"; do
-  (cd "pkgs/$attr" && nix run "../..#$attr.locker")
+  changed "pkgs/$attr/deps.edn" "pkgs/$attr/bb.edn" || continue
+  (cd "pkgs/$attr" && nix run "../..#$attr.locker") || failed+=("$attr")
 done
+
+if ((${#failed[@]})); then
+  echo "lockers failed: ${failed[*]}" >&2
+  exit 1
+fi

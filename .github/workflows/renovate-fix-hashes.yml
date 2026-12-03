@@ -22,9 +22,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.head_ref }}
+          # The script diffs against the base branch to pick the lockers to run.
+          fetch-depth: 0
       - uses: DeterminateSystems/determinate-nix-action@v3
-      - run: scripts/renovate-fix-hashes
+      - run: scripts/renovate-fix-hashes "origin/${{ github.base_ref }}"
+      # Push what the script refreshed even when one package failed; the job
+      # still fails on that package.
       - name: Push refreshed hashes
+        if: ${{ !cancelled() }}
         run: |
           git diff --quiet && exit 0
           git config user.name "github-actions[bot]"
