@@ -2658,6 +2658,33 @@
       (is (= 0 exit) (str/join "\n" lines))
       (is (nil? (line lines "refused")) (str/join "\n" lines))
       (is (= "no Swamp lock, no Swamp record" (line lines "DIRECT")) (str/join "\n" lines))))
+  (testing "a value option takes the next argument as it is, however it looks"
+    (doseq [[args reason] [[["--reason" "--help"] "--help"] [["--reason=--x"] "--x"] [["--reason" "--"] "--"]]]
+      (let [{:keys [w]} (world-with)
+            {:keys [exit out]} (world/deploy w (into ["switch" "--direct" "t-peirce"] args) :env as-agent)]
+        (is (= 0 exit) out)
+        (is (= reason (:reason (record-of w out))) out))))
+  (testing "a reason that looks like an option reaches the engine Swamp runs"
+    (let [{:keys [w]} (swamp-world)
+          {:keys [exit out]} (world/deploy w ["switch" "t-peirce" "--reason=--help"] :env as-agent)]
+      (is (= 0 exit) out)
+      (is (= ["--help"] (map :reason (world/swamp-get w "t-peirce" "runs.json"))) out)))
+  (testing "all after -- are targets"
+    (let [{:keys [w]} (swamp-world)]
+      (is (= {:exit 1 :lines ["error     unknown target --direct; known: t-peirce"]}
+             (select-keys (world/deploy w ["history" "--" "--direct"] :env as-agent) [:exit :lines])))
+      (is (= {:exit 1 :lines ["error     history takes at most one target"]}
+             (select-keys (world/deploy w ["history" "--format" "plain" "--" "--format=human" "t-peirce"] :env as-agent)
+                          [:exit :lines])))
+      (is (= {:exit 1 :lines ["error     history takes at most one target"]}
+             (select-keys (world/deploy w ["history" "t-peirce" "--" "--wait=bogus"] :env as-agent) [:exit :lines])))
+      (is (empty? (method-calls w)))))
+  (testing "an unknown option is refused"
+    (let [{:keys [w]} (swamp-world)]
+      (is (= {:exit 1 :lines ["error     unknown option -dash; run deploy --help"]}
+             (select-keys (world/deploy w ["history" "t-peirce" "-dash"] :env as-agent) [:exit :lines])))
+      (is (= {:exit 1 :lines ["error     --reason needs a value"]}
+             (select-keys (world/deploy w ["release" "t-peirce" "--reason"] :env as-agent) [:exit :lines])))))
   (testing "the command a refusal says to run next runs"
     (let [{:keys [w]} (swamp-world)
           argv #(-> (str/replace % #"^(if Swamp is broken: )?deploy " "") (str/replace "\"...\"" "checked") (str/split #" "))]

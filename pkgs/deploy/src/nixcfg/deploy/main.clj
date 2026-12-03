@@ -3,7 +3,6 @@
   target through its machine's Swamp definition, or with `--direct` the engine
   itself."
   (:require
-   [babashka.cli :as cli]
    [babashka.fs :as fs]
    [babashka.process :as p]
    [cheshire.core :as json]
@@ -60,7 +59,7 @@ On a target that needs Casey, each answers needs-casey without a terminal and
 connects to nothing. engine-clear, engine-fence, and collect with --ssh, learn
 that from --approval casey.
 
-Options
+Options, before or after the command and targets; all after -- are targets
   --wait [DUR]    Wait up to DUR (default 10m; 90s, 10m, 1h) for a busy machine.
   --direct        Deploy without Swamp: no Swamp lock, no Swamp record.
   --reason TEXT   Why Swamp is bypassed. Required with --direct.
@@ -80,7 +79,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   (merge (zipmap [:reason :rev :target-json :action :run-id :by :actor :revision :path :machine :ssh :approval :target
                   :format]
                  (repeat {:coerce :string}))
-         {:max-jobs {} :cores {} :n {:coerce :long}
+         {:max-jobs {} :cores {} :n {:coerce :long} :wait {:coerce :duration}
           :direct {:coerce :boolean} :record-only {:coerce :boolean} :show-trace {:coerce :boolean}
           :help {:alias :h :coerce :boolean}}))
 
@@ -683,33 +682,57 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   (let [n (count (waiting-direct))]
     (when (pos? n) (say "direct" (str n (if (= 1 n) " run" " runs") " not in Swamp yet")))))
 
-(defn- take-wait
-  "Returns `args` without `--wait [DUR]`, and the lock wait it asks for in ms: DUR, 10 minutes without
-  one, nil when there is no `--wait`."
-  [args]
-  (let [ms (fn [d] (when-let [[_ n unit] (re-matches #"(\d+)(ms|s|m|h)" (str d))]
-                     (* (parse-long n) ({"ms" 1 "s" 1000 "m" 60000 "h" 3600000} unit))))]
-    (loop [[a & more :as left] (seq args) out [] wait nil]
-      (cond (empty? left)                    [out wait]
-            (= "--wait" a)                   (if-let [n (ms (first more))]
-                                               (recur (next more) out n)
-                                               (recur more out 600000))
-            (str/starts-with? a "--wait=")   (recur more out (or (ms (subs a 7))
-                                                                 (stop! 1 "error" "--wait takes a duration such as 90s, 10m or 1h")))
-            :else                            (recur more (conj out a) wait)))))
+(defn- duration-ms
+  "Returns duration `d`, such as 90s, 10m or 1h, in ms, or nil when `d` is not one."
+  [d]
+  (when-let [[_ n unit] (re-matches #"(\d+)(ms|s|m|h)" (str d))]
+    (* (parse-long n) ({"ms" 1 "s" 1000 "m" 60000 "h" 3600000} unit))))
 
-(defn- parse-anywhere
-  "Returns the command line `args` parsed by [[spec]] as `{:args :opts}`, each option wherever it stands,
-  before, between or after the command and its targets. All after `--` are arguments."
+(def ^:private option-keys
+  "The option of [[spec]] each spelling names: `--name`, and `-x` for a one-letter name or alias."
+  (into {} (for [[k {:keys [alias]}] spec
+                 flag (cond-> [(str "--" (name k))]
+                        (= 1 (count (name k))) (conj (str "-" (name k)))
+                        alias                  (conj (str "-" (name alias))))]
+             [flag k])))
+
+(defn- option-value
+  "Returns `{:value}`, the value of option `k`, given as `flag`, from its text `raw`, nil when it has none,
+  or `{:error}` when the option does not take `raw`."
+  [k flag raw]
+  (let [refuse #(hash-map :error (str flag " " %))]
+    (case (:coerce (spec k))
+      :boolean  (case raw (nil "true") {:value true} "false" {:value false} (refuse "takes true or false"))
+      :long     (if-let [n (parse-long (str raw))] {:value n} (refuse "takes a number"))
+      :duration (if-let [ms (if (nil? raw) 600000 (duration-ms raw))]
+                  {:value ms}
+                  (refuse "takes a duration such as 90s, 10m or 1h"))
+      {:value raw})))
+
+(defn- parse-command-line
+  "Returns command line `args` as `{:args :opts}`. Up to the first `--`, an argument that names an option
+  of [[spec]] is that option wherever it stands, and an option that takes a value takes it after `=`, or
+  the next argument as it is; `--wait` takes the next only when it is a duration. Any other argument
+  that starts with `-` is an error, and every other argument, and all after `--`, are arguments. On an
+  error, returns what it read before, with `:error`, what went wrong."
   [args]
-  (loop [[a & more :as left] args positional [] opts {}]
-    (cond (empty? left)            {:args positional :opts opts}
-          (= "--" a)               {:args (into positional more) :opts opts}
-          (re-matches #"-.+" a)    (let [parsed (cli/parse-args left {:spec spec :restrict (keys spec)})]
-                                     (if (= left (:args parsed))
-                                       (recur more (conj positional a) opts)
-                                       (recur (:args parsed) positional (merge opts (:opts parsed)))))
-          :else                    (recur more (conj positional a) opts))))
+  (loop [[a & more :as left] args parsed {:args [] :opts {}}]
+    (let [[flag given] (str/split (str a) #"=" 2)
+          k            (option-keys flag)
+          coerce       (:coerce (spec k))]
+      (cond
+        (empty? left) parsed
+        (= "--" a)    (update parsed :args into more)
+        k             (let [takes-next? (and (nil? given) (not= :boolean coerce)
+                                             (or (not= :duration coerce) (duration-ms (first more))))]
+                        (if (and takes-next? (empty? more))
+                          (assoc parsed :error (str flag " needs a value"))
+                          (let [{:keys [value error]} (option-value k flag (if takes-next? (first more) given))]
+                            (if error
+                              (assoc parsed :error error)
+                              (recur (if takes-next? (rest more) more) (assoc-in parsed [:opts k] value))))))
+        (re-matches #"-.+" a) (assoc parsed :error (str "unknown option " a "; run deploy --help"))
+        :else         (recur more (update parsed :args conj a))))))
 
 (defn- output-terminal?
   "Returns whether this process's output `fd`, 1 or 2, is a terminal."
@@ -825,17 +848,16 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     exit))
 
 (defn- engine-command
-  "Runs engine command `command` with `args` parsed, for the Swamp method: its events print as JSON
-  lines, then the one [[answer]] it returns, last, and it returns that answer's exit code. One that
-  throws, or whose `args` do not parse, answers `failed`, with its run id only when [[run-id?]] takes it."
-  [command args]
+  "Runs engine command `command` with its command line `parsed` by [[parse-command-line]], for the Swamp
+  method: its events print as JSON lines, then the one [[answer]] it returns, last, and it returns that
+  answer's exit code. One that throws answers `failed`, with its run id only when [[run-id?]] takes it;
+  one whose command line does not parse, without one."
+  [command {:keys [opts error] :as parsed}]
   (binding [*json-events* true]
-    (let [{:keys [opts] :as parsed} (try (cli/parse-args args {:spec spec :restrict (keys spec)})
-                                         (catch Exception e {:error e}))
-          {:keys [line exit]} (try (if-let [e (:error parsed)] (throw e) (command parsed))
+    (let [{:keys [line exit]} (try (if error (stop! 1 "error" error) (command parsed))
                                    (catch Exception e
                                      (when-not (:said (ex-data e)) (say "error" (or (ex-message e) (str e))))
-                                     (answer "failed" (when (run-id? (:run-id opts)) (:run-id opts)) nil)))]
+                                     (answer "failed" (when (and (not error) (run-id? (:run-id opts))) (:run-id opts)) nil)))]
       (println (json/generate-string line))
       exit)))
 
@@ -898,38 +920,39 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn run
   "Runs the command line `args` and returns the exit code."
   [args]
-  (if-let [command (or (engine-commands (first args))
-                       (and (some #(re-matches #"--record-only(=.*)?" %) args) collect-record))]
-    (do (swamp/end-on-sigint!) (engine-command command args))
-    (let [remind? (atom false)]
-      (exit-code
-       (try
-         (let [[args wait]         (take-wait args)
-               {:keys [args opts]} (parse-anywhere args)
-               opts                (assoc opts :wait? (some? wait) :wait-ms (or wait 1000))
-               [command & names]   args]
-           (draw-for! (:format opts))
-           (when-not (or (:help opts) (nil? command)) (private-checkout!))
-           (reset! remind? (not (or (:help opts) (nil? command))))
-           (if (waiting-commands command) (swamp/handle-signals! say-err) (swamp/end-on-sigint!))
-           (cond
-             (not @remind?) (do (println usage) 0)
-             (= "collect" command) (if (and (:direct opts) (= 1 (count names)))
-                                     (collect (first names))
-                                     (stop! 1 "refused" "use deploy --direct collect <machine>"))
-             (= "status" command) (status! names)
-             (= "history" command) (history! names (:n opts))
-             (= "release" command) (release! names opts)
-             (= "import" command) (import! opts)
-             (not (or (changes command) (#{"diff" "build"} command))) (stop! 1 "error" (str "unknown command " command))
-             (empty? names) (stop! 1 "error" (str command " needs a target"))
-             :else (deploy! command names opts)))
-         (catch clojure.lang.ExceptionInfo e
-           (when-not (:said (ex-data e)) (say "error" (ex-message e)))
-           (:exit (ex-data e) 1))
-         (finally
-           (when @remind? (remind-direct!))
-           (finish-drawing!)))))))
+  (let [parsed (parse-command-line args)]
+    (if-let [command (or (engine-commands (first args))
+                         (and (contains? (:opts parsed) :record-only) collect-record))]
+      (do (swamp/end-on-sigint!) (engine-command command parsed))
+      (let [remind? (atom false)]
+        (exit-code
+         (try
+           (let [{:keys [args opts error]} parsed
+                 _                         (when error (stop! 1 "error" error))
+                 opts                      (assoc opts :wait? (contains? opts :wait) :wait-ms (:wait opts 1000))
+                 [command & names]         args]
+             (draw-for! (:format opts))
+             (when-not (or (:help opts) (nil? command)) (private-checkout!))
+             (reset! remind? (not (or (:help opts) (nil? command))))
+             (if (waiting-commands command) (swamp/handle-signals! say-err) (swamp/end-on-sigint!))
+             (cond
+               (not @remind?) (do (println usage) 0)
+               (= "collect" command) (if (and (:direct opts) (= 1 (count names)))
+                                       (collect (first names))
+                                       (stop! 1 "refused" "use deploy --direct collect <machine>"))
+               (= "status" command) (status! names)
+               (= "history" command) (history! names (:n opts))
+               (= "release" command) (release! names opts)
+               (= "import" command) (import! opts)
+               (not (or (changes command) (#{"diff" "build"} command))) (stop! 1 "error" (str "unknown command " command))
+               (empty? names) (stop! 1 "error" (str command " needs a target"))
+               :else (deploy! command names opts)))
+           (catch clojure.lang.ExceptionInfo e
+             (when-not (:said (ex-data e)) (say "error" (ex-message e)))
+             (:exit (ex-data e) 1))
+           (finally
+             (when @remind? (remind-direct!))
+             (finish-drawing!))))))))
 
 (defn -main [& args]
   ;; Accepted gap: a SIGINT that comes while the JVM starts, before this line, goes to babashka's own
