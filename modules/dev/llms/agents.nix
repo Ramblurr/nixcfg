@@ -73,6 +73,11 @@ in
         description = "Shared instruction text supplied by the consuming NixOS configuration.";
       };
     };
+    antigravity.mcpServers = lib.mkOption {
+      inherit (json) type;
+      default = { };
+      description = "MCP servers the agy launcher merges into mcp_config.json in the GEMINI_HOME that T3 gives Antigravity, keeping servers added there by hand.";
+    };
     antigravity.hooks = lib.mkOption {
       inherit (json) type;
       default = { };

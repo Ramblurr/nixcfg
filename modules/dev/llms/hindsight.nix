@@ -215,6 +215,7 @@ in
         };
       };
       pi.extensions = [ pkgs.epimetheus ];
+      antigravity.mcpServers.hindsight = mcpServer "antigravity-cli";
       antigravity.hooks.hindsight =
         lib.mapAttrs
           (_: entry: [

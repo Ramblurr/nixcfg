@@ -11,8 +11,11 @@ let
   packages = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system};
   agentConfigHome = "${config.modules.users.primaryUser.homeDirectory}/.config";
   antigravityHooks = (pkgs.formats.json { }).generate "antigravity-hooks.json" cfg.antigravity.hooks;
+  antigravityMcpServers =
+    (pkgs.formats.json { }).generate "antigravity-mcp-servers.json"
+      cfg.antigravity.mcpServers;
   antigravityPackage =
-    if cfg.launchEnv == "" && cfg.antigravity.hooks == { } then
+    if cfg.launchEnv == "" && cfg.antigravity.hooks == { } && cfg.antigravity.mcpServers == { } then
       packages.antigravity-cli
     else
       pkgs.writeShellScriptBin "agy" ''
@@ -25,6 +28,24 @@ let
               ln -sfn ${antigravityHooks} "$hooks"
             else
               echo "agy: $hooks is not a link to the Nix hooks, so they were not installed" >&2
+            fi
+          fi
+        ''}
+        ${lib.optionalString (cfg.antigravity.mcpServers != { }) ''
+          if [ -n "''${GEMINI_HOME:-}" ]; then
+            mcp="$GEMINI_HOME/config/mcp_config.json"
+            if [ -L "$mcp" ]; then
+              echo "agy: $mcp is a link, so the Nix MCP servers were not merged into it" >&2
+            else
+              mkdir -p "$GEMINI_HOME/config"
+              merged=$(mktemp "$mcp.XXXXXX")
+              if { [ -s "$mcp" ] && cat "$mcp" || echo '{}'; } \
+                | ${lib.getExe pkgs.jq} --slurpfile nix ${antigravityMcpServers} '.mcpServers = ((.mcpServers // { }) + $nix[0])' >"$merged" \
+                && ! ${lib.getExe' pkgs.diffutils "cmp"} -s "$merged" "$mcp"; then
+                mv "$merged" "$mcp"
+              else
+                rm -f "$merged"
+              fi
             fi
           fi
         ''}
