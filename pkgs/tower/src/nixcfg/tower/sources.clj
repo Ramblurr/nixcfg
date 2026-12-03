@@ -41,18 +41,25 @@
   [url type payload]
   (let [reply (http-json! {:method :post :uri (str url "/api/v1/request")
                            :body   (json/generate-string {:type type :id "tower" :payload payload})})]
-    (if (= "error" (:type reply))
-      (throw (ex-info (str type ": " (get-in reply [:error :message])) {:type type}))
-      (get-in reply [:payload :data]))))
+    (let [data (get-in reply [:payload :data])]
+      (when-not (and (= type (:type reply)) (map? data))
+        (throw (ex-info (str "invalid Serve reply for " type) {:type type})))
+      data)))
 
 (defn- rows! [url predicate select]
-  (:rows (:projected (request! url "data.query" {:predicate predicate :select select}))))
+  (let [rows (get-in (request! url "data.query" {:predicate predicate :select select}) [:projected :rows])]
+    (when-not (vector? rows)
+      (throw (ex-info "missing query rows" {})))
+    rows))
 
 (defn ledger-model-id!
   "Returns the id of the land-queue definition. Workflows make other models of that name, so tower reads
   the ledger by this id."
   [url]
-  (:modelId (request! url "data.list" {:modelIdOrName "land-queue"})))
+  (let [id (:modelId (request! url "data.list" {:modelIdOrName "land-queue"}))]
+    (when-not (and (string? id) (not (str/blank? id)))
+      (throw (ex-info "missing ledger model id" {})))
+    id))
 
 (defn- deploy-predicate [specs]
   (str "modelType == \"@ramblurr/fleet-deploy\" && specName in " (json/generate-string specs)))
@@ -90,6 +97,9 @@
   (let [[row] (rows! url (str "modelId == \"" ledger-id "\" && name == \"ledger\"")
                      (str "{\"version\": version, \"queue\": attributes.queue, "
                           "\"submissions\": attributes.submissions, \"hosts\": attributes.hosts}"))]
+    (when-not (and (number? (:version row)) (map? (:queue row))
+                   (vector? (:submissions row)) (vector? (:hosts row)))
+      (throw (ex-info "missing ledger fields" {})))
     (assoc (ledger row) :version (:version row))))
 
 (defn deploys!
@@ -142,6 +152,8 @@
   "Reads the land runner's status."
   [url]
   (let [s (http-json! {:method :get :uri (str url "/status")})]
+    (when-not (string? (:state s))
+      (throw (ex-info "missing runner state" {})))
     (-> (select-keys s [:state :detail :held? :generation])
         (assoc :current (some-> (:current s) (select-keys [:id :kind])))
         (assoc :lastRun (some-> (:last-run s) (select-keys [:at :exit]) (assoc :id (get-in s [:last-run :input :id])))))))
@@ -273,9 +285,12 @@
   "Reads serve part `k` with `f` when its `versions` differ from those of its last good read."
   [raw k versions f]
   (if (= versions (get-in raw [:seen k]))
-    raw
+    (assoc-in raw [:sources k] (get-in raw [:sources :serve]))
     (let [raw (read-source raw k f)]
       (cond-> raw (get-in raw [:sources k :ok?]) (assoc-in [:seen k] versions)))))
+
+(defn- unavailable [raw k dependency]
+  (update-in raw [:sources k] merge {:ok? false :error (str (name dependency) " unavailable")}))
 
 (defn- read-serve
   "Reads serve: the versions every tick, then each part whose versions moved."
@@ -286,12 +301,20 @@
             raw               (update-in raw [:sources :serve] merge status)
             of                (fn [pred] (vec (filter pred versions)))]
         (if (= ::failed versions)
-          raw
+          (reduce #(unavailable %1 %2 :serve) raw [:ledger :deploys :runs])
           (-> raw
               (read-part :ledger (of #(= "ledger" (:spec %))) #(ledger! serve ledger-id))
               (read-part :deploys (of #(#{"inflight" "hold"} (:spec %))) #(deploys! serve))
               (read-part :runs (of #(= "run" (:spec %))) #(runs! serve)))))
-      (update-in raw [:sources :serve] merge (dissoc (get-in raw [:sources :ledger-id]) :read-at)))))
+      (-> (update-in raw [:sources :serve] merge (dissoc (get-in raw [:sources :ledger-id]) :read-at))
+          (unavailable :ledger :serve)
+          (unavailable :deploys :serve)
+          (unavailable :runs :serve)))))
+
+(defn- when-current [raw dependency k f]
+  (if (get-in raw [:sources dependency :ok?])
+    (f raw)
+    (unavailable raw k dependency)))
 
 (defn- landing-run-id [raw]
   (some #(when (= "landing" (:state %)) (:runId %)) (get-in raw [:ledger :submissions])))
@@ -346,9 +369,9 @@
   [prev {:keys [serve prometheus runtime-dir t3] :as config} now]
   (-> (assoc prev :at (str now))
       (read-serve config)
-      (read-land-run config)
-      (read-logs config)
-      (read-every :sweeps now #(sweeps! serve 20))
+      (when-current :ledger :land-run #(read-land-run % config))
+      (when-current :deploys :logs #(read-logs % config))
+      (when-current :serve :sweeps #(read-every % :sweeps now (fn [] (sweeps! serve 20))))
       (read-runner config now)
       (read-git config)
       (read-inventory config)

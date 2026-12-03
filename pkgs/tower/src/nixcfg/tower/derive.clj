@@ -48,7 +48,7 @@
     (if (:url a) [{:label (str "t3: " (or (:title a) (:id a))) :url (:url a)}] [])))
 
 (defn- source-status [raw]
-  (into {} (for [k [:serve :runner :git :inventory :boots :t3 :connects :sweeps]
+  (into {} (for [k [:serve :ledger :deploys :runs :land-run :logs :runner :main :git :inventory :boots :t3 :connects :sweeps]
                  :let [s (get-in raw [:sources k])]
                  :when s]
              [k (select-keys s [:ok? :read-at :error])])))

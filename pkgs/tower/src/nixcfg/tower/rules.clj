@@ -93,6 +93,7 @@
                      (and (lasted? since (:pause-wait opts) now)
                           (or (= "nixbot-unreachable" reason)
                               (and (= "push-pending" reason)
+                                   (not= false (get-in state [:sources :runner :ok?]))
                                    (not= "running" (get-in state [:health :runner :state])))))))
       [(item {:id      (str "queue/" reason "/" since)
               :rule    "queue-casey"
@@ -199,7 +200,15 @@
 
 (def rules
   "Every rule, in the order its items show."
-  [touch approval owed queue-casey runner held rejected-mine abandoned-landings abandoned-deploys])
+  [[touch :connects]
+   [approval :ledger]
+   [owed :ledger]
+   [queue-casey :ledger]
+   [runner :runner]
+   [held :deploys :inventory]
+   [rejected-mine :ledger]
+   [abandoned-landings :ledger]
+   [abandoned-deploys :runs :deploys :ledger]])
 
 (defn needs-you
   "Returns the items that need Casey at `now`, leaving out those in `dismissed`, a set of item ids. `opts`
@@ -207,6 +216,8 @@
   [raw state now opts dismissed]
   (let [ctx {:raw raw :state state :now now :opts (merge defaults opts)}]
     (->> rules
-         (mapcat #(% ctx))
+         (mapcat (fn [[rule & deps]]
+                   (when (every? #(not= false (get-in raw [:sources % :ok?])) deps)
+                     (rule ctx))))
          (remove #(and (:dismissable? %) (contains? dismissed (:id %))))
          vec)))

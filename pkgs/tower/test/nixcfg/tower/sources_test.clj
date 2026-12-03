@@ -3,8 +3,10 @@
    [babashka.fs :as fs]
    [cheshire.core :as json]
    [clojure.test :refer [deftest is]]
+   [nixcfg.tower.derive :as derive]
    [nixcfg.tower.fixtures :as fixtures]
-   [nixcfg.tower.sources :as sources])
+   [nixcfg.tower.sources :as sources]
+   [org.httpkit.server :as http])
   (:import
    [java.time Instant]))
 
@@ -28,6 +30,33 @@
   (doseq [f (fixtures/snapshot-files)]
     (is (not-any? #(re-find % (slurp (str f))) [#"(?i)outbox" #"\"code\"" #"codeHash" #"\"token\""])
         (str f))))
+
+(defn- with-server [handler f]
+  (let [server (http/run-server handler {:ip "127.0.0.1" :port 0 :legacy-return-value? false})]
+    (try (f (str "http://127.0.0.1:" (http/server-port server)))
+         (finally @(http/server-stop! server)))))
+
+(deftest changed-versions-do-not-make-a-malformed-ledger-current
+  (let [prev (assoc (fixtures/snapshot "calm") :ledger-id "lq")
+        at (Instant/parse (:at prev))]
+    (with-server
+      (fn [req]
+        (let [{:keys [type payload]} (json/parse-string (slurp (:body req)) true)
+              content? (re-find #"attributes.queue" (:select payload ""))
+              ledger? (re-find #"ledger" (:predicate payload ""))]
+          {:status 200
+           :body (json/generate-string
+                  (if content?
+                    {:unexpected true}
+                    {:type type :payload {:data {:projected {:rows (if ledger?
+                                                                     [{:name "ledger" :spec "ledger" :version 9999}]
+                                                                     [])}}}}))}))
+      (fn [url]
+        (let [raw (sources/tick! prev {:serve url :runner "http://127.0.0.1:9" :repo "/nonexistent"
+                                       :runtime-dir "/nonexistent" :t3 "false"} at)]
+          (is (= [574 {:ok? false :read-at (get-in prev [:sources :ledger :read-at])}]
+                 [(get-in raw [:ledger :version]) (select-keys (get-in raw [:sources :ledger]) [:ok? :read-at])]))
+          (is (= false (get-in (derive/state raw) [:sources :ledger :ok?]))))))))
 
 (deftest a-failed-read-keeps-the-last-good-value
   (let [prev   (fixtures/snapshot "calm")

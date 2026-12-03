@@ -143,6 +143,14 @@
             (ids (assoc raw :runs [(assoc failed :finishedAt (at (* 24 60)))]))
             (ids (with-subs (submission "s1" agent-label "other-work" "rejected" (* 24 60))))]))))
 
+(deftest stale-evidence-cannot-escalate-waits
+  (let [raw (-> calm
+                (assoc :connects [(connect 42 true (at 1))])
+                (update :runner assoc :state "degraded" :since (at 6))
+                (assoc-in [:sources :connects :ok?] false)
+                (assoc-in [:sources :runner :ok?] false))]
+    (is (= [] (ids raw)))))
+
 (deftest held-items-cannot-be-dismissed
   (let [hold {:reason "unknown" :run "r" :since (at 20) :note nil}]
     (is (= [["held" "held/addams/r"]] (ids (update calm :deploys conj (hold-record hold)) #{"held/addams/r"})))))
