@@ -38,13 +38,27 @@
   (let [w (run-ticks (service/fake-reader (scenario "needs-you")) 3)]
     (is (= ["queue-casey" "held"] (mapv :rule (get-in w [:state :needs-you]))))))
 
-(defn- post [svc uri body]
-  ((service/handler svc) {:request-method :post :uri uri
-                          :body           (ByteArrayInputStream. (.getBytes (json/generate-string body)))}))
+(defn- post
+  ([svc uri body] (post svc uri body {}))
+  ([svc uri body headers]
+   ((service/handler svc) {:request-method :post :uri uri
+                           :headers (merge {"content-type" "application/json" "host" "127.0.0.1:9092"} headers)
+                           :body (ByteArrayInputStream. (.getBytes (json/generate-string body)))})))
 
 (defn- service [state]
   {:world (atom {:rev 1 :state state :events []}) :marks (atom {:looked {} :dismissed {}})
    :clients (atom #{}) :state-dir (str (fs/create-temp-dir))})
+
+(deftest writes-reject-cross-origin-simple-and-rebound-requests
+  (let [svc (service nil)
+        mark {:client "tui" :at "2026-12-03T17:00:00Z"}]
+    (is (= [[403 415 403 204] {"tui" "2026-12-03T17:00:00Z"}]
+           [(mapv #(:status (post svc "/looked" mark %))
+                  [{"origin" "https://unrelated.example"}
+                   {"content-type" "text/plain"}
+                   {"host" "unrelated.example:9092" "origin" "http://unrelated.example:9092"}
+                   {"origin" "http://127.0.0.1:9092"}])
+            (:looked (service/load-marks (:state-dir svc)))]))))
 
 (deftest dismiss-takes-only-a-dismissable-item
   (let [svc (service {:needs-you [{:id "rejected/r1" :rule "rejected-mine" :dismissable? true}

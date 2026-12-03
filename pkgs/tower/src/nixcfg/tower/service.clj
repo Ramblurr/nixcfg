@@ -126,15 +126,25 @@
       :else                      (do (save-marks! state-dir (swap! marks assoc-in [:dismissed id] (str (Instant/now))))
                                      {:status 202}))))
 
+(defn- local-write [f svc {:keys [headers] :as req}]
+  (let [{:strs [host origin content-type]} headers]
+    (cond
+      (not (and (re-matches #"(?:127\.0\.0\.1|localhost)(?::\d+)?" (str host))
+                (or (nil? origin) (= origin (str "http://" host)))))
+      (json-response 403 {:error "local origin required"})
+      (not= "application/json" (some-> content-type (str/split #";" 2) first str/trim str/lower-case))
+      (json-response 415 {:error "application/json required"})
+      :else (f svc req))))
+
 (defn handler
   "Returns the HTTP handler of service `svc`."
   [svc]
   (fn [{:keys [request-method uri] :as req}]
     (case [request-method uri]
-      [:get "/stream"]   (stream svc req)
+      [:get "/stream"]   (if (:websocket? req) (json-response 400 {:error "SSE required"}) (stream svc req))
       [:get "/state"]    (json-response 200 (snapshot @(:world svc) @(:marks svc)))
-      [:post "/looked"]  (looked! svc req)
-      [:post "/dismiss"] (dismiss! svc req)
+      [:post "/looked"]  (local-write looked! svc req)
+      [:post "/dismiss"] (local-write dismiss! svc req)
       (json-response 404 {:error "GET /stream, GET /state, POST /looked, POST /dismiss"}))))
 
 (defn- log! [& parts] (binding [*out* *err*] (println (str (Instant/now)) (str/join " " parts))))
@@ -182,7 +192,7 @@
                 :read-raw     read-raw
                 :opts         opts
                 :poll-seconds poll-seconds}
-        server (http/run-server (handler svc) {:ip "127.0.0.1" :port port :legacy-return-value? false})
+        server (http/run-server (handler svc) {:ip "127.0.0.1" :port port :max-body 8192 :legacy-return-value? false})
         thread (daemon! #(poll-loop! svc))
         heartbeat (daemon! #(heartbeat-loop! (:clients svc)))]
     (log! "tower serving on 127.0.0.1:" (http/server-port server))
