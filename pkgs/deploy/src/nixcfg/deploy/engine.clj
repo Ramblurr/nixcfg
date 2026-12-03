@@ -826,8 +826,8 @@
   units. A user manager of a lingering user that the change stopped is a stopped unit, in a guest named
   `<guest>/user@<uid>.service`; when the managers cannot be read, the `userManagers` check is
   incomplete. A guest `boot` judges none of the guest's units and managers. A host `reboot` judges the
-  new boot's units on their own, as a guest's new boot is. A guest `reboot` fails unless the guest runs
-  a new boot that is [[booted]]."
+  new boot's units on their own, as a guest's new boot is. A guest `reboot` fails unless both its boot ids
+  were read and the guest runs a new boot that is [[booted]]."
   [conn target action before extra lines {:keys [say]} update!]
   (update! assoc :reached "verify")
   (let [host?        (not (guest? target))
@@ -866,7 +866,10 @@
         failures     (concat (when-let [h (:answers-as after)]
                                [(str (get-in target [:guest :vsock]) " answers as " h ", not as " (:name target))])
                              (when (and reboot? (not host?))
-                               (cond (= :same (guest-boot before after))
+                               (cond (not (and (:guest-boot before) (:guest-boot after)))
+                                     [(str "cannot tell that " (:name target) " runs a new boot: its boot id "
+                                           (if (:guest-boot before) "after" "before") " the restart is unknown")]
+                                     (= :same (guest-boot before after))
                                      [(str (:name target) " runs the boot it ran before")]
                                      (not (booted (:guest-state after)))
                                      [(str (:name target) " runs a new boot that had not finished starting: "

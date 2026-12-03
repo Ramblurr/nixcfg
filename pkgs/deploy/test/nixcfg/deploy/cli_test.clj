@@ -3521,6 +3521,16 @@
     (is (and (= "boot-vm-g" before) (str/starts-with? (str after) "boot-vm-g-")) (pr-str (:systems record)))
     (is (= [runner-b sys-b] (map #(str (fs/read-link (fs/path state %))) ["current" "toplevel"])) "the runner is left alone")))
 
+(deftest fails-a-guest-restart-whose-boot-before-is-unread
+  (let [{:keys [w]} (guest-world)]
+    (fs/delete (fs/path w "m" "vm-g" "boot_id"))
+    (let [{:keys [exit lines]} (world/deploy w (into ["reboot" "g"] direct) :env as-agent :boot-ms 4000)
+          [record] (world/records w)]
+      (is (= ["restart g"] (str/split-lines (slurp (str (fs/path w "vm-starts"))))))
+      (is (= 1 exit) (str/join "\n" lines))
+      (is (= ["failed" "cannot tell that g runs a new boot: its boot id before the restart is unknown"]
+             [(:outcome record) (:error record)])))))
+
 (deftest fails-a-guest-restart-whose-new-boot-never-finishes-starting
   (let [{:keys [w]} (guest-world)]
     (on-boot! w :states (repeat 1000 "starting"))
