@@ -254,15 +254,39 @@
            (assoc (machine-entry raw "host" h ctx)
                   :guests (mapv #(machine-entry raw "guest" (:name %) ctx) (sort-by :name (guests h))))))))
 
+(defn- nixbot-evidence
+  "Returns what the records say of nixbot, each as `{:ok? :as-of}`: a build a landing got, and a landing
+  rejected because nixbot was broken or unreachable."
+  [raw]
+  (concat
+   (for [s     (get-in raw [:ledger :submissions])
+         :let  [ok? (cond (re-find #"(?i)^nixbot (?:broken|unreachable)" (str (:reason s))) false
+                          (get-in s [:checks :build]) true)]
+         :when (and (some? ok?) (human/instant (:finishedAt s)))]
+     {:ok? ok? :as-of (:finishedAt s)})
+   (for [run   (cons (:land-run raw) (:land-runs raw))
+         step  (:steps run)
+         :when (and (= "nixbot" (:name step)) (human/instant (:completedAt step))
+                    (some #(re-matches #"build-\d+" %) (:artifacts step)))]
+     {:ok? true :as-of (:completedAt step)})))
+
+(defn- nixbot-health
+  "Returns nixbot's health: down while the queue is paused for it, else the latest evidence, else unknown."
+  [raw]
+  (let [paused (get-in raw [:ledger :queue :paused])]
+    (if (= "nixbot-unreachable" (:reason paused))
+      {:ok? false :as-of (:since paused)}
+      (or (last (sort-by (comp human/instant :as-of) (nixbot-evidence raw)))
+          {:ok? nil :as-of nil}))))
+
 (defn health
   "Returns the one-line health facts: queue, land runner, nixbot, serve, last sweep and main."
   [raw]
   (let [paused  (get-in raw [:ledger :queue :paused])
-        down?   (= "nixbot-unreachable" (:reason paused))
         sweep   (first (:sweeps raw))]
     {:queue  {:paused paused :promoting? (some? (get-in raw [:ledger :queue :intent]))}
      :runner (select-keys (:runner raw) [:state :detail :current :held? :lastRun])
-     :nixbot {:ok? (when down? false) :as-of (when down? (:since paused))}
+     :nixbot (nixbot-health raw)
      :serve  (select-keys (get-in raw [:sources :serve]) [:ok? :ms])
      :sweep  (when sweep {:at (:startedAt sweep) :status (:status sweep)})
      :main   {:private (get-in raw [:main :main]) :public (get-in raw [:main :pin])}}))
