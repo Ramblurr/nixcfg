@@ -646,6 +646,11 @@
   tell; nil is an empty or unread answer."
   #{nil "unknown" "initializing" "starting"})
 
+(def ^:private booted
+  "The `systemctl is-system-running` answers of a boot that has finished starting and runs on: a reboot
+  succeeds only on a new boot that answers one of them."
+  #{"running" "degraded"})
+
 (defn- guest-boot
   "Returns how the boot the guest runs in snapshot `snap` relates to `before`: `:new` when its service
   did not run before or the boot ids differ, `:same`, `:none` when its service does not run, or nil
@@ -821,8 +826,8 @@
   units. A user manager of a lingering user that the change stopped is a stopped unit, in a guest named
   `<guest>/user@<uid>.service`; when the managers cannot be read, the `userManagers` check is
   incomplete. A guest `boot` judges none of the guest's units and managers. A host `reboot` judges the
-  new boot's units on their own, as a guest's new boot is, and says when it had not finished starting
-  (`:starting?` of `extra`). A guest `reboot` that left it on the boot it ran before fails."
+  new boot's units on their own, as a guest's new boot is. A guest `reboot` fails unless the guest runs
+  a new boot that is [[booted]]."
   [conn target action before extra lines {:keys [say]} update!]
   (update! assoc :reached "verify")
   (let [host?        (not (guest? target))
@@ -848,8 +853,7 @@
                                                              (map :units (:earlier after)))
                                                 (:checks guest))
                                     :rebootPending (boolean (and host? (#{"switch" "boot" "rollback"} action) (:reboot? after)))
-                                    :incomplete (vec (concat (when unread? ["stoppedUnits"]) (when (:starting? extra) ["boot"])
-                                                             (:incomplete guest))))
+                                    :incomplete (vec (concat (when unread? ["stoppedUnits"]) (:incomplete guest))))
                        unread?         (assoc :stoppedUnits nil)
                        (nil? managers) (update :incomplete conj "userManagers")
                        (seq managers)  (update :stoppedUnits #(sort (distinct (concat % managers)))))
@@ -861,8 +865,12 @@
                            (changes conn (:current before) out false))
         failures     (concat (when-let [h (:answers-as after)]
                                [(str (get-in target [:guest :vsock]) " answers as " h ", not as " (:name target))])
-                             (when (and reboot? (not host?) (= :same (guest-boot before after)))
-                               [(str (:name target) " runs the boot it ran before")])
+                             (when (and reboot? (not host?))
+                               (cond (= :same (guest-boot before after))
+                                     [(str (:name target) " runs the boot it ran before")]
+                                     (not (booted (:guest-state after)))
+                                     [(str (:name target) " runs a new boot that had not finished starting: "
+                                           (or (:guest-state after) "unknown"))]))
                              (verify-failures target action before after (:pin extra))
                              (for [[k what] {:newFailedUnits "new failed units" :stoppedUnits "stopped units" :badLoadStates "bad unit files"}
                                    :when (seq (checks k))]
@@ -876,7 +884,6 @@
                          " as expected"))
       (when (and (or host? judge-guest?) (not-any? #{"guestUnits"} (:incomplete checks)))
         (say "verify" (if (empty? (:incomplete checks)) "no new failed, stopped or broken units" "no new failed or broken units"))))
-    (when (:starting? extra) (say "verify" (str "boot unknown: " (:machine target) " is still starting")))
     (when unread? (say "verify" "stopped units unknown: journal unavailable"))
     (doseq [n (:notes guest)] (say "verify" n))
     (when-not managers (say "verify" (str "user managers unknown: cannot read them on " (if host? (:machine target) (:name target)))))
@@ -933,31 +940,31 @@
           (fail "failed-before-activation" (str "systemctl reboot failed on " machine ": " (why))))))
 
 (defn- await-boot!
-  "Waits up to [[reboot-ms]] from `start` for the machine to answer on a boot other than `old` that
-  has finished starting. Returns whether the new boot was still starting at the bound. Throws when no
-  new boot answered."
-  [conn old start {:keys [say interrupts watching]} activation]
+  "Waits up to [[reboot-ms]] from `start` for the machine to answer on a boot other than `old` that is
+  [[booted]], and calls `seen!` with the new boot's id when it first answers on one. Returns the last
+  `systemctl is-system-running` answer of the new boot. Throws when no new boot answered."
+  [conn old start {:keys [interrupts watching]} seen!]
   (let [machine  (:machine conn)
         deadline (+ start reboot-ms)]
     (reset! watching machine)
     (try
-      (loop []
+      (loop [last-seen nil]
         (let [[boot state] (boot-state conn (min deadline (+ (remote/now-ms) 10000)))
               new?         (and boot (not= old boot))
-              ready?       (and new? (not (contains? not-ready state)))]
+              seen         (if new? [state] last-seen)]
+          (when (and new? (nil? last-seen)) (seen! boot))
           (cond
             (>= @interrupts 2) (fail "unknown" (str "stopped watching; " machine " may be rebooting"))
-            (or ready? (and new? (>= (remote/now-ms) deadline)))
-            (do (reset! activation :ended)
-                (say "activate" (str "back on a new boot in " (seconds start)))
-                (not ready?))
+            (and new? (booted state)) state
+            (and seen (>= (remote/now-ms) deadline)) (first seen)
             (>= (remote/now-ms) deadline)
             (fail "unknown" (str machine " did not come back on a new boot within " (quot reboot-ms 1000) " s"))
-            :else (do (Thread/sleep 2000) (recur)))))
+            :else (do (Thread/sleep 2000) (recur seen)))))
       (finally (reset! watching nil)))))
 
 (defn- reboot-host!
-  "Reboots host `target`'s machine and verifies its new boot. Refuses the machine this runs on."
+  "Reboots host `target`'s machine and verifies its new boot, once it is [[booted]]. Records the new
+  boot's id as soon as the machine answers on it. Refuses the machine this runs on."
   [conn target {:keys [say] :as io} update! activation]
   (let [machine (:machine conn)]
     (when (:local? conn)
@@ -968,8 +975,15 @@
           start  (remote/now-ms)]
       (submit-reboot! conn (:id rec) io activation)
       (say "activate" (str "rebooting " machine))
-      (let [starting? (await-boot! conn (:boot-id before) start io activation)]
-        (verify! conn target "reboot" before {:starting? starting?} [] io update!)))))
+      (let [state (await-boot! conn (:boot-id before) start io
+                               (fn [boot]
+                                 (reset! activation :ended)
+                                 (update! assoc-in [:systems :after] {:bootId boot})
+                                 (say "activate" (str "back on a new boot in " (seconds start)))))]
+        (when-not (booted state)
+          (fail "failed" (str machine " runs a new boot that had not finished starting within " (quot reboot-ms 1000) " s"
+                              ": " (or state "unknown"))))
+        (verify! conn target "reboot" before {} [] io update!)))))
 
 (defn- refuse-missing-system!
   "Refuses a host rollback to a system its machine no longer has."

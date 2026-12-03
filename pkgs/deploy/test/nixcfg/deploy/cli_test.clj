@@ -3426,6 +3426,19 @@
       (is (= "failed" (:outcome record)))
       (is (booted-again? record "t-peirce")))))
 
+(deftest fails-a-reboot-whose-new-boot-never-finishes-starting
+  (doseq [state ["starting" "stopping"]]
+    (testing (str "a new boot " state " at the bound")
+      (let [{:keys [w]} (world-with)]
+        (spit (str (fs/path w "m" "t-peirce" "on-boot"))
+              (str "yes " state " | head -n 1000 > $W/m/t-peirce/system-states\n"))
+        (let [{:keys [exit lines]} (world/deploy w (into ["reboot" "t-peirce"] direct) :env as-agent :reboot-ms 10000)
+              [record] (world/records w)]
+          (is (= 1 exit) (str/join "\n" lines))
+          (is (= ["failed" (str "t-peirce runs a new boot that had not finished starting within 10 s: " state)]
+                 [(:outcome record) (:error record)]))
+          (is (booted-again? record "t-peirce") (pr-str (:systems record))))))))
+
 (deftest records-unknown-when-the-machine-does-not-come-back
   (let [{:keys [w]} (world-with)]
     (spit (str (fs/path w "m" "t-peirce" "stays-down")) "")
@@ -3507,6 +3520,14 @@
            (select-keys record [:action :kind :outcome :revision])))
     (is (and (= "boot-vm-g" before) (str/starts-with? (str after) "boot-vm-g-")) (pr-str (:systems record)))
     (is (= [runner-b sys-b] (map #(str (fs/read-link (fs/path state %))) ["current" "toplevel"])) "the runner is left alone")))
+
+(deftest fails-a-guest-restart-whose-new-boot-never-finishes-starting
+  (let [{:keys [w]} (guest-world)]
+    (on-boot! w :states (repeat 1000 "starting"))
+    (let [{:keys [exit lines]} (world/deploy w (into ["reboot" "g"] direct) :env as-agent :boot-ms 4000)
+          [record] (world/records w)]
+      (is (= 1 exit) (str/join "\n" lines))
+      (is (= ["failed" "g runs a new boot that had not finished starting: starting"] [(:outcome record) (:error record)])))))
 
 (deftest collects-a-reboot-whose-caller-died
   (let [{:keys [w]} (world-with)
