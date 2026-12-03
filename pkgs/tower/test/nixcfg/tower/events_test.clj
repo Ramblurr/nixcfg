@@ -60,6 +60,18 @@
             ["hold/witt/r1/released" "ok" "released: checked"]]
            (mapv (juxt :id :level :text) (record-events raw))))))
 
+(deftest collected-outcome-corrects-an-unknown-result
+  (let [t "2026-12-03T16:07:30Z"
+        unknown {:id "r1" :version 8 :target "witt" :action "switch" :outcome "unknown"
+                 :startedAt "2026-12-03T16:06:00Z" :finishedAt t}
+        settled (assoc unknown :version 9 :outcome "succeeded"
+                       :amended {:from "unknown" :at "2026-12-03T17:00:00Z"})
+        old (:log (events/merge-events [] (record-events {:runs [unknown]})))
+        added (:added (events/merge-events old (record-events {:runs [settled unknown]})))
+        fleet (:fleet (derive/state {:runs [settled unknown] :inventory {:hosts ["witt"]}}))]
+    (is (= [[["deploy/r1/amended" "ok" "2026-12-03T17:00:00Z"]] "succeeded"]
+           [(mapv (juxt :id :level :at) added) (get-in fleet [0 :last :outcome])]))))
+
 (defn- state [& {:keys [paused runner serve?]}]
   {:health  {:queue {:paused paused} :runner {:state runner}}
    :sources {:serve {:ok? serve? :error (when-not serve? "connection refused")}}})

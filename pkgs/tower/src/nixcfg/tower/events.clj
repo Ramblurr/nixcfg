@@ -79,10 +79,10 @@
        (cond-> [(event (merge base {:id (str "deploy/" (:id r) "/started") :at (:startedAt r)
                                     :text (str (:action r) " started")}))]
          (:finishedAt r)
-         (conj (event (merge base {:id    (str "deploy/" (:id r) "/finished")
-                                   :at    (:finishedAt r)
+         (conj (event (merge base {:id    (str "deploy/" (:id r) (if (:amended r) "/amended" "/finished"))
+                                   :at    (or (get-in r [:amended :at]) (:finishedAt r))
                                    :level (outcome-levels (:outcome r) "warn")
-                                   :text  (str (:action r) " " (:outcome r)
+                                   :text  (str (when (:amended r) "corrected: ") (:action r) " " (:outcome r)
                                                (when-let [d (seconds-text (:startedAt r) (:finishedAt r))]
                                                  (str " in " d))
                                                (when-let [e (:error r)] (str ": " e)))})))

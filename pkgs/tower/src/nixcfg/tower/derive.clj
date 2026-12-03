@@ -10,10 +10,18 @@
   "The actions after which a machine runs or boots the deployed system."
   #{"switch" "boot" "rollback"})
 
+(defn latest-runs
+  "Returns the latest version of each run, ordered by run id."
+  [runs]
+  (->> runs
+       (sort-by (juxt :id :version))
+       (partition-by :id)
+       (mapv last)))
+
 (defn deployed-runs
   "Returns, of `runs` in time order, the newest succeeded run of each target that changed its system."
   [runs]
-  (->> runs
+  (->> (latest-runs runs)
        (filter #(and (= "succeeded" (:outcome %)) (activating (:action %))))
        (reduce #(assoc %1 (:target %2) %2) {})
        vals
@@ -224,7 +232,7 @@
 (defn fleet
   "Returns every host in name order, each with its guests in name order."
   [raw]
-  (let [ctx    {:runs      (group-by :target (:runs raw))
+  (let [ctx    {:runs      (group-by :target (latest-runs (:runs raw)))
                 :deployed  (into {} (map (juxt :target identity)) (deployed-runs (:runs raw)))
                 :deploying (set (map :target (inflight-runs raw)))
                 :holds     (holds raw)

@@ -101,7 +101,7 @@
 (defn- run-summary [attrs]
   (-> attrs
       (select-keys [:id :target :machine :kind :action :by :startedAt :finishedAt :reached :outcome :collected
-                    :error])
+                    :error :amended])
       (assoc :sha (get-in attrs [:revision :sha])
              :rebootPending (get-in attrs [:checks :rebootPending])
              :bootId (get-in attrs [:systems :before :bootId]))))
@@ -111,9 +111,9 @@
   [url]
   (->> (rows! url (str "modelType == \"@ramblurr/fleet-deploy\" && specName == \"run\" "
                        "&& (isLatest || !isLatest)")
-              "attributes")
-       (map run-summary)
-       (sort-by :id)
+              "{\"version\": version, \"attributes\": attributes}")
+       (map #(assoc (run-summary (:attributes %)) :version (:version %)))
+       (sort-by (juxt :id :version))
        vec))
 
 (defn land-run!

@@ -169,7 +169,7 @@
     (and a b (.isAfter a b))))
 
 (defn- abandoned-deploys [{:keys [raw state now opts]}]
-  (let [runs (:runs raw)
+  (let [runs (derive/latest-runs (:runs raw))
         subs (get-in raw [:ledger :submissions])]
     (for [[_ rs] (group-by :target runs)
           :let   [r     (last rs)
