@@ -324,19 +324,31 @@
       (read-source raw :inventory #(inventory! public pin))
       raw)))
 
+(defn- read-runner
+  "Reads the land runner, with `:since`, when it entered its state as tower saw it."
+  [raw {:keys [runner]} now]
+  (let [prev (:runner raw)
+        raw  (read-source raw :runner #(runner! runner))
+        cur  (:runner raw)]
+    (if (identical? prev cur)
+      raw
+      (assoc-in raw [:runner :since] (if (and (:since prev) (= (:state prev) (:state cur)))
+                                       (:since prev)
+                                       (str now))))))
+
 (defn- read-every [raw k now f]
   (if (older-than? (get-in raw [:sources k :read-at]) (intervals k) now) (read-source raw k f) raw))
 
 (defn tick!
   "Reads every source due at `now` into `prev`, the raw reads of the last tick, and returns the new raw
   reads. A source that fails keeps its last value."
-  [prev {:keys [serve runner prometheus runtime-dir t3] :as config} now]
+  [prev {:keys [serve prometheus runtime-dir t3] :as config} now]
   (-> (assoc prev :at (str now))
       (read-serve config)
       (read-land-run config)
       (read-logs config)
       (read-every :sweeps now #(sweeps! serve 20))
-      (read-source :runner #(runner! runner))
+      (read-runner config now)
       (read-git config)
       (read-inventory config)
       (cond-> prometheus (read-every :boots now #(boots! prometheus)))

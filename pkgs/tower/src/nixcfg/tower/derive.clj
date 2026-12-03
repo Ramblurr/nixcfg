@@ -26,12 +26,18 @@
 
 (defn- after? [a b] (let [a (human/instant a) b (human/instant b)] (boolean (and a b (.isAfter a b)))))
 
-(defn- agent-of
+(defn agent-of
   "Returns the T3 thread of deployer label `label` as `{:id :title :url}`, or nil."
   [raw label]
   (when-let [id (thread-id label)]
     (or (some-> (some #(when (= id (:id %)) %) (:agents raw)) (select-keys [:id :title :url]))
         {:id id :title nil :url nil})))
+
+(defn agent-links
+  "Returns the link to the T3 thread of deployer label `label`, when tower knows its URL."
+  [raw label]
+  (let [a (agent-of raw label)]
+    (if (:url a) [{:label (str "t3: " (or (:title a) (:id a))) :url (:url a)}] [])))
 
 (defn- source-status [raw]
   (into {} (for [k [:serve :runner :git :inventory :boots :t3 :connects :sweeps]
