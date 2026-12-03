@@ -99,6 +99,7 @@
                      "case \"$*\" in *\"$(cat $W/down-$host-when 2>/dev/null)\"*) ;; *) n=0;; esac\n"
                      "if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > $W/down-$host; exit 255; fi\n"
                      "case $host in *-lan) m=${host%-lan};; *) m=$host;; esac\n"
+                     "[ ! -e $W/m/$m/call-hook ] || sh $W/m/$m/call-hook \"$*\"\n"
                      "export MACHINE=$m PATH=$W/remote-bin:$PATH\n"
                      "script=$(printf '%s' \"$*\" | " rewrite ")\n"
                      "case $script in\n"

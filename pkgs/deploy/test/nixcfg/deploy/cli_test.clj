@@ -3432,10 +3432,10 @@
       (let [{:keys [w]} (world-with)]
         (spit (str (fs/path w "m" "t-peirce" "on-boot"))
               (str "yes " state " | head -n 1000 > $W/m/t-peirce/system-states\n"))
-        (let [{:keys [exit lines]} (world/deploy w (into ["reboot" "t-peirce"] direct) :env as-agent :reboot-ms 10000)
+        (let [{:keys [exit lines]} (world/deploy w (into ["reboot" "t-peirce"] direct) :env as-agent :boot-ms 4000)
               [record] (world/records w)]
           (is (= 1 exit) (str/join "\n" lines))
-          (is (= ["failed" (str "t-peirce runs a new boot that had not finished starting within 10 s: " state)]
+          (is (= ["failed" (str "t-peirce runs a new boot that had not finished starting: " state)]
                  [(:outcome record) (:error record)]))
           (is (booted-again? record "t-peirce") (pr-str (:systems record))))))))
 
@@ -3554,7 +3554,7 @@
           [record] (world/records w)]
       (is (= ["restart g"] (str/split-lines (slurp (str (fs/path w "vm-starts"))))))
       (is (= 1 exit) (str/join "\n" lines))
-      (is (= ["failed" "cannot tell that g runs a new boot: its boot id before the restart is unknown"]
+      (is (= ["failed" "cannot tell that g runs a new boot: its boot id before the reboot is unknown"]
              [(:outcome record) (:error record)])))))
 
 (deftest fails-a-guest-restart-whose-new-boot-never-finishes-starting
@@ -3595,3 +3595,26 @@
       (is (= ["failed-before-activation" "t-peirce booted again since its boot id boot-t-peirce was read; nothing was rebooted"]
              [(:outcome record) (:error record)]))
       (is (= "boot-t-peirce-2" (str/trim (slurp (str (fs/path m "boot_id"))))) "nothing rebooted"))))
+
+(deftest fails-a-reboot-whose-machine-boots-again-before-its-checks
+  (let [{:keys [w]} (world-with)
+        m (fs/path w "m" "t-peirce")]
+    (spit (str (fs/path w "hook")) (str "case \"$1\" in *list-units*) rm $W/m/t-peirce/call-hook; echo boot-t-peirce-C > $W/m/t-peirce/boot_id\n"
+                                        "  printf 'starting\\nstarting\\n' > $W/m/t-peirce/system-states;; esac\n"))
+    (spit (str (fs/path m "on-boot")) "cp $W/hook $W/m/t-peirce/call-hook\n")
+    (let [{:keys [exit lines]} (world/deploy w (into ["reboot" "t-peirce"] direct) :env as-agent)
+          [record] (world/records w)]
+      (is (= 1 exit) (str/join "\n" lines))
+      (is (= "failed" (:outcome record)))
+      (is (re-matches #"t-peirce booted again during the reboot's checks: boot-t-peirce-\d+ gave way to boot-t-peirce-C" (str (:error record)))
+          (:error record))
+      (is (= "boot-t-peirce-C" (get-in record [:systems :after :bootId]))))))
+
+(deftest a-guest-reboot-whose-new-boot-units-cannot-be-read-ends-unknown
+  (let [{:keys [w]} (guest-world)]
+    (on-boot! w :states (repeat 1000 "degraded"))
+    (spit (str (fs/path w "m" "vm-g" "on-boot")) "touch $W/m/vm-g/units-fail\n" :append true)
+    (let [{:keys [exit lines]} (world/deploy w (into ["reboot" "g"] direct) :env as-agent :settle-ms 4000 :boot-ms 4000)
+          [record] (world/records w)]
+      (is (= 1 exit) (str/join "\n" lines))
+      (is (= ["unknown" "cannot read the units of g's new boot"] [(:outcome record) (:error record)])))))
