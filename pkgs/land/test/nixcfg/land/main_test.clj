@@ -606,6 +606,18 @@ exec \"$LAND_REAL_GIT\" \"$@\"
           (is (= (str id " (landing, submitted before)") (said out "id")))
           (is (empty? (submits w))))))))
 
+(deftest a-manual-request-hides-no-attempt-of-land
+  (let [w   (world)
+        sha (commit! (:public w) "a" "a" "a: add")
+        id  (core/land-id "operator" {:public sha})
+        cli {:id id :by "casey" :state "rejected" :reason "Lint failed: nixfmt" :public {:branch "operator" :tip sha}}]
+    (ledger! w {:queue {:paused nil} :ids [id "20261203-operator"]
+                :submissions [cli (assoc cli :id "20261203-operator" :by (str "t3 " delegate))]})
+    (script! w [["begin"] ["landed"]])
+    (let [{:keys [exit out]} (land w (:public w) "--retry")]
+      (is (= 0 exit) out)
+      (is (= [{:id (str id "-r1") :by "casey" :public "operator"}] (submits w))))))
+
 (deftest attempts-of-others-stay-out
   (let [w   (world)
         sha (commit! (:public w) "a" "a" "a: add")]
@@ -632,7 +644,7 @@ exec \"$LAND_REAL_GIT\" \"$@\"
       (ended! w "fix-thing" sha :localOnly {:reason "nixbot down"})
       (let [{:keys [exit out]} (land w (:public w) "--retry")]
         (is (= 1 exit) out)
-        (is (= "land --retry submits again only what land submitted; fix-thing is not" (said out "error")))
+        (is (= "the ledger holds no submission of operator to retry" (said out "error")))
         (is (empty? (submits w)))))
     (testing "a land id whose recorded tips are not the ones it names"
       (let [id (core/land-id "operator" {:public (apply str (repeat 40 "e"))})]

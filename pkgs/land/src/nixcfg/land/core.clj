@@ -38,7 +38,7 @@
   [branch id]
   (second (re-matches (re-pattern (str "(land-\\Q" (slug branch) "\\E-[0-9a-f]{12})(?:-r\\d+)?")) id)))
 
-(defn land-made?
+(defn- land-made?
   "Returns whether `id` has the form of an id `land` makes for `branch`: `land-<slug>-<hash>`, then
   `-r<n>` for a retry."
   [branch id]
@@ -75,11 +75,6 @@
   [thread]
   (when (re-matches #"\S+" (str thread)) (str "t3 " thread)))
 
-(defn lander?
-  "Returns whether `by` names someone `land` submits for: Casey, or a T3 thread."
-  [by]
-  (or (= "casey" by) (some? (re-matches #"t3 \S+" (str by)))))
-
 (defn tips
   "Returns `{side oid}`, the tips submission `s` recorded."
   [s]
@@ -87,7 +82,7 @@
 
 (defn- of-branch? [branch s]
   (let [named (keep #(get-in s [% :branch]) sides)]
-    (and (lander? (:by s)) (seq named) (every? #{branch} named))))
+    (and (land-made? branch (:id s)) (seq named) (every? #{branch} named))))
 
 (defn- subsets [heads]
   (for [chosen [[:public] [:private] [:public :private]]
@@ -99,9 +94,10 @@
     (some #(= base (land-id branch %)) (subsets heads))))
 
 (defn latest-attempt
-  "Returns the latest attempt to land `branch` in `ledger`, newest id first, whoever of Casey and the
-  T3 threads made it: `{:submission s}` for a kept submission whose branches are all `branch`,
-  `{:archived id}` for an archived id that `land` made from tips of `heads`, `{side oid}`, or nil."
+  "Returns the latest attempt of `land` to land `branch` in `ledger`, newest id first, whoever ran it:
+  `{:submission s}` for a kept submission with an id `land` made for `branch` and whose branches are all
+  `branch`, `{:archived id}` for an archived id that `land` made from tips of `heads`, `{side oid}`, or
+  nil."
   [ledger branch heads]
   (let [kept (into {} (map (juxt :id identity)) (:submissions ledger))]
     (some (fn [id]
