@@ -122,6 +122,17 @@
          (derive/deploy-lines log-lines "20261203T163657Z-quine-935b")))
   (is (= [] (derive/deploy-lines log-lines "20261203T170000Z-quine-0000"))))
 
+(deftest health-and-promotion-require-evidence
+  (let [t "2026-12-03T16:30:00Z"
+        step (fn [name status] {:name name :status status :completedAt t})
+        rejected (assoc calm :land-run
+                        {:steps [(step "observe-nixbot" "succeeded") (step "promoted" "skipped")
+                                 (step "finish" "succeeded") (step "delete-candidate-public" "succeeded")]})]
+    (is (= [{:ok? nil :as-of nil} {:ok? nil :as-of nil} "skipped"]
+           [(get-in (derive/state calm) [:health :nixbot])
+            (get-in (derive/state rejected) [:health :nixbot])
+            (:status (last (derive/pipeline (:land-run rejected))))]))))
+
 (deftest state-survives-json
   (let [s (derive/state calm)]
     (is (= s (json/parse-string (json/generate-string s) true)))))

@@ -52,7 +52,7 @@
    ["pin" #{"pin" "commit-pin"}]
    ["lint" #{"lint-" "quick-checks"}]
    ["nixbot" #{"push-candidate-" "nixbot" "build-" "verified"}]
-   ["promote" #{"plan" "fast-forward-" "push-main-" "promoted" "finish" "delete-candidate-"}]])
+   ["promote" #{"plan" "fast-forward-" "push-main-" "promoted"}]])
 
 (defn- stage-of [step-name]
   (some (fn [[stage prefixes]]
@@ -234,18 +234,15 @@
            (assoc (machine-entry raw "host" h ctx)
                   :guests (mapv #(machine-entry raw "guest" (:name %) ctx) (sort-by :name (guests h))))))))
 
-(defn- step [run name] (some #(when (= name (:name %)) %) (:steps run)))
-
 (defn health
   "Returns the one-line health facts: queue, land runner, nixbot, serve, last sweep and main."
   [raw]
   (let [paused  (get-in raw [:ledger :queue :paused])
-        observe (step (:land-run raw) "observe-nixbot")
+        down?   (= "nixbot-unreachable" (:reason paused))
         sweep   (first (:sweeps raw))]
     {:queue  {:paused paused :promoting? (some? (get-in raw [:ledger :queue :intent]))}
      :runner (select-keys (:runner raw) [:state :detail :current :held? :lastRun])
-     :nixbot {:ok?   (not (or (= "nixbot-unreachable" (:reason paused)) (failed-steps (:status observe))))
-              :as-of (if (= "nixbot-unreachable" (:reason paused)) (:since paused) (:completedAt observe))}
+     :nixbot {:ok? (when down? false) :as-of (when down? (:since paused))}
      :serve  (select-keys (get-in raw [:sources :serve]) [:ok? :ms])
      :sweep  (when sweep {:at (:startedAt sweep) :status (:status sweep)})
      :main   {:private (get-in raw [:main :main]) :public (get-in raw [:main :pin])}}))
