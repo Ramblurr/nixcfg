@@ -12,13 +12,13 @@
 
 stdenvNoCC.mkDerivation {
   pname = "nixbot-cli";
-  version = "0-unstable-2026-08-28";
+  version = "0-unstable-2026-12-03";
 
   src = fetchFromGitHub {
     owner = "outskirtslabs";
     repo = "nixbot-cli";
-    rev = "30a91411c015f62bcf65281f8c0500c8f31a0024";
-    hash = "sha256-2f1klHmdYLUtJPGjpIjhOiyhOOd1whHH5viRCUVjQbM=";
+    rev = "924675c2818489491d0ad00a4263064fe4c62660";
+    hash = "sha256-yxN6EVFoSoSf4YtBBwOH/BPgMQIY4ufWGtcNBtlNA6c=";
   };
 
   nativeBuildInputs = [ makeWrapper ];
