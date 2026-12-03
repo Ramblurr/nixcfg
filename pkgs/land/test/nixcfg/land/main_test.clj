@@ -84,10 +84,18 @@ exec \"$LAND_REAL_GIT\" \"$@\"
                 "(apply nixcfg.land.main/-main *command-line-args*)")]
           args))
 
+(defn- land-as
+  "Runs `land` with `args` in `dir` inside T3 thread `thread`, or outside T3 when it is blank, and
+  returns its exit code and output."
+  [w thread dir & args]
+  (apply p/shell {:dir (str dir) :extra-env (assoc (env w) "T3CODE_THREAD_ID" thread) :out :string :err :string
+                  :continue true}
+         (land-argv args)))
+
 (defn- land
-  "Runs `land` with `args` in `dir` and returns its exit code and output."
+  "Runs `land` with `args` in `dir` outside T3 and returns its exit code and output."
   [w dir & args]
-  (apply p/shell {:dir (str dir) :extra-env (env w) :out :string :err :string :continue true} (land-argv args)))
+  (apply land-as w "" dir args))
 
 (defn- start-land
   "Starts `land` with `args` in `dir` and returns its process."
@@ -250,17 +258,17 @@ exec \"$LAND_REAL_GIT\" \"$@\"
         (is (= "untracked" (slurp (str (fs/path (:public w) "scratch"))))))
       (is (every? #(= (str (main-wt (:private w))) (:cwd %)) (calls w)) "Swamp runs in the private main worktree"))))
 
+(def ^:private thread-a "0b5c3c84-6f1e-4d7a-9a3e-2f4b8d1c9e70")
+
+(def ^:private thread-b "5d2a9e41-3c7b-4f08-b6e1-9a0c7d4e2f13")
+
 (deftest names-the-t3-thread-that-lands
-  (let [w      (world)
-        thread "0b5c3c84-6f1e-4d7a-9a3e-2f4b8d1c9e70"
-        _      (commit! (:public w) "a" "a" "a: add")
-        _      (script! w [["begin"] ["landed"]])
-        {:keys [exit out]} (apply p/shell {:dir (str (:public w)) :extra-env (assoc (env w) "T3CODE_THREAD_ID" thread)
-                                           :out :string :err :string :continue true}
-                                  (land-argv []))
-        [input] (submits w)]
-    (is (= 0 exit) out)
-    (is (= (str "t3 " thread) (:by input)))))
+  (let [w (world)]
+    (commit! (:public w) "a" "a" "a: add")
+    (script! w [["begin"] ["landed"]])
+    (let [{:keys [exit out]} (land-as w thread-a (:public w))]
+      (is (= 0 exit) out)
+      (is (= (str "t3 " thread-a) (:by (first (submits w))))))))
 
 (deftest lands-a-pair-and-rebases-only-here
   (let [w     (world)
@@ -542,6 +550,46 @@ exec \"$LAND_REAL_GIT\" \"$@\"
                                     :public {:branch "operator" :tip tip}}
                                    more)]}))
 
+(def ^:private handoffs
+  "Who made an attempt, and the T3 thread that takes it over, blank for Casey."
+  [["casey" thread-a]
+   [(str "t3 " thread-a) ""]
+   [(str "t3 " thread-a) thread-b]])
+
+(deftest retries-an-attempt-whoever-made-it
+  (doseq [[made thread] handoffs]
+    (testing (str made " to " (if (seq thread) thread "casey"))
+      (let [w   (world)
+            sha (commit! (:public w) "a" "a" "a: add")
+            id  (core/land-id "operator" {:public sha})]
+        (ended! w id sha :by made :state "rejected" :reason "Lint failed: nixfmt")
+        (script! w [["begin"] ["landed"]])
+        (let [{:keys [exit out]} (land-as w thread (:public w) "--retry")]
+          (is (= 0 exit) out)
+          (is (= [{:id (str id "-r1") :by (if (seq thread) (str "t3 " thread) "casey") :public "operator"}]
+                 (submits w))))))))
+
+(deftest follows-an-open-attempt-whoever-made-it
+  (doseq [[made thread] handoffs]
+    (testing (str made " to " (if (seq thread) thread "casey"))
+      (let [w   (world)
+            sha (commit! (:public w) "a" "a" "a: add")
+            id  (core/land-id "operator" {:public sha})]
+        (ended! w id sha :by made :state "queued" :reason nil)
+        (script! w [["begin"] ["landed"]])
+        (let [{:keys [exit out]} (land-as w thread (:public w))]
+          (is (= 0 exit) out)
+          (is (= (str id " (landing, submitted before)") (said out "id")))
+          (is (empty? (submits w))))))))
+
+(deftest attempts-of-others-stay-out
+  (let [w   (world)
+        sha (commit! (:public w) "a" "a" "a: add")]
+    (ended! w "fix-thing" sha :by "claude" :state "rejected" :reason "Lint failed: nixfmt")
+    (let [{:keys [exit out]} (land w (:public w) "--retry")]
+      (is (= 1 exit) out)
+      (is (= "the ledger holds no submission of operator to retry" (said out "error"))))))
+
 (deftest retry-refuses-a-merge-commit
   (let [w   (world)
         sha (merge-branch! (:public w))]
@@ -657,6 +705,11 @@ exec \"$LAND_REAL_GIT\" \"$@\"
       (is (= 1 exit))
       (is (= (str "Id " id " is already used by a different request") (said out "swamp")))
       (is (= (str id " may have been submitted; land again is safe") (said out "next"))))))
+
+(deftest submits-an-id-again-as-its-maker
+  (let [ledger {:submissions [{:id "land-x-0123456789ab" :by (str "t3 " thread-a)}]}]
+    (is (= (str "t3 " thread-a) (core/submitter ledger "land-x-0123456789ab" "casey")))
+    (is (= "casey" (core/submitter ledger "land-x-0123456789ab-r1" "casey")))))
 
 (deftest ids
   (testing "valid queue ids, with room for a retry suffix, from any branch name"

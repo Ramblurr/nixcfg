@@ -63,14 +63,26 @@
   [ledger id]
   (some #(when (= id (:id %)) %) (:submissions ledger)))
 
+(defn submitter
+  "Returns who submits `id` to the queue: whoever submission `id` of `ledger` names, since the queue
+  takes an id again only from them, or `by` for a new id."
+  [ledger id by]
+  (or (:by (submission ledger id)) by))
+
+(defn lander?
+  "Returns whether `by` names someone `land` submits for: Casey, or a T3 thread."
+  [by]
+  (or (= "casey" by)
+      (some? (re-matches #"t3 [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" (str by)))))
+
 (defn tips
   "Returns `{side oid}`, the tips submission `s` recorded."
   [s]
   (into {} (for [side sides :let [tip (get-in s [side :tip])] :when tip] [side tip])))
 
-(defn- of-branch? [by branch s]
+(defn- of-branch? [branch s]
   (let [named (keep #(get-in s [% :branch]) sides)]
-    (and (= by (:by s)) (seq named) (every? #{branch} named))))
+    (and (lander? (:by s)) (seq named) (every? #{branch} named))))
 
 (defn- subsets [heads]
   (for [chosen [[:public] [:private] [:public :private]]
@@ -82,14 +94,14 @@
     (some #(= base (land-id branch %)) (subsets heads))))
 
 (defn latest-attempt
-  "Returns the latest attempt of `by` to land `branch` in `ledger`, newest id first: `{:submission s}`
-  for a kept submission whose branches are all `branch`, `{:archived id}` for an archived id that
-  `land` made from tips of `heads`, `{side oid}`, or nil."
-  [ledger by branch heads]
+  "Returns the latest attempt to land `branch` in `ledger`, newest id first, whoever of Casey and the
+  T3 threads made it: `{:submission s}` for a kept submission whose branches are all `branch`,
+  `{:archived id}` for an archived id that `land` made from tips of `heads`, `{side oid}`, or nil."
+  [ledger branch heads]
   (let [kept (into {} (map (juxt :id identity)) (:submissions ledger))]
     (some (fn [id]
             (if-let [s (kept id)]
-              (when (of-branch? by branch s) {:submission (assoc s :tips (tips s))})
+              (when (of-branch? branch s) {:submission (assoc s :tips (tips s))})
               (when (archived-attempt? branch heads id) {:archived id})))
           (reverse (:ids ledger)))))
 

@@ -399,11 +399,11 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
 (defn- submit!
   "Submits the branch of `ctx` on each side of `tips` as `id`, checks the queue recorded `tips` and
   follows the submission."
-  [{:keys [dir branch] :as ctx} id tips]
+  [{:keys [dir branch ledger] :as ctx} id tips]
   (say "id" id)
   (reset! phase {:at :submit :id id})
   (swamp-step #(swamp! dir "behavior" "run" "land-queue" "submit" "--server" server
-                       "--input" (json/generate-string (core/submit-input id (by) branch tips)) "--json")
+                       "--input" (json/generate-string (core/submit-input id (core/submitter ledger id (by)) branch tips)) "--json")
               "next" (str id " may have been submitted; land again is safe"))
   (reset! phase {:at :wait :id id})
   (let [ledger (swamp-step #(read-ledger dir) "next" "land shows the result")
@@ -491,7 +491,7 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
         _      (say "branch" branch)
         _      (lock! (:private repos))
         ledger (swamp-step #(read-ledger dir))
-        latest (core/latest-attempt ledger (by) branch heads)
+        latest (core/latest-attempt ledger branch heads)
         s      (:submission latest)
         ended  (core/ended-states (:state s))
         ctx    {:repos repos :cwd cwd :side side :branch branch :heads heads :dir dir :ledger ledger}
