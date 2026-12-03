@@ -164,7 +164,8 @@
       (update :by actor)
       (assoc :sha (get-in attrs [:revision :sha])
              :rebootPending (get-in attrs [:checks :rebootPending])
-             :bootId (get-in attrs [:systems :before :bootId]))))
+             :bootId (get-in attrs [:systems :before :bootId])
+             :afterBootId (get-in attrs [:systems :after :bootId]))))
 
 (defn runs!
   "Reads every kept version of every deploy run record, each as the fields tower uses."

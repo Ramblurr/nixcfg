@@ -201,8 +201,8 @@
 
 (defn reboot
   "Returns whether host runs `runs`, in time order, leave a reboot pending, and what settled it. `boot` is
-  when the host last booted, from Prometheus, or nil. A run with action `reboot`, or a later run on
-  another boot, also proves a reboot."
+  when the host last booted, from Prometheus, or nil. A later run with action `reboot` that saw the host
+  on a new boot, whatever its checks found, or a later run on another boot, also proves a reboot."
   [runs boot]
   (let [p (last (filter #(and (= "succeeded" (:outcome %)) (activating (:action %))) runs))]
     (if-not (and p (or (= "boot" (:action p)) (:rebootPending p)))
@@ -211,7 +211,7 @@
             seen  (cond
                     (after? boot (:finishedAt p))
                     "boot-time"
-                    (some #(and (= "reboot" (:action %)) (= "succeeded" (:outcome %))) later)
+                    (some #(and (= "reboot" (:action %)) (:afterBootId %) (not= (:afterBootId %) (:bootId %))) later)
                     "reboot-run"
                     (some #(and (:bootId %) (:bootId p) (not= (:bootId %) (:bootId p))) later)
                     "boot-id")]

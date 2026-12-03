@@ -62,6 +62,8 @@
             {:pending? true :since-run "1" :source "boot-time"}
             {:pending? false :since-run "1" :source "boot-time"}
             {:pending? false :since-run "1" :source "reboot-run"}
+            {:pending? false :since-run "1" :source "reboot-run"}
+            {:pending? true :since-run "1" :source "runs"}
             {:pending? false :since-run "1" :source "boot-id"}
             {:pending? false :since-run nil :source nil}
             {:pending? true :since-run "1" :source "runs"}]
@@ -70,7 +72,9 @@
             (derive/reboot [(run "1" "switch" "succeeded") (run "2" "switch" "succeeded" :rebootPending true)] nil)
             (derive/reboot [boot] "2026-12-03T10:30:00Z")
             (derive/reboot [boot] "2026-12-03T11:30:00Z")
-            (derive/reboot [boot (run "2" "reboot" "succeeded")] nil)
+            (derive/reboot [boot (run "2" "reboot" "succeeded" :afterBootId "b2")] nil)
+            (derive/reboot [boot (run "2" "reboot" "failed" :afterBootId "b2")] nil)
+            (derive/reboot [boot (run "2" "reboot" "unknown")] nil)
             (derive/reboot [boot (run "2" "dry-activate" "succeeded" :bootId "b2")] nil)
             (derive/reboot [boot (run "2" "switch" "succeeded")] nil)
             (derive/reboot [boot (run "2" "switch" "failed")] nil)]))))
