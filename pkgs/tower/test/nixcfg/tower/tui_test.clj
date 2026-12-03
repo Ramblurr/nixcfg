@@ -4,7 +4,8 @@
    [clojure.test :refer [deftest is]]
    [nixcfg.tower.fixtures :as fixtures]
    [nixcfg.tower.service :as service]
-   [nixcfg.tower.tui :as tui])
+   [nixcfg.tower.tui :as tui]
+   [nixcfg.tower.view :as view])
   (:import
    [java.time Instant]
    [java.util.concurrent LinkedBlockingQueue]))
@@ -195,3 +196,13 @@
                   (push "state" {:rev 1 :state state}))]
     (is (= [[0 []] [0 []]]
            [[(:bells (:fx cold)) (:notify (:fx cold))] [(:bells (:fx again)) (:notify (:fx again))]]))))
+
+(deftest j-at-the-tail-keeps-following-the-newest-event
+  (let [m     (assoc-in (with-state (model) (:state world) (:events world)) [:ui :section] :events)
+        newer (assoc (last (:events world)) :id "sweep/newer" :at "2026-12-03T17:00:00Z" :text "sweep failed")
+        pick  (fn [m] (let [m (push m "events" {:events [newer]})
+                            coll (:events (view/items (:state m) (:events m) (:ui m)))]
+                        (:id (first (view/selected :events coll (:ui m))))))
+        back  (key (key m "k") "j")]
+    (is (= ["sweep/newer" "sweep/newer" false]
+           [(pick (key m "j")) (pick back) (get-in back [:ui :paused?])]))))

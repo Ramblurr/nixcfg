@@ -210,10 +210,9 @@
       model
       (let [[_ idx] (view/selected section coll ui)
             idx     (max 0 (min (dec (count coll)) (+ idx delta)))
-            model   (assoc-in model [:ui :sel section] (item-id section (nth coll idx)))]
-        (if (= :events section)
-          (assoc-in model [:ui :paused?] (< idx (dec (count coll))))
-          model)))))
+            tail?   (and (= :events section) (= idx (dec (count coll))))]
+        (cond-> (assoc-in model [:ui :sel section] (when-not tail? (item-id section (nth coll idx))))
+          (= :events section) (assoc-in [:ui :paused?] (not tail?)))))))
 
 (defn- cycle-section [model delta]
   (let [live (view/live-sections (:state model) (:events model) (:ui model))
