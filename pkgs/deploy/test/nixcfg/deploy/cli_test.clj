@@ -3618,3 +3618,17 @@
           [record] (world/records w)]
       (is (= 1 exit) (str/join "\n" lines))
       (is (= ["unknown" "cannot read the units of g's new boot"] [(:outcome record) (:error record)])))))
+
+(deftest collecting-a-reboot-keeps-the-new-boot-id-it-saw
+  (let [{:keys [w]} (world-with)
+        dir (fs/path w "state" "nixcfg-deploy" "direct")]
+    (fs/create-dirs dir)
+    (spit (str (fs/path w "m" "t-peirce" "boot_id")) "boot-t-peirce-2\n")
+    (spit (str (fs/path dir "r1.json"))
+          (json/generate-string (run-record {:id "r1" :target "t-peirce" :machine "t-peirce" :action "reboot" :reached "verify"
+                                             :systems {:before {:bootId "boot-t-peirce"} :after {:bootId "boot-t-peirce-2"}}})))
+    (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "t-peirce"] :env as-agent)
+          [record] (world/records w)]
+      (is (= 0 exit) (str/join "\n" lines))
+      (is (= ["unknown" {:before {:bootId "boot-t-peirce"} :after {:bootId "boot-t-peirce-2"}}]
+             [(:outcome record) (:systems record)])))))

@@ -1120,13 +1120,13 @@
 
 (defn- finished-unseen
   "Returns `rec` as collect finishes it with `outcome` and `error`, collected `by` that command. Its
-  systems after are those `target` runs now, or unknown without `target`."
+  systems after are those `target` runs now, over what `rec` saw after, such as a reboot's new boot id."
   [conn rec target outcome error by]
   (let [now (str (java.time.Instant/now))]
     (-> rec
         (assoc :outcome outcome :error error :collected {:by by :at now})
         (update :finishedAt #(or % now))
-        (assoc-in [:systems :after] (some->> target (facts-now conn))))))
+        (update-in [:systems :after] #(not-empty (merge % (some->> target (facts-now conn))))))))
 
 (defn- target-on
   "Returns target `target-name` as commit `sha` has it, when it is on the machine of `conn`.
