@@ -344,7 +344,8 @@
                                                            (catch Throwable e (deliver promised nil) (throw e)))]
                                              (deliver promised proc)
                                              (follow proc))))]
-                [exit true cut])
+                ;; A shell a SIGINT ended exits 130. Its handler may not have run yet; the exit says it.
+                [exit true (or cut (= 130 exit))])
               (let [proc (try (launch! #(start argv)) (catch java.io.IOException e e))]
                 (cond
                   (nil? proc)                           [nil false false]
