@@ -23,7 +23,8 @@
                :outbox      [{:id "notice:1" :payload {:body "approve <code>" :code "k7m2p9"}}]
                :ids         ["s1"]}]
     (is (= {:queue       {:paused nil}
-            :submissions [{:id "s1" :by "casey" :state "queued" :public {:branch "b" :count 2} :private nil}]
+            :submissions [{:id "s1" :by "casey" :state "queued" :public {:branch "b" :count 2} :private nil
+                              :reason nil :checks nil :history []}]
             :hosts       [{:name "addams" :owed nil
                            :hold {:since "2026-12-03T10:00:00Z" :reasons [(dissoc approval :codeHash)]}}]}
            (sources/ledger attrs)))))
@@ -37,6 +38,23 @@
   (let [server (http/run-server handler {:ip "127.0.0.1" :port 0 :legacy-return-value? false})]
     (try (f (str "http://127.0.0.1:" (http/server-port server)))
          (finally @(http/server-stop! server)))))
+
+(deftest source-errors-do-not-include-configured-credentials
+  (with-server
+    (fn [_] {:status 503})
+    (fn [url]
+      (let [url (clojure.string/replace url "http://" "http://name:fixture-secret@")
+            raw (sources/tick! {} {:runner url :serve url :repo "/nonexistent" :runtime-dir "/nonexistent"}
+                               (Instant/parse "2026-12-03T17:00:00Z"))]
+        (is (= "HTTP 503" (get-in raw [:sources :serve :error])))
+        (is (not (re-find #"fixture-secret" (json/generate-string raw))))))))
+
+(deftest raw-diagnostics-are-not-recorded
+  (with-server
+    (fn [_]
+      {:status 200 :body (json/generate-string {:state "degraded" :detail "fixture-secret"
+                                               :last-run {:at "2026-12-03T17:00:00Z" :exit 1 :token "fixture-secret"}})})
+    (fn [url] (is (not (re-find #"fixture-secret" (json/generate-string (sources/runner! url))))))))
 
 (deftest changed-versions-do-not-make-a-malformed-ledger-current
   (let [prev (assoc (fixtures/snapshot "calm") :ledger-id "lq")
@@ -96,7 +114,7 @@
   (let [prefix "2026-12-03T16:36:58.075Z [INF] model·method·run·deploy-quine·deploy: "
         lines  (vec (concat [(str prefix "run       r1") (str prefix "copy      started")]
                             (repeat 25 (str prefix "line      progress"))
-                            [(str prefix "verify    done")]))]
+                            [(str prefix "verify    arbitrary upstream diagnostic")]))]
     (with-server
       (fn [req]
         (let [{:keys [type payload]} (json/parse-string (slurp (:body req)) true)
@@ -104,7 +122,10 @@
           {:status 200 :body (json/generate-string {:type type :payload {:data {:type "log" :log {:lines log}}}})}))
       (fn [url]
         (let [read-log (sources/method-log! url "deploy-quine")]
-          (is (= #{"copy" "verify"} (into #{} (filter #{"copy" "verify"}) (map :label (derive/deploy-lines read-log "r1"))))))))))
+          (is (= [["copy" "reported"] ["verify" "reported"]]
+                 (->> (derive/deploy-lines read-log "r1")
+                      (filter #(contains? #{"copy" "verify"} (:label %)))
+                      (mapv (juxt :label :text))))))))))
 
 (deftest unresolved-commits-are-not-branch-deploys
   (fs/with-temp-dir [dir {}]

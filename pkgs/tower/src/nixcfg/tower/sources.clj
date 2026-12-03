@@ -11,6 +11,7 @@
    [clojure.walk :as walk]
    [nixcfg.tower.derive :as derive])
   (:import
+   [java.net URI]
    [java.time Duration Instant]
    [java.util.concurrent Semaphore]))
 
@@ -38,17 +39,33 @@
   "Serve answers 400 to the HTTP/2 upgrade the default client asks for."
   (delay (http/client {:version :http1.1 :connect-timeout timeout-ms})))
 
+(defn- public-url [s]
+  (when (string? s)
+    (try
+      (let [u (URI. s)]
+        (when (and (#{"http" "https"} (.getScheme u)) (.getHost u) (nil? (.getRawUserInfo u)))
+          (str (.getScheme u) "://" (.getRawAuthority u) (.getRawPath u))))
+      (catch Exception _ nil))))
+
+(defn- public-text [s]
+  (when (string? s)
+    (let [s (-> s
+                (str/replace #"[\p{Cc}\p{Cf}]" " ")
+                (str/replace #"(?i)\b[a-z][a-z0-9+.-]*://\S+" "[link]"))]
+      (when-not (re-find #"(?i)\b(?:bearer|password|token|secret|authorization|api[_-]?key)\b" s)
+        (subs s 0 (min 500 (count s)))))))
+
 (defn- http-json!
   "Sends `req` and returns its JSON body with keyword keys. Throws on a status other than 200."
   [req]
   (let [{:keys [status body]} (http/request (merge {:client @client :timeout (max 1 (remaining-ms)) :throw false} req))]
     (when-not (= 200 status)
-      (throw (ex-info (str (:uri req) " answered " status) {:status status})))
+      (throw (ex-info "unexpected HTTP status" {:http-status status})))
     (json/parse-string body true)))
 
 (defn request!
   "Sends one request of `type` with `payload` to serve at `url` and returns its data. Throws with the
-  serve error message when serve refuses it."
+  request type when Serve refuses it."
   [url type payload]
   (let [reply (http-json! {:method :post :uri (str url "/api/v1/request")
                            :body   (json/generate-string {:type type :id "tower" :payload payload})})]
@@ -89,15 +106,25 @@
 
 (defn- side [s] (some-> s (select-keys [:branch]) (assoc :count (get-in s [:commits :count]))))
 
+(def ^:private rejection-summaries
+  #"(?i)^(lint failed|nixbot failed|nixbot unreachable|nixbot broken|rebase conflict|local build failed|interrupted twice)\b")
+
 (defn- submission [s]
   (-> (select-keys s [:id :by :kind :state :submittedAt :finishedAt :runId :attempts :history :checks
                       :landed :reason])
+      (update :reason #(when (string? %) (second (re-find rejection-summaries %))))
+      (update :history #(mapv (fn [h]
+                               (update (select-keys h [:at :from :to :note]) :note
+                                       (fn [note] (when (string? note) (re-matches #"run [0-9a-f-]{36}" note)))))
+                             %))
+      (update :checks #(some-> % (select-keys [:kind :build :url]) (update :url public-url)))
       (assoc :public (side (:public s)) :private (side (:private s)))))
 
 (defn ledger
   "Returns the parts of ledger attributes `attrs` that tower uses, without approval code hashes."
   [{:keys [queue submissions hosts]}]
-  {:queue       queue
+  {:queue       (cond-> (select-keys queue [:paused :intent :public :private])
+                  (:paused queue) (update :paused select-keys [:reason :by :since]))
    :submissions (mapv submission submissions)
    :hosts       (walk/postwalk #(if (map? %) (dissoc % :codeHash) %)
                                (mapv #(select-keys % [:name :hold :owed]) hosts))})
@@ -113,16 +140,33 @@
       (throw (ex-info "missing ledger fields" {})))
     (assoc (ledger row) :version (:version row))))
 
+(defn- public-actor [by]
+  (some-> by (select-keys [:actor :label]) (update :label public-text)))
+
+(defn- public-deploy [{:keys [spec] :as row}]
+  (update row :attributes
+          (fn [{:keys [run hold released]}]
+            (case spec
+              "inflight" {:run (some-> run (select-keys [:id :machine :target :action :reached :startedAt :by])
+                                       (update :by public-actor))}
+              "hold" {:hold (some-> hold (select-keys [:reason :run :since]) (update :reason public-text))
+                      :released (some-> released (select-keys [:at :by :reason :was])
+                                        (update :by public-actor)
+                                        (update :reason public-text)
+                                        (update :was select-keys [:run]))}))))
+
 (defn deploys!
   "Reads the newest inflight and hold record of every deploy definition."
   [url]
-  (rows! url (deploy-predicate ["inflight" "hold"])
-         "{\"model\": modelName, \"spec\": specName, \"version\": version, \"attributes\": attributes}"))
+  (mapv public-deploy
+        (rows! url (deploy-predicate ["inflight" "hold"])
+               "{\"model\": modelName, \"spec\": specName, \"version\": version, \"attributes\": attributes}")))
 
 (defn- run-summary [attrs]
   (-> attrs
       (select-keys [:id :target :machine :kind :action :by :startedAt :finishedAt :reached :outcome :collected
-                    :error :amended])
+                    :amended])
+      (update :by public-actor)
       (assoc :sha (get-in attrs [:revision :sha])
              :rebootPending (get-in attrs [:checks :rebootPending])
              :bootId (get-in attrs [:systems :before :bootId]))))
@@ -156,6 +200,17 @@
        (take n)
        (mapv #(select-keys % [:runId :status :startedAt :completedAt]))))
 
+(def ^:private public-log-line
+  #"^([0-9T:Z.+-]+ \[\w+\] model·method·run·[a-zA-Z0-9_.·-]+: )(run|copy|activate|verify|reboot|build|reach|result) +(.+)$")
+
+(defn- public-log [line]
+  (when-let [[_ prefix label text] (re-matches public-log-line line)]
+    (when (or (not= "run" label) (re-matches #"[a-zA-Z0-9-]+" text))
+      (str prefix (format "%-10s" label)
+           (if (or (= "run" label) (re-matches #"\d+(?:\.\d+)? (?:ms|s)" text))
+             text
+             "reported")))))
+
 (defn method-log!
   "Reads the retained log of the newest method run of definition `model`."
   [url model]
@@ -163,7 +218,7 @@
     (case (:type data)
       "log" (let [lines (get-in data [:log :lines])]
               (when-not (vector? lines) (throw (ex-info "missing method log lines" {})))
-              lines)
+              (into [] (keep public-log) lines))
       ("empty_log" "no_log_file") []
       (throw (ex-info "invalid method log" {})))))
 
@@ -173,13 +228,13 @@
   (let [s (http-json! {:method :get :uri (str url "/status")})]
     (when-not (string? (:state s))
       (throw (ex-info "missing runner state" {})))
-    (-> (select-keys s [:state :detail :held? :generation])
+    (-> (select-keys s [:state :held? :generation])
         (assoc :current (some-> (:current s) (select-keys [:id :kind])))
         (assoc :lastRun (some-> (:last-run s) (select-keys [:at :exit]) (assoc :id (get-in s [:last-run :input :id])))))))
 
 (defn- git! [repo & args]
-  (let [{:keys [exit out err]} (shell! "git" (into ["-C" repo] args))]
-    (when-not (zero? exit) (throw (ex-info (str "git " (first args) ": " (str/trim err)) {})))
+  (let [{:keys [exit out]} (shell! "git" (into ["-C" repo] args))]
+    (when-not (zero? exit) (throw (ex-info "git read failed" {:exit exit})))
     (str/trim out)))
 
 (defn main!
@@ -205,10 +260,10 @@
 (defn inventory!
   "Evaluates the hosts and guests of the public repository in `public` at commit `rev`."
   [public rev]
-  (let [{:keys [exit out err]}
+  (let [{:keys [exit out]}
         (shell! "nix" ["eval" "--json" (str "git+file://" public "?rev=" rev "#lib.nixcfg")
                        "--apply" "x: { hosts = builtins.attrNames x.hosts; guestHosts = x.guestHosts; }"])]
-    (when-not (zero? exit) (throw (ex-info (str "nix eval: " (last (str/split-lines err))) {})))
+    (when-not (zero? exit) (throw (ex-info "nix eval failed" {:exit exit})))
     (let [{:keys [hosts guestHosts]} (json/parse-string out true)]
       {:rev    rev
        :hosts  (vec (sort hosts))
@@ -231,10 +286,10 @@
 (defn agent!
   "Reads the title and link of T3 thread `id`."
   [t3 id]
-  (let [{:keys [exit out err]} (shell! t3 ["thread" "show" id "--messages" "0" "--json"])]
-    (when-not (zero? exit) (throw (ex-info (str "t3 thread show: " (str/trim err)) {})))
+  (let [{:keys [exit out]} (shell! t3 ["thread" "show" id "--messages" "0" "--json"])]
+    (when-not (zero? exit) (throw (ex-info "t3 thread read failed" {:exit exit})))
     (let [thread (:thread (json/parse-string out true))]
-      {:id id :title (:title thread) :url (:link thread)})))
+      {:id id :title (public-text (:title thread)) :url (public-url (:link thread))})))
 
 (defn- alive? [pid] (fs/exists? (str "/proc/" pid)))
 
@@ -262,7 +317,9 @@
                    (try
                      [(f) {:ok? true :read-at (now-text) :error nil :ms (elapsed-ms start)}]
                      (catch Exception e
-                       (fail (or (ex-message e) (str e))))
+                       (fail (if-let [status (:http-status (ex-data e))]
+                               (str "HTTP " status)
+                               "source read failed")))
                      (finally (.release read-slots))))]
         (deref task ms (fail "source read timed out")))
       (fail "source read budget exhausted"))))
