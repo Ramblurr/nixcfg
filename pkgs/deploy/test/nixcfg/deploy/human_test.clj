@@ -99,7 +99,24 @@
         "after the engine's own unknown, only the hold is added")
     (is (= ["" "✗ t-dewey failed" "" "? t-dewey result unknown" held-next]
            (drop 2 (draw ["target    t-dewey (host)" "run       r1" "result    failed" "run       r1 t-dewey unknown"])))
-        "an unknown the result did not say shows in full")))
+        "an unknown the result did not say shows in full"))
+  (testing "an outcome Swamp stores for another target than the result said shows"
+    (is (= ["" "✗ t-dewey failed" "" "✗ immich-home failed"]
+           (drop 2 (draw ["target    t-dewey (host)" "run       r1" "result    failed" "run       r1 immich-home failed"]))))))
+
+(deftest names-the-run-a-recovery-settles
+  (let [a "20261203T060822Z-opencloud-home-17ed"
+        b "20261203T061500Z-immich-home-0a1b"]
+    (is (= [(str "  orphan    run " a " (switch opencloud-home, pid 4) left inflight; collecting it")
+            (str "  run " a) "" "✗ opencloud-home failed"
+            (str "orphan    run " a " failed")
+            (str "run " b) "" "✓ immich-home succeeded in 9.0 s"]
+           (drop 1 (draw ["target    immich-home (guest on t-dewey)"
+                          (str "orphan    run " a " (switch opencloud-home, pid 4) left inflight; collecting it")
+                          (str "run       " a) "result    failed" (str "run       " a " opencloud-home failed")
+                          (str "orphan    run " a " failed")
+                          (str "run       " b) "result    succeeded in 9.0 s" (str "run       " b " immich-home succeeded")])))
+        "the orphan of guest A settled before guest B is A's, said once")))
 
 (deftest shows-a-refusal-with-what-to-do-next
   (is (= ["✗ t-peirce is busy"

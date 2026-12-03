@@ -410,18 +410,28 @@
       "unknown"   (paint term :yellow-bold (str (sym term :unknown) " " who "result unknown" rest))
       (str "result " text))))
 
+(defn- run-target
+  "Returns the target that run `id` names, as a run id does, or nil."
+  [id]
+  (second (re-matches #"\d{8}T\d{6}Z-(.+)-[0-9a-f]{4}" (str id))))
+
+(defn- verdict-lines
+  "Returns the lines that show result `text`, outcome `outcome` of run `id` of `target`, in `state`, and the
+  state after. None when that outcome of that run and target shows already."
+  [{:keys [term said] :as state} id target outcome text]
+  (let [verdict [id target outcome]]
+    [(-> state (dissoc :indent) (update :said (fnil conj #{}) verdict))
+     (if (contains? said verdict) [] ["" (result-line term target text)])]))
+
 (defn- outcome-lines
   "Returns the lines that show the outcome Swamp stored for run `id` of `target` in `state`, and the state
-  after. None when a result line of that run said it already, but for an `unknown` outcome the hold it
-  leaves on the machine and what to do next always show."
-  [{:keys [term verdict] :as state} id target outcome]
-  (let [m        (or (:machine state) target)
-        unknown? (= "unknown" outcome)
-        said?    (and (= id (first verdict)) (or (not unknown?) (= outcome (second verdict))))]
-    [(-> state (dissoc :indent) (assoc :verdict [id outcome]))
-     (cond-> []
-       (not said?) (into ["" (result-line term target outcome)])
-       unknown?    (conj (str (sym term :next) " " m " is held: check " m ", then deploy release " m " --reason \"...\"")))]))
+  after. For an `unknown` outcome, the hold it leaves on the machine and what to do next always show."
+  [{:keys [term] :as state} id target outcome]
+  (let [[state lines] (verdict-lines state id target outcome outcome)
+        m             (or (:machine state) target)]
+    [state (cond-> lines
+             (= "unknown" outcome)
+             (conj (str (sym term :next) " " m " is held: check " m ", then deploy release " m " --reason \"...\"")))]))
 
 (defn- line-for
   "Returns the lines that show `label` and `text` in `state`, and the state after."
@@ -439,12 +449,12 @@
           "revision" [state [(str "commit " text)]]
           "build"    [state [(if (timed? text) (paint term :green (str (sym term :ok) " built in " text)) (plain))]]
           "target"   (let [[_ name machine] (re-matches #"(\S+)(?: \((?:host|guest on (\S+))\))?.*" text)]
-                       [(assoc state :indent "  " :target name :machine (or machine name))
+                       [(-> state (dissoc :run) (assoc :indent "  " :target name :machine (or machine name)))
                         (cond-> [] (:started? state) (conj "") true (conj (paint term :bold text)))])
           "lock"     [state [(str indent (paint term :dim (str "lock " text)))]]
           "run"      (if-let [[_ id run-target outcome] (re-matches #"(\S+) (\S+) (\S+)(?: \(amends unknown\))?" text)]
                        (outcome-lines state id run-target outcome)
-                       [(assoc state :run text) [(str indent (paint term :dim (str "run " text)))]])
+                       [(assoc state :run (first (str/split text #" "))) [(str indent (paint term :dim (str "run " text)))]])
           "copy"     [state [(str indent (if (timed? text) (paint term :green (str (sym term :ok) " copied in " text))
                                              (paint term :dim (str "copy " text))))]]
           "activate" [state [(str indent (if (str/ends-with? text " s")
@@ -455,8 +465,8 @@
           "verify"   [state [(str indent (verify-line term text))]]
           "running"  [state [(str indent (paint term :dim (str "running " (str/replace text #"^/nix/store/[a-z0-9]{32}-" ""))))]]
           "reboot"   [state [(str indent (paint term :yellow (str (sym term :warn) " reboot " text)))]]
-          "result"   [(-> state (dissoc :indent) (assoc :verdict [(:run state) (first (str/split text #"[ ,]"))]))
-                      ["" (result-line term target text)]]
+          "result"   (let [id (:run state)]
+                       (verdict-lines state id (or (run-target id) target) (first (str/split text #"[ ,]")) text))
           "error"    [state [(str indent (paint term :red (str "error: " text)))]]
           "next"     [state [(str (if (:refusing state) "" indent) next " " text)]]
           ("busy" "held")
