@@ -544,8 +544,9 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         :else                                     {:problem error}))
 
 (defn- last-runs
-  "Returns the last run record of each target of `machines`, as [[swamp/last-runs]] does, to draw their
-  status for a person, or nil when Swamp does not give them within [[status-read-ms]] or a signal came."
+  "Returns the newest run record of each target of machine names `machines`, as [[swamp/last-runs]] does,
+  for the commit and age a person's status shows, or nil when Swamp does not give them within
+  [[status-read-ms]] or a signal came."
   [repo machines]
   (when-not (swamp/interrupted?)
     (try (swamp/last-runs repo machines status-read-ms) (catch Exception _ nil))))

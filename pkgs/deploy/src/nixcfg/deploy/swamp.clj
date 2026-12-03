@@ -305,8 +305,9 @@
       (finally (fs/delete-tree dir)))))
 
 (defn last-runs
-  "Returns the stored run record of each target of `machines`, the newest of each, as `{machine [record]}`.
-  Reads within `timeout-ms`, as [[read-within!]] does. Takes no lock."
+  "Returns the newest run record stored for each target in the definitions of machine names `machines`,
+  one data query of the newest version of each `run` instance, grouped by the definition's machine as
+  `{machine [record]}`. Reads within `timeout-ms`, as [[read-within!]] does. Takes no lock."
   [repo machines timeout-ms]
   (let [rows (:results (read-within! repo timeout-ms "data" "query"
                                      (str "modelName in " (json/generate-string (map definition machines)) " && specName == \"run\"")
