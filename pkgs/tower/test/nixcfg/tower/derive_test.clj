@@ -1,0 +1,119 @@
+(ns nixcfg.tower.derive-test
+  (:require
+   [cheshire.core :as json]
+   [clojure.test :refer [deftest is testing]]
+   [nixcfg.tower.derive :as derive]
+   [nixcfg.tower.fixtures :as fixtures]))
+
+(def ^:private calm (fixtures/snapshot "calm"))
+
+(deftest calm-snapshot
+  (let [s (derive/state calm)]
+    (is (= {:landing nil :waiting [] :deploys [] :needs-you []
+            :queue   {:paused nil :promoting? false}
+            :runner  "idle"
+            :fleet   [["addams" []] ["debord" ["ward"]] ["dewey" ["immich-home" "opencloud-home"]] ["james" []]
+                      ["ludwig" []] ["mali" []] ["mootforge" ["anvil" "cinder"]] ["octoprint" []] ["peirce" []]
+                      ["quine" []] ["thingstead" ["homestead" "outstead" "workstead"]] ["thinkpad1" []]
+                      ["witt" []] ["wyoming-satellite-bedroom" []]]}
+           (-> (select-keys s [:landing :waiting :deploys :needs-you])
+               (assoc :queue (get-in s [:health :queue])
+                      :runner (get-in s [:health :runner :state])
+                      :fleet (mapv (juxt :name #(mapv :name (:guests %))) (:fleet s))))))))
+
+(deftest behind-counts-landings-after-the-deployed-commit
+  (let [fleet (into {} (map (juxt :name identity)) (:fleet (derive/state calm)))]
+    (is (= {"addams" {:n 5 :more? false :off-main? false}
+            "witt"   {:n 30 :more? false :off-main? false}
+            "ludwig" nil}
+           (update-vals (select-keys fleet ["addams" "witt" "ludwig"]) :behind)))))
+
+(deftest behind-marks-a-branch-deploy-and-a-short-ledger
+  (let [landed (fn [sha] {:state "landed" :landed {:private sha}})
+        subs   [(landed "c1") (landed "c2") (landed "c3")]]
+    (testing "a commit main lacks is off main"
+      (is (= {:n 0 :more? false :off-main? true}
+             (derive/behind "x" [{:sha "x" :ancestor? false :revs []}] subs))))
+    (testing "the oldest landing the ledger keeps is after the commit, so older ones may be missing"
+      (is (= {:n 3 :more? true :off-main? false}
+             (derive/behind "x" [{:sha "x" :ancestor? true :revs ["c3" "c2" "c1" "c0"]}] subs))))
+    (testing "the ledger reaches back past the commit"
+      (is (= {:n 1 :more? false :off-main? false}
+             (derive/behind "c2" [{:sha "c2" :ancestor? true :revs ["c3"]}] subs))))))
+
+(defn- run [id action outcome & {:as more}]
+  (merge {:id id :action action :outcome outcome :finishedAt (str "2026-12-03T1" id ":00:00Z")
+          :rebootPending false :bootId "b1"}
+         more))
+
+(deftest reboot-pending
+  (let [boot (run "1" "boot" "succeeded")]
+    (is (= [{:pending? false :since-run nil :source nil}
+            {:pending? true :since-run "1" :source "runs"}
+            {:pending? true :since-run "2" :source "runs"}
+            {:pending? true :since-run "1" :source "boot-time"}
+            {:pending? false :since-run "1" :source "boot-time"}
+            {:pending? false :since-run "1" :source "reboot-run"}
+            {:pending? false :since-run "1" :source "boot-id"}
+            {:pending? false :since-run nil :source nil}
+            {:pending? true :since-run "1" :source "runs"}]
+           [(derive/reboot [(run "1" "switch" "succeeded")] nil)
+            (derive/reboot [boot] nil)
+            (derive/reboot [(run "1" "switch" "succeeded") (run "2" "switch" "succeeded" :rebootPending true)] nil)
+            (derive/reboot [boot] "2026-12-03T10:30:00Z")
+            (derive/reboot [boot] "2026-12-03T11:30:00Z")
+            (derive/reboot [boot (run "2" "reboot" "succeeded")] nil)
+            (derive/reboot [boot (run "2" "dry-activate" "succeeded" :bootId "b2")] nil)
+            (derive/reboot [boot (run "2" "switch" "succeeded")] nil)
+            (derive/reboot [boot (run "2" "switch" "failed")] nil)]))))
+
+(def ^:private land-steps
+  ["observe-public-local" "observe-nixbot" "begin" "rebase-public" "rebase-private" "rebased" "pin" "commit-pin"
+   "lint-public" "lint-private" "quick-checks" "push-candidate-public" "push-candidate-private" "nixbot"
+   "build-public" "build-private" "verified" "plan" "fast-forward-public" "push-main-public" "promoted" "finish"
+   "delete-candidate-public"])
+
+(defn- land-run
+  "Returns a land run whose steps up to `running` succeeded, with `running` running and the rest pending."
+  [running]
+  (let [[done [r & todo]] (split-with #(not= running %) land-steps)
+        t                 "2026-12-03T16:30:00Z"]
+    {:id    "run-1" :status "running"
+     :steps (vec (concat (for [s done] {:name s :status "succeeded" :startedAt t :completedAt t :artifacts []})
+                         [{:name r :status "running" :startedAt t :completedAt nil :artifacts ["build-538"]}]
+                         (for [s todo] {:name s :status "pending" :startedAt nil :completedAt nil :artifacts []})))}))
+
+(deftest landing-pipeline-mid-nixbot
+  (let [sub {:id "s1" :by "claude" :state "landing" :runId "run-1" :attempts 1 :submittedAt "2026-12-03T16:29:00Z"
+             :history [{:at "2026-12-03T16:29:00Z" :to "queued"} {:at "2026-12-03T16:30:00Z" :to "landing"}]
+             :checks nil :public {:branch "feature" :count 1} :private nil}
+        raw (-> calm
+                (update-in [:ledger :submissions] conj sub)
+                (assoc :land-run (land-run "nixbot")))
+        l   (derive/landing raw)]
+    (is (= {:stages [["start" "ok"] ["rebase" "ok"] ["pin" "ok"] ["lint" "ok"] ["nixbot" "running"]
+                     ["promote" "pending"]]
+            :build  {:n 538 :url "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/538"}
+            :view   {:id "s1" :by "claude" :agent nil :state "landing" :since "2026-12-03T16:30:00Z"
+                     :branch "feature" :run "run-1" :attempt 1 :started "2026-12-03T16:30:00Z"}}
+           {:stages (mapv (juxt :stage :status) (:stages l))
+            :build  (:build l)
+            :view   (dissoc l :stages :build)}))))
+
+(def ^:private log-lines
+  ["2026-12-03T16:36:57.862Z [INF] model·method·run·deploy-quine·deploy: deploy: log: /home/x/data/log"
+   "2026-12-03T16:36:57.970Z [INF] model·method·run·deploy-quine·deploy: run       20261203T163657Z-quine-935b"
+   "2026-12-03T16:36:58.075Z [INF] model·method·run·deploy-quine·deploy: copy      skipped; quine is this machine"
+   "2026-12-03T16:37:04.442Z [INF] model·method·run·deploy-quine·deploy: activate  6.3 s"
+   "2026-12-03T16:37:05.085Z [INF] model·method·run·deploy-quine·deploy: disposition {\"runId\":\"x\"}"])
+
+(deftest deploy-lines-follow-their-run
+  (is (= [{:at "2026-12-03T16:36:57.970Z" :label "run" :text "20261203T163657Z-quine-935b"}
+          {:at "2026-12-03T16:36:58.075Z" :label "copy" :text "skipped; quine is this machine"}
+          {:at "2026-12-03T16:37:04.442Z" :label "activate" :text "6.3 s"}]
+         (derive/deploy-lines log-lines "20261203T163657Z-quine-935b")))
+  (is (= [] (derive/deploy-lines log-lines "20261203T170000Z-quine-0000"))))
+
+(deftest state-survives-json
+  (let [s (derive/state calm)]
+    (is (= s (json/parse-string (json/generate-string s) true)))))

@@ -1,5 +1,10 @@
 (ns nixcfg.tower.derive
-  "Works out the state tower pushes from the raw reads of one tick. Pure.")
+  "Works out the state tower pushes from the raw reads of one tick. Pure. Every value survives a JSON
+  round trip: times are ISO texts and kinds are strings."
+  (:require
+   [clojure.set :as set]
+   [clojure.string :as str]
+   [nixcfg.deploy.human :as human]))
 
 (def activating
   "The actions after which a machine runs or boots the deployed system."
@@ -18,3 +23,235 @@
   "Returns the T3 thread id that deployer label `label` names, or nil."
   [label]
   (second (re-find #"^t3 ([0-9a-f-]{36})$" (str label))))
+
+(defn- after? [a b] (let [a (human/instant a) b (human/instant b)] (boolean (and a b (.isAfter a b)))))
+
+(defn- agent-of
+  "Returns the T3 thread of deployer label `label` as `{:id :title :url}`, or nil."
+  [raw label]
+  (when-let [id (thread-id label)]
+    (or (some-> (some #(when (= id (:id %)) %) (:agents raw)) (select-keys [:id :title :url]))
+        {:id id :title nil :url nil})))
+
+(defn- source-status [raw]
+  (into {} (for [k [:serve :runner :git :inventory :boots :t3 :connects :sweeps]
+                 :let [s (get-in raw [:sources k])]
+                 :when s]
+             [k (select-keys s [:ok? :read-at :error])])))
+
+(def stages
+  "The landing pipeline: each stage and the land workflow steps it folds, by name prefix."
+  [["start" #{"observe-" "begin"}]
+   ["rebase" #{"rebase-" "rebased"}]
+   ["pin" #{"pin" "commit-pin"}]
+   ["lint" #{"lint-" "quick-checks"}]
+   ["nixbot" #{"push-candidate-" "nixbot" "build-" "verified"}]
+   ["promote" #{"plan" "fast-forward-" "push-main-" "promoted" "finish" "delete-candidate-"}]])
+
+(defn- stage-of [step-name]
+  (some (fn [[stage prefixes]]
+          (when (some #(if (str/ends-with? % "-") (str/starts-with? step-name %) (= step-name %)) prefixes)
+            stage))
+        stages))
+
+(def ^:private failed-steps #{"failed" "cancelled" "interrupted"})
+
+(defn- stage-status [steps]
+  (let [ss (set (map :status steps))]
+    (cond (some failed-steps ss)                     "failed"
+          (= #{"skipped"} ss)                        "skipped"
+          (set/subset? ss #{"succeeded" "skipped"}) "ok"
+          (or (ss "running") (ss "succeeded"))      "running"
+          :else                                      "pending")))
+
+(defn- times [steps]
+  {:started  (first (sort (keep :startedAt steps)))
+   :finished (when (every? :completedAt steps) (last (sort (keep :completedAt steps))))})
+
+(defn pipeline
+  "Returns the stages of land run `run` with their status and times."
+  [run]
+  (let [by-stage (group-by (comp stage-of :name) (:steps run))]
+    (vec (for [[stage _] stages
+               :let [steps (by-stage stage)]]
+           (merge {:stage stage :status (if (seq steps) (stage-status steps) "pending")}
+                  (times steps))))))
+
+(defn- build-number [run]
+  (some #(some->> % (re-find #"^build-(\d+)$") second parse-long) (mapcat :artifacts (:steps run))))
+
+(defn- build
+  "Returns the nixbot build of submission `s`: its recorded checks, or the build the run's nixbot step
+  wrote, linked like the newest recorded build."
+  [s run submissions]
+  (if-let [{:keys [build url]} (when (= "nixbot" (get-in s [:checks :kind])) (:checks s))]
+    {:n build :url url}
+    (when-let [n (build-number run)]
+      {:n   n
+       :url (some->> (keep #(get-in % [:checks :url]) (reverse submissions)) first
+                     (#(str/replace % #"/\d+$" (str "/" n))))})))
+
+(defn- submission-view [raw s]
+  {:id     (:id s)
+   :by     (:by s)
+   :agent  (agent-of raw (:by s))
+   :state  (:state s)
+   :since  (:at (last (:history s)))
+   :branch (some :branch [(:public s) (:private s)])})
+
+(defn landing
+  "Returns the submission now landing, with its pipeline, or nil."
+  [raw]
+  (let [subs (get-in raw [:ledger :submissions])]
+    (when-let [s (some #(when (= "landing" (:state %)) %) subs)]
+      (let [run (when (= (:runId s) (get-in raw [:land-run :id])) (:land-run raw))]
+        (assoc (submission-view raw s)
+               :run     (:runId s)
+               :attempt (:attempts s)
+               :started (:at (last (filter #(= "landing" (:to %)) (:history s))))
+               :stages  (pipeline run)
+               :build   (build s run subs))))))
+
+(defn waiting
+  "Returns the queued and parked submissions in the order they were submitted."
+  [raw]
+  (->> (get-in raw [:ledger :submissions])
+       (filter #(#{"queued" "parked"} (:state %)))
+       (sort-by :submittedAt)
+       (mapv #(submission-view raw %))))
+
+(defn machine-of
+  "Returns the machine whose deploy definition is `model`."
+  [model]
+  (str/replace-first model #"^deploy-" ""))
+
+(def ^:private log-prefix #"^(\S+) \[\w+\] model·method·run·[^:]+: (.*)$")
+
+(def ^:private quiet-labels #{"disposition" "deploy:" "deploy"})
+
+(defn deploy-lines
+  "Returns the engine lines of run `run-id` in method log `lines`, each as `{:at :label :text}`."
+  [lines run-id]
+  (->> lines
+       (keep #(when-let [[_ at line] (re-find log-prefix %)]
+                (let [[label text] (human/parse-line line)] {:at at :label label :text text})))
+       (drop-while #(not (and (= "run" (:label %)) (str/starts-with? (:text %) run-id))))
+       (remove #(quiet-labels (:label %)))
+       vec))
+
+(defn- inflight-runs [raw]
+  (keep #(when (= "inflight" (:spec %)) (some-> (get-in % [:attributes :run]) (assoc :model (:model %))))
+        (:deploys raw)))
+
+(defn deploys
+  "Returns the deploys in flight, oldest first, with their latest engine lines."
+  [raw]
+  (let [logs (into {} (map (juxt :model :lines)) (:logs raw))]
+    (->> (inflight-runs raw)
+         (sort-by :startedAt)
+         (mapv (fn [r]
+                 {:machine (:machine r)
+                  :target  (:target r)
+                  :run     (:id r)
+                  :action  (:action r)
+                  :by      (:by r)
+                  :agent   (agent-of raw (get-in r [:by :label]))
+                  :reached (:reached r)
+                  :started (:startedAt r)
+                  :lines   (deploy-lines (logs (:model r)) (:id r))})))))
+
+(defn- holds [raw]
+  (into {} (keep #(when (= "hold" (:spec %))
+                    (when-let [h (get-in % [:attributes :hold])] [(machine-of (:model %)) h])))
+        (:deploys raw)))
+
+(defn- run-view [raw r]
+  {:run     (:id r)
+   :action  (:action r)
+   :outcome (:outcome r)
+   :at      (or (:finishedAt r) (:startedAt r))
+   :by      (:by r)
+   :agent   (agent-of raw (get-in r [:by :label]))
+   :sha     (:sha r)})
+
+(defn reboot
+  "Returns whether host runs `runs`, in time order, leave a reboot pending, and what settled it. `boot` is
+  when the host last booted, from Prometheus, or nil. A run with action `reboot`, or a later run on
+  another boot, also proves a reboot."
+  [runs boot]
+  (let [p (last (filter #(and (= "succeeded" (:outcome %)) (activating (:action %))) runs))]
+    (if-not (and p (or (= "boot" (:action p)) (:rebootPending p)))
+      {:pending? false :since-run nil :source nil}
+      (let [later (drop-while #(not= (:id p) (:id %)) runs)
+            seen  (cond
+                    (after? boot (:finishedAt p))
+                    "boot-time"
+                    (some #(and (= "reboot" (:action %)) (= "succeeded" (:outcome %))) later)
+                    "reboot-run"
+                    (some #(and (:bootId %) (:bootId p) (not= (:bootId %) (:bootId p))) later)
+                    "boot-id")]
+        {:pending? (nil? seen) :since-run (:id p) :source (or seen (if boot "boot-time" "runs"))}))))
+
+(defn behind
+  "Returns how many landings private main holds after deployed commit `sha`, from git's `behind` read and
+  the ledger's landed `submissions`. `:more?` says the ledger keeps too few landings to count them all."
+  [sha behind submissions]
+  (when-let [{:keys [ancestor? revs]} (some #(when (= sha (:sha %)) %) behind)]
+    (let [revs    (set revs)
+          landed  (keep #(get-in % [:landed :private]) (filter #(= "landed" (:state %)) submissions))
+          counted (filter revs landed)]
+      {:n         (count counted)
+       :more?     (boolean (and ancestor? (seq landed) (revs (first landed))))
+       :off-main? (not ancestor?)})))
+
+(defn- machine-entry [raw kind name ctx]
+  (let [runs (get-in ctx [:runs name])
+        p    (get-in ctx [:deployed name])]
+    (cond-> {:name       name
+             :kind       kind
+             :last       (some->> (last runs) (run-view raw))
+             :deploying? (contains? (:deploying ctx) name)
+             :behind     (when p (behind (:sha p) (get-in raw [:git :behind]) (get-in raw [:ledger :submissions])))}
+      (= "host" kind) (assoc :hold (get-in ctx [:holds name])
+                             :reboot (reboot runs (get-in ctx [:boots name]))))))
+
+(defn fleet
+  "Returns every host in name order, each with its guests in name order."
+  [raw]
+  (let [ctx    {:runs      (group-by :target (:runs raw))
+                :deployed  (into {} (map (juxt :target identity)) (deployed-runs (:runs raw)))
+                :deploying (set (map :target (inflight-runs raw)))
+                :holds     (holds raw)
+                :boots     (into {} (map (juxt :host :at)) (:boots raw))}
+        guests (group-by :host (get-in raw [:inventory :guests]))]
+    (vec (for [h (get-in raw [:inventory :hosts])]
+           (assoc (machine-entry raw "host" h ctx)
+                  :guests (mapv #(machine-entry raw "guest" (:name %) ctx) (sort-by :name (guests h))))))))
+
+(defn- step [run name] (some #(when (= name (:name %)) %) (:steps run)))
+
+(defn health
+  "Returns the one-line health facts: queue, land runner, nixbot, serve, last sweep and main."
+  [raw]
+  (let [paused  (get-in raw [:ledger :queue :paused])
+        observe (step (:land-run raw) "observe-nixbot")
+        sweep   (first (:sweeps raw))]
+    {:queue  {:paused paused :promoting? (some? (get-in raw [:ledger :queue :intent]))}
+     :runner (select-keys (:runner raw) [:state :detail :current :held? :lastRun])
+     :nixbot {:ok?   (not (or (= "nixbot-unreachable" (:reason paused)) (failed-steps (:status observe))))
+              :as-of (if (= "nixbot-unreachable" (:reason paused)) (:since paused) (:completedAt observe))}
+     :serve  (select-keys (get-in raw [:sources :serve]) [:ok? :ms])
+     :sweep  (when sweep {:at (:startedAt sweep) :status (:status sweep)})
+     :main   {:private (get-in raw [:main :main]) :public (get-in raw [:main :pin])}}))
+
+(defn state
+  "Returns the state tower pushes, from the raw reads `raw` of one tick."
+  [raw]
+  {:as-of     (:at raw)
+   :sources   (source-status raw)
+   :health    (health raw)
+   :landing   (landing raw)
+   :waiting   (waiting raw)
+   :deploys   (deploys raw)
+   :fleet     (fleet raw)
+   :needs-you []})
