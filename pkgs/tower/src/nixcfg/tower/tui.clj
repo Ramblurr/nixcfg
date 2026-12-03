@@ -62,12 +62,10 @@
 
 (defn sse-step
   "Returns `[acc message]`, the reader's state after one line of a server-sent event stream and the
-  message the line completes: `{:event \"state\" :data <parsed JSON>}` at a block's blank line, and a
-  ping at once. Other lines complete nothing."
+  message the line completes: `{:event \"state\" :data <parsed JSON>}` at a block's blank line. Other
+  lines complete nothing."
   [acc line]
   (cond
-    (str/starts-with? line ": ping ") [acc {:event "ping"
-                                            :data  (json/parse-string (subs line 7) true)}]
     (str/starts-with? line ":") [acc nil]
     (str/starts-with? line "event:") [(assoc acc :event (str/trim (subs line 6))) nil]
     (str/starts-with? line "data:") [(update acc :data (fnil conj []) (str/trim (subs line 5))) nil]

@@ -26,14 +26,15 @@
 
 (defn- key [model k & opts] (first (tui/update-model model (apply msg/key-press k opts) now)))
 
+(defn- parse-stream [lines]
+  (second (reduce (fn [[acc out] line]
+                    (let [[acc message] (tui/sse-step acc line)] [acc (cond-> out message (conj message))]))
+                  [{} []] lines)))
+
 (deftest a-stream-block-parses-at-its-blank-line
-  (is (= [{:event "state" :data {:rev 2}} nil {:event "ping" :data {:at "t"}}]
-         (let [[acc ping] (tui/sse-step {} ": ping {\"at\": \"t\"}")
-               [acc _] (tui/sse-step acc "event: state")
-               [acc _] (tui/sse-step acc "data: {\"rev\": 2}")
-               [_ done] (tui/sse-step acc "")
-               [_ none] (tui/sse-step {} "")]
-           [done none ping]))))
+  (is (= [{:event "ping" :data {:at "t" :source-age-s {:serve 3}}} {:event "state" :data {:rev 2}}]
+         (parse-stream ["event: ping" "data: {\"at\": \"t\", \"source-age-s\": {\"serve\": 3}}" ""
+                        ": a comment" "" "event: state" "data: {\"rev\": 2}" ""]))))
 
 (deftest the-first-snapshot-rings-nothing-and-later-items-ring-once
   (let [state (:state world)
