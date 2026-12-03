@@ -3,6 +3,7 @@
    [babashka.fs :as fs]
    [babashka.process :as p]
    [cheshire.core :as json]
+   [clojure.string :as str]
    [clojure.test :refer [deftest is]]
    [nixcfg.tower.derive :as derive]
    [nixcfg.tower.events :as events]
@@ -43,7 +44,7 @@
   (with-server
     (fn [_] {:status 503})
     (fn [url]
-      (let [url (clojure.string/replace url "http://" "http://name:fixture-secret@")
+      (let [url (str/replace url "http://" "http://name:fixture-secret@")
             raw (sources/tick! {} {:runner url :serve url :repo "/nonexistent" :runtime-dir "/nonexistent"}
                                (Instant/parse "2026-12-03T17:00:00Z"))]
         (is (= "HTTP 503" (get-in raw [:sources :serve :error])))
@@ -164,6 +165,34 @@
             last-tick (last (repeatedly 10 #(sources/tick! {} cfg now)))]
         (is (= [false true] [(get-in last-tick [:sources :runner :ok?])
                              (get-in last-tick [:sources :connects :ok?])]))))))
+
+(def ^:private thread-a "0b6c1d2e-0000-4000-8000-00000000000a")
+
+(defn- fake-t3
+  "Writes an executable `t3` in `dir` that runs shell `body` and returns its path."
+  [dir body]
+  (let [f (fs/path dir "t3")]
+    (spit (str f) (str "#!/bin/sh\n" body "\n"))
+    (fs/set-posix-file-permissions f "rwx------")
+    (str f)))
+
+(defn- agent-tick [prev t3]
+  (sources/tick! prev {:serve "http://127.0.0.1:9" :runner "http://127.0.0.1:9" :repo "/nonexistent"
+                       :runtime-dir "/nonexistent" :t3 t3 :read-timeout-ms 200 :tick-budget-ms 1000}
+                 (Instant/parse "2026-12-03T17:00:00Z")))
+
+(defn- alive-after? [pid ms]
+  (loop [n (quot ms 20)]
+    (cond (not (fs/exists? (str "/proc/" pid))) false
+          (zero? n) true
+          :else (do (Thread/sleep 20) (recur (dec n))))))
+
+(deftest a-hung-subprocess-is-killed-at-its-deadline
+  (fs/with-temp-dir [dir {}]
+    (let [pid-file (str (fs/path dir "pid"))
+          t3 (fake-t3 dir (str "echo $$ > " pid-file "\nexec sleep 30"))]
+      (agent-tick {:runs [{:id "r" :by {:label (str "t3 " thread-a)}}]} t3)
+      (is (= false (alive-after? (str/trim (slurp pid-file)) 2000))))))
 
 (deftest unresolved-commits-are-not-branch-deploys
   (fs/with-temp-dir [dir {}]
