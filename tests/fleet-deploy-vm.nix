@@ -55,6 +55,9 @@ let
 
   guestTarget =
     name: system:
+    {
+      installs ? true,
+    }:
     let
       runner = "/root/runners/${name}";
       switch = pkgs.writeShellScriptBin "microvm-switch" ''
@@ -62,6 +65,7 @@ let
       '';
       install = pkgs.writeShellScriptBin "microvm-install-on-host" ''
         ssh "$1" -- bash -e <<'EOF'
+        ${lib.optionalString (!installs) "echo 'no room for ${runner}' >&2; exit 1"}
         mkdir -p ${runner}/bin
         echo 'exec qemu -append "init=${system}/init"' > ${runner}/bin/microvm-run
         cd /var/lib/microvms/g
@@ -95,9 +99,10 @@ let
     };
 
   guestTargets = {
-    activationFails = guestTarget "activation-fails" systems.activationFails;
-    refusesSwitch = guestTarget "refuses-switch" systems.refusesSwitch;
-    stopsGuestManager = guestTarget "stops-guest-manager" systems.stopsGuestManager;
+    activationFails = guestTarget "activation-fails" systems.activationFails { };
+    refusesSwitch = guestTarget "refuses-switch" systems.refusesSwitch { };
+    installFails = guestTarget "install-fails" systems.activationFails { installs = false; };
+    stopsGuestManager = guestTarget "stops-guest-manager" systems.stopsGuestManager { };
   };
 
   target = name: system: {
@@ -406,6 +411,17 @@ pkgs.testers.runNixOSTest {
         assert "cannot take the switch lock" in output, output
         record = records()[-1]
         assert (record["outcome"], record["unit"]["exitStatus"]) == ("failed", 1), record
+        assert target.succeed("readlink /var/lib/microvms/g/current").strip() == "/root/runners/activation-fails"
+        assert_no_unit(target)
+
+    with subtest("a guest switch whose activation and then runner install fail records the activation's exit"):
+        use_target("g", guest_targets["installFails"])
+        status, output = deploy("switch g")
+        assert status == 1, output
+        assert "installing the runner failed: exit 1" in output, output
+        record = records()[-1]
+        assert (record["outcome"], record["unit"]["exitStatus"]) == ("failed", 4), record
+        assert record["error"].endswith("exit 4); installing the runner failed: exit 1"), record
         assert target.succeed("readlink /var/lib/microvms/g/current").strip() == "/root/runners/activation-fails"
         assert_no_unit(target)
 

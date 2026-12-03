@@ -129,9 +129,14 @@
                 " && [ \"$(" (guest-system-cmd target) ")\" = " out " ]; } || exit \"$switched\"")
            switch))))
 
+(def ^:private install-failed
+  "The line the activation unit prints when the runner install fails, before its exit status."
+  "installing the runner failed: exit ")
+
 (defn unit-script
   "Returns the shell script the activation unit runs for `steps`. A host rollback switches. A guest
-  switch that failed after it activated the target's system exits with its status after all steps."
+  switch that failed after it activated the target's system exits with its status after all steps,
+  also when the runner install then fails, which it reports as [[install-failed]]."
   [target action steps {:keys [pin install-script]}]
   (let [out    (get-in target [:system :out])
         action (if (= "rollback" action) "switch" action)]
@@ -143,7 +148,9 @@
                         :switch-to-configuration (str (q (str out "/bin/switch-to-configuration")) " " action)
                         :program                 (str (q (str out "/" (:program target))) " " action " " (q out))
                         :hot-switch              (hot-switch-script target action)
-                        :install                 (str "bash -e <<'NIXCFG_INSTALL'\n" install-script "\nNIXCFG_INSTALL\n"
+                        :install                 (str "bash -e <<'NIXCFG_INSTALL' || { s=$?; echo \"" install-failed "$s\" >&2; "
+                                                      "[ \"${switched:-0}\" = 0 ] || s=$switched; exit \"$s\"; }\n"
+                                                      install-script "\nNIXCFG_INSTALL\n"
                                                       "rm -f " (q (str (state-dir target) "/rollback-pin")))
                         :start                   (str "systemctl start " (guest-service target))
                         :restart                 (str "[ \"$(" (guest-system-cmd target) ")\" = " (q out)
@@ -666,7 +673,8 @@
         (reset! activation :ended)
         (when-not (succeeded? state)
           (update! assoc-in [:systems :after] (facts-now conn target))
-          (fail "failed" (format "%s ended %s (%s, exit %s)" unit (state "ActiveState") (state "Result") (state "ExecMainStatus"))))
+          (fail "failed" (str (format "%s ended %s (%s, exit %s)" unit (state "ActiveState") (state "Result") (state "ExecMainStatus"))
+                              (some #(when (str/starts-with? % install-failed) (str "; " %)) (:lines state)))))
         (verify! conn target action before extra (:lines state) io update!)))))
 
 (def ^:private unexplained-outcome
