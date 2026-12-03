@@ -199,9 +199,9 @@ shows labelled harmless notifications on a private bus; it never calls poweroff
 or changes the normal notification daemon.
 
 Before deployment: confirm the broker listener and host ACLs, review the runtime
-secret permissions, use dry-run shutdown, and obtain operational approval. Commit
-public changes, refresh only the private wrapper's `nixcfg` input, re-enter its
-devshell, and use the repository's `build <host>` / approved `deploy` wrappers.
+secret permissions, use dry-run shutdown, and obtain operational approval. Land
+the change through the land queue, then deploy from a nixcfg-private checkout
+with `deploy switch <host>`.
 Never use actual poweroff as an incidental validation step.
 
 The legacy HTTP service, Python helper, token-delivery declaration, and port-5001

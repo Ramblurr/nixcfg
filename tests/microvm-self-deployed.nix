@@ -23,6 +23,17 @@ let
   packageBump = {
     systemd.services."microvm-zfs-datasets@".path = [ pkgs.hello ];
   };
+  rollback = pkgs.writeShellScript "rollback-zvol-guest" ''
+    set -euo pipefail
+    cd /var/lib/microvms/zvol-guest
+    current=$(readlink current)
+    previous=$(readlink old)
+    system=$(grep -o -m1 'init=/[^ ]*/init' "$previous/bin/microvm-run" | sed 's,^init=,,; s,/init$,,')
+    ln -sfnT "$previous" current
+    ln -sfnT "$current" old
+    ln -sfnT "$system" toplevel
+    systemctl restart microvm@zvol-guest.service
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "microvm-self-deployed";
@@ -109,7 +120,6 @@ pkgs.testers.runNixOSTest {
     v1_top = "${v1.config.system.build.toplevel}"
     v2_top = "${v2.config.system.build.toplevel}"
     v2_unrooted = ["${installer v2}", "${v2.config.microvm.deploy.sshSwitch}"]
-    rollback = "bash ${../pkgs/microvm-rollback.sh}"
     units = ["microvm@zvol-guest.service", "microvm-virtiofsd@zvol-guest.service"]
     datasets = "microvm-zfs-datasets@zvol-guest.service"
 
@@ -200,8 +210,7 @@ pkgs.testers.runNixOSTest {
         assert running() == before, (running(), before)
 
     with subtest("rollback restarts the guest onto its previous runner"):
-        host.fail(f"{rollback} /var/lib/microvms/other-guest other-guest")
-        host.succeed(f"{rollback} {state} zvol-guest")
+        host.succeed("${rollback}")
         boot_guest()
         after = running()
         assert after[1] != before[1], "the guest did not restart"

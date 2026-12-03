@@ -166,8 +166,6 @@ inputs: [
       ) ./linux-voice-assistant-unstable/package.nix { };
       youtube-to-rss = prev.callPackage ./youtube-to-rss/package.nix { };
       cache-push = prev.callPackage ./cache-push.nix { };
-      build = prev.callPackage ./build.nix { };
-      deploy = prev.callPackage ./deploy.nix { };
       fleet-deploy = prev.callPackage ./deploy/package.nix { };
       swhkd = prev.callPackage ./swhkd { };
       qobuz-dl = prev.callPackage ./qobuz-dl.nix { };

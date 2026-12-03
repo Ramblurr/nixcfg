@@ -99,15 +99,6 @@ let
     zfs-datasets = import ../tests/zfs-datasets.nix { inherit inputs pkgs; };
     zfs-activation-vm = import ../tests/zfs-activation-vm.nix { inherit pkgs; };
     debord-monitoring = import ../tests/debord-monitoring.nix { inherit inputs pkgs; };
-    guest-wrappers = import ../tests/guest-wrappers.nix { inherit pkgs; };
-    deploy = import ../tests/deploy.nix {
-      inherit pkgs;
-      inherit (pkgs) deploy;
-    };
-    deploy-detached-vm = import ../tests/deploy-detached-vm.nix {
-      inherit pkgs;
-      inherit (pkgs) deploy;
-    };
     deploy-targets = import ../tests/deploy-targets.nix { inherit pkgs; };
     fleet-deploy = import ../tests/fleet-deploy.nix { inherit pkgs; };
     fleet-deploy-vm = import ../tests/fleet-deploy-vm.nix { inherit pkgs; };

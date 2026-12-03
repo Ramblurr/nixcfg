@@ -211,10 +211,6 @@
             help = "Report Nix comments in new code, staged changes, all files, or explicit paths";
           }
           {
-            package = pkgs.deploy;
-            help = "Build and deploy this nix config to nodes";
-          }
-          {
             package = pkgs.cache-push;
             help = "Build and push Nix closures to an Attic cache";
           }
@@ -233,10 +229,6 @@
           {
             package = pkgs.nix-output-monitor;
             help = "Nix Output Monitor (a drop-in alternative for `nix` which shows a build graph)";
-          }
-          {
-            package = pkgs.build;
-            help = "Build host systems or MicroVM guest runners";
           }
           {
             package = pkgs.writeShellApplication {
