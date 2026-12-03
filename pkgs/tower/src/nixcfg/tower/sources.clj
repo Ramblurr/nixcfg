@@ -7,6 +7,7 @@
    [babashka.http-client :as http]
    [babashka.process :as p]
    [cheshire.core :as json]
+   [clojure.java.io :as io]
    [clojure.string :as str]
    [clojure.walk :as walk]
    [nixcfg.tower.derive :as derive])
@@ -24,8 +25,10 @@
   (min *read-timeout-ms* (max 0 (quot (- *deadline* (System/nanoTime)) 1000000))))
 
 (defn- shell! [cmd args]
-  (apply p/shell {:out :string :err :string :continue true}
-         "timeout" "--signal=KILL" (str (/ (double (max 1 (remaining-ms))) 1000) "s") cmd args))
+  (let [ms (remaining-ms)]
+    (when-not (pos? ms) (throw (ex-info "source read timed out" {})))
+    (apply p/shell {:out :string :err :discard :continue true}
+           "timeout" "--signal=KILL" (str (/ (double ms) 1000) "s") cmd args)))
 
 (def intervals
   "The least time between two reads of each source that has no change signal, in seconds."
@@ -55,13 +58,22 @@
       (when-not (re-find #"(?i)\b(?:bearer|password|token|secret|authorization|api[_-]?key)\b" s)
         (subs s 0 (min 500 (count s)))))))
 
+(defn- read-json! [body limit]
+  (let [bytes (.readNBytes body (inc limit))]
+    (when (> (alength bytes) limit)
+      (throw (ex-info "source reply too large" {})))
+    (json/parse-string (String. bytes "UTF-8") true)))
+
 (defn- http-json!
   "Sends `req` and returns its JSON body with keyword keys. Throws on a status other than 200."
   [req]
-  (let [{:keys [status body]} (http/request (merge {:client @client :timeout (max 1 (remaining-ms)) :throw false} req))]
-    (when-not (= 200 status)
-      (throw (ex-info "unexpected HTTP status" {:http-status status})))
-    (json/parse-string body true)))
+  (let [ms (remaining-ms)]
+    (when-not (pos? ms) (throw (ex-info "source read timed out" {})))
+    (let [{:keys [status body]} (http/request (merge {:client @client :timeout ms :as :stream :throw false} req))]
+      (with-open [body body]
+        (when-not (= 200 status)
+          (throw (ex-info "unexpected HTTP status" {:http-status status})))
+        (read-json! body (* 4 1024 1024))))))
 
 (defn request!
   "Sends one request of `type` with `payload` to serve at `url` and returns its data. Throws with the
@@ -300,7 +312,14 @@
     (if (fs/directory? dir)
       (vec (for [f (sort (fs/glob dir "connect-*.json"))
                  :let [pid (second (re-find #"connect-(\d+)\.json$" (str f)))
-                       c   (try (json/parse-string (slurp (str f)) true) (catch Exception _ nil))]
+                       c   (when (fs/regular-file? f {:nofollow-links true})
+                             (try (with-open [in (io/input-stream (str f))]
+                                    (let [data (read-json! in 8192)]
+                                      (when-not (and (map? data) (string? (:machine data)) (string? (:since data)))
+                                        (throw (ex-info "invalid connect record" {})))
+                                      data))
+                                  (catch java.io.FileNotFoundException e
+                                    (when (fs/exists? f) (throw e)))))]
                  :when c]
              (-> (select-keys c [:machine :alias :by :action :since])
                  (assoc :pid (parse-long pid) :alive? (alive? pid)))))
@@ -312,16 +331,19 @@
   (let [start (System/nanoTime)
         ms    (remaining-ms)
         fail  (fn [error] [::failed {:ok? false :error error :ms (elapsed-ms start)}])]
-    (if (and (pos? ms) (.tryAcquire read-slots))
+    (if (pos? ms)
       (let [task (future
-                   (try
-                     [(f) {:ok? true :read-at (now-text) :error nil :ms (elapsed-ms start)}]
-                     (catch Exception e
-                       (fail (if-let [status (:http-status (ex-data e))]
-                               (str "HTTP " status)
-                               "source read failed")))
-                     (finally (.release read-slots))))]
-        (deref task ms (fail "source read timed out")))
+                   (if (.tryAcquire read-slots)
+                     (try
+                       [(f) {:ok? true :read-at (now-text) :error nil :ms (elapsed-ms start)}]
+                       (catch Exception e
+                         (fail (if-let [status (:http-status (ex-data e))]
+                                 (str "HTTP " status)
+                                 "source read failed")))
+                       (finally (.release read-slots)))
+                     (fail "source readers busy")))]
+        (try (deref task ms (fail "source read timed out"))
+             (finally (when-not (realized? task) (future-cancel task)))))
       (fail "source read budget exhausted"))))
 
 (defn- older-than? [read-at seconds now]
@@ -467,7 +489,10 @@
                                        (str now))))))
 
 (defn- read-every [raw k now f]
-  (if (older-than? (get-in raw [:sources k :read-at]) (intervals k) now) (read-source raw k f) raw))
+  (let [{:keys [checked-at read-at]} (get-in raw [:sources k])]
+    (if (and (pos? (remaining-ms)) (older-than? (or checked-at read-at) (intervals k) now))
+      (assoc-in (read-source raw k f) [:sources k :checked-at] (str now))
+      raw)))
 
 (defn tick!
   "Reads every source due at `now` into `prev`, the raw reads of the last tick, and returns the new raw

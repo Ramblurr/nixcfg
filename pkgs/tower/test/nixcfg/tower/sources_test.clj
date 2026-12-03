@@ -82,7 +82,7 @@
   (let [now (Instant/parse "2026-12-03T17:00:00Z")]
     (with-server
       (fn [_]
-        (Thread/sleep 600)
+        (try (Thread/sleep 600) (catch InterruptedException _))
         {:status 200 :body "{\"state\":\"idle\"}"})
       (fn [url]
         (let [raw (sources/tick! {} {:runner url :serve "http://127.0.0.1:9" :repo "/nonexistent"
@@ -126,6 +126,18 @@
                  (->> (derive/deploy-lines read-log "r1")
                       (filter #(contains? #{"copy" "verify"} (:label %)))
                       (mapv (juxt :label :text))))))))))
+
+(deftest incomplete-http-bodies-do-not-exhaust-reader-slots
+  (with-server
+    (fn [req]
+      (http/as-channel req {:on-open #(http/send! % {:status 200 :body "{\"state\":"} false)}))
+    (fn [url]
+      (let [now (Instant/parse "2026-12-03T17:00:00Z")
+            cfg {:runner url :serve "http://127.0.0.1:9" :repo "/nonexistent"
+                 :runtime-dir "/nonexistent" :read-timeout-ms 80 :tick-budget-ms 180}
+            last-tick (last (repeatedly 10 #(sources/tick! {} cfg now)))]
+        (is (= [false true] [(get-in last-tick [:sources :runner :ok?])
+                             (get-in last-tick [:sources :connects :ok?])]))))))
 
 (deftest unresolved-commits-are-not-branch-deploys
   (fs/with-temp-dir [dir {}]
