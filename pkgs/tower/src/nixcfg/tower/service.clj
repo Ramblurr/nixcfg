@@ -27,17 +27,20 @@
   7)
 
 (defn state-of
-  "Returns the state of the raw reads `raw` at `now`, with what needs Casey. `dismissed` holds the ids of
-  the items he dismissed."
-  [raw now opts dismissed]
+  "Returns the state of the raw reads `raw` at `now`, with what needs Casey. `prev` holds the last items
+  that needed him and `dismissed` the ids of the items he dismissed."
+  [raw prev now opts dismissed]
   (let [state (derive/state raw)]
-    (assoc state :needs-you (rules/needs-you raw state now opts dismissed))))
+    (-> state
+        (assoc :needs-you (rules/needs-you raw state prev now opts dismissed))
+        (assoc-in [:sources :needs-you] (rules/freshness raw)))))
 
 (defn step
   "Returns the world after a tick that read `raw` at `now` in `ms` milliseconds, and the events it added.
   The world is `{:rev :raw :state :events}`."
   [world raw now ms opts dismissed]
-  (let [state               (assoc (state-of raw now opts dismissed) :tower {:tick-ms ms})
+  (let [state               (assoc (state-of raw (get-in world [:state :needs-you]) now opts dismissed)
+                                   :tower {:tick-ms ms})
         {:keys [log added]} (events/merge-events (:events world)
                                                  (concat (events/record-events raw state)
                                                          (events/diff-events (:state world) state now)))]

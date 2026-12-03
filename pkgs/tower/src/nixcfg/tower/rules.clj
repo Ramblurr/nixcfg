@@ -198,26 +198,42 @@
              :command (str "deploy history " (:id r))
              :links   (derive/agent-links raw label)}))))
 
+(defn- agent-abandoned [ctx] (concat (abandoned-landings ctx) (abandoned-deploys ctx)))
+
 (def rules
-  "Every rule, in the order its items show."
-  [[touch :connects]
-   [approval :ledger]
-   [owed :ledger]
-   [queue-casey :ledger]
-   [runner :runner]
-   [held :deploys :inventory]
-   [rejected-mine :ledger]
-   [abandoned-landings :ledger]
-   [abandoned-deploys :runs :deploys :ledger]])
+  "Every rule, in the order its items show, with the sources it reads."
+  [["touch" touch :connects]
+   ["approval" approval :ledger]
+   ["owed" owed :ledger]
+   ["queue-casey" queue-casey :ledger]
+   ["runner" runner :runner]
+   ["held" held :deploys :inventory]
+   ["rejected-mine" rejected-mine :ledger]
+   ["agent-abandoned" agent-abandoned :runs :deploys :ledger]])
+
+(def ^:private evidence (distinct (mapcat #(drop 2 %) rules)))
+
+(defn- available? [raw source] (not= false (get-in raw [:sources source :ok?])))
 
 (defn needs-you
-  "Returns the items that need Casey at `now`, leaving out those in `dismissed`, a set of item ids. `opts`
+  "Returns the items that need Casey at `now`, leaving out those in `dismissed`, a set of item ids. A rule
+  whose sources are unavailable keeps its items of `prev`, the last items, and adds none. `opts`
   overrides the `defaults` waits."
-  [raw state now opts dismissed]
+  [raw state prev now opts dismissed]
   (let [ctx {:raw raw :state state :now now :opts (merge defaults opts)}]
     (->> rules
-         (mapcat (fn [[rule & deps]]
-                   (when (every? #(not= false (get-in raw [:sources % :ok?])) deps)
-                     (rule ctx))))
+         (mapcat (fn [[rule f & sources]]
+                   (if (every? #(available? raw %) sources)
+                     (f ctx)
+                     (filter #(= rule (:rule %)) prev))))
          (remove #(and (:dismissable? %) (contains? dismissed (:id %))))
          vec)))
+
+(defn freshness
+  "Returns the source status of the items in `raw`: unavailable while a source a rule reads is, and read
+  when the oldest of those sources was."
+  [raw]
+  (let [down (remove #(available? raw %) evidence)]
+    {:ok?     (empty? down)
+     :read-at (first (sort-by human/instant (keep #(get-in raw [:sources % :read-at]) evidence)))
+     :error   (when (seq down) (str (str/join ", " (map name down)) " unavailable"))}))

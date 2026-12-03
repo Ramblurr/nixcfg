@@ -19,7 +19,7 @@
   "Returns the ids and rules of the items that need Casey in `raw` at `now`, with `dismissed`."
   ([raw] (ids raw #{}))
   ([raw dismissed]
-   (mapv (juxt :rule :id) (rules/needs-you raw (derive/state raw) now {} dismissed))))
+   (mapv (juxt :rule :id) (rules/needs-you raw (derive/state raw) [] now {} dismissed))))
 
 (deftest calm-needs-nothing
   (is (= [] (ids calm))))

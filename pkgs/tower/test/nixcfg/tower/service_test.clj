@@ -40,6 +40,19 @@
   (let [w (run-ticks (service/fake-reader (scenario "needs-you")) 3)]
     (is (= ["queue-casey" "held"] (mapv :rule (get-in w [:state :needs-you]))))))
 
+(deftest a-failed-read-keeps-needs-you-and-marks-it-stale
+  (let [held   (update calm :deploys conj {:model "deploy-addams" :spec "hold" :version 9
+                                           :attributes {:hold {:reason "unknown" :run "r" :since (:at calm)}}})
+        failed (-> held
+                   (assoc-in [:sources :deploys] {:ok? false :error "HTTP 503"})
+                   (assoc :deploys (:deploys calm)))
+        worlds (rest (reductions #(:world (service/step %1 %2 now 0 {} #{})) {:rev 0 :events []}
+                                 [held failed held]))]
+    (is (= [[["held/addams/r"] true] [["held/addams/r"] false] [["held/addams/r"] true]]
+           (mapv (juxt #(mapv :id (get-in % [:state :needs-you]))
+                       #(get-in % [:state :sources :needs-you :ok?]))
+                 worlds)))))
+
 (defn- post
   ([svc uri body] (post svc uri body {}))
   ([svc uri body headers]
