@@ -304,6 +304,7 @@ pkgs.testers.runNixOSTest {
     guest_targets = json.loads('${builtins.toJSON guestTargets}')
 
     g.start(allow_reboot=True)
+    target.start(allow_reboot=True)
     start_all()
     target.wait_for_unit("sshd.service")
     target.wait_for_unit("victim.service")
@@ -508,6 +509,47 @@ pkgs.testers.runNixOSTest {
         assert_no_unit(target)
         target.succeed("rm /run/release")
 
+    with subtest("a reboot is refused while another run activates, and on a held machine"):
+        boot = target.succeed("cat /proc/sys/kernel/random/boot_id").strip()
+        use_target("target", targets["held"])
+        deployer.succeed("rm -f /tmp/background.exit")
+        deploy("test target", background=True)
+        target.wait_until_succeeds("systemctl show -p ActiveState --value nixcfg-activate.service | grep -qx activating", timeout=120)
+        status, output = deploy("reboot target")
+        assert status == 75 and "target is busy: deploy test target rev " in output, output
+        target.succeed("touch /run/release")
+        deployer.wait_until_succeeds("test -e /tmp/background.exit", timeout=120)
+        target.succeed("rm /run/release")
+        world = "/root/swamp-world"
+        deployer.succeed(
+            f"rm -rf {world} && mkdir -p {world}/swamp/deploy-target",
+            f"echo '{json.dumps({'hold': {'reason': 'unknown', 'run': 'r0', 'since': '2026-12-03T10:00:00Z', 'note': 'lost target'}})}'"
+            f" > {world}/swamp/deploy-target/hold.json",
+        )
+        status, output = deployer.execute(
+            f"cd /root/work && W={world} XDG_STATE_HOME={world}/state T3CODE_THREAD_ID=vm"
+            " PATH=${fakeNix}/bin:${sshProbe}/bin:${fakeSwamp}/bin:$PATH deploy reboot target 2>&1"
+        )
+        assert status == 75 and "held      target" in output and "deploy release target" in output, output
+        assert target.succeed("cat /proc/sys/kernel/random/boot_id").strip() == boot, "nothing rebooted"
+
+    with subtest("a host reboot boots the machine again, checks its new boot and records it"):
+        target.succeed("nix-env -p /nix/var/nix/profiles/system --set $(readlink -f /run/booted-system)")
+        use_target("target", targets["held"])
+        boot = target.succeed("cat /proc/sys/kernel/random/boot_id").strip()
+        status, output = deploy("reboot target")
+        target.connected = False
+        target.wait_for_unit("sshd.service")
+        assert status == 0, output
+        assert "no new failed, stopped or broken units" in output, output
+        record = records()[-1]
+        assert (record["action"], record["outcome"], record["revision"]) == ("reboot", "succeeded", None), record
+        new = target.succeed("cat /proc/sys/kernel/random/boot_id").strip()
+        assert new != boot, "the target rebooted"
+        assert (record["systems"]["before"]["bootId"], record["systems"]["after"]["bootId"]) == (boot, new), record
+        assert_no_unit(target)
+        deployer.wait_until_succeeds("ssh target true", timeout=60)
+
     with subtest("a fenced run cannot start an activation, even after a reboot"):
         def answer(output):
             return json.loads(output.strip().splitlines()[-1])
@@ -518,7 +560,7 @@ pkgs.testers.runNixOSTest {
         assert (status, answer(output)["disposition"], answer(output)["bootId"]) == (0, "fenced", boot), output
         assert target.succeed("cat /nix/var/nixcfg-deploy/fence").split() == ["vm-fenced"]
         target.shutdown()
-        target.start()
+        target.start(allow_reboot=True)
         target.wait_for_unit("sshd.service")
         target.wait_for_unit("victim.service")
         deployer.wait_until_succeeds("ssh target true", timeout=60)
@@ -745,6 +787,24 @@ pkgs.testers.runNixOSTest {
         checks = records()[-1]["checks"]
         assert (checks["newFailedUnits"], checks["incomplete"]) == (["g/boot-doomed.service"], []), checks
         g.succeed("rm /var/lib/doom-boot", "systemctl reset-failed boot-doomed.service")
+
+    with subtest("a guest reboot restarts its MicroVM and records the guest's new boot"):
+        boot = g.succeed("cat /proc/sys/kernel/random/boot_id").strip()
+        invocation = target.succeed("systemctl show -p InvocationID --value microvm@g.service")
+        target.succeed("touch /run/reboot-guest")
+        use_target("g", guest_targets["timerFails"])
+        status, output = deploy("reboot g")
+        g.connected = False
+        g.wait_for_unit("multi-user.target")
+        assert status == 0, output
+        new = g.succeed("cat /proc/sys/kernel/random/boot_id").strip()
+        assert new != boot, "the guest rebooted"
+        assert target.succeed("systemctl show -p InvocationID --value microvm@g.service") != invocation
+        record = records()[-1]
+        assert (record["action"], record["kind"], record["outcome"], record["revision"]) == ("reboot", "guest", "succeeded", None), record
+        assert (record["systems"]["before"]["guestBootId"], record["systems"]["after"]["guestBootId"]) == (boot, new), record
+        assert record["checks"]["newFailedUnits"] == [], record
+        assert_no_unit(target)
 
     with subtest("a host switch that turns a retained oneshot into one that runs and exits succeeds"):
         target.succeed("ln -sfn $(readlink -f /run/booted-system) /run/current-system")
