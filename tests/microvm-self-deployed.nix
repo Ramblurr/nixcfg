@@ -23,17 +23,35 @@ let
   packageBump = {
     systemd.services."microvm-zfs-datasets@".path = [ pkgs.hello ];
   };
-  rollback = pkgs.writeShellScript "rollback-zvol-guest" ''
-    set -euo pipefail
-    cd /var/lib/microvms/zvol-guest
-    current=$(readlink current)
-    previous=$(readlink old)
-    system=$(grep -o -m1 'init=/[^ ]*/init' "$previous/bin/microvm-run" | sed 's,^init=,,; s,/init$,,')
-    ln -sfnT "$previous" current
-    ln -sfnT "$current" old
-    ln -sfnT "$system" toplevel
-    systemctl restart microvm@zvol-guest.service
-  '';
+  deployTarget = pkgs.writeText "zvol-guest.json" (
+    builtins.toJSON {
+      schema = 1;
+      name = "zvol-guest";
+      kind = "guest";
+      machine = "host";
+      ssh = "localhost";
+      approval = "agent";
+      activation = "microvm-hot";
+      program = null;
+      system = {
+        out = "${v2.config.system.build.toplevel}";
+        drv = v2.config.system.build.toplevel.drvPath;
+      };
+      guest = {
+        vsock = "vsock-mux/${state}/notify.vsock";
+        stateDir = "/var/lib/microvms";
+        switch = {
+          out = "${v2.config.microvm.deploy.sshSwitch}";
+          drv = v2.config.microvm.deploy.sshSwitch.drvPath;
+        };
+        install = {
+          out = "${installer v2}";
+          drv = (installer v2).drvPath;
+        };
+      };
+    }
+  );
+  state = "/var/lib/microvms/zvol-guest";
 in
 pkgs.testers.runNixOSTest {
   name = "microvm-self-deployed";
@@ -43,6 +61,7 @@ pkgs.testers.runNixOSTest {
   };
 
   nodes.host = {
+    environment.systemPackages = [ pkgs.fleet-deploy ];
     imports = [
       inputs.microvm.nixosModules.host
       inputs.impermanence.nixosModules.impermanence
@@ -111,9 +130,10 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
+    import json
     import shlex
 
-    state = "/var/lib/microvms/zvol-guest"
+    state = "${state}"
     target = f"root@vsock-mux/{state}/notify.vsock"
     v1_runner = "${v1.config.microvm.declaredRunner}"
     v2_runner = "${v2.config.microvm.declaredRunner}"
@@ -155,6 +175,18 @@ pkgs.testers.runNixOSTest {
 
     def guest_tmpfiles():
         return set(host.succeed("systemd-tmpfiles --cat-config | grep -F zvol-guest").splitlines())
+
+
+    def deploy_rollback(run_id):
+        """Rolls the guest back with the fleet-deploy engine, as the Swamp deploy method runs it for
+        deploy rollback zvol-guest. Returns its exit status and final answer."""
+        status, out = host.execute(
+            f"cd / && deploy engine --target-json ${deployTarget} --action rollback --by vm-test"
+            f" --revision {shlex.quote(json.dumps({'sha': '0' * 40}))} --run-id {run_id} 2>&1",
+            timeout=600,
+        )
+        print(out)
+        return status, json.loads(out.strip().splitlines()[-1])
 
 
     host.start()
@@ -200,6 +232,16 @@ pkgs.testers.runNixOSTest {
         assert running() == before, (running(), before)
         assert guest("cat /etc/moot-release") == "v1"
 
+    with subtest("rollback refuses a guest with no old runner and changes nothing"):
+        status, answer = deploy_rollback("vm-no-old")
+        assert status == 1, answer
+        record = answer["record"]
+        assert (answer["disposition"], record["outcome"]) == ("failed", "failed-before-activation"), answer
+        assert record["error"] == "zvol-guest has no old runner to roll back to", record
+        assert runners() == (v1_runner, "", v1_runner), runners()
+        assert running() == before, (running(), before)
+        assert "not-found" in host.succeed("systemctl show -p LoadState nixcfg-activate.service")
+
     with subtest("installing a new runner and switching updates the guest in place"):
         host.succeed("timeout 600 ${installer v2}/bin/microvm-install-on-host root@localhost")
         assert runners() == (v2_runner, v1_runner, v1_runner), runners()
@@ -210,7 +252,13 @@ pkgs.testers.runNixOSTest {
         assert running() == before, (running(), before)
 
     with subtest("rollback restarts the guest onto its previous runner"):
-        host.succeed("${rollback}")
+        status, answer = deploy_rollback("vm-rollback")
+        assert status == 0, answer
+        record = answer["record"]
+        assert (answer["disposition"], record["outcome"]) == ("succeeded", "succeeded"), answer
+        assert record["systems"]["after"]["runner"] == {"current": v1_runner, "old": v2_runner}, record
+        clear = json.loads(host.succeed("deploy engine-clear --machine host --ssh localhost --run-id vm-rollback").strip().splitlines()[-1])
+        assert clear["disposition"] == "cleared", clear
         boot_guest()
         after = running()
         assert after[1] != before[1], "the guest did not restart"
