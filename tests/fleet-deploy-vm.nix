@@ -58,6 +58,7 @@ let
       [ "$1" != switch ] || { echo "cannot take the switch lock" >&2; exit 1; }
     '';
     stopsGuestManager = system "stops-guest-manager" "systemctl stop user@1001.service";
+    failsGuestUnit = system "fails-guest-unit" "systemctl start guest-doomed.service || true";
   };
 
   guestTarget =
@@ -110,6 +111,7 @@ let
     refusesSwitch = guestTarget "refuses-switch" systems.refusesSwitch { };
     installFails = guestTarget "install-fails" systems.activationFails { installs = false; };
     stopsGuestManager = guestTarget "stops-guest-manager" systems.stopsGuestManager { };
+    failsGuestUnit = guestTarget "fails-guest-unit" systems.failsGuestUnit { };
   };
 
   target = name: system: {
@@ -210,6 +212,10 @@ pkgs.testers.runNixOSTest {
         isNormalUser = true;
         uid = 1001;
         linger = true;
+      };
+      systemd.services.guest-doomed.serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${pkgs.coreutils}/bin/false";
       };
     };
   };
@@ -474,5 +480,19 @@ pkgs.testers.runNixOSTest {
         assert records()[-1]["checks"]["stoppedUnits"] == ["g/user@1001.service"], records()[-1]
         target.succeed("systemctl is-active user@1000.service")
         g.succeed("systemctl start user@1001.service")
+
+    with subtest("a unit that fails in the guest during a guest switch fails the run, named in the guest"):
+        use_target("g", guest_targets["failsGuestUnit"])
+        status, output = deploy("switch g")
+        assert status == 1, output
+        assert "new failed units: g/guest-doomed.service" in output, output
+        checks = records()[-1]["checks"]
+        assert checks["newFailedUnits"] == ["g/guest-doomed.service"], checks
+        assert all(u.startswith("g/") for k in ["stoppedUnits", "badLoadStates"] for u in checks[k]), checks
+        assert checks["incomplete"] == [], checks
+        assert g.succeed("systemctl show -p ActiveState --value guest-doomed.service").strip() == "failed"
+        target.fail("systemctl cat guest-doomed.service")
+        assert target.succeed("readlink /var/lib/microvms/g/current").strip() == "/root/runners/fails-guest-unit"
+        g.succeed("systemctl reset-failed guest-doomed.service")
   '';
 }

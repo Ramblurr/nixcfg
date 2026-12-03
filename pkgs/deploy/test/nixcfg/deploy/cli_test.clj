@@ -1357,7 +1357,7 @@
         (is (= 1 exit) (str/join "\n" lines))
         (is (some #{"verify    user managers unknown: cannot read them on g"} verify) (str/join "\n" lines))
         (is (not-any? #(str/includes? % "no new failed") verify))
-        (is (= ["userManagers"] (get-in (first (world/records w)) [:checks :incomplete]))))))
+        (is (= ["guestUnits" "userManagers"] (get-in (first (world/records w)) [:checks :incomplete])) "the guest's units come from the same read"))))
   (testing "a manager query that fails is no reading, not a manager with no state"
     (let [{:keys [w sys-b]} (guest-world)]
       (stops-guest-manager-unread! w sys-b 0 true)
@@ -1367,6 +1367,56 @@
         (is (some #{"verify    user managers unknown: cannot read them on g"} verify) (str/join "\n" lines))
         (is (not-any? #(str/includes? % "stopped") verify) "it claims nothing about stopped units")
         (is (= ["userManagers"] (get-in (first (world/records w)) [:checks :incomplete])))))))
+
+(deftest checks-the-units-of-a-guest-it-switched
+  (doseq [[label opts expected]
+          [["a unit that fails in the guest"
+            {:units (assoc world/healthy "web.service" ["loaded" "failed" "failed"])}
+            {:newFailedUnits ["g/web.service"]}]
+           ["a unit the guest's switch stopped and left stopped"
+            {:lines ["stopping the following units: web.service"]
+             :units (assoc world/healthy "web.service" ["loaded" "inactive" "dead"])}
+            {:stoppedUnits ["g/web.service"]}]
+           ["a unit the guest's switch stopped that is gone from the guest's unit list"
+            {:lines ["stopping the following units: gone.service"]
+             :sh    (str "mkdir -p $W/m/vm-g/shown; printf 'Id=gone.service\\nLoadState=loaded\\nActiveState=inactive\\n"
+                         "SubState=dead\\n\\n' > $W/m/vm-g/shown/gone.service")}
+            {:stoppedUnits ["g/gone.service"]}]
+           ["a unit file in the guest turned bad"
+            {:units (assoc world/healthy "web.service" ["bad-setting" "active" "running"])}
+            {:badLoadStates ["g/web.service"]}]]]
+    (testing label
+      (let [{:keys [w sys-b]} (guest-world)]
+        (spit (str (fs/path w "m" "vm-g" "units.json"))
+              (world/units-json (assoc world/healthy "web.service" ["loaded" "active" "running"])))
+        (apply world/system! w (str (fs/file-name sys-b)) (mapcat identity opts))
+        (let [{:keys [exit lines]} (world/deploy w (into ["test" "g"] direct) :env as-agent)
+              [k units] (first expected)
+              what   ({:newFailedUnits "new failed units" :stoppedUnits "stopped units" :badLoadStates "bad unit files"} k)
+              checks (:checks (first (world/records w)))]
+          (is (= 1 exit) (str/join "\n" lines))
+          (is (= (str what ": " (str/join ", " units)) (line lines "error")) (str/join "\n" lines))
+          (is (= expected (select-keys checks [k])))
+          (is (every? #(str/starts-with? % "g/") (mapcat checks [:newFailedUnits :stoppedUnits :badLoadStates]))
+              "no finding names a unit of the VM host")))))
+  (testing "a unit the guest's switch restarts is not a stopped unit"
+    (let [{:keys [w sys-b]} (guest-world)]
+      (world/system! w (str (fs/file-name sys-b))
+                     :lines ["stopping the following units: sshd.service" "starting the following units: sshd.service"])
+      (let [{:keys [exit lines]} (world/deploy w (into ["test" "g"] direct) :env as-agent)]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (some #{"verify    no new failed, stopped or broken units"} lines) (str/join "\n" lines))
+        (is (= {:newFailedUnits [] :stoppedUnits [] :badLoadStates [] :incomplete []}
+               (select-keys (:checks (first (world/records w))) [:newFailedUnits :stoppedUnits :badLoadStates :incomplete]))))))
+  (testing "a guest unit list it cannot read leaves the check incomplete"
+    (let [{:keys [w sys-b]} (guest-world)]
+      (world/system! w (str (fs/file-name sys-b)) :sh "touch $W/m/vm-g/units-fail")
+      (let [{:keys [exit lines]} (world/deploy w (into ["test" "g"] direct) :env as-agent :settle-ms 4000)
+            verify (filter #(str/starts-with? % "verify ") lines)]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (some #{"verify    guest units unknown: cannot read them on g"} verify) (str/join "\n" lines))
+        (is (not-any? #(str/includes? % "no new failed") verify) (str/join "\n" lines))
+        (is (= ["guestUnits"] (get-in (first (world/records w)) [:checks :incomplete])))))))
 
 (deftest infers-no-failure-before-activation-when-it-recovers-a-run
   (let [{:keys [w new]} (world-with)
