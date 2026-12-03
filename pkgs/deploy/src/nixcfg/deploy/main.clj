@@ -28,6 +28,9 @@ Commands
                   system it ran before its newest succeeded switch, boot or
                   test, as its Swamp history has it when the lock is taken.
                   A repeat does nothing.
+  reboot          Reboot a host, or restart a guest's MicroVM on its VM host,
+                  into what it boots now, and check its new boot. Deploys no
+                  commit.
   diff            Build, copy and compare with the running system.
   build           Build only.
   status [T...]   Each machine's deploy in flight, hold, last runs and direct
@@ -76,7 +79,7 @@ Options, before or after the command and targets; all after -- are targets
 Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 2 needs Casey, 75 busy.")
 
-(def changes #{"switch" "boot" "test" "dry-activate" "install" "rollback"})
+(def changes #{"switch" "boot" "test" "dry-activate" "install" "rollback" "reboot"})
 
 (def spec
   (merge (zipmap [:reason :rev :target-json :action :run-id :by :actor :revision :path :machine :ssh :approval :target
@@ -468,13 +471,16 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn- deploy! [action names {:keys [direct reason rev wait-ms wait?] :as opts}]
   (when (and direct (changes action) (str/blank? reason))
     (stop! 1 "refused" "--direct needs --reason \"...\""))
+  (when (and rev (= "reboot" action))
+    (stop! 1 "refused" "a reboot deploys no commit; drop --rev"))
   (let [swamp?   (and (changes action) (not direct))
         repo     (when swamp? (swamp-repo))
         engine   (when swamp? (program))
         again    (str "deploy " action " " (str/join " " names))
         by       (when (not= "build" action) (who))
+        reboot?  (= "reboot" action)
         rev      (revision rev)
-        _        (say "revision" (commit-line rev))
+        _        (when-not reboot? (say "revision" (commit-line rev)))
         ts       (targets rev (distinct names))
         ;; The machine's Swamp definition picks a host rollback's system, under its lock.
         back?    #(and swamp? (= "rollback" action) (not (engine/guest? %)))
@@ -496,7 +502,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
              swamp?
              (reduce (fn [_ [t ok]]
                        (say "target" (str (:name t) (if (engine/guest? t) (str " (guest on " (:machine t) ")") " (host)")))
-                       (let [exit (through-swamp! repo t action {:rev rev :by by :approval ok :reason reason :wait-ms wait-ms
+                       (let [exit (through-swamp! repo t action {:rev (when-not reboot? rev) :by by :approval ok :reason reason :wait-ms wait-ms
                                                                  :engine engine :again again})]
                          (if (zero? exit) 0 (reduced exit))))
                      0 (map vector ts approval))
@@ -505,7 +511,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                (reduce (fn [_ [t ok]]
                          (say "target" (str (:name t) (when (engine/guest? t) (str " (guest on " (:machine t) ")"))))
                          (let [id (run-id (:name t))
-                               {:keys [exit saved?]} (engine/run-target! t action (engine/new-record t action {:id id :rev rev :by by :approval ok
+                               {:keys [exit saved?]} (engine/run-target! t action (engine/new-record t action {:id id :rev (when-not reboot? rev) :by by :approval ok
                                                                                                                :path "direct" :reason reason})
                                                                          io)]
                            (say "run" id)
@@ -883,11 +889,11 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   (when-not (changes action) (stop! 1 "error" (str "engine cannot " action)))
   (let [rev (try (json/parse-string revision true) (catch Exception _ ::unread))]
     (when-not (or (:sha rev) (nil? rev))
-      (stop! 1 "error" "engine needs --revision with the deployed commit's sha, or null for a host rollback"))
+      (stop! 1 "error" "engine needs --revision with the deployed commit's sha, or null for a host rollback or a reboot"))
     (with-pid-file run-id
       (fn []
         (let [target (json/parse-string (slurp target-json) true)]
-          (when-not (or rev (:rollback target))
+          (when-not (or rev (:rollback target) (= "reboot" action))
             (stop! 1 "error" "engine needs --revision with the deployed commit's sha"))
           (or (unattended-casey (:approval target) (:name target) run-id opts)
               (let [record (engine/new-record target action {:id run-id :by {:actor (or actor "agent") :label (engine/by-label by)}

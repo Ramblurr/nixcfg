@@ -223,6 +223,15 @@
         " ln -sfn \"$(readlink current)\" booted; ln -sfn \"$(readlink toplevel)\" $W/m/vm-$n/run/current-system;"
         " echo \"boot-vm-$n-$$\" > $W/m/vm-$n/boot_id; [ ! -e $W/m/vm-$n/on-boot ] || sh $W/m/vm-$n/on-boot;"
         " echo \"$1 $n\" >> $W/vm-starts;;\n"
+        ;; A reboot goes down for two SSH calls, then boots the boot profile with a new boot id and no transient
+        ;; units, and runs `on-boot`. With `reboot-fails` systemd refuses it; with `stays-down` it never comes back.
+        "'reboot '*) [ ! -e $W/m/$MACHINE/reboot-fails ] || { echo 'Call to Reboot failed: Access denied' >&2; exit 1; }\n"
+        "  m=$MACHINE; ( sleep 0.3; d=$W/m/$m\n"
+        "    if [ -e $d/stays-down ]; then echo 1000000 > $W/down-$m; exit 0; fi\n"
+        "    echo 2 > $W/down-$m; echo \"boot-$m-$(date +%s%N)\" > $d/boot_id; sys=$(readlink $d/profiles/system)\n"
+        "    rm -rf $d/run $d/unit; mkdir -p $d/run; ln -sfn \"$sys\" $d/run/current-system; ln -sfn \"$sys\" $d/run/booted-system\n"
+        "    [ ! -e $d/on-boot ] || sh $d/on-boot ) </dev/null >/dev/null 2>&1 &\n"
+        "  ;;\n"
         "esac")})
 
 (def ^:private classpath
@@ -395,22 +404,24 @@
 
 (defn start
   "Starts the `deploy` command in the world's checkout, or `dir`, without waiting for it, in a
-  process group of its own. With `window-ms`, `settle-ms`, `boot-ms`, `read-ms`, `auth-ms`,
-  `persist-ms` or `ping-ms`, runs it from source with that SSH reconnect window, verify settle time,
-  guest boot wait, time it waits for the run records status and history read, wait for SSH to
-  authenticate, idle time of a control connection or time between the pings that keep one in use.
-  With `prelude`, runs it from source after that code. With `tty?`, runs it on a terminal of its own, as a person at a terminal would; `stdin?` keeps
+  process group of its own. With `window-ms`, `settle-ms`, `boot-ms`, `reboot-ms`, `read-ms`,
+  `auth-ms`, `persist-ms` or `ping-ms`, runs it from source with that SSH reconnect window, verify
+  settle time, boot wait, wait for a machine to come back from a reboot, time it waits for the run
+  records status and history read, wait for SSH to authenticate, idle time of a control connection
+  or time between the pings that keep one in use. With `prelude`, runs it from source after that
+  code. With `tty?`, runs it on a terminal of its own, as a person at a terminal would; `stdin?` keeps
   its input open, as `:in` of what it returns, for typing at that terminal. With `out-file` and
   `err-file`, its output goes to those files as it comes, not to `:out` and `:err` of its result; with
   `tty?`, all it prints goes to `out-file`."
-  [w args & {:keys [env window-ms settle-ms boot-ms read-ms auth-ms persist-ms ping-ms prelude tty? dir stdin? out-file err-file]}]
-  (let [argv (concat (if (or window-ms settle-ms boot-ms read-ms auth-ms persist-ms ping-ms prelude)
+  [w args & {:keys [env window-ms settle-ms boot-ms reboot-ms read-ms auth-ms persist-ms ping-ms prelude tty? dir stdin? out-file err-file]}]
+  (let [argv (concat (if (or window-ms settle-ms boot-ms reboot-ms read-ms auth-ms persist-ms ping-ms prelude)
                        ["bb" "--config" "/dev/null" "--classpath" classpath "-e"
                         (str "(require 'nixcfg.deploy.main)"
                              (when window-ms (str "(alter-var-root #'nixcfg.deploy.remote/reconnect-ms (constantly " window-ms "))"))
                              (when auth-ms (str "(some-> (resolve 'nixcfg.deploy.remote/auth-ms) (alter-var-root (constantly " auth-ms ")))"))
                              (when settle-ms (str "(alter-var-root #'nixcfg.deploy.engine/settle-ms (constantly " settle-ms "))"))
                              (when boot-ms (str "(some-> (resolve 'nixcfg.deploy.engine/boot-ms) (alter-var-root (constantly " boot-ms ")))"))
+                             (when reboot-ms (str "(alter-var-root #'nixcfg.deploy.engine/reboot-ms (constantly " reboot-ms "))"))
                              (when read-ms
                                (str "(alter-var-root #'nixcfg.deploy.main/status-read-ms (constantly " read-ms "))"
                                     "(alter-var-root #'nixcfg.deploy.main/history-read-ms (constantly " read-ms "))"))

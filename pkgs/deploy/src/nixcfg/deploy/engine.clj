@@ -13,11 +13,12 @@
   "Steps of the activation unit, by target activation and action."
   {"nixos"           {"switch" [:profile :switch-to-configuration] "boot" [:profile :switch-to-configuration]
                       "test"   [:switch-to-configuration]          "dry-activate" [:switch-to-configuration]
-                      "rollback" [:profile :switch-to-configuration]}
-   "program"         (zipmap ["switch" "boot" "test" "dry-activate" "rollback"] (repeat [:program]))
+                      "rollback" [:profile :switch-to-configuration] "reboot" [:reboot]}
+   "program"         (assoc (zipmap ["switch" "boot" "test" "dry-activate" "rollback"] (repeat [:program])) "reboot" [:reboot])
    "microvm-hot"     {"switch" [:hot-switch :install] "boot" [:hot-switch :install] "test" [:hot-switch]
-                      "dry-activate" [:hot-switch] "install" [:install :start] "rollback" [:rollback]}
-   "microvm-restart" {"switch" [:install :restart] "boot" [:install] "install" [:install :start] "rollback" [:rollback]}})
+                      "dry-activate" [:hot-switch] "install" [:install :start] "rollback" [:rollback] "reboot" [:reboot]}
+   "microvm-restart" {"switch" [:install :restart] "boot" [:install] "install" [:install :start] "rollback" [:rollback]
+                      "reboot" [:reboot]}})
 
 (def refusals
   {"microvm-restart/test"         "it has no hot switch; it runs a new system only after a restart"
@@ -32,13 +33,15 @@
            "boot"         [[[:current] :before] [[:profile] :out]]
            "test"         [[[:current] :out]]
            "dry-activate" [[[:current] :before] [[:profile] :before]]
-           "rollback"     [[[:current] :out] [[:profile] :out]]}
+           "rollback"     [[[:current] :out] [[:profile] :out]]
+           "reboot"       [[[:current] [:profile]] [[:profile] :before]]}
    :guest {"switch"       [[[:current] :out] [[:runner :toplevel] :out]]
            "boot"         [[[:runner :toplevel] :out]]
            "test"         [[[:current] :out]]
            "dry-activate" [[[:current] :before] [[:runner :current] :before]]
            "install"      [[[:runner :toplevel] :out] [[:vm] "active"]]
-           "rollback"     [[[:runner :current] :to] [[:current] [:runner :toplevel]] [[:vm] "active"]]}})
+           "rollback"     [[[:runner :current] :to] [[:current] [:runner :toplevel]] [[:vm] "active"]]
+           "reboot"       [[[:current] [:runner :toplevel]] [[:vm] "active"]]}})
 
 (def path-names
   {[:current] "running system" [:profile] "boot profile" [:runner :toplevel] "runner system"
@@ -167,6 +170,7 @@
                         :start                   (str "systemctl start " (guest-service target))
                         :restart                 (str "[ \"$(" (guest-system-cmd target) ")\" = " (q out)
                                                       " ] || systemctl restart " (guest-service target))
+                        :reboot                  (str "systemctl restart " (guest-service target))
                         :rollback                (rollback-script target pin)))
                     (when (and (some #{:hot-switch} steps) (= "switch" action))
                       ["exit \"$switched\""])))))
@@ -193,6 +197,13 @@
     (when (= "[]" text) {})))
 
 (def ^:private boot-id-file "/proc/sys/kernel/random/boot_id")
+
+(defn- boot-id
+  "Returns shell that prints the machine's boot id as `boot=<id>`."
+  []
+  (str "printf 'boot=%s\\n' \"$(cat " boot-id-file ")\"\n"))
+
+(defn- boot-id-in [out] (some #(not-empty (second (re-matches #"boot=(.*)" %))) (str/split-lines out)))
 
 (def ^:private managers-cmd
   "Shell that prints `ok`, then ` user@<uid>.service=<ActiveState>/<Job>` for the user manager of each
@@ -497,11 +508,12 @@
   (cond-> (select-keys snap [:current :profile])
     (:runner snap) (assoc :runner (select-keys (:runner snap) [:current :old]))))
 
-(defn- facts-before
-  "Returns the facts of the snapshot taken right before submission, with the machine's boot id, so
-  that a reboot since then can be told."
-  [snap]
-  (assoc (system-facts snap) :bootId (:boot-id snap)))
+(defn- boot-facts
+  "Returns the facts of snapshot `snap` of `target` with the machine's boot id, and for a guest its own,
+  so that a reboot since then can be told."
+  [target snap]
+  (cond-> (assoc (system-facts snap) :bootId (:boot-id snap))
+    (guest? target) (assoc :guestBootId (:guest-boot snap))))
 
 (defn- snapshot-now [conn target] (try (snapshot conn target nil) (catch Exception _ nil)))
 
@@ -557,7 +569,7 @@
      :target     #(and (string? %) (re-matches #"[a-z0-9][a-z0-9-]*" %))
      :machine    #(and (string? %) (re-matches #"[a-z0-9][a-z0-9-]*" %))
      :kind       (nil-or #{"host" "guest"})
-     :action     #{"switch" "boot" "test" "dry-activate" "install" "rollback"}
+     :action     #{"switch" "boot" "test" "dry-activate" "install" "rollback" "reboot"}
      :revision   (nil-or (fields {:sha #(and (string? %) (re-matches #"[0-9a-f]{40}" %))}))
      :by         (fields {:actor #{"casey" "agent" "land-queue"} :label #(and (string? %) (seq %))})
      :approval   (nil-or (fields {:by #{"casey"} :via text?}))
@@ -808,10 +820,13 @@
   that check is incomplete, which never fails the run. A guest's switch stops none of the VM host's
   units. A user manager of a lingering user that the change stopped is a stopped unit, in a guest named
   `<guest>/user@<uid>.service`; when the managers cannot be read, the `userManagers` check is
-  incomplete. A guest `boot` judges none of the guest's units and managers."
+  incomplete. A guest `boot` judges none of the guest's units and managers. A host `reboot` judges the
+  new boot's units on their own, as a guest's new boot is, and says when it had not finished starting
+  (`:starting?` of `extra`). A guest `reboot` that left it on the boot it ran before fails."
   [conn target action before extra lines {:keys [say]} update!]
   (update! assoc :reached "verify")
   (let [host?        (not (guest? target))
+        reboot?      (= "reboot" action)
         judge-guest? (judges-guest? target action)
         out          (get-in target [:system :out])
         stopped      (when lines (left-stopped lines))
@@ -829,30 +844,39 @@
                        (json/parse-string (remote/exec! conn "systemctl list-sockets --all --output=json") true))
         unread?      (and (nil? stopped) (or host? judge-guest?))
         checks       (cond-> (assoc (merge-with #(sort (distinct (concat %1 %2)))
-                                                (unit-checks (:units before) units (or on-host #{}) sockets (map :units (:earlier after)))
+                                                (unit-checks (if (and host? reboot?) {} (:units before)) units (or on-host #{}) sockets
+                                                             (map :units (:earlier after)))
                                                 (:checks guest))
                                     :rebootPending (boolean (and host? (#{"switch" "boot" "rollback"} action) (:reboot? after)))
-                                    :incomplete (vec (concat (when unread? ["stoppedUnits"]) (:incomplete guest))))
+                                    :incomplete (vec (concat (when unread? ["stoppedUnits"]) (when (:starting? extra) ["boot"])
+                                                             (:incomplete guest))))
                        unread?         (assoc :stoppedUnits nil)
                        (nil? managers) (update :incomplete conj "userManagers")
                        (seq managers)  (update :stoppedUnits #(sort (distinct (concat % managers)))))
-        diff         (if (and (= action "rollback") (not host?))
-                       (changes conn (get-in before [:runner :toplevel]) (get-in after [:runner :toplevel]) false)
-                       (when-not (= action "dry-activate") (changes conn (:current before) out false)))
+        diff         (cond (and (= action "rollback") (not host?))
+                           (changes conn (get-in before [:runner :toplevel]) (get-in after [:runner :toplevel]) false)
+                           reboot?
+                           (changes conn (:current before) (:current after) false)
+                           (not= action "dry-activate")
+                           (changes conn (:current before) out false))
         failures     (concat (when-let [h (:answers-as after)]
                                [(str (get-in target [:guest :vsock]) " answers as " h ", not as " (:name target))])
+                             (when (and reboot? (not host?) (= :same (guest-boot before after)))
+                               [(str (:name target) " runs the boot it ran before")])
                              (verify-failures target action before after (:pin extra))
                              (for [[k what] {:newFailedUnits "new failed units" :stoppedUnits "stopped units" :badLoadStates "bad unit files"}
                                    :when (seq (checks k))]
                                (str what ": " (str/join ", " (checks k)))))]
     (update! assoc :checks checks :changes (vec diff)
-             :systems {:before (facts-before before) :after (system-facts after)})
+             :systems {:before (boot-facts target before)
+                       :after  (if reboot? (boot-facts target after) (system-facts after))})
     (doseq [f failures] (say "verify" f))
     (when (empty? failures)
       (say "verify" (str (str/join ", " (map (comp path-names first) (get-in expectations [(if host? :host :guest) action])))
                          " as expected"))
       (when (and (or host? judge-guest?) (not-any? #{"guestUnits"} (:incomplete checks)))
         (say "verify" (if (empty? (:incomplete checks)) "no new failed, stopped or broken units" "no new failed or broken units"))))
+    (when (:starting? extra) (say "verify" (str "boot unknown: " (:machine target) " is still starting")))
     (when unread? (say "verify" "stopped units unknown: journal unavailable"))
     (doseq [n (:notes guest)] (say "verify" n))
     (when-not managers (say "verify" (str "user managers unknown: cannot read them on " (if host? (:machine target) (:name target)))))
@@ -868,6 +892,84 @@
     (when (= "loaded" (state "LoadState"))
       (fail "failed-before-activation" (str machine " is busy: " (state "Description"))
             {:exit 75 :next (when-not (running? state) (str "deploy --direct collect " machine " once that deploy has ended"))}))))
+
+(def reboot-ms
+  "How long a host reboot waits for its machine to answer on a new boot that has finished starting."
+  600000)
+
+(defn- boot-state
+  "Returns the machine's boot id and `systemctl is-system-running` answer as `[boot state]`, or nil
+  when it does not answer before `deadline`."
+  [conn deadline]
+  (let [{:keys [exit out]} (remote/run conn (str (boot-id) "printf 'state=%s\\n' \"$(systemctl is-system-running)\"\n")
+                                       {:once? true :deadline deadline})]
+    (when (zero? exit)
+      (let [props (parse-props out)] [(not-empty (props "boot")) (not-empty (props "state"))]))))
+
+(defn- submit-reboot!
+  "Asks systemd on the machine to reboot, under the activation lock, unless run `id` is fenced or an
+  activation unit is loaded. Sets `activation` to `:submitted` just before the reboot may be asked for.
+  Throws when it was not."
+  [conn id {:keys [interrupts]} activation]
+  (let [machine (:machine conn)
+        {:keys [out err exit dispatched?]}
+        (remote/run conn (str lock (fenced-script id)
+                              "[ \"$(systemctl show -p LoadState --value " unit ")\" = not-found ] || { echo busy; exit 0; }\n"
+                              "systemctl reboot --no-block\necho rebooting=$?")
+                    {:give-up? #(pos? @interrupts) :dispatch! #(reset! activation :submitted)})
+        said (str/trim (str out))
+        why  #(or (last (str/split-lines (str/trim (str err)))) (str "exit " exit))]
+    (cond (not dispatched?)
+          (fail "failed-before-activation" (if (pos? @interrupts) "interrupted" (str "cannot reach " machine ": " (why))))
+          (str/includes? said "lock-failed")
+          (fail "failed-before-activation" (str "cannot take the activation lock on " machine))
+          (= "fenced" said)
+          (fail "failed-before-activation" (str "run " id " is fenced on " machine "; it may not reboot it") {:disposition "fenced"})
+          (= "fence-unreadable" said)
+          (fail "failed-before-activation" (str "cannot read the fence on " machine))
+          (= "busy" said)
+          (fail "failed-before-activation" (str machine " is busy: an activation is loaded") {:exit 75})
+          (re-find #"rebooting=[1-9]" said)
+          (fail "failed-before-activation" (str "systemctl reboot failed on " machine ": " (why))))))
+
+(defn- await-boot!
+  "Waits up to [[reboot-ms]] from `start` for the machine to answer on a boot other than `old` that
+  has finished starting. Returns whether the new boot was still starting at the bound. Throws when no
+  new boot answered."
+  [conn old start {:keys [say interrupts watching]} activation]
+  (let [machine  (:machine conn)
+        deadline (+ start reboot-ms)]
+    (reset! watching machine)
+    (try
+      (loop []
+        (let [[boot state] (boot-state conn (min deadline (+ (remote/now-ms) 10000)))
+              new?         (and boot (not= old boot))
+              ready?       (and new? (not (contains? not-ready state)))]
+          (cond
+            (>= @interrupts 2) (fail "unknown" (str "stopped watching; " machine " may be rebooting"))
+            (or ready? (and new? (>= (remote/now-ms) deadline)))
+            (do (reset! activation :ended)
+                (say "activate" (str "back on a new boot in " (seconds start)))
+                (not ready?))
+            (>= (remote/now-ms) deadline)
+            (fail "unknown" (str machine " did not come back on a new boot within " (quot reboot-ms 1000) " s"))
+            :else (do (Thread/sleep 2000) (recur)))))
+      (finally (reset! watching nil)))))
+
+(defn- reboot-host!
+  "Reboots host `target`'s machine and verifies its new boot. Refuses the machine this runs on."
+  [conn target {:keys [say] :as io} update! activation]
+  (let [machine (:machine conn)]
+    (when (:local? conn)
+      (fail "failed-before-activation" (str machine " cannot reboot itself: deploy runs there; reboot it by hand")))
+    (refuse-busy! conn)
+    (let [before (snapshot conn target nil)
+          rec    (update! assoc :systems {:before (boot-facts target before)} :reached "activate")
+          start  (remote/now-ms)]
+      (submit-reboot! conn (:id rec) io activation)
+      (say "activate" (str "rebooting " machine))
+      (let [starting? (await-boot! conn (:boot-id before) start io activation)]
+        (verify! conn target "reboot" before {:starting? starting?} [] io update!)))))
 
 (defn- refuse-missing-system!
   "Refuses a host rollback to a system its machine no longer has."
@@ -894,7 +996,7 @@
         _       (say "copy" (if (:local? conn) (str "skipped; " machine " is this machine") (seconds copy)))
         _       (when (pos? @interrupts) (fail "failed-before-activation" "interrupted"))
         before  (snapshot conn target nil)
-        _       (update! assoc :systems {:before (facts-before before)})]
+        _       (update! assoc :systems {:before (boot-facts target before)})]
     (if (and (:rollback target) (= [(get-in target [:system :out])] (distinct ((juxt :current :profile) before))))
       (do (update! assoc-in [:systems :after] (system-facts before))
           (say "activate" (str "skipped; " machine " already runs and boots " (get-in target [:system :out]))))
@@ -912,7 +1014,8 @@
   {:none "failed-before-activation" :submitted "unknown" :ended "failed"})
 
 (defn run-target!
-  "Deploys `target` with `action` from built paths and run `record`. Returns `{:record :exit :saved?}`,
+  "Deploys `target` with `action` from built paths and run `record`, or reboots a host with
+  [[reboot-host!]]. Returns `{:record :exit :saved?}`,
   with `:disposition` `fenced` when the machine refused the run a submission.
   A progress save that fails is reported and the run goes on; the final save decides `:saved?`.
   Clears the activation unit only if `io` has `:clear?`, the unit ended and `save` took the final record."
@@ -929,7 +1032,9 @@
     (save record)
     (try
       (let [ended  (try
-                     (deploy-target! conn target action io update! activation)
+                     (if (and (= "reboot" action) (not (guest? target)))
+                       (reboot-host! conn target io update! activation)
+                       (deploy-target! conn target action io update! activation))
                      (swap! rec assoc :outcome "succeeded" :reached "done")
                      {:exit 0}
                      (catch Exception e
@@ -956,13 +1061,6 @@
   [machine alias id]
   (let [conn (remote/connect machine alias)]
     (try (clear-unit! conn id) (finally (remote/close! conn)))))
-
-(defn- boot-id
-  "Returns shell that prints the machine's boot id as `boot=<id>`."
-  []
-  (str "printf 'boot=%s\\n' \"$(cat " boot-id-file ")\"\n"))
-
-(defn- boot-id-in [out] (some #(not-empty (second (re-matches #"boot=(.*)" %))) (str/split-lines out)))
 
 (defn fence!
   "Refuses run `id` any later submission on `machine`, reached through SSH alias `alias`, unless a

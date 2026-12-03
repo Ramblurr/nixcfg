@@ -3380,3 +3380,140 @@
         (is (< 4000 (hung-close-ms w) 7000))
         (is (not (fs/exists? dir)))
         (is (not (fs/exists? (fs/path w "close-read-bash-env"))))))))
+
+(defn- booted-again?
+  "Returns whether run record `r` saw the machine on a new boot after it, as a reboot of `m` leaves it."
+  [r m]
+  (let [[before after] (map #(get-in r [:systems % :bootId]) [:before :after])]
+    (and (= (str "boot-" m) before) (some? after) (not= before after))))
+
+(deftest reboots-a-host-and-records-its-new-boot
+  (let [{:keys [w old]} (world-with)
+        {:keys [exit lines]} (world/deploy w (into ["reboot" "t-peirce"] direct) :env as-agent)
+        [record] (world/records w)]
+    (is (= 0 exit) (str/join "\n" lines))
+    (is (labelled? lines) (str/join "\n" lines))
+    (is (nil? (line lines "revision")) "a reboot deploys no commit")
+    (is (= {:action "reboot" :outcome "succeeded" :reached "done" :revision nil :error nil
+            :checks {:newFailedUnits [] :stoppedUnits [] :badLoadStates [] :rebootPending false :incomplete []}}
+           (select-keys record [:action :outcome :reached :revision :error :checks])))
+    (is (booted-again? record "t-peirce") (pr-str (:systems record)))
+    (is (= [old old] (systems-of w "t-peirce")))
+    (is (not (fs/exists? (fs/path w "activations"))) "it activates nothing")
+    (is (not (built? w)) "it builds nothing")))
+
+(deftest boots-the-system-a-boot-made-the-default
+  (let [{:keys [w new]} (world-with)]
+    (fs/delete (fs/path w "m" "t-peirce" "profiles" "system"))
+    (fs/create-sym-link (fs/path w "m" "t-peirce" "profiles" "system") new)
+    (let [{:keys [exit lines]} (world/deploy w (into ["reboot" "t-peirce"] direct) :env as-agent)
+          [record] (world/records w)]
+      (is (= 0 exit) (str/join "\n" lines))
+      (is (= [new new] (systems-of w "t-peirce")))
+      (is (= {:current new :profile new} (select-keys (get-in record [:systems :after]) [:current :profile])))
+      (is (= ["hello: 1.0 → 1.1"] (:changes record))))))
+
+(deftest fails-a-reboot-whose-new-boot-has-failed-units
+  (let [{:keys [w]} (world-with)]
+    (spit (str (fs/path w "m" "t-peirce" "on-boot"))
+          (str "echo '" (world/units-json (assoc world/healthy "old.service" ["loaded" "failed" "failed"])) "' > $W/m/t-peirce/units.json\n"))
+    (spit (str (fs/path w "m" "t-peirce" "units.json"))
+          (world/units-json (assoc world/healthy "old.service" ["loaded" "failed" "failed"])))
+    (let [{:keys [exit lines]} (world/deploy w (into ["reboot" "t-peirce"] direct) :env as-agent)
+          [record] (world/records w)]
+      (is (= 1 exit) (str/join "\n" lines))
+      (is (= "new failed units: old.service" (line lines "error")) "a new boot is judged on its own")
+      (is (= "failed" (:outcome record)))
+      (is (booted-again? record "t-peirce")))))
+
+(deftest records-unknown-when-the-machine-does-not-come-back
+  (let [{:keys [w]} (world-with)]
+    (spit (str (fs/path w "m" "t-peirce" "stays-down")) "")
+    (let [{:keys [exit lines]} (world/deploy w (into ["reboot" "t-peirce"] direct) :env as-agent :reboot-ms 4000)
+          [record] (world/records w)]
+      (is (= 1 exit) (str/join "\n" lines))
+      (is (= ["unknown" "t-peirce did not come back on a new boot within 4 s"] [(:outcome record) (:error record)]))
+      (is (= "boot-t-peirce" (get-in record [:systems :before :bootId]))))))
+
+(deftest changes-nothing-when-the-machine-refuses-the-reboot
+  (let [{:keys [w]} (world-with)]
+    (spit (str (fs/path w "m" "t-peirce" "reboot-fails")) "")
+    (let [{:keys [exit lines]} (world/deploy w (into ["reboot" "t-peirce"] direct) :env as-agent)
+          [record] (world/records w)]
+      (is (= 1 exit) (str/join "\n" lines))
+      (is (= "failed-before-activation" (:outcome record)))
+      (is (str/includes? (:error record) "Access denied") (:error record)))))
+
+(deftest refuses-to-reboot-the-machine-it-runs-on
+  (let [w   (world/create)
+        old (world/system! w "old")]
+    (world/machine! w world/local-host old)
+    (world/targets! w [(world/host-target world/local-host old)])
+    (let [{:keys [exit lines]} (world/deploy w (into ["reboot" world/local-host] direct) :env as-agent)]
+      (is (= 1 exit) (str/join "\n" lines))
+      (is (= (str world/local-host " cannot reboot itself: deploy runs there; reboot it by hand") (line lines "error")))
+      (is (= (str "boot-" world/local-host) (str/trim (slurp (str (fs/path w "m" world/local-host "boot_id")))))))))
+
+(deftest refuses-to-reboot-a-busy-or-held-machine
+  (testing "an activation of another run on the machine"
+    (let [{:keys [w]} (world-with)]
+      (world/unit! w "t-peirce" "deploy switch t-peirce run r1 by casey via swamp" :running nil)
+      (let [{:keys [exit lines]} (world/deploy w (into ["reboot" "t-peirce"] direct) :env as-agent)]
+        (is (= 75 exit) (str/join "\n" lines))
+        (is (= "boot-t-peirce" (str/trim (slurp (str (fs/path w "m" "t-peirce" "boot_id")))))))))
+  (testing "a deploy in flight, before anything runs"
+    (let [{:keys [w]} (swamp-world)]
+      (world/swamp-put! w "t-peirce" "inflight.json" {:run (in-flight "r1")})
+      (let [{:keys [exit lines]} (world/deploy w ["reboot" "t-peirce"] :env as-agent)]
+        (is (= 75 exit))
+        (is (= "deploy reboot t-peirce --wait" (line lines "next")))
+        (is (empty? (method-calls w))))))
+  (testing "a held machine"
+    (let [{:keys [w]} (swamp-world)]
+      (world/swamp-put! w "t-peirce" "hold.json" {:hold {:reason "unknown" :run "r0" :since "2026-12-02T10:00:00Z" :note "lost t-peirce"}})
+      (let [{:keys [exit lines]} (world/deploy w ["reboot" "t-peirce"] :env as-agent)]
+        (is (= 75 exit))
+        (is (= "deploy release t-peirce --reason \"...\"" (line lines "next")))
+        (is (empty? (method-calls w)))))))
+
+(deftest needs-casey-to-reboot-addams
+  (let [{:keys [w]} (swamp-world :target {:approval "casey"})
+        {:keys [exit lines]} (world/deploy w ["reboot" "t-peirce"] :env as-agent)]
+    (is (= 2 exit))
+    (is (= "t-peirce needs Casey" (line lines "refused")))
+    (is (empty? (method-calls w)))))
+
+(deftest reboots-through-the-machine-definition-and-shows-it-in-history
+  (let [{:keys [w]} (swamp-world)
+        {:keys [exit lines]} (world/deploy w ["reboot" "t-peirce"] :env as-agent)
+        [run] (world/swamp-runs w "t-peirce")]
+    (is (= 0 exit) (str/join "\n" lines))
+    (is (= "deploy-t-peirce taken" (line lines "lock")))
+    (is (= {:action "reboot" :outcome "succeeded" :path "swamp" :revision nil}
+           (select-keys run [:action :outcome :path :revision])))
+    (is (booted-again? run "t-peirce"))
+    (is (nil? (world/swamp-get w "t-peirce" "inflight.json")))
+    (let [{:keys [lines]} (world/deploy w ["history" "t-peirce"] :env as-agent)]
+      (is (= ["reboot" "succeeded"] [(line lines "action") (line lines "outcome")])))))
+
+(deftest restarts-a-guest-and-records-its-new-boot
+  (let [{:keys [w state runner-b sys-b]} (guest-world)
+        {:keys [exit lines]} (world/deploy w (into ["reboot" "g"] direct) :env as-agent)
+        [record] (world/records w)
+        [before after] (map #(get-in record [:systems % :guestBootId]) [:before :after])]
+    (is (= 0 exit) (str/join "\n" lines))
+    (is (= ["restart g"] (str/split-lines (slurp (str (fs/path w "vm-starts"))))))
+    (is (= {:action "reboot" :kind "guest" :outcome "succeeded" :revision nil}
+           (select-keys record [:action :kind :outcome :revision])))
+    (is (and (= "boot-vm-g" before) (str/starts-with? (str after) "boot-vm-g-")) (pr-str (:systems record)))
+    (is (= [runner-b sys-b] (map #(str (fs/read-link (fs/path state %))) ["current" "toplevel"])) "the runner is left alone")))
+
+(deftest collects-a-reboot-whose-caller-died
+  (let [{:keys [w]} (world-with)
+        dir (fs/path w "state" "nixcfg-deploy" "direct")]
+    (fs/create-dirs dir)
+    (spit (str (fs/path dir "r1.json"))
+          (json/generate-string (run-record {:id "r1" :target "t-peirce" :machine "t-peirce" :action "reboot" :reached "activate"})))
+    (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "t-peirce"] :env as-agent)]
+      (is (= 0 exit) (str/join "\n" lines))
+      (is (= {:id "r1" :action "reboot" :outcome "unknown"} (select-keys (first (world/records w)) [:id :action :outcome]))))))
