@@ -37,6 +37,9 @@
     (testing "the oldest landing the ledger keeps is after the commit, so older ones may be missing"
       (is (= {:n 3 :more? true :off-main? false}
              (derive/behind "x" [{:sha "x" :ancestor? true :revs ["c3" "c2" "c1" "c0"]}] subs))))
+    (testing "a truncated history is a lower bound"
+      (is (= {:n 1 :more? true :off-main? false}
+             (derive/behind "x" [{:sha "x" :ancestor? true :revs ["c3"] :truncated? true}] subs))))
     (testing "the ledger reaches back past the commit"
       (is (= {:n 1 :more? false :off-main? false}
              (derive/behind "c2" [{:sha "c2" :ancestor? true :revs ["c3"]}] subs))))))

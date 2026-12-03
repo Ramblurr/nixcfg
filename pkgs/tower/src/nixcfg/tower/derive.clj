@@ -210,13 +210,15 @@
   "Returns how many landings private main holds after deployed commit `sha`, from git's `behind` read and
   the ledger's landed `submissions`. `:more?` says the ledger keeps too few landings to count them all."
   [sha behind submissions]
-  (when-let [{:keys [ancestor? revs]} (some #(when (= sha (:sha %)) %) behind)]
+  (when-let [{:keys [ancestor? revs truncated? error]} (some #(when (= sha (:sha %)) %) behind)]
     (let [revs    (set revs)
           landed  (keep #(get-in % [:landed :private]) (filter #(= "landed" (:state %)) submissions))
           counted (filter revs landed)]
-      {:n         (count counted)
-       :more?     (boolean (and ancestor? (seq landed) (revs (first landed))))
-       :off-main? (not ancestor?)})))
+      (if error
+        {:n nil :more? false :off-main? nil :error error}
+        {:n         (count counted)
+         :more?     (boolean (and ancestor? (or truncated? (revs (first landed)))))
+         :off-main? (not ancestor?)}))))
 
 (defn- machine-entry [raw kind name ctx]
   (let [runs (get-in ctx [:runs name])

@@ -177,23 +177,22 @@
 (defn main!
   "Reads private main in `repo` and the public commit its flake.lock pins."
   [repo]
-  (let [lock (json/parse-string (git! repo "show" "main:flake.lock") true)]
-    {:main (git! repo "rev-parse" "main")
-     :pin  (get-in lock [:nodes :nixcfg :locked :rev])}))
+  (let [main (git! repo "rev-parse" "--verify" "refs/heads/main^{commit}")
+        lock (json/parse-string (git! repo "show" (str main ":flake.lock")) true)]
+    {:main main :pin (get-in lock [:nodes :nixcfg :locked :rev])}))
 
 (def behind-cap 200)
 
 (defn behind!
   "Reads, for deployed commit `sha`, whether main contains it and the private main commits after it, at
   most `behind-cap` of them."
-  [repo sha]
-  (let [ancestor? (zero? (:exit (shell! "git" ["-C" repo "merge-base" "--is-ancestor" sha "main"])))]
-    {:sha       sha
-     :ancestor? ancestor?
-     :revs      (if ancestor?
-                  (vec (remove str/blank? (str/split-lines (git! repo "rev-list" (str "--max-count=" behind-cap)
-                                                                 (str sha "..main")))))
-                  [])}))
+  [repo main sha]
+  (let [{:keys [exit]} (shell! "git" ["-C" repo "merge-base" "--is-ancestor" sha main])]
+    (case exit
+      0 (let [revs (str/split-lines (git! repo "rev-list" (str "--max-count=" (inc behind-cap)) (str sha ".." main)))]
+          {:sha sha :ancestor? true :revs (vec (take behind-cap revs)) :truncated? (> (count revs) behind-cap)})
+      1 {:sha sha :ancestor? false :revs []}
+      {:sha sha :error "git ancestry unavailable"})))
 
 (defn inventory!
   "Evaluates the hosts and guests of the public repository in `public` at commit `rev`."
@@ -350,18 +349,23 @@
   commits move."
   [raw {:keys [repo]}]
   (let [raw  (read-source raw :main #(main! repo))
+        main (get-in raw [:main :main])
         shas (sort (distinct (keep :sha (derive/deployed-runs (:runs raw)))))
         git  (:git raw)]
-    (if (and (= (:main git) (get-in raw [:main :main])) (= shas (map :sha (:behind git))))
-      raw
-      (read-source raw :git #(hash-map :main (get-in raw [:main :main])
-                                       :behind (mapv (partial behind! repo) shas))))))
+    (cond
+      (not (get-in raw [:sources :main :ok?])) (unavailable raw :git :main)
+      (not (get-in raw [:sources :runs :ok?])) (unavailable raw :git :runs)
+      (and (= (:main git) main) (= shas (map :sha (:behind git))) (not-any? :error (:behind git)))
+      (assoc-in raw [:sources :git] (get-in raw [:sources :main]))
+      :else (read-source raw :git #(hash-map :main main :behind (mapv (partial behind! repo main) shas))))))
 
 (defn- read-inventory [raw {:keys [public]}]
   (let [pin (get-in raw [:main :pin])]
-    (if (and pin (not= pin (get-in raw [:inventory :rev])))
-      (read-source raw :inventory #(inventory! public pin))
-      raw)))
+    (cond
+      (not (get-in raw [:sources :main :ok?])) (unavailable raw :inventory :main)
+      (nil? pin) (unavailable raw :inventory :pin)
+      (= pin (get-in raw [:inventory :rev])) (assoc-in raw [:sources :inventory] (get-in raw [:sources :main]))
+      :else (read-source raw :inventory #(inventory! public pin)))))
 
 (defn- read-runner
   "Reads the land runner, with `:since`, when it entered its state as tower saw it."

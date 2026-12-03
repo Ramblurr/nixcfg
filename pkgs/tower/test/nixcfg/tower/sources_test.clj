@@ -1,6 +1,7 @@
 (ns nixcfg.tower.sources-test
   (:require
    [babashka.fs :as fs]
+   [babashka.process :as p]
    [cheshire.core :as json]
    [clojure.test :refer [deftest is]]
    [nixcfg.tower.derive :as derive]
@@ -69,6 +70,15 @@
                                      :runtime-dir "/nonexistent" :read-timeout-ms 100 :tick-budget-ms 300} now)]
           (is (= [false nil true]
                  [(get-in raw [:sources :runner :ok?]) (:runner raw) (get-in raw [:sources :connects :ok?])])))))))
+
+(deftest unresolved-commits-are-not-branch-deploys
+  (fs/with-temp-dir [dir {}]
+    (let [git (fn [& args]
+                (:out (apply p/shell {:dir (str dir) :out :string :err :string} "git" args)))]
+      (git "init" "-b" "main")
+      (git "-c" "user.email=tower@example.test" "-c" "user.name=Tower"
+           "commit" "--allow-empty" "-m" "root")
+      (is (string? (:error (sources/behind! (str dir) "refs/heads/main" "missing-object")))))))
 
 (deftest a-failed-read-keeps-the-last-good-value
   (let [prev   (fixtures/snapshot "calm")
