@@ -178,6 +178,6 @@
   events, and the events it added, in time order."
   [log new]
   (let [known (into #{} (map :id) log)
-        added (->> new (remove #(known (:id %))) (reduce (fn [m e] (assoc m (:id e) e)) {}) vals (sort-by order) vec)]
-    {:log   (if (seq added) (->> (concat log added) (sort-by order) (take-last capacity) vec) log)
-     :added added}))
+        fresh (into {} (comp (remove #(known (:id %))) (map (juxt :id identity))) new)
+        log   (if (seq fresh) (->> (concat log (vals fresh)) (sort-by order) (take-last capacity) vec) log)]
+    {:log log :added (filterv #(contains? fresh (:id %)) log)}))

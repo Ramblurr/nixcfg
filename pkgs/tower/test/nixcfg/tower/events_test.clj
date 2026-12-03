@@ -25,7 +25,7 @@
   (let [e   (fn [i] {:id (str "e" i) :at (str (Instant/ofEpochSecond (* 60 i)))})
         log (:log (events/merge-events [] (map e (range 10 (+ 10 events/capacity)))))
         {:keys [log added]} (events/merge-events log [(e 5) (e (+ 20 events/capacity))])]
-    (is (= [events/capacity "e11" (str "e" (+ 20 events/capacity)) ["e5" (str "e" (+ 20 events/capacity))]]
+    (is (= [events/capacity "e11" (str "e" (+ 20 events/capacity)) [(str "e" (+ 20 events/capacity))]]
            [(count log) (:id (first log)) (:id (last log)) (mapv :id added)]))))
 
 (deftest record-events-of-a-landing-a-deploy-and-a-hold
