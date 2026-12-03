@@ -599,7 +599,7 @@
                               " --setenv=PATH --no-block --description=" (q (description rec))
                               " -- /bin/sh -c " (q (str/replace (unit-script target action steps extra) "$" "$$"))
                               "\necho submitted=$?")
-                    {:once? true :give-up? #(pos? @interrupts) :dispatch! #(reset! activation :submitted)})]
+                    {:give-up? #(pos? @interrupts) :dispatch! #(reset! activation :submitted)})]
     (when-not dispatched?
       (fail "failed-before-activation" (if (pos? @interrupts)
                                          "interrupted"

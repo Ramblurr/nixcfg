@@ -165,7 +165,7 @@
 (defn- gated-attempt
   "Runs `script` once behind [[gated]]: calls `dispatch!` and sends `go` only once the machine has
   printed [[ready]] for this call, before `until` and while `give-up?` does not hold. Returns
-  `{:exit :out :err :dispatched?}`; without `dispatched?`, the script never ran."
+  `{:exit :out :err}`."
   [conn script until give-up? dispatch!]
   (let [proc   (start (argv conn (gated script)) {:pipe? true :stream? true})
         lines  (io/reader (:out proc))
@@ -178,9 +178,9 @@
                  (with-open [in ^java.io.OutputStream (:in proc)] (.write in (.getBytes "go\n")))
                  (let [out    (future (slurp lines))
                        result (wait! proc until give-up?)]
-                   (assoc result :out (if (= 124 (:exit result)) "" @out) :dispatched? true)))
-      :late  (do (kill! proc) (assoc stalled :dispatched? false))
-      (assoc (wait! proc until give-up?) :out "" :dispatched? false))))
+                   (assoc result :out (if (= 124 (:exit result)) "" @out))))
+      :late  (do (kill! proc) stalled)
+      (assoc (wait! proc until give-up?) :out ""))))
 
 (defn- attempt
   "Runs `script` once, through [[gated-attempt]] with `dispatch!`. Ends it as stalled at `until` or
@@ -202,10 +202,9 @@
   over SSH a failed or stalled one (exit 255 or 124) is tried again unless `once?`, after closing the
   connection's own control connection, which ends at `deadline` too. Nothing starts past `deadline`
   ([[now-ms]], default 120 s from now) or after `give-up?` holds; then the result is the last
-  attempt's. With `dispatch!`,
-  the script runs behind a gate and `dispatch!` is called just before it may start: an attempt that
-  never got there is tried again even when `once?`, one that did never is, and the result has
-  `:dispatched?`."
+  attempt's. With `dispatch!`, the script runs behind a gate and `dispatch!` is called just before it
+  may start: an attempt that never got there is tried again, one that did never is, whatever `once?`
+  says, and the result has `:dispatched?`, whether `dispatch!` was called."
   [conn script & {:keys [deadline once? give-up? dispatch!] :or {give-up? (constantly false)}}]
   (let [deadline (or deadline (+ (now-ms) reconnect-ms))
         left     #(- deadline (now-ms))
