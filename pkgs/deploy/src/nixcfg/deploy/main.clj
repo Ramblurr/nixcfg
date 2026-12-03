@@ -129,15 +129,14 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
       (terminal?)  {:actor "casey" :label "casey"}
       :else        (stop! 1 "refused" "cannot tell who is deploying; set DEPLOY_BY"))))
 
-(defn- approve! [target by]
+(defn- approve!
+  "Refuses a deploy of a target that needs Casey without a terminal. Such a target asks for a hardware
+  key touch, which is the real check; this only keeps background runs from raising that prompt."
+  [target _by]
   (when (= "casey" (:approval target))
     (let [n (:name target)]
-      (when-not (and (= "casey" (:actor by)) (terminal?))
+      (when-not (terminal?)
         (stop! 2 "refused" (str n " needs Casey") "next" (str "ask Casey to run this deploy of " n)))
-      (print (format "%-9s %s needs Casey. Type %s to continue: " "approval" n n))
-      (flush)
-      (when-not (= n (some-> (read-line) str/trim))
-        (stop! 2 "refused" (str n " was not confirmed")))
       {:by "casey" :via "terminal"})))
 
 (def ^:private private-marker

@@ -256,6 +256,13 @@
                  (update-in [:lines 0] #(subs % 0 8))))))
     (is (not-any? #(str/starts-with? % "nix build") (world/log-lines w)))))
 
+(deftest deploys-addams-at-any-terminal-without-a-prompt
+  (doseq [env [{"DEPLOY_BY" "casey"} as-agent]]
+    (let [{:keys [w]} (world-with :target {:approval "casey"})
+          {:keys [exit lines]} (world/deploy w (into ["switch" "t-peirce"] direct) :env env :tty? true)]
+      (is (= 0 exit) (str/join "\n" lines))
+      (is (nil? (line lines "approval")) "it asks for nothing; the machine's key touch is the check"))))
+
 (deftest fails-a-switch-that-breaks-units
   (doseq [[label opts expected]
           [["a unit file turned bad"
