@@ -58,6 +58,18 @@
                  [(get-in raw [:ledger :version]) (select-keys (get-in raw [:sources :ledger]) [:ok? :read-at])]))
           (is (= false (get-in (derive/state raw) [:sources :ledger :ok?]))))))))
 
+(deftest a-slow-source-does-not-outlive-the-tick-budget
+  (let [now (Instant/parse "2026-12-03T17:00:00Z")]
+    (with-server
+      (fn [_]
+        (Thread/sleep 600)
+        {:status 200 :body "{\"state\":\"idle\"}"})
+      (fn [url]
+        (let [raw (sources/tick! {} {:runner url :serve "http://127.0.0.1:9" :repo "/nonexistent"
+                                     :runtime-dir "/nonexistent" :read-timeout-ms 100 :tick-budget-ms 300} now)]
+          (is (= [false nil true]
+                 [(get-in raw [:sources :runner :ok?]) (:runner raw) (get-in raw [:sources :connects :ok?])])))))))
+
 (deftest a-failed-read-keeps-the-last-good-value
   (let [prev   (fixtures/snapshot "calm")
         closed "http://127.0.0.1:9"

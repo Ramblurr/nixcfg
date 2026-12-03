@@ -155,12 +155,21 @@
     next-world))
 
 (defn- poll-loop! [svc]
-  (loop [last-ping (System/nanoTime)]
-    (try (tick! svc) (catch Exception e (log! "tick failed:" (str e))))
-    (let [ping? (> (- (System/nanoTime) last-ping) (* ping-seconds 1000000000))]
-      (when ping? (broadcast! (:clients svc) ": ping\n\n"))
-      (Thread/sleep (long (* 1000 (:poll-seconds svc))))
-      (recur (if ping? (System/nanoTime) last-ping)))))
+  (while (not (.isInterrupted (Thread/currentThread)))
+    (try (tick! svc) (catch InterruptedException e (throw e))
+         (catch Exception e (log! "tick failed:" (str e))))
+    (Thread/sleep (long (* 1000 (:poll-seconds svc))))))
+
+(defn- heartbeat-loop! [clients]
+  (loop []
+    (Thread/sleep (* ping-seconds 1000))
+    (broadcast! clients ": ping\n\n")
+    (recur)))
+
+(defn- daemon! [f]
+  (doto (Thread. #(try (f) (catch InterruptedException _)))
+    (.setDaemon true)
+    (.start)))
 
 (defn start!
   "Starts the service on `port` of 127.0.0.1 and its poll thread. `read-raw` takes the last raw reads and
@@ -174,14 +183,16 @@
                 :opts         opts
                 :poll-seconds poll-seconds}
         server (http/run-server (handler svc) {:ip "127.0.0.1" :port port :legacy-return-value? false})
-        thread (doto (Thread. #(poll-loop! svc)) (.setDaemon true) (.start))]
+        thread (daemon! #(poll-loop! svc))
+        heartbeat (daemon! #(heartbeat-loop! (:clients svc)))]
     (log! "tower serving on 127.0.0.1:" (http/server-port server))
-    (assoc svc :server server :thread thread)))
+    (assoc svc :server server :thread thread :heartbeat heartbeat)))
 
 (defn stop!
   "Stops service `svc`."
-  [{:keys [server thread]}]
+  [{:keys [server thread heartbeat]}]
   (.interrupt thread)
+  (.interrupt heartbeat)
   @(http/server-stop! server))
 
 (defn live-reader

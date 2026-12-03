@@ -11,9 +11,20 @@
    [clojure.walk :as walk]
    [nixcfg.tower.derive :as derive])
   (:import
-   [java.time Duration Instant]))
+   [java.time Duration Instant]
+   [java.util.concurrent Semaphore]))
 
-(def timeout-ms 10000)
+(def ^:private timeout-ms 5000)
+(def ^:private ^:dynamic *read-timeout-ms* timeout-ms)
+(def ^:private ^:dynamic *deadline* Long/MAX_VALUE)
+(def ^:private read-slots (Semaphore. 8))
+
+(defn- remaining-ms []
+  (min *read-timeout-ms* (max 0 (quot (- *deadline* (System/nanoTime)) 1000000))))
+
+(defn- shell! [cmd args]
+  (apply p/shell {:out :string :err :string :continue true}
+         "timeout" "--signal=KILL" (str (/ (double (max 1 (remaining-ms))) 1000) "s") cmd args))
 
 (def intervals
   "The least time between two reads of each source that has no change signal, in seconds."
@@ -30,7 +41,7 @@
 (defn- http-json!
   "Sends `req` and returns its JSON body with keyword keys. Throws on a status other than 200."
   [req]
-  (let [{:keys [status body]} (http/request (merge {:client @client :timeout timeout-ms :throw false} req))]
+  (let [{:keys [status body]} (http/request (merge {:client @client :timeout (max 1 (remaining-ms)) :throw false} req))]
     (when-not (= 200 status)
       (throw (ex-info (str (:uri req) " answered " status) {:status status})))
     (json/parse-string body true)))
@@ -159,7 +170,7 @@
         (assoc :lastRun (some-> (:last-run s) (select-keys [:at :exit]) (assoc :id (get-in s [:last-run :input :id])))))))
 
 (defn- git! [repo & args]
-  (let [{:keys [exit out err]} (apply p/shell {:out :string :err :string :continue true} "git" "-C" repo args)]
+  (let [{:keys [exit out err]} (shell! "git" (into ["-C" repo] args))]
     (when-not (zero? exit) (throw (ex-info (str "git " (first args) ": " (str/trim err)) {})))
     (str/trim out)))
 
@@ -176,8 +187,7 @@
   "Reads, for deployed commit `sha`, whether main contains it and the private main commits after it, at
   most `behind-cap` of them."
   [repo sha]
-  (let [ancestor? (zero? (:exit (p/shell {:continue true :out :string :err :string}
-                                         "git" "-C" repo "merge-base" "--is-ancestor" sha "main")))]
+  (let [ancestor? (zero? (:exit (shell! "git" ["-C" repo "merge-base" "--is-ancestor" sha "main"])))]
     {:sha       sha
      :ancestor? ancestor?
      :revs      (if ancestor?
@@ -189,9 +199,8 @@
   "Evaluates the hosts and guests of the public repository in `public` at commit `rev`."
   [public rev]
   (let [{:keys [exit out err]}
-        (p/shell {:out :string :err :string :continue true}
-                 "nix" "eval" "--json" (str "git+file://" public "?rev=" rev "#lib.nixcfg")
-                 "--apply" "x: { hosts = builtins.attrNames x.hosts; guestHosts = x.guestHosts; }")]
+        (shell! "nix" ["eval" "--json" (str "git+file://" public "?rev=" rev "#lib.nixcfg")
+                       "--apply" "x: { hosts = builtins.attrNames x.hosts; guestHosts = x.guestHosts; }"])]
     (when-not (zero? exit) (throw (ex-info (str "nix eval: " (last (str/split-lines err))) {})))
     (let [{:keys [hosts guestHosts]} (json/parse-string out true)]
       {:rev    rev
@@ -215,8 +224,7 @@
 (defn agent!
   "Reads the title and link of T3 thread `id`."
   [t3 id]
-  (let [{:keys [exit out err]} (p/shell {:out :string :err :string :continue true}
-                                        t3 "thread" "show" id "--messages" "0" "--json")]
+  (let [{:keys [exit out err]} (shell! t3 ["thread" "show" id "--messages" "0" "--json"])]
     (when-not (zero? exit) (throw (ex-info (str "t3 thread show: " (str/trim err)) {})))
     (let [thread (:thread (json/parse-string out true))]
       {:id id :title (:title thread) :url (:link thread)})))
@@ -239,11 +247,18 @@
 (defn- attempt
   "Runs `f` and returns `[value status]`, where status records when it ran and how it ended."
   [f]
-  (let [start (System/nanoTime)]
-    (try
-      [(f) {:ok? true :read-at (now-text) :error nil :ms (elapsed-ms start)}]
-      (catch Exception e
-        [::failed {:ok? false :error (or (ex-message e) (str e)) :ms (elapsed-ms start)}]))))
+  (let [start (System/nanoTime)
+        ms    (remaining-ms)
+        fail  (fn [error] [::failed {:ok? false :error error :ms (elapsed-ms start)}])]
+    (if (and (pos? ms) (.tryAcquire read-slots))
+      (let [task (future
+                   (try
+                     [(f) {:ok? true :read-at (now-text) :error nil :ms (elapsed-ms start)}]
+                     (catch Exception e
+                       (fail (or (ex-message e) (str e))))
+                     (finally (.release read-slots))))]
+        (deref task ms (fail "source read timed out")))
+      (fail "source read budget exhausted"))))
 
 (defn- older-than? [read-at seconds now]
   (or (nil? read-at)
@@ -366,15 +381,18 @@
 (defn tick!
   "Reads every source due at `now` into `prev`, the raw reads of the last tick, and returns the new raw
   reads. A source that fails keeps its last value."
-  [prev {:keys [serve prometheus runtime-dir t3] :as config} now]
-  (-> (assoc prev :at (str now))
-      (read-serve config)
-      (when-current :ledger :land-run #(read-land-run % config))
-      (when-current :deploys :logs #(read-logs % config))
-      (when-current :serve :sweeps #(read-every % :sweeps now (fn [] (sweeps! serve 20))))
-      (read-runner config now)
-      (read-git config)
-      (read-inventory config)
-      (cond-> prometheus (read-every :boots now #(boots! prometheus)))
-      (read-source :connects #(connects! runtime-dir))
-      (read-agents t3 now)))
+  [prev {:keys [serve prometheus runtime-dir t3 read-timeout-ms tick-budget-ms]
+         :or {read-timeout-ms timeout-ms tick-budget-ms 8000} :as config} now]
+  (binding [*read-timeout-ms* read-timeout-ms
+            *deadline* (+ (System/nanoTime) (* tick-budget-ms 1000000))]
+    (-> (assoc prev :at (str now))
+        (read-source :connects #(connects! runtime-dir))
+        (read-runner config now)
+        (read-serve config)
+        (read-git config)
+        (read-inventory config)
+        (when-current :ledger :land-run #(read-land-run % config))
+        (when-current :deploys :logs #(read-logs % config))
+        (when-current :serve :sweeps #(read-every % :sweeps now (fn [] (sweeps! serve 20))))
+        (cond-> prometheus (read-every :boots now #(boots! prometheus)))
+        (read-agents t3 now))))

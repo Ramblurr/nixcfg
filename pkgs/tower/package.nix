@@ -2,6 +2,7 @@
   lib,
   stdenvNoCC,
   babashka,
+  coreutils,
   fetchFromGitHub,
   git,
   makeWrapper,
@@ -36,6 +37,7 @@ stdenvNoCC.mkDerivation {
     makeWrapper ${babashka}/bin/bb "$out/bin/tower" \
       --suffix PATH : ${
         lib.makeBinPath [
+          coreutils
           git
           nix
         ]
