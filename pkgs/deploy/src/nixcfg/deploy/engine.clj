@@ -118,7 +118,8 @@
 
 (defn- hot-switch-script
   "Returns shell that hot-switches guest `target` with `action`. A switch that fails, and that moved the
-  guest from another system to the target's, sets $switched to its exit status and goes on, so that
+  guest from another system to the target's (a before-read that is a store path, never an identity
+  refusal or nothing), sets $switched to its exit status and goes on, so that
   the next steps install the runner that boots that system, as a host's boot profile is set before it
   activates. A switch that fails while the guest already ran the target's system exits."
   [target action]
@@ -131,7 +132,7 @@
          (if (= "switch" action)
            (str "before=$(" (guest-system-cmd target) ") || true\n"
                 "switched=0\n" switch " || switched=$?\n"
-                "[ \"$switched\" = 0 ] || { [ -n \"$before\" ] && [ \"$before\" != " out " ]"
+                "[ \"$switched\" = 0 ] || { [ \"${before#/nix/store/}\" != \"$before\" ] && [ \"$before\" != " out " ]"
                 " && [ \"$(" (guest-system-cmd target) ")\" = " out " ]; } || exit \"$switched\"")
            switch))))
 
@@ -181,11 +182,15 @@
 
 (def ^:private managers-cmd
   "Shell that prints `ok`, then ` user@<uid>.service=<ActiveState>/<Job>` for the user manager of each
-  lingering user. `Job` is the id of its queued or running job, or empty."
-  (str "{ printf ok; for f in /var/lib/systemd/linger/*; do [ -e \"$f\" ] || continue; "
+  lingering user, both read in one query. `Job` is the id of its queued or running job, or empty. Prints
+  nothing when a query fails or has no ActiveState, so that the list counts as unread."
+  (str "{ o=ok; for f in /var/lib/systemd/linger/*; do [ -e \"$f\" ] || continue; "
        "u=$(id -u -- \"${f##*/}\" 2>/dev/null) || continue; "
-       "printf ' user@%s.service=%s/%s' \"$u\" \"$(systemctl show -p ActiveState --value \"user@$u.service\")\" "
-       "\"$(systemctl show -p Job --value \"user@$u.service\")\"; done; }"))
+       "s=$(systemctl show -p ActiveState -p Job \"user@$u.service\") || exit 1; "
+       "a=$(printf '%s\\n' \"$s\" | sed -n 's/^ActiveState=//p'); "
+       "j=$(printf '%s\\n' \"$s\" | sed -n 's/^Job=//p'); "
+       "[ -n \"$a\" ] || exit 1; "
+       "o=\"$o user@$u.service=$a/$j\"; done; printf %s \"$o\"; }"))
 
 (defn- parse-managers
   "Returns the `{unit {:active :job}}` of the user managers [[managers-cmd]] printed as `text`, or nil

@@ -1320,8 +1320,9 @@
 
 (defn- stops-guest-manager-unread!
   "Makes root linger in guest `g` with its manager active, and the guest's test switch stop that manager,
-  after which the guest does not answer the next `misses` reads of its managers."
-  [w sys-b misses]
+  after which the guest does not answer the next `misses` reads of its managers, and with `query-fails?`
+  its `systemctl show` of them fails from then on."
+  [w sys-b misses & [query-fails?]]
   (let [vm (fs/path w "m" "vm-g")]
     (fs/create-dirs (fs/path vm "linger"))
     (spit (str (fs/path vm "linger" "root")) "")
@@ -1329,7 +1330,8 @@
     (spit (str (fs/path vm "managers" "user@0.service")) "ActiveState=active\nJob=\n")
     (world/system! w (str (fs/file-name sys-b))
                    :sh (str "printf 'ActiveState=inactive\\nJob=\\n' > $W/m/vm-g/managers/user@0.service\n"
-                            "echo " misses " > $W/down-vm-g; echo linger > $W/down-vm-g-when"))))
+                            "echo " misses " > $W/down-vm-g; echo linger > $W/down-vm-g-when\n"
+                            (when query-fails? "touch $W/m/vm-g/managers-fail\n")))))
 
 (deftest reads-a-guest-user-managers-again-until-they-answer
   (testing "a read that fails once is read again"
@@ -1348,6 +1350,15 @@
         (is (= 1 exit) (str/join "\n" lines))
         (is (some #{"verify    user managers unknown: cannot read them on g"} verify) (str/join "\n" lines))
         (is (not-any? #(str/includes? % "no new failed") verify))
+        (is (= ["userManagers"] (get-in (first (world/records w)) [:checks :incomplete]))))))
+  (testing "a manager query that fails is no reading, not a manager with no state"
+    (let [{:keys [w sys-b]} (guest-world)]
+      (stops-guest-manager-unread! w sys-b 0 true)
+      (let [{:keys [exit lines]} (world/deploy w (into ["test" "g"] direct) :env as-agent :settle-ms 4000)
+            verify (filter #(str/starts-with? % "verify ") lines)]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (some #{"verify    user managers unknown: cannot read them on g"} verify) (str/join "\n" lines))
+        (is (not-any? #(str/includes? % "stopped") verify) "it claims nothing about stopped units")
         (is (= ["userManagers"] (get-in (first (world/records w)) [:checks :incomplete])))))))
 
 (deftest infers-no-failure-before-activation-when-it-recovers-a-run
