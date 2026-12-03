@@ -79,9 +79,9 @@
     (doseq [text texts] (.write System/out (.getBytes (str text) "UTF-8")))
     (.flush System/out)))
 
-(defn- effect-texts [{:keys [title bell? notify]} desktop-form]
+(defn- effect-texts [{:keys [title bells notify]} desktop-form]
   (vec (concat (when title [(str "\u001b]2;" (san/strip-controls title) "\u0007")])
-               (when bell? ["\u0007"])
+               (repeat (or bells 0) "\u0007")
                (for [text notify]
                  (case desktop-form
                    :osc777 (str "\u001b]777;notify;tower;" (str/replace (san/strip-controls text) ";" ",") "\u0007")
@@ -191,7 +191,7 @@
         title   (view/title state (:ui model) now)
         notify  (:notify model)
         fx      {:title  (when (and (:title notify) (not= title (:title model))) title)
-                 :bell?  (boolean (and (:bell notify) (seq fresh)))
+                 :bells  (if (:bell notify) (count fresh) 0)
                  :notify (if (:desktop notify)
                            (mapv #(view/trunc (str (:subject %) " — " (:why %)) 120) fresh) [])}
         model   (assoc model :title title :fx fx)]

@@ -48,10 +48,20 @@
                                            :msgs [{:type :sse :event "state"
                                                    :data {:rev 3 :state (update state :needs-you conj item)}}]}
                                        now))]
-    (is (= [[false (mapv :id (:needs-you state))] [true ["x — held"]] [false []]]
-           [[(boolean (get-in m1 [:fx :bell?])) (vec (get-in m1 [:ui :alerted]))]
-            [(:bell? (:fx m2)) (:notify (:fx m2))]
-            [(:bell? (:fx m3)) (:notify (:fx m3))]]))))
+    (is (= [[0 (mapv :id (:needs-you state))] [1 ["x — held"]] [0 []]]
+           [[(get-in m1 [:fx :bells]) (vec (get-in m1 [:ui :alerted]))]
+            [(:bells (:fx m2)) (:notify (:fx m2))]
+            [(:bells (:fx m3)) (:notify (:fx m3))]]))))
+
+(deftest two-new-items-in-one-push-ring-twice
+  (let [state (:state world)
+        m1    (with-state (model) state (:events world))
+        items [{:id "held/a/r" :subject "a" :why "held"} {:id "held/b/r" :subject "b" :why "held"}]
+        m2    (first (tui/update-model m1 {:type :inbox
+                                           :msgs [{:type :sse :event "state"
+                                                   :data {:rev 2 :state (update state :needs-you into items)}}]}
+                                       now))]
+    (is (= 2 (:bells (:fx m2))))))
 
 (deftest the-toggles-silence-the-bell-and-the-desktop
   (let [state (:state world)
@@ -61,7 +71,7 @@
                                                    :data {:rev 2 :state (assoc state :needs-you
                                                                                [{:id "new/1" :subject "x" :why "y"}])}}]}
                                        now))]
-    (is (= [false []] [(:bell? (:fx m2)) (:notify (:fx m2))]))))
+    (is (= [0 []] [(:bells (:fx m2)) (:notify (:fx m2))]))))
 
 (deftest j-and-k-move-the-fleet-selection-and-clamp
   (let [m (with-state (model) (:state world) (:events world))
