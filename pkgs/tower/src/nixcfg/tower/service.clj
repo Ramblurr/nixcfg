@@ -20,7 +20,7 @@
   "How many of the newest events a client gets when it connects."
   500)
 
-(def ping-seconds 15)
+(def ^:private ping-ms 15000)
 
 (def dismiss-days
   "How long tower remembers a dismissal."
@@ -108,24 +108,48 @@
           (log! "cannot save marks.edn")
           {:status 503})))))
 
-(defn- broadcast! [clients text]
-  (doseq [ch @clients] (http/send! ch text false)))
-
 (defn- json-response [status body]
   {:status status :headers {"Content-Type" "application/json"} :body (json/generate-string body)})
 
 (defn- body-json [req]
   (try (json/parse-string (slurp (:body req)) true) (catch Exception _ nil)))
 
+(defn- disconnect! [clients ch]
+  (swap! clients disj ch)
+  (http/close ch))
+
+(defn- send! [clients ch frame]
+  (try
+    (when-not (http/send! ch frame false)
+      (disconnect! clients ch))
+    (catch java.io.IOException _
+      (disconnect! clients ch))))
+
+(defn- state-content [state]
+  (when state
+    (-> state
+        (dissoc :as-of :tower)
+        (update :sources update-vals #(dissoc % :read-at))
+        (update-in [:health :serve] dissoc :ms))))
+
+(defn- publish! [{:keys [world clients]} next-world added]
+  (locking clients
+    (let [changed? (not= (state-content (:state @world)) (state-content (:state next-world)))]
+      (reset! world next-world)
+      (when (and (seq @clients) (or changed? (seq added)))
+        (let [frame (str (when changed? (sse "state" (select-keys next-world [:rev :state])))
+                         (when (seq added) (sse "events" {:events added})))]
+          (doseq [ch @clients] (send! clients ch frame)))))))
+
 (defn- stream [{:keys [world marks clients]} req]
   (http/as-channel req
                    {:on-open  (fn [ch]
-                                (http/send! ch {:status  200
-                                                :headers {"Content-Type"  "text/event-stream"
-                                                          "Cache-Control" "no-cache"}
-                                                :body    (sse "snapshot" (snapshot @world @marks))}
-                                            false)
-                                (swap! clients conj ch))
+                                (locking clients
+                                  (swap! clients conj ch)
+                                  (send! clients ch {:status 200
+                                                     :headers {"Content-Type" "text/event-stream"
+                                                               "Cache-Control" "no-cache"}
+                                                     :body (sse "snapshot" (snapshot @world @marks))})))
                     :on-close (fn [ch _] (swap! clients disj ch))}))
 
 (defn- looked! [svc req]
@@ -174,9 +198,7 @@
         {next-world :world added :added} (step @world raw now ms opts dismissed)
         dirty? (or (:events-dirty? next-world) (seq added))
         next-world (assoc next-world :events-dirty? (boolean dirty?))]
-    (reset! world next-world)
-    (broadcast! clients (sse "state" {:rev (:rev next-world) :state (:state next-world)}))
-    (when (seq added) (broadcast! clients (sse "events" {:events added})))
+    (publish! {:world world :clients clients} next-world added)
     (when dirty?
       (try
         (replace-file! (:events (files state-dir))
@@ -191,10 +213,19 @@
          (catch Exception e (log! "tick failed:" (str e))))
     (Thread/sleep (long (* 1000 (:poll-seconds svc))))))
 
-(defn- heartbeat-loop! [clients]
+(defn- heartbeat-loop! [{:keys [world clients]} interval-ms]
   (loop []
-    (Thread/sleep (* ping-seconds 1000))
-    (broadcast! clients ": ping\n\n")
+    (Thread/sleep (long interval-ms))
+    (locking clients
+      (when (seq @clients)
+        (let [now   (Instant/now)
+              state (:state @world)
+              ages  (into {} (keep (fn [[source {:keys [read-at]}]]
+                                     (when read-at
+                                       [source (.getSeconds (Duration/between (Instant/parse read-at) now))])))
+                          (:sources state))
+              frame (str ": ping " (json/generate-string {:at (str now) :as-of (:as-of state) :source-age-s ages}) "\n\n")]
+          (doseq [ch @clients] (send! clients ch frame)))))
     (recur)))
 
 (defn- daemon! [f]
@@ -205,7 +236,8 @@
 (defn start!
   "Starts the service on `port` of 127.0.0.1 and its poll thread. `read-raw` takes the last raw reads and
   the time and returns the new ones. Returns the service, which `stop!` ends."
-  [{:keys [port state-dir read-raw opts poll-seconds]}]
+  [{:keys [port state-dir read-raw opts poll-seconds heartbeat-ms]
+    :or {heartbeat-ms ping-ms}}]
   (let [svc    {:world        (atom {:rev 0 :raw {} :state nil :events (load-events state-dir)})
                 :marks        (atom (load-marks state-dir))
                 :clients      (atom #{})
@@ -215,7 +247,7 @@
                 :poll-seconds poll-seconds}
         server (http/run-server (handler svc) {:ip "127.0.0.1" :port port :max-body 8192 :legacy-return-value? false})
         thread (daemon! #(poll-loop! svc))
-        heartbeat (daemon! #(heartbeat-loop! (:clients svc)))]
+        heartbeat (daemon! #(heartbeat-loop! svc heartbeat-ms))]
     (log! "tower serving on 127.0.0.1:" (http/server-port server))
     (assoc svc :server server :thread thread :heartbeat heartbeat)))
 

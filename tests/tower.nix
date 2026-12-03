@@ -1,7 +1,10 @@
 { pkgs }:
 pkgs.runCommand "tower"
   {
-    nativeBuildInputs = [ pkgs.babashka ];
+    nativeBuildInputs = [
+      pkgs.babashka
+      pkgs.git
+    ];
     TOWER = "${pkgs.tower}/bin/tower";
   }
   ''

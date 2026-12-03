@@ -1,11 +1,13 @@
 (ns nixcfg.tower.service-test
   (:require
    [babashka.fs :as fs]
+   [babashka.http-client :as client]
    [cheshire.core :as json]
    [clojure.java.io :as io]
    [clojure.test :refer [deftest is testing]]
    [nixcfg.tower.fixtures :as fixtures]
-   [nixcfg.tower.service :as service])
+   [nixcfg.tower.service :as service]
+   [org.httpkit.server :as http])
   (:import
    [java.io ByteArrayInputStream]
    [java.time Instant]))
@@ -48,6 +50,57 @@
 (defn- service [state]
   {:world (atom {:rev 1 :state state :events []}) :marks (atom {:looked {} :dismissed {}})
    :clients (atom #{}) :state-dir (str (fs/create-temp-dir))})
+
+(defn- read-frame! [reader]
+  (let [pending (future
+                  (when-let [line (.readLine reader)]
+                    (let [data (.readLine reader)]
+                      (.readLine reader)
+                      [(subs line 7) (json/parse-string (subs data 6) true)])))]
+    (deref pending 1000 :timeout)))
+
+(deftest stream-publishes-content-changes-without-queuing-calm-ticks
+  (fs/with-temp-dir [dir {}]
+    (let [reads (atom (assoc calm :sweeps []))
+          read-raw (fn [_ at]
+                     (-> @reads
+                         (assoc :at (str at))
+                         (assoc-in [:sources :serve :read-at] (str at))))
+          svc (assoc (service nil) :state-dir (str dir) :opts {} :read-raw read-raw)
+          server (http/run-server (service/handler svc) {:ip "127.0.0.1" :port 0 :legacy-return-value? false})
+          url (str "http://127.0.0.1:" (http/server-port server))]
+      (try
+        (service/tick! svc)
+        (with-open [r (io/reader (:body (client/get (str url "/stream") {:as :stream :timeout 1000})))]
+          (let [[kind snap] (read-frame! r)
+                _ (do (service/tick! svc)
+                      (service/tick! svc)
+                      (swap! reads assoc :sweeps [{:runId "s1" :status "succeeded" :startedAt (str now)}])
+                      (service/tick! svc))
+                [state-kind state] (read-frame! r)]
+            (is (= ["snapshot" "state" (+ 3 (:rev snap))] [kind state-kind (:rev state)]))
+            (when (= "state" state-kind)
+              (let [[events-kind events] (read-frame! r)]
+                (is (= ["events" ["sweep/s1"]] [events-kind (mapv :id (:events events))]))))))
+        (finally @(http/server-stop! server))))))
+
+(deftest heartbeat-continues-without-pretending-a-blocked-poll-is-current
+  (fs/with-temp-dir [dir {}]
+    (let [blocked (promise)
+          svc (service/start! {:port 0 :state-dir (str dir) :poll-seconds 3600 :heartbeat-ms 50
+                               :read-raw (fn [_ _] @blocked)})
+          url (str "http://127.0.0.1:" (http/server-port (:server svc)))
+          body (:body (client/get (str url "/stream") {:as :stream :timeout 1000}))]
+      (try
+        (let [r (io/reader body)
+              [kind _] (read-frame! r)
+              line (deref (future (.readLine r)) 1000 "")
+              ping (when (.startsWith line ": ping ") (json/parse-string (subs line 7) true))]
+          (is (= ["snapshot" true nil {}] [kind (string? (:at ping)) (:as-of ping) (:source-age-s ping)])))
+        (finally
+          (service/stop! svc)
+          (.close body)
+          (deliver blocked calm))))))
 
 (deftest writes-reject-cross-origin-simple-and-rebound-requests
   (let [svc (service nil)
