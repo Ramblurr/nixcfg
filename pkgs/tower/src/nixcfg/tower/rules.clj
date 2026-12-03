@@ -15,7 +15,7 @@
    :touch-wait         5
    :pause-wait         1800
    :runner-wait        300
-   :rejected-wait      86400})
+   :dismiss-after     86400})
 
 (def dismissable
   "The rules whose items Casey may dismiss. Every other item clears only when its cause does."
@@ -64,7 +64,7 @@
 (defn- owed [{:keys [raw]}]
   (for [h     (get-in raw [:ledger :hosts])
         :let  [o       (:owed h)
-               kinds   (set (map :kind (get-in h [:hold :reasons])))
+               kinds   (into #{} (comp (remove :declined) (map :kind)) (get-in h [:hold :reasons]))
                casey?  (some :forCasey (:manual o))]
         :when (and o (or (kinds "approval") (and (kinds "failed") casey?)))]
     (item {:id      (str "owed/" (:name h) "/" (:submission o))
@@ -89,7 +89,11 @@
 
 (defn- queue-casey [{:keys [state now opts]}]
   (let [{:keys [reason detail since by] :as p} (get-in state [:health :queue :paused])]
-    (when (and p (or (#{"frozen" "stray"} reason) (lasted? since (:pause-wait opts) now)))
+    (when (and p (or (#{"frozen" "stray"} reason)
+                     (and (lasted? since (:pause-wait opts) now)
+                          (or (= "nixbot-unreachable" reason)
+                              (and (= "push-pending" reason)
+                                   (not= "running" (get-in state [:health :runner :state])))))))
       [(item {:id      (str "queue/" reason "/" since)
               :rule    "queue-casey"
               :subject "land queue"
@@ -130,7 +134,7 @@
     (for [s     subs
           :let  [at (rejected-at s)]
           :when (and (= "rejected" (:state s)) (= "casey" (:by s))
-                     (not (lasted? at (:rejected-wait opts) now))
+                     (not (lasted? at (:dismiss-after opts) now))
                      (not-any? #(and (later? % s) (= "casey" (:by %)) (= (branch s) (branch %))) subs))]
       (item {:id      (str "rejected/" (:id s))
              :rule    "rejected-mine"
@@ -147,6 +151,7 @@
                  thread (derive/thread-id (:by s))]
           :when (and (= "rejected" (:state s)) (not= "casey" (:by s))
                      (lasted? at (:agent-failure-wait opts) now)
+                     (not (lasted? at (:dismiss-after opts) now))
                      (not-any? #(and (later? % s)
                                      (or (= (branch s) (branch %)) (and thread (= thread (derive/thread-id (:by %))))))
                                subs))]
@@ -158,14 +163,31 @@
              :command (str "swamp behavior run land-queue status --server " server " --json")
              :links   (derive/agent-links raw (:by s))}))))
 
-(defn- abandoned-deploys [{:keys [raw now opts]}]
-  (let [runs (:runs raw)]
+(defn- after? [a b]
+  (let [a (human/instant a)
+        b (human/instant b)]
+    (and a b (.isAfter a b))))
+
+(defn- abandoned-deploys [{:keys [raw state now opts]}]
+  (let [runs (:runs raw)
+        subs (get-in raw [:ledger :submissions])]
     (for [[_ rs] (group-by :target runs)
           :let   [r     (last rs)
-                  label (get-in r [:by :label])]
+                  label (get-in r [:by :label])
+                  thread (derive/thread-id label)
+                  finished (:finishedAt r)]
           :when  (and (#{"failed" "failed-before-activation"} (:outcome r)) (= "agent" (get-in r [:by :actor]))
-                      (lasted? (:finishedAt r) (:agent-failure-wait opts) now)
-                      (not-any? #(and (= label (get-in % [:by :label])) (pos? (compare (:id %) (:id r)))) runs))]
+                      (lasted? finished (:agent-failure-wait opts) now)
+                      (not (lasted? finished (:dismiss-after opts) now))
+                      (not-any? #(and (= label (get-in % [:by :label])) (pos? (compare (:id %) (:id r)))) runs)
+                      (not-any? #(and (not= (:run %) (:id r))
+                                      (or (= (:target r) (:target %))
+                                          (and (= label (get-in % [:by :label])) (after? (:started %) finished))))
+                                (:deploys state))
+                      (not (and thread
+                                (some #(and (= thread (derive/thread-id (:by %)))
+                                            (after? (:submittedAt %) finished))
+                                      subs))))]
       (item {:id      (str "abandoned/deploy/" (:id r))
              :rule    "agent-abandoned"
              :subject (:target r)

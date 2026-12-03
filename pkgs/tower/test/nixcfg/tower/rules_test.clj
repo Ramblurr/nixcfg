@@ -52,7 +52,7 @@
                             [(host [failed] (assoc owed-switch :manual [{:by "x" :submission "s1" :note "n"
                                                                           :forCasey true}]))]))))))
   (testing "a declined approval and a lifted hold need nothing"
-    (is (= [] (ids (assoc-in calm [:ledger :hosts] [(host [(assoc approval :declined true)] nil)]))))
+    (is (= [] (ids (assoc-in calm [:ledger :hosts] [(host [(assoc approval :declined true)] owed-switch)]))))
     (is (= [] (ids (assoc-in calm [:ledger :hosts] [(host [] nil)]))))))
 
 (defn- paused [reason minutes-ago]
@@ -63,6 +63,8 @@
   (is (= [["queue-casey" (str "queue/stray/" (at 1))]] (ids (paused "stray" 1))))
   (is (= [["queue-casey" (str "queue/nixbot-unreachable/" (at 30))]] (ids (paused "nixbot-unreachable" 30))))
   (is (= [["queue-casey" (str "queue/push-pending/" (at 45))]] (ids (paused "push-pending" 45))))
+  (is (= [] (ids (paused "unknown" 45))))
+  (is (= [] (ids (assoc-in (paused "push-pending" 45) [:runner :state] "running"))))
   (testing "a short nixbot or push pause clears itself"
     (is (= [] (ids (paused "nixbot-unreachable" 29))))
     (is (= [] (ids (paused "push-pending" 10))))))
@@ -129,6 +131,17 @@
       (is (= [] (ids (update calm :runs conj failed
                              (deploy-run "20261203T163500Z-addams-cccc" "addams" "succeeded" agent-label 20)))))
       (is (= [] (ids (update calm :runs conj failed) #{"abandoned/deploy/20261203T162000Z-witt-aaaa"}))))))
+
+(deftest abandoned-items-clear-on-pickup-or-expiry
+  (let [failed (deploy-run "r1" "witt" "failed" agent-label 40)
+        raw    (assoc calm :runs [failed])
+        retry  (assoc failed :id "r2" :startedAt (at 4) :by {:actor "casey" :label "casey"})]
+    (is (= [[] [] [] []]
+           [(ids (assoc raw :deploys [{:model "deploy-witt" :spec "inflight" :attributes {:run retry}}]))
+            (ids (update-in raw [:ledger :submissions] conj
+                            (submission "s1" agent-label "other-work" "queued" 10)))
+            (ids (assoc raw :runs [(assoc failed :finishedAt (at (* 24 60)))]))
+            (ids (with-subs (submission "s1" agent-label "other-work" "rejected" (* 24 60))))]))))
 
 (deftest held-items-cannot-be-dismissed
   (let [hold {:reason "unknown" :run "r" :since (at 20) :note nil}]

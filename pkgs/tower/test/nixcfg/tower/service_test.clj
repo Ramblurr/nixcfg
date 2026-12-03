@@ -36,7 +36,7 @@
 
 (deftest the-needs-you-scenario-ends-with-a-frozen-queue-and-a-held-machine
   (let [w (run-ticks (service/fake-reader (scenario "needs-you")) 3)]
-    (is (= ["queue-casey" "held" "agent-abandoned"] (mapv :rule (get-in w [:state :needs-you]))))))
+    (is (= ["queue-casey" "held"] (mapv :rule (get-in w [:state :needs-you]))))))
 
 (defn- post [svc uri body]
   ((service/handler svc) {:request-method :post :uri uri
