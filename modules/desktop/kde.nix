@@ -36,8 +36,11 @@ in
     ];
     services.displayManager.enable = true;
     systemd.services.display-manager = lib.mkIf config.services.userborn.enable {
-      requires = [ "userborn.service" ];
+      wants = [ "userborn.service" ];
       after = [ "userborn.service" ];
+      serviceConfig.ExecStartPre = [
+        "${config.systemd.package}/bin/systemctl is-active --quiet userborn.service"
+      ];
     };
     services.desktopManager.plasma6.enable = true;
     services.displayManager.sddm = {
