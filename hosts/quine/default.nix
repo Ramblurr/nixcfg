@@ -67,6 +67,8 @@ in
     }
   ];
 
+  users.users.${username}.linger = true;
+
   # Upstream user@.service delegates cpu/memory/pids but not cpuset. Without it,
   # benchmark scopes accept AllowedCPUs yet still run on every CPU. Delegate at
   # the user-manager boundary so agents can pin benchmarks with cpuset for
