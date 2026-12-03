@@ -114,7 +114,6 @@ in
         pwgen-secure
         nixfmt
         gost
-        deploy-rs
       ];
 
     };
