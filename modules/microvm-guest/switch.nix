@@ -8,12 +8,10 @@ let
   cfg = config.modules.microvm-guest;
   inherit (config.networking) hostName;
   inherit (config.system.build) toplevel;
-  hostStore =
-    !config.microvm.storeOnDisk && builtins.any (s: s.source == "/nix/store") config.microvm.shares;
   store =
     if cfg.writableStoreOverlay.zvolSize != null then
       "overlay"
-    else if hostStore then
+    else if cfg.sharesHostStore then
       "host"
     else
       null;

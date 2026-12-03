@@ -142,6 +142,15 @@ let
       "${guestName}: ${interface.id} on ${interface.macvtap.link} is not addressed with the guest's address on that VLAN's site network"
     ) misaddressed;
   interfaceFailures = lib.concatMap interfaceNameFailures placements;
+  hostStoreGuestsWithGc = builtins.attrNames (
+    lib.filterAttrs (
+      _: configuration:
+      let
+        guest = configuration.config.modules.microvm-guest or { };
+      in
+      (guest.enable or false) && guest.sharesHostStore && configuration.config.systemd.timers ? nix-gc
+    ) configurations
+  );
 in
 assert lib.assertMsg (lib.all placementUsesSecretAwareOutput placements)
   "Every public guest placement must target the guest-declared host and use its secret-aware output";
@@ -151,4 +160,6 @@ assert lib.assertMsg (lib.all placementHasMootNode placements)
   "Every Moot VM guest must have a tailnet node record on its host";
 assert lib.assertMsg (interfaceFailures == [ ])
   "Every guest interface must be renamed by a link that matches its MAC before 99-default.link, to the site network of its host VLAN parent, and addressed on that network, which its firewall and NAT use: ${lib.concatStringsSep "; " interfaceFailures}";
+assert lib.assertMsg (hostStoreGuestsWithGc == [ ])
+  "A guest on the host's read-only /nix/store must not run nix-gc: ${lib.concatStringsSep ", " hostStoreGuestsWithGc}";
 pkgs.runCommand "check-guest-host-wiring" { } "touch $out"

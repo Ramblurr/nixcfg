@@ -251,12 +251,7 @@ in
 
     hardware.enableRedistributableFirmware = false;
 
-    # nix store is mounted read only
-    #nix = {
-    #  enable = lib.mkDefault false;
-    #  gc.automatic = false;
-    #  optimise.automatic = false;
-    #};
+    nix.gc.automatic = lib.mkIf cfg.sharesHostStore (lib.mkForce false);
 
     system.build.installBootLoader = "${pkgs.coreutils}/bin/true";
 

@@ -49,6 +49,15 @@ in
         description = "";
       };
     };
+    sharesHostStore = mkOption {
+      type = types.bool;
+      readOnly = true;
+      default =
+        !config.microvm.storeOnDisk
+        && builtins.any (share: share.source == "/nix/store") config.microvm.shares;
+      defaultText = lib.literalExpression "!config.microvm.storeOnDisk && config.microvm.shares has /nix/store";
+      description = "Whether the guest's /nix/store is the host's, shared read-only.";
+    };
     writableStoreOverlay = {
       enable = mkOption {
         type = types.bool;
