@@ -399,12 +399,12 @@
   `persist-ms` or `ping-ms`, runs it from source with that SSH reconnect window, verify settle time,
   guest boot wait, time it waits for the run records status and history read, wait for SSH to
   authenticate, idle time of a control connection or time between the pings that keep one in use.
-  With `tty?`, runs it on a terminal of its own, as a person at a terminal would; `stdin?` keeps
+  With `prelude`, runs it from source after that code. With `tty?`, runs it on a terminal of its own, as a person at a terminal would; `stdin?` keeps
   its input open, as `:in` of what it returns, for typing at that terminal. With `out-file` and
   `err-file`, its output goes to those files as it comes, not to `:out` and `:err` of its result; with
   `tty?`, all it prints goes to `out-file`."
-  [w args & {:keys [env window-ms settle-ms boot-ms read-ms auth-ms persist-ms ping-ms tty? dir stdin? out-file err-file]}]
-  (let [argv (concat (if (or window-ms settle-ms boot-ms read-ms auth-ms persist-ms ping-ms)
+  [w args & {:keys [env window-ms settle-ms boot-ms read-ms auth-ms persist-ms ping-ms prelude tty? dir stdin? out-file err-file]}]
+  (let [argv (concat (if (or window-ms settle-ms boot-ms read-ms auth-ms persist-ms ping-ms prelude)
                        ["bb" "--config" "/dev/null" "--classpath" classpath "-e"
                         (str "(require 'nixcfg.deploy.main)"
                              (when window-ms (str "(alter-var-root #'nixcfg.deploy.remote/reconnect-ms (constantly " window-ms "))"))
@@ -416,6 +416,7 @@
                                     "(alter-var-root #'nixcfg.deploy.main/history-read-ms (constantly " read-ms "))"))
                              (when persist-ms (str "(alter-var-root #'nixcfg.deploy.remote/persist-ms (constantly " persist-ms "))"))
                              (when ping-ms (str "(some-> (resolve 'nixcfg.deploy.remote/ping-ms) (alter-var-root (constantly " ping-ms ")))"))
+                             prelude
                              "(apply nixcfg.deploy.main/-main *command-line-args*)")]
                        [(System/getenv "DEPLOY")])
                      args)

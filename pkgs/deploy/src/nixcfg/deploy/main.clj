@@ -382,22 +382,29 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 
 (defn- with-runtime-file
   "Calls `f` with `content` written atomically to `file`, which warnings call `what`, and removes the file
-  when `f` returns or the process ends first. A file it cannot write is a warning, and one it cannot
-  remove is a warning on stderr: neither changes what `f` returns."
+  when `f` returns or the process ends first. The removal is in place before the file appears, and a
+  removal at the end waits for a write in progress and stops any later one. A file it cannot write is a
+  warning, and one it cannot remove is a warning on stderr: neither changes what `f` returns."
   [what file content f]
-  (let [remove #(try (fs/delete-if-exists file) true
-                     (catch Exception e
-                       (binding [*out* *err*] (println "warning: cannot remove" what (str file) (ex-message e)))
-                       false))
-        cancel (try
-                 (fs/create-dirs (fs/parent file))
-                 (let [tmp (fs/create-temp-file {:dir (fs/parent file) :prefix (str "." (fs/file-name file) ".") :suffix ".tmp"})]
-                   (spit (str tmp) content)
-                   (fs/move tmp file {:replace-existing true :atomic-move true}))
-                 (on-exit remove)
-                 (catch Exception e (say "warning" (str "cannot write " what " " file ": " (ex-message e))) nil))]
-    (try (f)
-         (finally (when (and cancel (remove)) (cancel))))))
+  (let [lock   (Object.)
+        ended  (volatile! false)
+        remove #(locking lock
+                  (vreset! ended true)
+                  (try (fs/delete-if-exists file) true
+                       (catch Exception e
+                         (binding [*out* *err*] (println "warning: cannot remove" what (str file) (ex-message e)))
+                         false)))
+        cancel (on-exit remove)]
+    (try (locking lock
+           (when-not @ended
+             (try
+               (fs/create-dirs (fs/parent file))
+               (let [tmp (fs/create-temp-file {:dir (fs/parent file) :prefix (str "." (fs/file-name file) ".") :suffix ".tmp"})]
+                 (spit (str tmp) content)
+                 (fs/move tmp file {:replace-existing true :atomic-move true}))
+               (catch Exception e (say "warning" (str "cannot write " what " " file ": " (ex-message e)))))))
+         (f)
+         (finally (when (remove) (cancel))))))
 
 (defn- pid [] (.pid (java.lang.ProcessHandle/current)))
 

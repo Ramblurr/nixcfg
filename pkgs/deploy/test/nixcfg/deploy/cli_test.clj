@@ -2960,6 +2960,25 @@
             "only the connection that may ask was tried")
         (is (= [] (connect-files w)) "the connect file is gone")))))
 
+(def ^:private term-on-connect-file
+  "Code that makes `deploy` send itself SIGTERM as soon as its connect file is in place, and wait for
+  the end."
+  (str "(alter-var-root #'babashka.fs/move"
+       "  (fn [move] (fn [src dst & opts] (let [moved (apply move src dst opts)]"
+       "    (when (re-find #\"connect-\\d+\\.json$\" (str dst))"
+       "      (babashka.process/shell \"kill\" \"-TERM\" (str (.pid (java.lang.ProcessHandle/current))))"
+       "      (Thread/sleep 1000))"
+       "    moved))))"))
+
+(deftest a-signal-as-the-connect-file-appears-removes-it
+  (let [{:keys [w]} (swamp-world)
+        _    (world/needs-touch! w "t-peirce")
+        proc (world/start w ["switch" "t-peirce"] :env from-source :auth-ms 20000 :prelude term-on-connect-file)
+        {:keys [exit out err]} (finish-within proc 30000)]
+    (is (= 143 exit) (str out err))
+    (is (empty? (world/ssh-calls w)) "it ended before it connected")
+    (is (= [] (connect-files w)))))
+
 (deftest asks-at-the-terminal-first-and-never-in-the-background
   (let [{:keys [w new]} (swamp-world)
         _    (world/needs-touch! w "t-peirce")
