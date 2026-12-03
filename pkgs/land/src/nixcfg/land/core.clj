@@ -69,11 +69,16 @@
   [ledger id by]
   (or (:by (submission ledger id)) by))
 
+(defn t3-label
+  "Returns the `by` label of T3 thread `thread`, `t3 <thread>`, or nil when `thread` is not one run of
+  non-whitespace characters."
+  [thread]
+  (when (re-matches #"\S+" (str thread)) (str "t3 " thread)))
+
 (defn lander?
   "Returns whether `by` names someone `land` submits for: Casey, or a T3 thread."
   [by]
-  (or (= "casey" by)
-      (some? (re-matches #"t3 [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" (str by)))))
+  (or (= "casey" by) (some? (re-matches #"t3 \S+" (str by)))))
 
 (defn tips
   "Returns `{side oid}`, the tips submission `s` recorded."

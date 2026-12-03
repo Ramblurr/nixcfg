@@ -262,6 +262,8 @@ exec \"$LAND_REAL_GIT\" \"$@\"
 
 (def ^:private thread-b "5d2a9e41-3c7b-4f08-b6e1-9a0c7d4e2f13")
 
+(def ^:private delegate "thread:delegated-task:command%3A4f1c9e2a-land-retry")
+
 (deftest names-the-t3-thread-that-lands
   (let [w (world)]
     (commit! (:public w) "a" "a" "a: add")
@@ -269,6 +271,28 @@ exec \"$LAND_REAL_GIT\" \"$@\"
     (let [{:keys [exit out]} (land-as w thread-a (:public w))]
       (is (= 0 exit) out)
       (is (= (str "t3 " thread-a) (:by (first (submits w))))))))
+
+(deftest refuses-a-thread-id-with-whitespace
+  (let [w (world)]
+    (commit! (:public w) "a" "a" "a: add")
+    (let [{:keys [exit out]} (land-as w "thread one" (:public w))]
+      (is (= 1 exit) out)
+      (is (= "T3CODE_THREAD_ID holds whitespace; land names a T3 thread by an id without any" (said out "error")))
+      (is (empty? (submits w))))))
+
+(deftest a-delegate-retries-its-rejection
+  (let [w   (world)
+        sha (commit! (:public w) "a" "a" "a: add")
+        id  (core/land-id "operator" {:public sha})]
+    (script! w [["begin"] ["rejected" "Lint failed: nixfmt"]])
+    (let [{:keys [exit out]} (land-as w delegate (:public w))]
+      (is (= 1 exit) out)
+      (is (= "Lint failed: nixfmt" (said out "rejected"))))
+    (script! w [["begin"] ["landed"]])
+    (let [{:keys [exit out]} (land-as w delegate (:public w) "--retry")]
+      (is (= 0 exit) out)
+      (is (= [(str "t3 " delegate)] (distinct (map :by (submits w)))))
+      (is (= [id (str id "-r1")] (map :id (submits w)))))))
 
 (deftest lands-a-pair-and-rebases-only-here
   (let [w     (world)

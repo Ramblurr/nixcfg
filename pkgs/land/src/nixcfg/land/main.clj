@@ -19,13 +19,6 @@
 
 (def server "ws://127.0.0.1:9090")
 
-(defn- by
-  "Returns who lands: the T3 thread this runs in, as `deploy` names it, or Casey."
-  []
-  (if-let [thread (not-empty (System/getenv "T3CODE_THREAD_ID"))]
-    (str "t3 " thread)
-    "casey"))
-
 (def main-ref "refs/heads/main")
 
 (def protected-worktrees
@@ -71,6 +64,15 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
 (defn- stop! [exit & lines]
   (doseq [[label text] (partition 2 lines)] (say label text))
   (throw (ex-info "stop" {:exit exit})))
+
+(defn- by
+  "Returns who lands: the T3 thread this runs in, as `deploy` names it, or Casey."
+  []
+  (let [thread (System/getenv "T3CODE_THREAD_ID")]
+    (if (empty? thread)
+      "casey"
+      (or (core/t3-label thread)
+          (stop! 1 "error" "T3CODE_THREAD_ID holds whitespace; land names a T3 thread by an id without any")))))
 
 (def ^:private phase
   "What a Ctrl-C stops: nothing yet, the submit of `:id`, the wait for `:id`, the work after `:id`
@@ -399,11 +401,11 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
 (defn- submit!
   "Submits the branch of `ctx` on each side of `tips` as `id`, checks the queue recorded `tips` and
   follows the submission."
-  [{:keys [dir branch ledger] :as ctx} id tips]
+  [{:keys [dir branch ledger by] :as ctx} id tips]
   (say "id" id)
   (reset! phase {:at :submit :id id})
   (swamp-step #(swamp! dir "behavior" "run" "land-queue" "submit" "--server" server
-                       "--input" (json/generate-string (core/submit-input id (core/submitter ledger id (by)) branch tips)) "--json")
+                       "--input" (json/generate-string (core/submit-input id (core/submitter ledger id by) branch tips)) "--json")
               "next" (str id " may have been submitted; land again is safe"))
   (reset! phase {:at :wait :id id})
   (let [ledger (swamp-step #(read-ledger dir) "next" "land shows the result")
@@ -485,6 +487,7 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
         side   (checkout-side repos cwd)
         branch (current-branch cwd)
         _      (when (= "main" branch) (stop! 1 "error" "this is main; land lands a branch"))
+        by     (by)
         heads  (into {} (for [s core/sides :let [tip (branch-tip (repos s) branch)] :when tip] [s tip]))
         _      (check-worktrees! repos heads cwd branch)
         dir    (swamp-dir repos)
@@ -494,7 +497,7 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
         latest (core/latest-attempt ledger branch heads)
         s      (:submission latest)
         ended  (core/ended-states (:state s))
-        ctx    {:repos repos :cwd cwd :side side :branch branch :heads heads :dir dir :ledger ledger}
+        ctx    {:repos repos :cwd cwd :side side :branch branch :heads heads :dir dir :ledger ledger :by by}
         ;; After a rejection, a side with commits made since the attempt is new work, and the branch
         ;; lands as it is now; with none, the attempt would only repeat.
         held   (and ended

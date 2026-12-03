@@ -151,15 +151,18 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn- terminal? [] (zero? (:exit (p/shell {:in :inherit :continue true} "test" "-t" "0"))))
 
 (defn- who
-  "Works out who is deploying from the environment, or refuses. An empty DEPLOY_BY is unset; one that
-  is empty as an [[engine/by-label]] is refused."
+  "Works out who is deploying from the environment, or refuses. An empty DEPLOY_BY or T3CODE_THREAD_ID
+  is unset; a DEPLOY_BY that is empty as an [[engine/by-label]] is refused, and so is a
+  T3CODE_THREAD_ID that holds whitespace."
   []
   (let [by     (System/getenv "DEPLOY_BY")
         thread (System/getenv "T3CODE_THREAD_ID")]
     (cond
       (and (seq by) (str/blank? by)) (stop! 1 "refused" "DEPLOY_BY is blank; set it to who is deploying")
       (seq by)     {:actor (engine/actor-of by) :label (engine/by-label by)}
-      (seq thread) {:actor "agent" :label (engine/by-label (str "t3 " thread))}
+      (seq thread) (if (re-matches #"\S+" thread)
+                     {:actor "agent" :label (str "t3 " thread)}
+                     (stop! 1 "refused" "T3CODE_THREAD_ID holds whitespace; set DEPLOY_BY"))
       (terminal?)  {:actor "casey" :label "casey"}
       :else        (stop! 1 "refused" "cannot tell who is deploying; set DEPLOY_BY"))))
 
