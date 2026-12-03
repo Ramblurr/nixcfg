@@ -325,8 +325,18 @@
   (let [[plain styled] (agent-text ctx label agent)]
     [(str "by " plain) (str (paint ctx :dim "by ") styled)]))
 
-(defn- detail-shell [ctx lines]
-  (for [line lines] (str "     " (paint ctx :faint "| ") line)))
+(defn- detail-shell
+  "Returns the detail `lines` as `{:detail line}`, those given as `{:command line}` marked `:keep?`: when
+  rows are short, [[render]] cuts the other detail lines first."
+  [ctx lines]
+  (for [line lines]
+    (if (map? line)
+      {:detail (str "     " (paint ctx :faint "| ") (:command line)) :keep? true}
+      {:detail (str "     " (paint ctx :faint "| ") line)})))
+
+(defn- command-lines [ctx command]
+  (map-indexed (fn [i line] {:command (str (if (zero? i) (paint ctx :info "→ ") "  ") (clean line))})
+               (wrap command (- (:w ctx) 10))))
 
 (defn- links-lines [ctx links]
   (for [{:keys [label url]} links]
@@ -338,10 +348,7 @@
                                            (or (ago ctx (:since item)) "?")
                                            (when (:dismissable? item) " · d dismisses")))]
                     (wrap (:why item) (- (:w ctx) 8))
-                    (when (:command item)
-                      (map-indexed (fn [i line]
-                                     (str (if (zero? i) (paint ctx :info "→ ") "  ") (clean line)))
-                                   (wrap (:command item) (- (:w ctx) 10))))
+                    (when (:command item) (command-lines ctx (:command item)))
                     (links-lines ctx (:links item))))))
 
 (defn- needs-block [ctx state ui]
@@ -656,9 +663,7 @@
                     [(paint ctx :dim (str (or (clock "yyyy-MM-dd HH:mm:ss" ui (human/instant (:at e))) "?")
                                           " · " (clean (:kind e)) " · " (clean (:level e))
                                           (when (:by e) (str " · by " (first (agent-text ctx (:by e) nil))))))]
-                    (when (:command e)
-                      (map-indexed (fn [i line] (str (if (zero? i) (paint ctx :info "→ ") "  ") (clean line)))
-                                   (wrap (:command e) (- (:w ctx) 10))))
+                    (when (:command e) (command-lines ctx (:command e)))
                     (links-lines ctx (:links e))))))
 
 (defn- event-line [ctx ui row selected?]
@@ -729,6 +734,38 @@
   (let [lines (mapv #(fit % w) lines)]
     (if (seq lines) (update lines (dec (count lines)) #(width/pad-right % w)) lines)))
 
+(def ^:private gap {:gap true})
+
+(defn- detail-line? [line] (and (map? line) (contains? line :detail)))
+
+(defn- keep-gaps
+  "Returns `lines` with their first `n` gaps as blank lines and the rest dropped."
+  [lines n]
+  (first (reduce (fn [[out left] line]
+                   (cond (not= gap line) [(conj out line) left]
+                         (pos? left)     [(conj out "") (dec left)]
+                         :else           [out left]))
+                 [[] n] lines)))
+
+(defn- trim-details
+  "Returns `lines` with at most `room` detail lines: the lines not marked `:keep?` go from the last up."
+  [lines room]
+  (let [cut (->> (keep-indexed (fn [i line] (when (and (detail-line? line) (not (:keep? line))) i)) lines)
+                 reverse
+                 (take (max 0 (- (count (filter detail-line? lines)) room)))
+                 set)]
+    (vec (keep-indexed (fn [i line] (when-not (cut i) line)) lines))))
+
+(defn- scroll
+  "Returns at most `h` of `lines`: the first, then the rest scrolled just far enough to end at the
+  last detail line."
+  [lines h]
+  (let [last-detail (last (keep-indexed (fn [i line] (when (detail-line? line) i)) lines))
+        end         (max (min h (count lines)) (if last-detail (inc last-detail) 0))]
+    (if (<= end h)
+      (subvec lines 0 end)
+      (into [(first lines)] (subvec lines (- end (dec h)) end)))))
+
 (defn render
   "Returns the lines of the dashboard for `state`, `events`, `ui` and instant `now`: one string per
   row, none wider than the pane. Under staleness every age reads against the stale data's time, so
@@ -746,23 +783,31 @@
                                                   "tower not answering — retrying")))]
                     (repeat (max 0 (- h 5)) "")
                     (footer ctx state ui)) (:w ctx))
-      (let [fixed (vec (concat (top-line ctx state ui now stale-info)
-                               (needs-block ctx state ui)
-                               (health-line ctx state ui now)
-                               [(rule-line ctx)]
-                               (now-block ctx state ui)
-                               [""]
-                               (fleet-block ctx state ui)
-                               [""]))
-            ftr   (footer ctx state ui)
-            rows  (event-rows events ui)
-            plain (vec (remove :divider rows))
-            [sel] (selected :events plain ui)
-            detail-n (if (and sel (:detail? ui) (= :events (:section ui)))
-                       (count (event-detail ctx ui sel)) 0)
-            budget (max 0 (- h (count fixed) (count ftr) 1 detail-n))
-            body  (take (max 0 (- h (count ftr))) (concat fixed (events-block ctx events ui budget)))
-            lines (concat body (repeat (max 0 (- h (count body) (count ftr))) "") ftr)]
+      (let [fixed    (vec (concat (top-line ctx state ui now stale-info)
+                                  (needs-block ctx state ui)
+                                  (health-line ctx state ui now)
+                                  [(rule-line ctx)]
+                                  (now-block ctx state ui)
+                                  [gap]
+                                  (fleet-block ctx state ui)
+                                  [gap]))
+            ftr      (footer ctx state ui)
+            avail    (max 1 (- h (count ftr)))
+            [sel]    (selected :events (vec (remove :divider (event-rows events ui))) ui)
+            ev-open? (boolean (and sel (:detail? ui) (= :events (:section ui))))
+            opened   (concat (filter detail-line? fixed) (when ev-open? (event-detail ctx ui sel)))
+            plain    (count (remove #(or (detail-line? %) (= gap %)) fixed))
+            spare    (- avail plain 1 (if ev-open? 1 0))
+            gaps     (max 0 (min (count (filter #{gap} fixed)) (- spare (count opened))))
+            room     (- spare gaps)
+            shown    (max (count (filter :keep? opened)) (min (count opened) room))
+            budget   (max (if ev-open? 1 0) (- avail plain gaps 1 shown))
+            body     (-> (keep-gaps fixed gaps)
+                         (into (events-block ctx events ui budget))
+                         (trim-details room)
+                         (scroll avail))
+            body     (mapv #(if (detail-line? %) (:detail %) %) body)
+            lines    (concat body (repeat (- avail (count body)) "") ftr)]
         (finish lines (:w ctx))))))
 
 (defn render-string

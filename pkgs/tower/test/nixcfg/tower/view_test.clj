@@ -257,3 +257,31 @@
           [hi hc] (position lines " dewey")
           below   (mapv #(position lines (str " ↳" %)) ["immich-home" "opencloud-home"])]
       (is (= [[(inc hi) hc] [(+ 2 hi) hc]] below) (str size)))))
+
+(defn- quine-hold-event [world]
+  (some #(when (re-matches #"hold/quine/.*/held" (:id %)) %) (:events world)))
+
+(deftest at-80x24-an-open-event-detail-shows-its-row-and-its-command
+  (let [e    (quine-hold-event needs)
+        ui   (assoc base-ui :size [80 24] :section :events :filter :problems :paused? true
+                    :sel {:events (:id e)} :detail? true)
+        text (trimmed (plain needs ui (now-of needs 4)))]
+    (is (= [(golden "needs-you-event-detail-80x24" text) true true]
+           [text (str/includes? text (:command e))
+            (boolean (some #(re-find #"^▸ .*quine +held:" %) (str/split-lines text)))]))))
+
+(deftest at-80x24-an-open-needs-detail-keeps-the-fleet-and-the-log
+  (let [held (some #(when (= "held" (:rule %)) %) (get-in needs [:state :needs-you]))
+        ui   (assoc base-ui :size [80 24] :section :needs :detail? true :sel {:needs (:id held)})
+        text (plain needs ui (now-of needs 4))]
+    (is (= [true true true]
+           [(str/includes? text "deploy release quine") (str/includes? text " ludwig") (str/includes? text " EVENTS")]))))
+
+(deftest when-the-fixed-rows-overflow-the-screen-scrolls-to-the-open-detail
+  (let [e     (quine-hold-event needs)
+        ui    (assoc base-ui :size [80 16] :section :events :filter :problems :paused? true
+                     :sel {:events (:id e)} :detail? true)
+        lines (str/split-lines (plain needs ui (now-of needs 4)))]
+    (is (= [16 true true]
+           [(count lines) (str/starts-with? (first lines) " TOWER")
+            (boolean (some #(str/includes? % (:command e)) lines))]))))
