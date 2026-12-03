@@ -6,16 +6,16 @@
   ▸ ⠋ 20261203-agents-global-rules  by claude · elapsed 8s
       start ✓ 1s › rebase ✓ 0s › pin ✓ 0s › lint ✓ 1s › [nixbot ⠋ 7s] › promote
 
- FLEET   22 machines, alphabetical · ↳ guest · ✓age of last deploy · ↓n behind main · ↻ reboot pending
- ▸✓ addams              1h ↓5  ✓ debord              2h ↓7  ✓ ↳ward              3h ↓15  · dewey
-  · ↳immich-home               ✓ ↳opencloud-home    9h ↓32  ✓ james              5h ↓27  · ludwig
-  · mali                       · mootforge                  · ↳anvil                     · ↳cinder
-  · octoprint                  ✓ peirce              2h ↓7  ✓ quine                 25m  · thingstead
-  · ↳homestead                 · ↳outstead                  ✓ ↳workstead         5h ↓23  · thinkpad1
-  ✓ witt               8h ↓30  · wyoming-satellite-bedroom
+ FLEET   22 machines, alphabetical · ↳ guest · ✓ age of last deploy · ↓n behind main · ↻ reboot pending
+ ▸✓ addams              1h ↓5  · ludwig                     ✓ quine                 25m  · wyoming-satellite-bedroom
+  ✓ debord              2h ↓7  · mali                       · thingstead
+  ✓ ↳ward              3h ↓15  · mootforge                  · ↳homestead
+  · dewey                      · ↳anvil                     · ↳outstead
+  · ↳immich-home               · ↳cinder                    ✓ ↳workstead         5h ↓23
+  ✓ ↳opencloud-home    9h ↓32  · octoprint                  · thinkpad1
+  ✓ james              5h ↓27  ✓ peirce              2h ↓7  ✓ witt               8h ↓30
 
  EVENTS   filter: all
-  16:19:29  deploy quine                          switch succeeded in 7 s  43m ago
   ━━ since you last looked · 19 new ━━━━━━━━━━━━━━━━━━━━━━━━
   16:24:13  land   20261203-cruft-land            landed  38m ago
   16:24:26  land   20261203-hindsight-antigravit… submitted by claude  38m ago

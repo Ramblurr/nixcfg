@@ -247,3 +247,13 @@
         text (fn [section] (plain needs (assoc ui :section section) (now-of needs 4)))]
     (is (= [true false]
            [(str/includes? (text :needs) "land-queue freeze") (str/includes? (text :fleet) "land-queue freeze")]))))
+
+(defn- position [lines word]
+  (first (keep-indexed (fn [i line] (when-let [col (str/index-of line word)] [i col])) lines)))
+
+(deftest guests-sit-in-the-column-under-their-host
+  (doseq [size [[120 40] [80 24]]]
+    (let [lines (str/split-lines (plain calm (assoc base-ui :size size) (now-of calm 4)))
+          [hi hc] (position lines " dewey")
+          below   (mapv #(position lines (str " ↳" %)) ["immich-home" "opencloud-home"])]
+      (is (= [[(inc hi) hc] [(+ 2 hi) hc]] below) (str size)))))

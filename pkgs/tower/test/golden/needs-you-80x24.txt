@@ -8,15 +8,15 @@
    ⏸ queue paused: frozen · frozen for maintenance
    nothing in flight
 
- FLEET   22 machines, alphabetical · ↳ guest · ✓age of last deploy · ↓n behind m
- ▸✓ addams          54m ↓5  ✓ debord           2h ↓7  ✓ ↳ward           3h ↓15
-  · dewey                   · ↳immich-home            ✓ ↳opencloud-home 8h ↓32
-  ✓ james           5h ↓27  · ludwig                  · mali
-  · mootforge               · ↳anvil                  · ↳cinder
-  · octoprint               ✓ peirce           1h ↓7  ✗ quine             HELD
-  · thingstead              · ↳homestead              · ↳outstead
-  ✓ ↳workstead      5h ↓23  · thinkpad1               ✓ witt            8h ↓30
-  · wyoming-satellite-bed…
+ FLEET   22 machines, alphabetical · ↳ guest · ✓ age of last deploy · ↓n behind
+ ▸✓ addams          54m ↓5  · mali                    · thingstead
+  ✓ debord           2h ↓7  · mootforge               · ↳homestead
+  ✓ ↳ward           3h ↓15  · ↳anvil                  · ↳outstead
+  · dewey                   · ↳cinder                 ✓ ↳workstead      5h ↓23
+  · ↳immich-home            · octoprint               · thinkpad1
+  ✓ ↳opencloud-home 8h ↓32  ✓ peirce           1h ↓7  ✓ witt            8h ↓30
+  ✓ james           5h ↓27  ✗ quine             HELD  · wyoming-satellite-bed…
+  · ludwig
 
  EVENTS   filter: all
 ▸ 16:45:00  sweep  sweep                sweep succeeded

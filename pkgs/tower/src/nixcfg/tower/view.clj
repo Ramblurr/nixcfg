@@ -615,15 +615,38 @@
                         (links-lines ctx [{:label (str "t3: " (clean (get-in last [:agent :title])))
                                            :url   (get-in last [:agent :url])}])))))))
 
+(defn fleet-columns
+  "Returns `machines`, in screen order, as at most `cols` columns of the fewest rows that keep each host
+  and its guests in one column, so guests sit under their host. Columns are read top to bottom, left to
+  right, so the order stays alphabetical."
+  [machines cols]
+  (let [groups (reduce (fn [gs m] (if (and (:host m) (seq gs)) (conj (pop gs) (conj (peek gs) m)) (conj gs [m])))
+                       [] machines)
+        pack   (fn [height]
+                 (reduce (fn [columns g]
+                           (if (and (seq columns) (<= (+ (count (peek columns)) (count g)) height))
+                             (conj (pop columns) (into (peek columns) g))
+                             (conj columns g)))
+                         [] groups))]
+    (loop [height (max 1 (long (Math/ceil (/ (count machines) (double cols)))))]
+      (let [columns (pack height)]
+        (if (or (and (<= (count columns) cols) (every? #(<= (count %) height) columns))
+                (>= height (count machines)))
+          columns
+          (recur (inc height)))))))
+
 (defn- fleet-block [ctx state ui]
   (let [machines (fleet-items state)
         [sel]    (selected :fleet machines ui)
         cols     (max 1 (min 4 (quot (dec (:w ctx)) 26)))
         cell-w   (max 18 (quot (- (:w ctx) 2) cols))
-        cells    (map #(fleet-cell ctx ui % (dec cell-w) (= % sel)) machines)
-        rows     (partition-all cols cells)]
+        columns  (mapv (fn [column] (mapv #(fleet-cell ctx ui % (dec cell-w) (= % sel)) column))
+                       (fleet-columns machines cols))
+        blank    (pad "" (dec cell-w))
+        rows     (for [r (range (reduce max 0 (map count columns)))]
+                   (map #(get % r blank) columns))]
     (vec (concat [(header ctx ui "FLEET" :fleet (str (count machines) " machines, alphabetical")
-                          "↳ guest" "✓age of last deploy" "↓n behind main" "↻ reboot pending")]
+                          "↳ guest" "✓ age of last deploy" "↓n behind main" "↻ reboot pending")]
                  (for [row rows] (str " " (str/join " " row)))
                  (when (and sel (:detail? ui) (= :fleet (:section ui))) (fleet-detail ctx ui sel))))))
 

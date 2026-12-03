@@ -6,15 +6,15 @@
   ▸ ⠋ 20261203-agents-global-rules  by claude · elapsed 8s
       start ✓ › rebase ✓ › pin ✓ › lint ✓ › [nixbot ⠋ 7s] › promote
 
- FLEET   22 machines, alphabetical · ↳ guest · ✓age of last deploy · ↓n behind m
- ▸✓ addams           1h ↓5  ✓ debord           2h ↓7  ✓ ↳ward           3h ↓15
-  · dewey                   · ↳immich-home            ✓ ↳opencloud-home 9h ↓32
-  ✓ james           5h ↓27  · ludwig                  · mali
-  · mootforge               · ↳anvil                  · ↳cinder
-  · octoprint               ✓ peirce           2h ↓7  ✓ quine              25m
-  · thingstead              · ↳homestead              · ↳outstead
-  ✓ ↳workstead      5h ↓23  · thinkpad1               ✓ witt            8h ↓30
-  · wyoming-satellite-bed…
+ FLEET   22 machines, alphabetical · ↳ guest · ✓ age of last deploy · ↓n behind
+ ▸✓ addams           1h ↓5  · mali                    · thingstead
+  ✓ debord           2h ↓7  · mootforge               · ↳homestead
+  ✓ ↳ward           3h ↓15  · ↳anvil                  · ↳outstead
+  · dewey                   · ↳cinder                 ✓ ↳workstead      5h ↓23
+  · ↳immich-home            · octoprint               · thinkpad1
+  ✓ ↳opencloud-home 9h ↓32  ✓ peirce           2h ↓7  ✓ witt            8h ↓30
+  ✓ james           5h ↓27  ✓ quine              25m  · wyoming-satellite-bed…
+  · ludwig
 
  EVENTS   filter: all
   17:02:21  land   20261203-agents-glo… rebase passed

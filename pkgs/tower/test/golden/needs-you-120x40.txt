@@ -8,16 +8,16 @@
    ⏸ queue paused: frozen · frozen for maintenance
    nothing in flight
 
- FLEET   22 machines, alphabetical · ↳ guest · ✓age of last deploy · ↓n behind main · ↻ reboot pending
- ▸✓ addams             54m ↓5  ✓ debord              2h ↓7  ✓ ↳ward              3h ↓15  · dewey
-  · ↳immich-home               ✓ ↳opencloud-home    8h ↓32  ✓ james              5h ↓27  · ludwig
-  · mali                       · mootforge                  · ↳anvil                     · ↳cinder
-  · octoprint                  ✓ peirce              1h ↓7  ✗ quine                HELD  · thingstead
-  · ↳homestead                 · ↳outstead                  ✓ ↳workstead         5h ↓23  · thinkpad1
-  ✓ witt               8h ↓30  · wyoming-satellite-bedroom
+ FLEET   22 machines, alphabetical · ↳ guest · ✓ age of last deploy · ↓n behind main · ↻ reboot pending
+ ▸✓ addams             54m ↓5  · ludwig                     ✗ quine                HELD  · wyoming-satellite-bedroom
+  ✓ debord              2h ↓7  · mali                       · thingstead
+  ✓ ↳ward              3h ↓15  · mootforge                  · ↳homestead
+  · dewey                      · ↳anvil                     · ↳outstead
+  · ↳immich-home               · ↳cinder                    ✓ ↳workstead         5h ↓23
+  ✓ ↳opencloud-home    8h ↓32  · octoprint                  · thinkpad1
+  ✓ james              5h ↓27  ✓ peirce              1h ↓7  ✓ witt               8h ↓30
 
  EVENTS   filter: all
-  16:18:17  land   20261203-cruft-land            landing, attempt 1  30m ago
   16:19:21  deploy quine                          switch started  29m ago
   16:19:29  deploy quine                          switch succeeded in 7 s  29m ago
   ━━ since you last looked · 15 new ━━━━━━━━━━━━━━━━━━━━━━━━

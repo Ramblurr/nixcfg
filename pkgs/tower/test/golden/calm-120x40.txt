@@ -5,16 +5,16 @@
  IN FLIGHT
    nothing in flight
 
- FLEET   22 machines, alphabetical · ↳ guest · ✓age of last deploy · ↓n behind main · ↻ reboot pending
- ▸✓ addams             54m ↓5  ✓ debord              2h ↓7  ✓ ↳ward              3h ↓15  · dewey
-  · ↳immich-home               ✓ ↳opencloud-home    8h ↓32  ✓ james              5h ↓27  · ludwig
-  · mali                       · mootforge                  · ↳anvil                     · ↳cinder
-  · octoprint                  ✓ peirce              1h ↓7  ✓ quine                 11m  · thingstead
-  · ↳homestead                 · ↳outstead                  ✓ ↳workstead         5h ↓23  · thinkpad1
-  ✓ witt               8h ↓30  · wyoming-satellite-bedroom
+ FLEET   22 machines, alphabetical · ↳ guest · ✓ age of last deploy · ↓n behind main · ↻ reboot pending
+ ▸✓ addams             54m ↓5  · ludwig                     ✓ quine                 11m  · wyoming-satellite-bedroom
+  ✓ debord              2h ↓7  · mali                       · thingstead
+  ✓ ↳ward              3h ↓15  · mootforge                  · ↳homestead
+  · dewey                      · ↳anvil                     · ↳outstead
+  · ↳immich-home               · ↳cinder                    ✓ ↳workstead         5h ↓23
+  ✓ ↳opencloud-home    8h ↓32  · octoprint                  · thinkpad1
+  ✓ james              5h ↓27  ✓ peirce              1h ↓7  ✓ witt               8h ↓30
 
  EVENTS   filter: all
-  16:12:48  land   20261203-hindsight-antigravit… submitted by claude  35m ago
   16:12:50  land   20261203-hindsight-antigravit… landing, attempt 1  35m ago
   16:15:00  sweep  sweep                          sweep succeeded  33m ago
   16:17:16  land   20261203-cruft-land            submitted by claude  31m ago
