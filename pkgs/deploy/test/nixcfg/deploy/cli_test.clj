@@ -3439,6 +3439,26 @@
                  [(:outcome record) (:error record)]))
           (is (booted-again? record "t-peirce") (pr-str (:systems record))))))))
 
+(deftest holds-the-machine-until-the-reboot-has-verified-its-new-boot
+  (let [{:keys [w]} (world-with)
+        _      (spit (str (fs/path w "m" "t-peirce" "on-boot")) "touch $W/hold-units\n")
+        reboot (world/start w (into ["reboot" "t-peirce"] direct) :env as-agent)]
+    (while (and (not (fs/exists? (fs/path w "units-held"))) (.isAlive (:proc reboot))) (Thread/sleep 100))
+    (let [{:keys [exit lines]} (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent)]
+      (is (= 75 exit) (str/join "\n" lines))
+      (is (re-matches #"t-peirce is busy: run \S+ reboots it" (str (line lines "error"))) (str/join "\n" lines)))
+    (is (not (fs/exists? (fs/path w "activations"))) "the switch activated nothing")
+    (spit (str (fs/path w "release-units")) "")
+    (is (= 0 (:exit @reboot)) (:out @reboot))
+    (is (= 0 (:exit (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent))) "the reboot let go of the machine")))
+
+(deftest a-reboot-that-never-let-go-lapses
+  (let [{:keys [w]} (world-with)]
+    (fs/create-dirs (fs/path w "m" "t-peirce" "deploy"))
+    (spit (str (fs/path w "m" "t-peirce" "deploy" "reboot")) (str "r0 " (- (quot (System/currentTimeMillis) 1000) 1) "\n"))
+    (let [{:keys [exit lines]} (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent)]
+      (is (= 0 exit) (str/join "\n" lines)))))
+
 (deftest records-unknown-when-the-machine-does-not-come-back
   (let [{:keys [w]} (world-with)]
     (spit (str (fs/path w "m" "t-peirce" "stays-down")) "")

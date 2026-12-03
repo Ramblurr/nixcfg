@@ -349,6 +349,20 @@
   lock. It is on disk on every host, so that a fence outlives a reboot of the machine."
   (str fence-dir "fence"))
 
+(def ^:private reboot-file
+  "The host reboot that holds the machine until it has verified the new boot, as `<run id> <until>`,
+  `<until>` in seconds since the epoch on the machine. Written and read under the activation lock, on
+  disk so that it outlives the reboot. A reboot that never removes it lets go at `<until>`."
+  (str fence-dir "reboot"))
+
+(def ^:private reboot-held
+  "Shell that, under the activation lock, says `held-by=<run id>` and exits while a host reboot holds
+  the machine."
+  (str "if [ -e " reboot-file " ] && read -r held_by held_until < " reboot-file
+       " && [ \"$(date +%s)\" -lt \"$held_until\" ]; then echo \"held-by=$held_by\"; exit 0; fi\n"))
+
+(defn- held-by [out] (second (re-find #"(?m)^held-by=(\S+)$" (str out))))
+
 (defn- fence-check
   "Returns shell that, under the activation lock, sets $fence to whether run `id` is fenced: `yes`, `no`,
   or `unreadable` when the fence file exists and cannot be read."
@@ -605,7 +619,7 @@
   (let [rec   (update! assoc :reached "activate")
         start (remote/now-ms)
         {:keys [out err exit dispatched?]}
-        (remote/run conn (str lock (fenced-script (:id rec)) "systemd-run --unit=" unit
+        (remote/run conn (str lock (fenced-script (:id rec)) reboot-held "systemd-run --unit=" unit
                               " --property=Type=oneshot --property=RemainAfterExit=yes"
                               " --property=StandardOutput=journal --property=StandardError=journal"
                               " --setenv=PATH --no-block --description=" (q (description rec))
@@ -624,6 +638,8 @@
                 {:disposition "fenced"})
           (= "fence-unreadable" (str/trim out))
           (fail "failed-before-activation" (str "cannot read the fence on " (:machine conn)))
+          (held-by out)
+          (fail "failed-before-activation" (str (:machine conn) " is busy: run " (held-by out) " reboots it") {:exit 75})
           (and (re-find #"submitted=[1-9]" out) (str/includes? err "already"))
           (fail "failed-before-activation" (str (:machine conn) " is busy: " (str/trim err)) {:exit 75}))
     (reset! watching (:machine conn))
@@ -917,15 +933,19 @@
       (let [props (parse-props out)] [(not-empty (props "boot")) (not-empty (props "state"))]))))
 
 (defn- submit-reboot!
-  "Asks systemd on the machine to reboot, under the activation lock, unless run `id` is fenced or an
-  activation unit is loaded. Sets `activation` to `:submitted` just before the reboot may be asked for.
-  Throws when it was not."
+  "Asks systemd on the machine to reboot, under the activation lock, unless run `id` is fenced, an
+  activation unit is loaded or another reboot holds it. First writes the [[reboot-file]] for run `id`,
+  to hold the machine through the reboot and its verify. Sets `activation` to `:submitted` just before
+  the reboot may be asked for. Throws when it was not."
   [conn id {:keys [interrupts]} activation]
   (let [machine (:machine conn)
+        hold-s  (+ (quot (+ reboot-ms settle-ms) 1000) 300)
         {:keys [out err exit dispatched?]}
-        (remote/run conn (str lock (fenced-script id)
+        (remote/run conn (str lock (fenced-script id) reboot-held
                               "[ \"$(systemctl show -p LoadState --value " unit ")\" = not-found ] || { echo busy; exit 0; }\n"
-                              "systemctl reboot --no-block\necho rebooting=$?")
+                              "mkdir -p " fence-dir " && printf '%s %s\\n' " (q id) " \"$(($(date +%s) + " hold-s "))\" > " reboot-file
+                              " && sync " reboot-file " || { echo hold-failed; exit 0; }\n"
+                              "systemctl reboot --no-block; r=$?; [ $r = 0 ] || rm -f " reboot-file "\necho rebooting=$r")
                     {:give-up? #(pos? @interrupts) :dispatch! #(reset! activation :submitted)})
         said (str/trim (str out))
         why  #(or (last (str/split-lines (str/trim (str err)))) (str "exit " exit))]
@@ -939,6 +959,10 @@
           (fail "failed-before-activation" (str "cannot read the fence on " machine))
           (= "busy" said)
           (fail "failed-before-activation" (str machine " is busy: an activation is loaded") {:exit 75})
+          (held-by said)
+          (fail "failed-before-activation" (str machine " is busy: run " (held-by said) " reboots it") {:exit 75})
+          (= "hold-failed" said)
+          (fail "failed-before-activation" (str "cannot write " reboot-file " on " machine))
           (re-find #"rebooting=[1-9]" said)
           (fail "failed-before-activation" (str "systemctl reboot failed on " machine ": " (why))))))
 
@@ -965,9 +989,18 @@
             :else (do (Thread/sleep 2000) (recur seen)))))
       (finally (reset! watching nil)))))
 
+(defn- let-go!
+  "Removes the [[reboot-file]] of run `id`, under the activation lock. One that cannot be removed lets
+  go on its own."
+  [conn id]
+  (remote/run conn (str lock "if [ -e " reboot-file " ] && read -r held_by held_until < " reboot-file
+                        " && [ \"$held_by\" = " (q id) " ]; then rm -f " reboot-file "; fi")
+              {:once? true}))
+
 (defn- reboot-host!
   "Reboots host `target`'s machine and verifies its new boot, once it is [[booted]]. Records the new
-  boot's id as soon as the machine answers on it. Refuses the machine this runs on."
+  boot's id as soon as the machine answers on it, and holds the machine until the verify ends. Refuses
+  the machine this runs on."
   [conn target {:keys [say] :as io} update! activation]
   (let [machine (:machine conn)]
     (when (:local? conn)
@@ -983,10 +1016,12 @@
                                  (reset! activation :ended)
                                  (update! assoc-in [:systems :after] {:bootId boot})
                                  (say "activate" (str "back on a new boot in " (seconds start)))))]
-        (when-not (booted state)
-          (fail "failed" (str machine " runs a new boot that had not finished starting within " (quot reboot-ms 1000) " s"
-                              ": " (or state "unknown"))))
-        (verify! conn target "reboot" before {} [] io update!)))))
+        (try
+          (when-not (booted state)
+            (fail "failed" (str machine " runs a new boot that had not finished starting within " (quot reboot-ms 1000) " s"
+                                ": " (or state "unknown"))))
+          (verify! conn target "reboot" before {} [] io update!)
+          (finally (let-go! conn (:id rec))))))))
 
 (defn- refuse-missing-system!
   "Refuses a host rollback to a system its machine no longer has."
