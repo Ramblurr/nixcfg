@@ -920,14 +920,15 @@
       (let [props (parse-props out)] [(not-empty (props "boot")) (not-empty (props "state"))]))))
 
 (defn- submit-reboot!
-  "Asks systemd on the machine to reboot, under the activation lock, unless run `id` is fenced or an
-  activation unit is loaded. Sets `activation` to `:submitted` just before the reboot may be asked
-  for. Throws when it was not."
-  [conn id {:keys [interrupts]} activation]
+  "Asks systemd on the machine to reboot, under the activation lock, unless run `id` is fenced, an
+  activation unit is loaded or the machine no longer runs boot `old`, the one the run read before. Sets
+  `activation` to `:submitted` just before the reboot may be asked for. Throws when it was not."
+  [conn id old {:keys [interrupts]} activation]
   (let [machine (:machine conn)
         {:keys [out err exit dispatched?]}
         (remote/run conn (str lock (fenced-script id)
                               "[ \"$(systemctl show -p LoadState --value " unit ")\" = not-found ] || { echo busy; exit 0; }\n"
+                              "b=$(cat " boot-id-file ") && [ \"$b\" = " (q old) " ] || { echo \"boot=$b\"; exit 0; }\n"
                               "systemctl reboot --no-block; echo rebooting=$?")
                     {:give-up? #(pos? @interrupts) :dispatch! #(reset! activation :submitted)})
         said (str/trim (str out))
@@ -942,6 +943,8 @@
           (fail "failed-before-activation" (str "cannot read the fence on " machine))
           (= "busy" said)
           (fail "failed-before-activation" (str machine " is busy: an activation is loaded") {:exit 75})
+          (str/starts-with? said "boot=")
+          (fail "failed-before-activation" (str machine " booted again since its boot id " old " was read; nothing was rebooted"))
           (re-find #"rebooting=[1-9]" said)
           (fail "failed-before-activation" (str "systemctl reboot failed on " machine ": " (why))))))
 
@@ -979,7 +982,9 @@
     (let [before (snapshot conn target nil)
           rec    (update! assoc :systems {:before (boot-facts target before)} :reached "activate")
           start  (remote/now-ms)]
-      (submit-reboot! conn (:id rec) io activation)
+      (when-not (:boot-id before)
+        (fail "failed-before-activation" (str "cannot read the boot id of " machine)))
+      (submit-reboot! conn (:id rec) (:boot-id before) io activation)
       (say "activate" (str "rebooting " machine))
       (let [state (await-boot! conn (:boot-id before) start io
                                (fn [boot]

@@ -3574,3 +3574,24 @@
     (let [{:keys [exit lines]} (world/deploy w ["--direct" "collect" "t-peirce"] :env as-agent)]
       (is (= 0 exit) (str/join "\n" lines))
       (is (= {:id "r1" :action "reboot" :outcome "unknown"} (select-keys (first (world/records w)) [:id :action :outcome]))))))
+
+(deftest refuses-a-reboot-whose-boot-id-it-cannot-read
+  (let [{:keys [w]} (world-with)
+        boot-id (fs/path w "m" "t-peirce" "boot_id")]
+    (fs/delete boot-id)
+    (let [{:keys [exit lines]} (world/deploy w (into ["reboot" "t-peirce"] direct) :env as-agent :reboot-ms 4000)
+          [record] (world/records w)]
+      (is (= 1 exit) (str/join "\n" lines))
+      (is (= ["failed-before-activation" "cannot read the boot id of t-peirce"] [(:outcome record) (:error record)]))
+      (is (not (fs/exists? boot-id)) "nothing rebooted"))))
+
+(deftest refuses-a-reboot-when-the-machine-booted-again-since-its-boot-id-was-read
+  (let [{:keys [w]} (world-with)
+        m (fs/path w "m" "t-peirce")]
+    (spit (str (fs/path m "units-hook")) "rm $W/m/t-peirce/units-hook; echo boot-t-peirce-2 > $W/m/t-peirce/boot_id\n")
+    (let [{:keys [exit lines]} (world/deploy w (into ["reboot" "t-peirce"] direct) :env as-agent :reboot-ms 4000)
+          [record] (world/records w)]
+      (is (= 1 exit) (str/join "\n" lines))
+      (is (= ["failed-before-activation" "t-peirce booted again since its boot id boot-t-peirce was read; nothing was rebooted"]
+             [(:outcome record) (:error record)]))
+      (is (= "boot-t-peirce-2" (str/trim (slurp (str (fs/path m "boot_id"))))) "nothing rebooted"))))
