@@ -7,10 +7,10 @@ reopening SYN from drawing a reset. Apply after 01-forward-timewait-syn.patch.
 Drop this patch once tailscale.com pins a gVisor that contains the change.
 
 diff --git a/pkg/tcpip/transport/tcp/connect.go b/pkg/tcpip/transport/tcp/connect.go
-index dd4f7ef1508..20acfb6efa7 100644
+index 9b46685de9c..73c62d96b1b 100644
 --- a/pkg/tcpip/transport/tcp/connect.go
 +++ b/pkg/tcpip/transport/tcp/connect.go
-@@ -1162,8 +1162,9 @@ func (e *Endpoint) transitionToStateCloseLocked() {
+@@ -1175,8 +1175,9 @@ func (e *Endpoint) transitionToStateCloseLocked() {
  // tryDeliverSegmentFromClosedEndpoint attempts to deliver the parsed
  // segment to any other endpoint other than the current one. This is called
  // only when the endpoint is in StateClose and we want to deliver the segment
@@ -22,7 +22,7 @@ index dd4f7ef1508..20acfb6efa7 100644
  	ep := e.stack.FindTransportEndpoint(e.NetProto, e.TransProto, e.TransportEndpointInfo.ID, s.pkt.NICID)
  	if ep == nil && e.NetProto == header.IPv6ProtocolNumber && e.TransportEndpointInfo.ID.LocalAddress.To4() != (tcpip.Address{}) {
  		// Dual-stack socket, try IPv4.
-@@ -1175,6 +1176,9 @@ func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
+@@ -1188,6 +1189,9 @@ func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
  		)
  	}
  	if ep == nil {
@@ -32,7 +32,7 @@ index dd4f7ef1508..20acfb6efa7 100644
  		if !s.flags.Contains(header.TCPFlagRst) {
  			replyWithReset(e.stack, s, stack.DefaultTOS, tcpip.UseDefaultIPv4TTL, tcpip.UseDefaultIPv6HopLimit)
  		}
-@@ -1196,13 +1200,21 @@ func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
+@@ -1209,13 +1213,21 @@ func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
  //
  // +checklocksexclude:e.segmentQueue.mu
  func (e *Endpoint) drainClosingSegmentQueue() {
@@ -55,16 +55,16 @@ index dd4f7ef1508..20acfb6efa7 100644
  		s.DecRef()
  	}
  }
-@@ -1528,6 +1540,8 @@ func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()
- 					tcpEP := listenEP.(*Endpoint)
- 					if EndpointState(tcpEP.State()) == StateListen {
- 						reuseTW = func() {
+@@ -1541,6 +1553,8 @@ func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()
+ 							// enqueueSegment takes its own reference on
+ 							// success, so drop ours regardless of outcome.
+ 							defer s.DecRef()
 +							e.drainClosingSegmentQueue()
 +							e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
  							if !tcpEP.enqueueSegment(s) {
  								return
  							}
-@@ -1549,6 +1563,7 @@ func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()
+@@ -1561,6 +1575,7 @@ func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()
  			// for the rest of the TIME-WAIT period.
  			if handler := e.stack.TransportProtocolDefaultHandler(info.TransProto); handler != nil {
  				reuseTW = func() {
@@ -72,7 +72,7 @@ index dd4f7ef1508..20acfb6efa7 100644
  					if !handler(s.id, s.pkt) {
  						// Mirror the normal (non-TIME-WAIT) delivery path in
  						// nic.DeliverTransportPacket: a default handler that
-@@ -1557,8 +1572,10 @@ func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()
+@@ -1569,8 +1584,10 @@ func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()
  						if !s.flags.Contains(header.TCPFlagRst) {
  							replyWithReset(e.stack, s, stack.DefaultTOS, tcpip.UseDefaultIPv4TTL, tcpip.UseDefaultIPv6HopLimit)
  						}
@@ -84,10 +84,10 @@ index dd4f7ef1508..20acfb6efa7 100644
  				// We explicitly do not DecRef the segment as it's still valid and
  				// being reflected to the default handler.
 diff --git a/pkg/tcpip/transport/tcp/dispatcher.go b/pkg/tcpip/transport/tcp/dispatcher.go
-index d138e3b8da9..604f72b95b5 100644
+index fbfab4a8a64..58483b90d55 100644
 --- a/pkg/tcpip/transport/tcp/dispatcher.go
 +++ b/pkg/tcpip/transport/tcp/dispatcher.go
-@@ -266,8 +266,6 @@ func handleTimeWait(ep *Endpoint) {
+@@ -261,8 +261,6 @@ func handleTimeWait(ep *Endpoint) {
  	if reuseTW != nil {
  		ep.transitionToStateCloseLocked()
  		ep.mu.Unlock()
