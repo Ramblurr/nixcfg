@@ -100,6 +100,14 @@
             :build  (:build l)
             :view   (dissoc l :stages :build)}))))
 
+(deftest recorded-landing-mid-nixbot
+  (let [l (derive/landing (fixtures/snapshot "landing"))]
+    (is (= {:id      "20261203-agents-global-rules" :branch "agents-global-rules" :attempt 1 :build nil
+            :stages  [["start" "ok"] ["rebase" "ok"] ["pin" "ok"] ["lint" "ok"] ["nixbot" "running"]
+                      ["promote" "pending"]]}
+           (-> (select-keys l [:id :branch :attempt :build])
+               (assoc :stages (mapv (juxt :stage :status) (:stages l))))))))
+
 (def ^:private log-lines
   ["2026-12-03T16:36:57.862Z [INF] model·method·run·deploy-quine·deploy: deploy: log: /home/x/data/log"
    "2026-12-03T16:36:57.970Z [INF] model·method·run·deploy-quine·deploy: run       20261203T163657Z-quine-935b"

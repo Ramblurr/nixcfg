@@ -142,7 +142,8 @@
   "Reads the land runner's status."
   [url]
   (let [s (http-json! {:method :get :uri (str url "/status")})]
-    (-> (select-keys s [:state :detail :current :held? :generation])
+    (-> (select-keys s [:state :detail :held? :generation])
+        (assoc :current (some-> (:current s) (select-keys [:id :kind])))
         (assoc :lastRun (some-> (:last-run s) (select-keys [:at :exit]) (assoc :id (get-in s [:last-run :input :id])))))))
 
 (defn- git! [repo & args]

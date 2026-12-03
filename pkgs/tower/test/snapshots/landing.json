@@ -1,0 +1,4435 @@
+{
+  "ledger": {
+    "queue": {
+      "public": {
+        "landed": "388a4e62155d0d64ccf9fe3ad0a0fcea8d90421a",
+        "pushed": "388a4e62155d0d64ccf9fe3ad0a0fcea8d90421a"
+      },
+      "private": {
+        "landed": "702657255fa4ebbb80fccd8e918b47191e5114b6",
+        "pushed": "702657255fa4ebbb80fccd8e918b47191e5114b6"
+      },
+      "intent": null,
+      "paused": null
+    },
+    "submissions": [
+      {
+        "landed": {
+          "public": "f1bb93579a14465d18314e5dcb8a9ec7ce8d3c95",
+          "private": "8e17df4c891e4eec22ad63a61c3ca197ec630e1d"
+        },
+        "private": {
+          "branch": "deploy-targets",
+          "count": 1
+        },
+        "attempts": 1,
+        "public": {
+          "branch": "deploy-targets",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-02T10:47:30.200Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-02T10:47:33.147Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 54f56e34-32cc-4b13-bb2c-d212414b134a"
+          },
+          {
+            "at": "2026-12-02T10:52:52.349Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 494,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/494"
+        },
+        "reason": "Landed public f1bb93579a14, private 8e17df4c891e.",
+        "runId": "54f56e34-32cc-4b13-bb2c-d212414b134a",
+        "id": "20261202-deploy-targets",
+        "kind": "land",
+        "submittedAt": "2026-12-02T10:47:30.200Z",
+        "by": "claude",
+        "finishedAt": "2026-12-02T10:52:52.502Z"
+      },
+      {
+        "landed": {
+          "public": "f1bb93579a14465d18314e5dcb8a9ec7ce8d3c95",
+          "private": "ebae665e3e444d51f33b5f4d21019d420366b405"
+        },
+        "private": {
+          "branch": "deploy-unit-regressions",
+          "count": 5
+        },
+        "attempts": 1,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-02T11:21:23.354Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-02T11:21:24.464Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 2fbeb9eb-7cdf-4ece-aabc-bd243a91349c"
+          },
+          {
+            "at": "2026-12-02T11:28:35.435Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 495,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/495"
+        },
+        "reason": "Landed public f1bb93579a14, private ebae665e3e44.",
+        "runId": "2fbeb9eb-7cdf-4ece-aabc-bd243a91349c",
+        "id": "20261202-deploy-unit-regressions",
+        "kind": "land",
+        "submittedAt": "2026-12-02T11:21:23.354Z",
+        "by": "claude",
+        "finishedAt": "2026-12-02T11:28:36.135Z"
+      },
+      {
+        "landed": {
+          "public": "68a9c49455e7f5ced4d428637e1302edfa14b67e",
+          "private": "89b6e924a31dd2ec345a0eb09eb5ec756329c58c"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "renovate-49",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-02T11:23:08.024Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude-renovate-triage"
+          },
+          {
+            "at": "2026-12-02T11:28:42.326Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 8ea44d6b-495e-4628-ae47-1c5890ba1adf"
+          },
+          {
+            "at": "2026-12-02T11:34:03.118Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 496,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/496"
+        },
+        "reason": "Landed public 68a9c49455e7, private 89b6e924a31d.",
+        "runId": "8ea44d6b-495e-4628-ae47-1c5890ba1adf",
+        "id": "20261202-renovate-49",
+        "kind": "land",
+        "submittedAt": "2026-12-02T11:23:08.024Z",
+        "by": "claude-renovate-triage",
+        "finishedAt": "2026-12-02T11:34:03.289Z"
+      },
+      {
+        "landed": null,
+        "private": {
+          "branch": "land-lane-lease",
+          "count": 22
+        },
+        "attempts": 1,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-02T16:08:02.666Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-02T16:08:05.529Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run d50b290d-bc39-4a4b-966c-514403972426"
+          },
+          {
+            "at": "2026-12-02T16:15:09.366Z",
+            "from": "landing",
+            "to": "rejected",
+            "note": "Nixbot failed: build 497 failed https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/497."
+          }
+        ],
+        "state": "rejected",
+        "checks": {
+          "kind": "nixbot",
+          "build": 497,
+          "url": null
+        },
+        "reason": "Nixbot failed: build 497 failed https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/497.",
+        "runId": "d50b290d-bc39-4a4b-966c-514403972426",
+        "id": "20261202-land-runner",
+        "kind": "land",
+        "submittedAt": "2026-12-02T16:08:02.666Z",
+        "by": "claude",
+        "finishedAt": "2026-12-02T16:15:09.366Z"
+      },
+      {
+        "landed": {
+          "public": "68a9c49455e7f5ced4d428637e1302edfa14b67e",
+          "private": "f383b098a8c01b89e924a20200101ebbbf019a89"
+        },
+        "private": {
+          "branch": "land-runner-cutover",
+          "count": 28
+        },
+        "attempts": 1,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-02T16:49:59.291Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-02T16:50:00.425Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 2caee1be-e7ea-4d49-b999-45735e6d5e59"
+          },
+          {
+            "at": "2026-12-02T17:00:05.336Z",
+            "from": "landing",
+            "to": "landed",
+            "note": "promotion completed later"
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 498,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/498"
+        },
+        "reason": "Landed after an interrupted promotion.",
+        "runId": "2caee1be-e7ea-4d49-b999-45735e6d5e59",
+        "id": "20261202-land-runner-2",
+        "kind": "land",
+        "submittedAt": "2026-12-02T16:49:59.291Z",
+        "by": "claude",
+        "finishedAt": "2026-12-02T17:00:05.336Z"
+      },
+      {
+        "landed": {
+          "public": "66995b0119755ea5aaf27187b66e46c9effcac25",
+          "private": "a6f9b7a50d90a97bffe3ffafe077735bcb63af98"
+        },
+        "private": {
+          "branch": "fleet-deploy-model",
+          "count": 29
+        },
+        "attempts": 1,
+        "public": {
+          "branch": "deploy-engine",
+          "count": 62
+        },
+        "history": [
+          {
+            "at": "2026-12-02T17:21:15.706Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-02T17:21:16.901Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 14001f87-6271-4243-8d17-47768cf3a463"
+          },
+          {
+            "at": "2026-12-02T17:29:34.494Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 499,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/499"
+        },
+        "reason": "Landed public 66995b011975, private a6f9b7a50d90.",
+        "runId": "14001f87-6271-4243-8d17-47768cf3a463",
+        "id": "20261202-fleet-deploy",
+        "kind": "land",
+        "submittedAt": "2026-12-02T17:21:15.706Z",
+        "by": "claude",
+        "finishedAt": "2026-12-02T17:29:34.642Z"
+      },
+      {
+        "landed": {
+          "public": "66995b0119755ea5aaf27187b66e46c9effcac25",
+          "private": "8d9eb217f8e6223613fb522f6087d7f05d70a6a5"
+        },
+        "private": {
+          "branch": "land-runner-cutover-2",
+          "count": 2
+        },
+        "attempts": 1,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-02T17:46:36.214Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-02T17:46:37.683Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 0e701b85-c4fc-4199-bef1-789039600b55"
+          },
+          {
+            "at": "2026-12-02T17:52:46.507Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 500,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/500"
+        },
+        "reason": "Landed public 66995b011975, private 8d9eb217f8e6.",
+        "runId": "0e701b85-c4fc-4199-bef1-789039600b55",
+        "id": "20261202-land-runner-3",
+        "kind": "land",
+        "submittedAt": "2026-12-02T17:46:36.214Z",
+        "by": "claude",
+        "finishedAt": "2026-12-02T17:52:46.655Z"
+      },
+      {
+        "landed": {
+          "public": "66995b0119755ea5aaf27187b66e46c9effcac25",
+          "private": "8ae521a61137f35101d9a0ea1caa00361dd0f4a8"
+        },
+        "private": {
+          "branch": "incident-test-leak",
+          "count": 1
+        },
+        "attempts": 1,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-02T17:54:57.677Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-02T17:55:01.327Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 1bdaaa06-9807-457e-b10e-1f1de973ff7f"
+          },
+          {
+            "at": "2026-12-02T17:59:41.465Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 501,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/501"
+        },
+        "reason": "Landed public 66995b011975, private 8ae521a61137.",
+        "runId": "1bdaaa06-9807-457e-b10e-1f1de973ff7f",
+        "id": "20261202-incident-test-leak",
+        "kind": "land",
+        "submittedAt": "2026-12-02T17:54:57.677Z",
+        "by": "claude",
+        "finishedAt": "2026-12-02T17:59:41.606Z"
+      },
+      {
+        "landed": {
+          "public": "b0cc1f3eddeac6467c533fcd35d5dadc4cd9dada",
+          "private": "869ca0d81978e9e767586d9608484bbc89970433"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "update/inputs",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-02T19:43:11.885Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by nixcfg-update"
+          },
+          {
+            "at": "2026-12-02T19:43:15.060Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 4f5bbdad-a22e-46be-ad74-a0febe691064"
+          },
+          {
+            "at": "2026-12-02T19:56:36.281Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 502,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/502"
+        },
+        "reason": "Landed public b0cc1f3eddea, private 869ca0d81978.",
+        "runId": "4f5bbdad-a22e-46be-ad74-a0febe691064",
+        "id": "nixcfg-update-f6847d41-23cb-4d51-ae89-39d5c81c6827",
+        "kind": "land",
+        "submittedAt": "2026-12-02T19:43:11.885Z",
+        "by": "nixcfg-update",
+        "finishedAt": "2026-12-02T19:56:36.471Z"
+      },
+      {
+        "landed": {
+          "public": "ec404e7cdb9bb80f681a9f39bef72b75dec8a819",
+          "private": "cf36fa3f5831b080b1d8703f83f5d4a53aee6f47"
+        },
+        "private": {
+          "branch": "github-pr-router",
+          "count": 16
+        },
+        "attempts": 1,
+        "public": {
+          "branch": "github-pr-router",
+          "count": 4
+        },
+        "history": [
+          {
+            "at": "2026-12-02T19:52:03.593Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude-webhook-setup"
+          },
+          {
+            "at": "2026-12-02T19:56:44.408Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run fa2f42fd-55b1-4aff-a1d4-37e74d0ede0b"
+          },
+          {
+            "at": "2026-12-02T20:04:02.518Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 503,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/503"
+        },
+        "reason": "Landed public ec404e7cdb9b, private cf36fa3f5831.",
+        "runId": "fa2f42fd-55b1-4aff-a1d4-37e74d0ede0b",
+        "id": "20261202-github-pr-router",
+        "kind": "land",
+        "submittedAt": "2026-12-02T19:52:03.593Z",
+        "by": "claude-webhook-setup",
+        "finishedAt": "2026-12-02T20:04:02.677Z"
+      },
+      {
+        "landed": {
+          "public": "039b042c7f3b297ce347e5237b9ff9742233510e",
+          "private": "14064490822656ef7ec9f81fb498134d9d3783e4"
+        },
+        "private": {
+          "branch": "deploy-cli",
+          "count": 10
+        },
+        "attempts": 1,
+        "public": {
+          "branch": "deploy-cli",
+          "count": 21
+        },
+        "history": [
+          {
+            "at": "2026-12-02T22:29:33.020Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-02T22:29:35.028Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 68198fc8-3c79-487b-ba60-5cdfa52436e5"
+          },
+          {
+            "at": "2026-12-02T22:34:52.167Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 504,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/504"
+        },
+        "reason": "Landed public 039b042c7f3b, private 140644908226.",
+        "runId": "68198fc8-3c79-487b-ba60-5cdfa52436e5",
+        "id": "20261202-deploy-cli",
+        "kind": "land",
+        "submittedAt": "2026-12-02T22:29:33.020Z",
+        "by": "claude",
+        "finishedAt": "2026-12-02T22:34:52.324Z"
+      },
+      {
+        "landed": {
+          "public": "69e3d29c4f7f5382063db9cfbddc90c55b70bfb7",
+          "private": "67e2251ba7e6dc3de7fd32ba30ec8adabceca952"
+        },
+        "private": {
+          "branch": "deploy-cutover",
+          "count": 5
+        },
+        "attempts": 1,
+        "public": {
+          "branch": "deploy-cutover",
+          "count": 5
+        },
+        "history": [
+          {
+            "at": "2026-12-03T06:41:51.496Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T06:41:53.681Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run a1c429a9-3918-4fc9-bd25-b9ce00cb70cb"
+          },
+          {
+            "at": "2026-12-03T06:48:52.872Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 505,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/505"
+        },
+        "reason": "Landed public 69e3d29c4f7f, private 67e2251ba7e6.",
+        "runId": "a1c429a9-3918-4fc9-bd25-b9ce00cb70cb",
+        "id": "20261203-deploy-cutover",
+        "kind": "land",
+        "submittedAt": "2026-12-03T06:41:51.496Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T06:48:53.572Z"
+      },
+      {
+        "landed": {
+          "public": "69e3d29c4f7f5382063db9cfbddc90c55b70bfb7",
+          "private": "110ac9821354244dac6cc48636917a49997f6fac"
+        },
+        "private": {
+          "branch": "incident-opencloud-switch",
+          "count": 1
+        },
+        "attempts": 1,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-03T06:44:48.839Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T06:49:01.130Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 48fe909c-5469-4f3c-8796-41890ea42f5e"
+          },
+          {
+            "at": "2026-12-03T06:54:41.332Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 506,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/506"
+        },
+        "reason": "Landed public 69e3d29c4f7f, private 110ac9821354.",
+        "runId": "48fe909c-5469-4f3c-8796-41890ea42f5e",
+        "id": "20261203-incident-opencloud-switch",
+        "kind": "land",
+        "submittedAt": "2026-12-03T06:44:48.839Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T06:54:41.494Z"
+      },
+      {
+        "landed": {
+          "public": "1454697953c06f09a276a0d72ac54d4fcc058e27",
+          "private": "e4a9daf27ab55697584080471a942049d70a4115"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "guest-switch-fixes",
+          "count": 8
+        },
+        "history": [
+          {
+            "at": "2026-12-03T07:39:28.211Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T07:39:30.353Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run ea92c218-07d4-4363-813c-b1943eeb168f"
+          },
+          {
+            "at": "2026-12-03T07:44:53.086Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 507,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/507"
+        },
+        "reason": "Landed public 1454697953c0, private e4a9daf27ab5.",
+        "runId": "ea92c218-07d4-4363-813c-b1943eeb168f",
+        "id": "20261203-guest-switch-fixes",
+        "kind": "land",
+        "submittedAt": "2026-12-03T07:39:28.211Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T07:44:53.260Z"
+      },
+      {
+        "landed": {
+          "public": "6a55ca6cc8eacde179cca2e747e72d02406dd974",
+          "private": "d5b906aa97503b3951953db77e4ce1a45e6993e6"
+        },
+        "private": {
+          "branch": "land-cli",
+          "count": 2
+        },
+        "attempts": 1,
+        "public": {
+          "branch": "land-cli",
+          "count": 4
+        },
+        "history": [
+          {
+            "at": "2026-12-03T07:47:32.507Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T07:47:34.637Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run c23c249c-e752-49e9-bb1b-d9a8c7fafe04"
+          },
+          {
+            "at": "2026-12-03T07:52:25.365Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 508,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/508"
+        },
+        "reason": "Landed public 6a55ca6cc8ea, private d5b906aa9750.",
+        "runId": "c23c249c-e752-49e9-bb1b-d9a8c7fafe04",
+        "id": "20261203-land-cli",
+        "kind": "land",
+        "submittedAt": "2026-12-03T07:47:32.507Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T07:52:25.519Z"
+      },
+      {
+        "landed": {
+          "public": "d09e7aa411b3cded0b8d69d3b20c5a3b2548b3d2",
+          "private": "f810395ed4be74184f78c831f0c2fbd7c3ce1441"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "operator",
+          "count": 2
+        },
+        "history": [
+          {
+            "at": "2026-12-03T07:58:00.416Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by casey"
+          },
+          {
+            "at": "2026-12-03T07:58:02.215Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 4ffebfa0-f7fd-4e58-9bbd-e3884a8ad580"
+          },
+          {
+            "at": "2026-12-03T08:07:48.322Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 509,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/509"
+        },
+        "reason": "Landed public d09e7aa411b3, private f810395ed4be.",
+        "runId": "4ffebfa0-f7fd-4e58-9bbd-e3884a8ad580",
+        "id": "land-operator-2cb5641bc11b",
+        "kind": "land",
+        "submittedAt": "2026-12-03T07:58:00.416Z",
+        "by": "casey",
+        "finishedAt": "2026-12-03T08:07:48.484Z"
+      },
+      {
+        "landed": {
+          "public": "d09e7aa411b3cded0b8d69d3b20c5a3b2548b3d2",
+          "private": "d0e2c134a3327a9b98825e4e3990f85d7eba52ae"
+        },
+        "private": {
+          "branch": "readme-deploy-land",
+          "count": 1
+        },
+        "attempts": 1,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-03T08:23:15.389Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T08:23:17.333Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run c13bbc8d-6458-41a7-8ee7-2249bc99c56b"
+          },
+          {
+            "at": "2026-12-03T08:27:25.910Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 510,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/510"
+        },
+        "reason": "Landed public d09e7aa411b3, private d0e2c134a332.",
+        "runId": "c13bbc8d-6458-41a7-8ee7-2249bc99c56b",
+        "id": "20261203-readme-deploy-land",
+        "kind": "land",
+        "submittedAt": "2026-12-03T08:23:15.389Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T08:27:26.061Z"
+      },
+      {
+        "landed": {
+          "public": "37031bf49ff54b6c719e123abcae4524542a986b",
+          "private": "75eeb08e7b76ef9446144d35544797ba467a7510"
+        },
+        "private": {
+          "branch": "readme-deploy-land",
+          "count": 1
+        },
+        "attempts": 1,
+        "public": {
+          "branch": "addams-no-typing",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T08:52:54.661Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T08:52:57.742Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 187d78dd-8af2-4d1e-9922-d776a50abb2b"
+          },
+          {
+            "at": "2026-12-03T08:58:22.851Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 511,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/511"
+        },
+        "reason": "Landed public 37031bf49ff5, private 75eeb08e7b76.",
+        "runId": "187d78dd-8af2-4d1e-9922-d776a50abb2b",
+        "id": "20261203-addams-no-typing",
+        "kind": "land",
+        "submittedAt": "2026-12-03T08:52:54.661Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T08:58:23.493Z"
+      },
+      {
+        "landed": {
+          "public": "f1cb9dc0ab8184283e6fc80f745492c9ec4eab67",
+          "private": "3acf8da3679ea0a2be5644a17ca161be8e3fd480"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "deploy-human-output",
+          "count": 8
+        },
+        "history": [
+          {
+            "at": "2026-12-03T10:27:19.640Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T10:27:21.771Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 1f308158-5658-4007-b0f4-2dc4b389dcb1"
+          },
+          {
+            "at": "2026-12-03T10:32:43.849Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 512,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/512"
+        },
+        "reason": "Landed public f1cb9dc0ab81, private 3acf8da3679e.",
+        "runId": "1f308158-5658-4007-b0f4-2dc4b389dcb1",
+        "id": "20261203-deploy-human-output",
+        "kind": "land",
+        "submittedAt": "2026-12-03T10:27:19.640Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T10:32:44.025Z"
+      },
+      {
+        "landed": null,
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "guest-unit-check",
+          "count": 5
+        },
+        "history": [
+          {
+            "at": "2026-12-03T10:49:14.861Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T10:49:17.523Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run a6a2699b-55ba-4bc7-8af4-a328bda2cf20"
+          },
+          {
+            "at": "2026-12-03T11:17:04.038Z",
+            "from": "landing",
+            "to": "rejected",
+            "note": "Nixbot failed: build 513 failed https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/513."
+          }
+        ],
+        "state": "rejected",
+        "checks": {
+          "kind": "nixbot",
+          "build": 513,
+          "url": null
+        },
+        "reason": "Nixbot failed: build 513 failed https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/513.",
+        "runId": "a6a2699b-55ba-4bc7-8af4-a328bda2cf20",
+        "id": "20261203-guest-unit-check",
+        "kind": "land",
+        "submittedAt": "2026-12-03T10:49:14.861Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T11:17:04.038Z"
+      },
+      {
+        "landed": {
+          "public": "8454ba92d8f694ad57c2f7fa1be2f4cbdf85c923",
+          "private": "dd445404f6bc432051d579cfbfb0b197abadd667"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "operator",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T10:59:50.072Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by casey"
+          },
+          {
+            "at": "2026-12-03T11:17:09.683Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 4550d19d-f687-407a-8400-dae8730fd7c5"
+          },
+          {
+            "at": "2026-12-03T11:22:57.733Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 514,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/514"
+        },
+        "reason": "Landed public 8454ba92d8f6, private dd445404f6bc.",
+        "runId": "4550d19d-f687-407a-8400-dae8730fd7c5",
+        "id": "land-operator-b7d6cbe8e99d",
+        "kind": "land",
+        "submittedAt": "2026-12-03T10:59:50.072Z",
+        "by": "casey",
+        "finishedAt": "2026-12-03T11:22:57.900Z"
+      },
+      {
+        "landed": {
+          "public": "8454ba92d8f694ad57c2f7fa1be2f4cbdf85c923",
+          "private": "370a87a99d6d761490c070657c856f40575ef7ad"
+        },
+        "private": {
+          "branch": "router-t3-basedir",
+          "count": 1
+        },
+        "attempts": 1,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-03T11:08:39.177Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by github-pr-router-golive"
+          },
+          {
+            "at": "2026-12-03T11:23:05.309Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run e5a92549-37e5-4150-ab11-bde7dd5e3b2c"
+          },
+          {
+            "at": "2026-12-03T11:29:14.220Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 515,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/515"
+        },
+        "reason": "Landed public 8454ba92d8f6, private 370a87a99d6d.",
+        "runId": "e5a92549-37e5-4150-ab11-bde7dd5e3b2c",
+        "id": "20261203-t3-quine-basedir",
+        "kind": "land",
+        "submittedAt": "2026-12-03T11:08:39.177Z",
+        "by": "github-pr-router-golive",
+        "finishedAt": "2026-12-03T11:29:14.377Z"
+      },
+      {
+        "landed": {
+          "public": "8454ba92d8f694ad57c2f7fa1be2f4cbdf85c923",
+          "private": "cff37d47e429a1a0b6e794d34c3f7b5c460d84ee"
+        },
+        "private": {
+          "branch": "guest-update-routine",
+          "count": 1
+        },
+        "attempts": 1,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-03T11:11:46.762Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T11:29:19.345Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 2e6d1fa5-71b5-4ed7-8805-67ed0a363694"
+          },
+          {
+            "at": "2026-12-03T11:33:29.804Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 516,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/516"
+        },
+        "reason": "Landed public 8454ba92d8f6, private cff37d47e429.",
+        "runId": "2e6d1fa5-71b5-4ed7-8805-67ed0a363694",
+        "id": "20261203-update-routine-guests",
+        "kind": "land",
+        "submittedAt": "2026-12-03T11:11:46.762Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T11:33:30.547Z"
+      },
+      {
+        "landed": {
+          "public": "402869941d98fa3554460ff58baa143335b14558",
+          "private": "a1ddb05f3cd349970a3812c086a7e944644ee6a6"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "guest-unit-check",
+          "count": 5
+        },
+        "history": [
+          {
+            "at": "2026-12-03T11:23:49.833Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T11:33:37.695Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 977d89a6-b2f9-489a-9f6b-c230eb67eb7b"
+          },
+          {
+            "at": "2026-12-03T11:38:25.333Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 517,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/517"
+        },
+        "reason": "Landed public 402869941d98, private a1ddb05f3cd3.",
+        "runId": "977d89a6-b2f9-489a-9f6b-c230eb67eb7b",
+        "id": "20261203-guest-unit-check-2",
+        "kind": "land",
+        "submittedAt": "2026-12-03T11:23:49.833Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T11:38:25.502Z"
+      },
+      {
+        "landed": null,
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "renovate-tailscale-stable",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T11:38:06.610Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T11:38:33.246Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 76e2aa2e-a36f-475e-8560-45cb81927ed1"
+          },
+          {
+            "at": "2026-12-03T12:10:14.642Z",
+            "from": "landing",
+            "to": "rejected",
+            "note": "Nixbot broken: the wait failed: no build for 30 min, the API down for 30 min, or the build cancelled. Resubmit; use localOnly if nixbot stays down."
+          }
+        ],
+        "state": "rejected",
+        "checks": null,
+        "reason": "Nixbot broken: the wait failed: no build for 30 min, the API down for 30 min, or the build cancelled. Resubmit; use localOnly if nixbot stays down.",
+        "runId": "76e2aa2e-a36f-475e-8560-45cb81927ed1",
+        "id": "20261203-renovate-tailscale-stable",
+        "kind": "land",
+        "submittedAt": "2026-12-03T11:38:06.610Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T12:10:14.642Z"
+      },
+      {
+        "landed": {
+          "public": "232d9acf2bdb79028e112f47d38d591ad7ff88e6",
+          "private": "4951a0f94ef676809ca53abdd12aab93c0b7fb22"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "renovate-54-malli",
+          "count": 2
+        },
+        "history": [
+          {
+            "at": "2026-12-03T11:58:52.867Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T12:10:26.684Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 8ca53482-485e-44f4-ad65-2c23760beaac"
+          },
+          {
+            "at": "2026-12-03T12:39:33.209Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 519,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/519"
+        },
+        "reason": "Landed public 232d9acf2bdb, private 4951a0f94ef6.",
+        "runId": "8ca53482-485e-44f4-ad65-2c23760beaac",
+        "id": "20261203-renovate-54",
+        "kind": "land",
+        "submittedAt": "2026-12-03T11:58:52.867Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T12:39:33.392Z"
+      },
+      {
+        "landed": {
+          "public": "232d9acf2bdb79028e112f47d38d591ad7ff88e6",
+          "private": "527700bb7f3d5cac8134531d3d5c469f56b95235"
+        },
+        "private": {
+          "branch": "triage-next-lines",
+          "count": 1
+        },
+        "attempts": 1,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-03T12:00:23.244Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by github-pr-router-golive"
+          },
+          {
+            "at": "2026-12-03T12:39:38.643Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 21b1919d-b408-4b6a-bfba-cb1d61b6d65f"
+          },
+          {
+            "at": "2026-12-03T12:45:17.776Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 520,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/520"
+        },
+        "reason": "Landed public 232d9acf2bdb, private 527700bb7f3d.",
+        "runId": "21b1919d-b408-4b6a-bfba-cb1d61b6d65f",
+        "id": "20261203-triage-next-lines",
+        "kind": "land",
+        "submittedAt": "2026-12-03T12:00:23.244Z",
+        "by": "github-pr-router-golive",
+        "finishedAt": "2026-12-03T12:45:17.942Z"
+      },
+      {
+        "landed": {
+          "public": "f913ca34f6d5bb1b40ebee66f714fadf3398a18b",
+          "private": "e5763566619e71b50315142c0d6f62fb8d76ce2c"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "renovate-tailscale-stable",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T12:10:36.826Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T12:45:23.097Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 596c23c8-c03c-415d-8a67-62de6354ec49"
+          },
+          {
+            "at": "2026-12-03T12:50:42.076Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 521,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/521"
+        },
+        "reason": "Landed public f913ca34f6d5, private e5763566619e.",
+        "runId": "596c23c8-c03c-415d-8a67-62de6354ec49",
+        "id": "20261203-renovate-tailscale-stable-r2",
+        "kind": "land",
+        "submittedAt": "2026-12-03T12:10:36.826Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T12:50:42.329Z"
+      },
+      {
+        "landed": {
+          "public": "627c70c9fdf00d87e43aeb0d48f1becddd24f7bb",
+          "private": "950a86402e7c3f9c8062ce4fc0a2e20ba922053f"
+        },
+        "private": {
+          "branch": "deploy-auth-up-front",
+          "count": 4
+        },
+        "attempts": 1,
+        "public": {
+          "branch": "deploy-auth-up-front",
+          "count": 2
+        },
+        "history": [
+          {
+            "at": "2026-12-03T12:25:16.569Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T12:50:50.091Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 03cbe747-140f-4831-985a-36490199625a"
+          },
+          {
+            "at": "2026-12-03T13:02:17.740Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 522,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/522"
+        },
+        "reason": "Landed public 627c70c9fdf0, private 950a86402e7c.",
+        "runId": "03cbe747-140f-4831-985a-36490199625a",
+        "id": "20261203-deploy-auth-up-front",
+        "kind": "land",
+        "submittedAt": "2026-12-03T12:25:16.569Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T13:02:17.942Z"
+      },
+      {
+        "landed": {
+          "public": "d0ced63376b89a0a75bf8dcca59249c37aff76f4",
+          "private": "c6bcc58c2884566c5f0233d699bd075a91afc833"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "nixbot-cli-servers",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T12:44:34.407Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude-nixbot-cli"
+          },
+          {
+            "at": "2026-12-03T13:02:23.872Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 29ee5308-f1a1-44dc-830f-c9d289919747"
+          },
+          {
+            "at": "2026-12-03T13:11:12.827Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 523,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/523"
+        },
+        "reason": "Landed public d0ced63376b8, private c6bcc58c2884.",
+        "runId": "29ee5308-f1a1-44dc-830f-c9d289919747",
+        "id": "20261203-nixbot-cli-servers",
+        "kind": "land",
+        "submittedAt": "2026-12-03T12:44:34.407Z",
+        "by": "claude-nixbot-cli",
+        "finishedAt": "2026-12-03T13:11:12.984Z"
+      },
+      {
+        "landed": null,
+        "private": {
+          "branch": "triage-auto-settle",
+          "count": 1
+        },
+        "attempts": 0,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-03T12:47:43.236Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by github-pr-router-golive"
+          },
+          {
+            "at": "2026-12-03T12:47:50.743Z",
+            "from": "queued",
+            "to": "withdrawn",
+            "note": "withdrawn by github-pr-router-golive"
+          }
+        ],
+        "state": "withdrawn",
+        "checks": null,
+        "reason": "Withdrawn by github-pr-router-golive.",
+        "runId": null,
+        "id": "20261203-triage-auto-settle",
+        "kind": "land",
+        "submittedAt": "2026-12-03T12:47:43.236Z",
+        "by": "github-pr-router-golive",
+        "finishedAt": null
+      },
+      {
+        "landed": null,
+        "private": {
+          "branch": "triage-auto-settle",
+          "count": 1
+        },
+        "attempts": 0,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-03T12:47:51.311Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by github-pr-router-golive"
+          },
+          {
+            "at": "2026-12-03T13:04:42.965Z",
+            "from": "queued",
+            "to": "withdrawn",
+            "note": "withdrawn by github-pr-router-golive"
+          }
+        ],
+        "state": "withdrawn",
+        "checks": null,
+        "reason": "Withdrawn by github-pr-router-golive.",
+        "runId": null,
+        "id": "20261203-triage-auto-settle-2",
+        "kind": "land",
+        "submittedAt": "2026-12-03T12:47:51.311Z",
+        "by": "github-pr-router-golive",
+        "finishedAt": null
+      },
+      {
+        "landed": {
+          "public": "3e3ab846e2fae0daaf364f3a146817302f8382f1",
+          "private": "1550970b8dda0f4c8e349710163924dd9575f11f"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "ts-egress-tailscale-1.106.3",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T13:04:19.158Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T13:11:20.038Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run c0666baa-7893-423b-8078-8573d5d8b90d"
+          },
+          {
+            "at": "2026-12-03T13:17:06.374Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 524,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/524"
+        },
+        "reason": "Landed public 3e3ab846e2fa, private 1550970b8dda.",
+        "runId": "c0666baa-7893-423b-8078-8573d5d8b90d",
+        "id": "20261203-renovate-52",
+        "kind": "land",
+        "submittedAt": "2026-12-03T13:04:19.158Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T13:17:06.558Z"
+      },
+      {
+        "landed": {
+          "public": "3e3ab846e2fae0daaf364f3a146817302f8382f1",
+          "private": "b6e74e261d9b16a4d8b249e4feca44f070e49052"
+        },
+        "private": {
+          "branch": "triage-auto-settle",
+          "count": 1
+        },
+        "attempts": 1,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-03T13:05:17.780Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by github-pr-router-golive"
+          },
+          {
+            "at": "2026-12-03T13:17:13.141Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 0d003b55-4a6e-4b54-a5a3-f55cad8514d9"
+          },
+          {
+            "at": "2026-12-03T13:22:25.128Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 525,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/525"
+        },
+        "reason": "Landed public 3e3ab846e2fa, private b6e74e261d9b.",
+        "runId": "0d003b55-4a6e-4b54-a5a3-f55cad8514d9",
+        "id": "20261203-triage-ownership",
+        "kind": "land",
+        "submittedAt": "2026-12-03T13:05:17.780Z",
+        "by": "github-pr-router-golive",
+        "finishedAt": "2026-12-03T13:22:25.862Z"
+      },
+      {
+        "landed": {
+          "public": "b881eb75086c98e49c7bd028061f3afa55ab9852",
+          "private": "61e30eff9065ceead389cc44354be0a8edc03228"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "hindsight-top-level-only",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T13:05:28.924Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T13:22:32.852Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 59a42b74-f996-497a-870b-03df6bdbf100"
+          },
+          {
+            "at": "2026-12-03T13:27:51.732Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 526,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/526"
+        },
+        "reason": "Landed public b881eb75086c, private 61e30eff9065.",
+        "runId": "59a42b74-f996-497a-870b-03df6bdbf100",
+        "id": "20261203-hindsight-top-level-only",
+        "kind": "land",
+        "submittedAt": "2026-12-03T13:05:28.924Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T13:27:51.893Z"
+      },
+      {
+        "landed": {
+          "public": "20168b88d7ad479c09ee1ae041bf8d51c2c6e569",
+          "private": "ac20525449020d224d49756f2f92a7e2e9c82486"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "renovate-fix-hashes-partial",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T13:06:16.256Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by github-pr-router-golive"
+          },
+          {
+            "at": "2026-12-03T13:27:56.858Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run b2c44e6c-87f9-4fbd-a474-ac6a522ac44a"
+          },
+          {
+            "at": "2026-12-03T13:33:43.795Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 527,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/527"
+        },
+        "reason": "Landed public 20168b88d7ad, private ac2052544902.",
+        "runId": "b2c44e6c-87f9-4fbd-a474-ac6a522ac44a",
+        "id": "20261203-renovate-fix-hashes-partial",
+        "kind": "land",
+        "submittedAt": "2026-12-03T13:06:16.256Z",
+        "by": "github-pr-router-golive",
+        "finishedAt": "2026-12-03T13:33:43.968Z"
+      },
+      {
+        "landed": {
+          "public": "84abd97b114d4fe08cb3a9c62b0b14fcc1fe081f",
+          "private": "e226a8577640ad8c62dff68839b07c469da703ff"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "hindsight-recall-decide",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T13:15:49.729Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T13:33:55.357Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 879088e3-8035-4171-b527-3dc0f938e861"
+          },
+          {
+            "at": "2026-12-03T13:39:44.953Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 528,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/528"
+        },
+        "reason": "Landed public 84abd97b114d, private e226a8577640.",
+        "runId": "879088e3-8035-4171-b527-3dc0f938e861",
+        "id": "20261203-hindsight-recall-decide",
+        "kind": "land",
+        "submittedAt": "2026-12-03T13:15:49.729Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T13:39:45.114Z"
+      },
+      {
+        "landed": {
+          "public": "eb820d392a0a260c259e4cdc67bea2bfe3a98da9",
+          "private": "4e43f5b4893f532c8c6903400190abb311bdfa2c"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "renovate-fix-hashes-from-base",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T13:41:07.018Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by github-pr-router-golive"
+          },
+          {
+            "at": "2026-12-03T13:41:10.119Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run db5df5a8-248f-4fd5-bb6c-f9bf0cded782"
+          },
+          {
+            "at": "2026-12-03T13:49:00.168Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 529,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/529"
+        },
+        "reason": "Landed public eb820d392a0a, private 4e43f5b4893f.",
+        "runId": "db5df5a8-248f-4fd5-bb6c-f9bf0cded782",
+        "id": "20261203-renovate-fix-hashes-from-base",
+        "kind": "land",
+        "submittedAt": "2026-12-03T13:41:07.018Z",
+        "by": "github-pr-router-golive",
+        "finishedAt": "2026-12-03T13:49:00.384Z"
+      },
+      {
+        "landed": {
+          "public": "eb820d392a0a260c259e4cdc67bea2bfe3a98da9",
+          "private": "c2b030ee5ff0ffac310022352ae4328621066316"
+        },
+        "private": {
+          "branch": "nixbot-unreachable",
+          "count": 6
+        },
+        "attempts": 1,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-03T13:46:40.924Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T13:49:08.244Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run d3370dae-4a45-47a2-9099-c7475a0ba802"
+          },
+          {
+            "at": "2026-12-03T13:54:16.831Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 530,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/530"
+        },
+        "reason": "Landed public eb820d392a0a, private c2b030ee5ff0.",
+        "runId": "d3370dae-4a45-47a2-9099-c7475a0ba802",
+        "id": "20261203-nixbot-unreachable",
+        "kind": "land",
+        "submittedAt": "2026-12-03T13:46:40.924Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T13:54:16.990Z"
+      },
+      {
+        "landed": {
+          "public": "f010b229f344bae53ba15e7b99a8558db01c70c7",
+          "private": "d1b5374f30e270c04047659aa969431eec04480a"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "nix-copy-shared-ssh",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T13:48:59.009Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T13:54:22.833Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 995c0880-855c-4779-a96d-b28fafd4ecfe"
+          },
+          {
+            "at": "2026-12-03T13:59:13.616Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 531,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/531"
+        },
+        "reason": "Landed public f010b229f344, private d1b5374f30e2.",
+        "runId": "995c0880-855c-4779-a96d-b28fafd4ecfe",
+        "id": "20261203-nix-copy-shared-ssh",
+        "kind": "land",
+        "submittedAt": "2026-12-03T13:48:59.009Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T13:59:13.793Z"
+      },
+      {
+        "landed": {
+          "public": "dd0de009af9ca4ab4989319d25808649b59ae0f0",
+          "private": "d5a090ac13b3c1f5254b6ad421f035d1b3f38e2a"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "doom-dust-package",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T13:49:38.893Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T13:59:18.642Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 19b557d5-1983-47c7-9568-60b21a86c0e1"
+          },
+          {
+            "at": "2026-12-03T14:05:35.201Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 532,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/532"
+        },
+        "reason": "Landed public dd0de009af9c, private d5a090ac13b3.",
+        "runId": "19b557d5-1983-47c7-9568-60b21a86c0e1",
+        "id": "20261203-doom-dust-package",
+        "kind": "land",
+        "submittedAt": "2026-12-03T13:49:38.893Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T14:05:35.365Z"
+      },
+      {
+        "landed": {
+          "public": "134eff3bb8f3c0f4add1408ab652d3c313b90054",
+          "private": "e91f0ee6d3f5138ea5894b78d5a816eacfe742c9"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "renovate-53",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T13:51:50.594Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by renovate-triage-agent"
+          },
+          {
+            "at": "2026-12-03T14:05:40.606Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 87cb83fe-64a5-4271-8582-31b4761a9d95"
+          },
+          {
+            "at": "2026-12-03T14:11:27.488Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 533,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/533"
+        },
+        "reason": "Landed public 134eff3bb8f3, private e91f0ee6d3f5.",
+        "runId": "87cb83fe-64a5-4271-8582-31b4761a9d95",
+        "id": "20261203-renovate-53",
+        "kind": "land",
+        "submittedAt": "2026-12-03T13:51:50.594Z",
+        "by": "renovate-triage-agent",
+        "finishedAt": "2026-12-03T14:11:27.638Z"
+      },
+      {
+        "landed": {
+          "public": "dd4a1ab3a4d7edff0e54cf8440d4f35092b3c50e",
+          "private": "b699759c57a6fb2a4ebbf7755ab4bd92b4aad7a3"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "hindsight-trace-retention",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T14:01:24.700Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T14:11:35.403Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 43f959ef-4938-45a2-88c9-6cb88d28ce09"
+          },
+          {
+            "at": "2026-12-03T14:17:22.119Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 534,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/534"
+        },
+        "reason": "Landed public dd4a1ab3a4d7, private b699759c57a6.",
+        "runId": "43f959ef-4938-45a2-88c9-6cb88d28ce09",
+        "id": "20261203-hindsight-trace-retention",
+        "kind": "land",
+        "submittedAt": "2026-12-03T14:01:24.700Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T14:17:22.292Z"
+      },
+      {
+        "landed": {
+          "public": "132b50370975af7d50e8c6474c89235f989af9b4",
+          "private": "3a2ab683122d18d45ac67f51c6789a54dd895e37"
+        },
+        "private": {
+          "branch": "deploy-own-scope",
+          "count": 2
+        },
+        "attempts": 1,
+        "public": {
+          "branch": "deploy-own-scope",
+          "count": 2
+        },
+        "history": [
+          {
+            "at": "2026-12-03T15:31:12.703Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T15:31:14.820Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 5136dd67-b068-4cda-85b4-d1f91a8ba5f7"
+          },
+          {
+            "at": "2026-12-03T15:36:36.903Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 535,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/535"
+        },
+        "reason": "Landed public 132b50370975, private 3a2ab683122d.",
+        "runId": "5136dd67-b068-4cda-85b4-d1f91a8ba5f7",
+        "id": "20261203-deploy-own-scope",
+        "kind": "land",
+        "submittedAt": "2026-12-03T15:31:12.703Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T15:36:37.078Z"
+      },
+      {
+        "landed": {
+          "public": "132b50370975af7d50e8c6474c89235f989af9b4",
+          "private": "8d7f81b50e9e6b1b3352dec36f984a2585536c4a"
+        },
+        "private": {
+          "branch": "20261203-mullvad-dead-relays",
+          "count": 1
+        },
+        "attempts": 1,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-03T15:40:33.379Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T15:40:35.235Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 1e99e282-d505-4be9-b0dc-d7db8fdaf2ad"
+          },
+          {
+            "at": "2026-12-03T15:44:43.540Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 536,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/536"
+        },
+        "reason": "Landed public 132b50370975, private 8d7f81b50e9e.",
+        "runId": "1e99e282-d505-4be9-b0dc-d7db8fdaf2ad",
+        "id": "20261203-mullvad-dead-relays",
+        "kind": "land",
+        "submittedAt": "2026-12-03T15:40:33.379Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T15:44:43.698Z"
+      },
+      {
+        "landed": {
+          "public": "43b7b9960d714524142186ca2ab6191173d3fde3",
+          "private": "fb1dd2e789a320c7a5e6095b05f028e7f48d9219"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "hindsight-antigravity",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T16:04:01.075Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T16:04:03.213Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 959f46db-0567-4137-81ee-b273014c18ae"
+          },
+          {
+            "at": "2026-12-03T16:09:23.025Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 537,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/537"
+        },
+        "reason": "Landed public 43b7b9960d71, private fb1dd2e789a3.",
+        "runId": "959f46db-0567-4137-81ee-b273014c18ae",
+        "id": "20261203-hindsight-antigravity",
+        "kind": "land",
+        "submittedAt": "2026-12-03T16:04:01.075Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T16:09:23.778Z"
+      },
+      {
+        "landed": {
+          "public": "5f2608a9b51417570b4c7ecee68fe71642616aa3",
+          "private": "b8f854de018c4f3c39f12467c304df10f10fe715"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "hindsight-antigravity-mcp",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T16:12:48.810Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T16:12:50.843Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run e1be455d-29d7-47a6-9dec-280d8d4a9ab9"
+          },
+          {
+            "at": "2026-12-03T16:18:08.220Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 538,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/538"
+        },
+        "reason": "Landed public 5f2608a9b514, private b8f854de018c.",
+        "runId": "e1be455d-29d7-47a6-9dec-280d8d4a9ab9",
+        "id": "20261203-hindsight-antigravity-mcp",
+        "kind": "land",
+        "submittedAt": "2026-12-03T16:12:48.810Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T16:18:08.466Z"
+      },
+      {
+        "landed": {
+          "public": "f8c353bd153f082119656a663be13d64058a1070",
+          "private": "f788e7f9e70704d25e8d8f304c4042256cb7eaae"
+        },
+        "private": {
+          "branch": "cruft-land",
+          "count": 4
+        },
+        "attempts": 1,
+        "public": {
+          "branch": "cruft-land",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T16:17:16.420Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T16:18:17.703Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 5ad9c6b2-21dd-4fbb-b5b4-7e3247fb3fa4"
+          },
+          {
+            "at": "2026-12-03T16:24:13.113Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 539,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/539"
+        },
+        "reason": "Landed public f8c353bd153f, private f788e7f9e707.",
+        "runId": "5ad9c6b2-21dd-4fbb-b5b4-7e3247fb3fa4",
+        "id": "20261203-cruft-land",
+        "kind": "land",
+        "submittedAt": "2026-12-03T16:17:16.420Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T16:24:13.295Z"
+      },
+      {
+        "landed": {
+          "public": "e96784d12b2e7917dc8b5be1860f84f1692c7032",
+          "private": "f0619ca5ab39febe4abe6665f7046fd9a91a7dae"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "hindsight-antigravity-skill",
+          "count": 1
+        },
+        "history": [
+          {
+            "at": "2026-12-03T16:24:26.587Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T16:24:29.001Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run df552249-0ba7-447e-bde0-f8f386ec0b04"
+          },
+          {
+            "at": "2026-12-03T16:30:16.423Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 540,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/540"
+        },
+        "reason": "Landed public e96784d12b2e, private f0619ca5ab39.",
+        "runId": "df552249-0ba7-447e-bde0-f8f386ec0b04",
+        "id": "20261203-hindsight-antigravity-skill",
+        "kind": "land",
+        "submittedAt": "2026-12-03T16:24:26.587Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T16:30:16.585Z"
+      },
+      {
+        "landed": {
+          "public": "388a4e62155d0d64ccf9fe3ad0a0fcea8d90421a",
+          "private": "702657255fa4ebbb80fccd8e918b47191e5114b6"
+        },
+        "private": null,
+        "attempts": 1,
+        "public": {
+          "branch": "local-pkgs-20261203-1729",
+          "count": 2
+        },
+        "history": [
+          {
+            "at": "2026-12-03T16:30:52.636Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T16:30:54.746Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 98a9311a-cc7e-4bd0-9a18-73ad675c1c51"
+          },
+          {
+            "at": "2026-12-03T16:36:11.855Z",
+            "from": "landing",
+            "to": "landed",
+            "note": ""
+          }
+        ],
+        "state": "landed",
+        "checks": {
+          "kind": "nixbot",
+          "build": 541,
+          "url": "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/541"
+        },
+        "reason": "Landed public 388a4e62155d, private 702657255fa4.",
+        "runId": "98a9311a-cc7e-4bd0-9a18-73ad675c1c51",
+        "id": "20261203-local-pkgs-20261203-1729",
+        "kind": "land",
+        "submittedAt": "2026-12-03T16:30:52.636Z",
+        "by": "claude",
+        "finishedAt": "2026-12-03T16:36:12.003Z"
+      },
+      {
+        "landed": null,
+        "private": {
+          "branch": "agents-global-rules",
+          "count": 1
+        },
+        "attempts": 1,
+        "public": null,
+        "history": [
+          {
+            "at": "2026-12-03T17:02:19.347Z",
+            "from": null,
+            "to": "queued",
+            "note": "submitted by claude"
+          },
+          {
+            "at": "2026-12-03T17:02:21.440Z",
+            "from": "queued",
+            "to": "landing",
+            "note": "run 7ac72267-5397-49ea-83ab-9e6cb9a8f852"
+          }
+        ],
+        "state": "landing",
+        "checks": null,
+        "reason": null,
+        "runId": "7ac72267-5397-49ea-83ab-9e6cb9a8f852",
+        "id": "20261203-agents-global-rules",
+        "kind": "land",
+        "submittedAt": "2026-12-03T17:02:19.347Z",
+        "by": "claude",
+        "finishedAt": null
+      }
+    ],
+    "hosts": [],
+    "version": 577
+  },
+  "connects": [],
+  "ledger-id": "28e50d9a-9838-408a-870f-76f8c8ed624e",
+  "logs": [],
+  "sources": {
+    "ledger": {
+      "ok?": true,
+      "read-at": "2026-12-03T17:02:21.963651440Z",
+      "error": null,
+      "ms": 11
+    },
+    "connects": {
+      "ok?": true,
+      "read-at": "2026-12-03T17:02:26.063580017Z",
+      "error": null,
+      "ms": 0
+    },
+    "ledger-id": {
+      "ok?": true,
+      "read-at": "2026-12-03T16:49:44.474515766Z",
+      "error": null,
+      "ms": 9
+    },
+    "logs": {
+      "ok?": true,
+      "read-at": "2026-12-03T17:02:26.052881211Z",
+      "error": null,
+      "ms": 0
+    },
+    "git": {
+      "ok?": true,
+      "read-at": "2026-12-03T16:49:44.649854590Z",
+      "error": null,
+      "ms": 48
+    },
+    "deploys": {
+      "ok?": true,
+      "read-at": "2026-12-03T16:49:44.538447593Z",
+      "error": null,
+      "ms": 11
+    },
+    "inventory": {
+      "ok?": true,
+      "read-at": "2026-12-03T16:49:44.731773825Z",
+      "error": null,
+      "ms": 81
+    },
+    "boots": {
+      "ok?": true,
+      "read-at": "2026-12-03T17:01:55.498546218Z",
+      "error": null,
+      "ms": 7
+    },
+    "runner": {
+      "ok?": true,
+      "read-at": "2026-12-03T17:02:26.053263123Z",
+      "error": null,
+      "ms": 0
+    },
+    "sweeps": {
+      "ok?": true,
+      "read-at": "2026-12-03T17:01:59.578549184Z",
+      "error": null,
+      "ms": 19
+    },
+    "t3": {
+      "ok?": true,
+      "read-at": "2026-12-03T16:59:47.319156601Z",
+      "error": null,
+      "ms": 374
+    },
+    "runs": {
+      "ok?": true,
+      "read-at": "2026-12-03T16:49:44.571298639Z",
+      "error": null,
+      "ms": 32
+    },
+    "main": {
+      "ok?": true,
+      "read-at": "2026-12-03T17:02:26.063414223Z",
+      "error": null,
+      "ms": 10
+    },
+    "serve": {
+      "ok?": true,
+      "read-at": "2026-12-03T17:02:26.045242057Z",
+      "error": null,
+      "ms": 21
+    },
+    "land-run": {
+      "ok?": true,
+      "read-at": "2026-12-03T17:02:26.052853629Z",
+      "error": null,
+      "ms": 7
+    }
+  },
+  "git": {
+    "behind": [
+      {
+        "sha": "3acf8da3679ea0a2be5644a17ca161be8e3fd480",
+        "ancestor?": true,
+        "revs": [
+          "702657255fa4ebbb80fccd8e918b47191e5114b6",
+          "f0619ca5ab39febe4abe6665f7046fd9a91a7dae",
+          "f788e7f9e70704d25e8d8f304c4042256cb7eaae",
+          "d53e190efc77477c6a56b82fd340cf3d9e929fd1",
+          "25e031f5eca73da03e183e04342a774f15a24b7f",
+          "e2b8862523625895b6ca38ca78e78692c7e80432",
+          "9fd6527e0232b94e576f45a85a3a000092c1e0ec",
+          "b8f854de018c4f3c39f12467c304df10f10fe715",
+          "fb1dd2e789a320c7a5e6095b05f028e7f48d9219",
+          "8d7f81b50e9e6b1b3352dec36f984a2585536c4a",
+          "3a2ab683122d18d45ac67f51c6789a54dd895e37",
+          "c53465c7c76df78d6b71c3ae1b25326c620ee4df",
+          "e7a29aaf14e3b3262ceb8fa17721d9950d30a31c",
+          "b699759c57a6fb2a4ebbf7755ab4bd92b4aad7a3",
+          "e91f0ee6d3f5138ea5894b78d5a816eacfe742c9",
+          "d5a090ac13b3c1f5254b6ad421f035d1b3f38e2a",
+          "d1b5374f30e270c04047659aa969431eec04480a",
+          "c2b030ee5ff0ffac310022352ae4328621066316",
+          "a1f199edea8b368b231a877fb8b0be8817a3acdd",
+          "9444f3d080136a0ce3eb2a708871c19606dfce47",
+          "6d4e933526f686fd227425a5249053a1f131f89b",
+          "dcc754046b794be8049ee0c59eed881ddb23e173",
+          "64213f38d52a18bdf683c96e198bed752d9777b3",
+          "4e43f5b4893f532c8c6903400190abb311bdfa2c",
+          "e226a8577640ad8c62dff68839b07c469da703ff",
+          "ac20525449020d224d49756f2f92a7e2e9c82486",
+          "61e30eff9065ceead389cc44354be0a8edc03228",
+          "b6e74e261d9b16a4d8b249e4feca44f070e49052",
+          "1550970b8dda0f4c8e349710163924dd9575f11f",
+          "c6bcc58c2884566c5f0233d699bd075a91afc833",
+          "950a86402e7c3f9c8062ce4fc0a2e20ba922053f",
+          "9c7732eb34e1be5380f62214bcbdb4d6bd067c98",
+          "1ac9fe72cbbe2bcac6a96e62e9bace0fc1c6b081",
+          "ab8d4a2c8bd035f044ea1f0e1267d5e6fb578225",
+          "79201b51602983725002aa166e29a00e844b0aeb",
+          "e5763566619e71b50315142c0d6f62fb8d76ce2c",
+          "527700bb7f3d5cac8134531d3d5c469f56b95235",
+          "4951a0f94ef676809ca53abdd12aab93c0b7fb22",
+          "a1ddb05f3cd349970a3812c086a7e944644ee6a6",
+          "cff37d47e429a1a0b6e794d34c3f7b5c460d84ee",
+          "370a87a99d6d761490c070657c856f40575ef7ad",
+          "dd445404f6bc432051d579cfbfb0b197abadd667"
+        ]
+      },
+      {
+        "sha": "61e30eff9065ceead389cc44354be0a8edc03228",
+        "ancestor?": true,
+        "revs": [
+          "702657255fa4ebbb80fccd8e918b47191e5114b6",
+          "f0619ca5ab39febe4abe6665f7046fd9a91a7dae",
+          "f788e7f9e70704d25e8d8f304c4042256cb7eaae",
+          "d53e190efc77477c6a56b82fd340cf3d9e929fd1",
+          "25e031f5eca73da03e183e04342a774f15a24b7f",
+          "e2b8862523625895b6ca38ca78e78692c7e80432",
+          "9fd6527e0232b94e576f45a85a3a000092c1e0ec",
+          "b8f854de018c4f3c39f12467c304df10f10fe715",
+          "fb1dd2e789a320c7a5e6095b05f028e7f48d9219",
+          "8d7f81b50e9e6b1b3352dec36f984a2585536c4a",
+          "3a2ab683122d18d45ac67f51c6789a54dd895e37",
+          "c53465c7c76df78d6b71c3ae1b25326c620ee4df",
+          "e7a29aaf14e3b3262ceb8fa17721d9950d30a31c",
+          "b699759c57a6fb2a4ebbf7755ab4bd92b4aad7a3",
+          "e91f0ee6d3f5138ea5894b78d5a816eacfe742c9",
+          "d5a090ac13b3c1f5254b6ad421f035d1b3f38e2a",
+          "d1b5374f30e270c04047659aa969431eec04480a",
+          "c2b030ee5ff0ffac310022352ae4328621066316",
+          "a1f199edea8b368b231a877fb8b0be8817a3acdd",
+          "9444f3d080136a0ce3eb2a708871c19606dfce47",
+          "6d4e933526f686fd227425a5249053a1f131f89b",
+          "dcc754046b794be8049ee0c59eed881ddb23e173",
+          "64213f38d52a18bdf683c96e198bed752d9777b3",
+          "4e43f5b4893f532c8c6903400190abb311bdfa2c",
+          "e226a8577640ad8c62dff68839b07c469da703ff",
+          "ac20525449020d224d49756f2f92a7e2e9c82486"
+        ]
+      },
+      {
+        "sha": "702657255fa4ebbb80fccd8e918b47191e5114b6",
+        "ancestor?": true,
+        "revs": []
+      },
+      {
+        "sha": "8d7f81b50e9e6b1b3352dec36f984a2585536c4a",
+        "ancestor?": true,
+        "revs": [
+          "702657255fa4ebbb80fccd8e918b47191e5114b6",
+          "f0619ca5ab39febe4abe6665f7046fd9a91a7dae",
+          "f788e7f9e70704d25e8d8f304c4042256cb7eaae",
+          "d53e190efc77477c6a56b82fd340cf3d9e929fd1",
+          "25e031f5eca73da03e183e04342a774f15a24b7f",
+          "e2b8862523625895b6ca38ca78e78692c7e80432",
+          "9fd6527e0232b94e576f45a85a3a000092c1e0ec",
+          "b8f854de018c4f3c39f12467c304df10f10fe715",
+          "fb1dd2e789a320c7a5e6095b05f028e7f48d9219"
+        ]
+      },
+      {
+        "sha": "a1ddb05f3cd349970a3812c086a7e944644ee6a6",
+        "ancestor?": true,
+        "revs": [
+          "702657255fa4ebbb80fccd8e918b47191e5114b6",
+          "f0619ca5ab39febe4abe6665f7046fd9a91a7dae",
+          "f788e7f9e70704d25e8d8f304c4042256cb7eaae",
+          "d53e190efc77477c6a56b82fd340cf3d9e929fd1",
+          "25e031f5eca73da03e183e04342a774f15a24b7f",
+          "e2b8862523625895b6ca38ca78e78692c7e80432",
+          "9fd6527e0232b94e576f45a85a3a000092c1e0ec",
+          "b8f854de018c4f3c39f12467c304df10f10fe715",
+          "fb1dd2e789a320c7a5e6095b05f028e7f48d9219",
+          "8d7f81b50e9e6b1b3352dec36f984a2585536c4a",
+          "3a2ab683122d18d45ac67f51c6789a54dd895e37",
+          "c53465c7c76df78d6b71c3ae1b25326c620ee4df",
+          "e7a29aaf14e3b3262ceb8fa17721d9950d30a31c",
+          "b699759c57a6fb2a4ebbf7755ab4bd92b4aad7a3",
+          "e91f0ee6d3f5138ea5894b78d5a816eacfe742c9",
+          "d5a090ac13b3c1f5254b6ad421f035d1b3f38e2a",
+          "d1b5374f30e270c04047659aa969431eec04480a",
+          "c2b030ee5ff0ffac310022352ae4328621066316",
+          "a1f199edea8b368b231a877fb8b0be8817a3acdd",
+          "9444f3d080136a0ce3eb2a708871c19606dfce47",
+          "6d4e933526f686fd227425a5249053a1f131f89b",
+          "dcc754046b794be8049ee0c59eed881ddb23e173",
+          "64213f38d52a18bdf683c96e198bed752d9777b3",
+          "4e43f5b4893f532c8c6903400190abb311bdfa2c",
+          "e226a8577640ad8c62dff68839b07c469da703ff",
+          "ac20525449020d224d49756f2f92a7e2e9c82486",
+          "61e30eff9065ceead389cc44354be0a8edc03228",
+          "b6e74e261d9b16a4d8b249e4feca44f070e49052",
+          "1550970b8dda0f4c8e349710163924dd9575f11f",
+          "c6bcc58c2884566c5f0233d699bd075a91afc833",
+          "950a86402e7c3f9c8062ce4fc0a2e20ba922053f",
+          "9c7732eb34e1be5380f62214bcbdb4d6bd067c98",
+          "1ac9fe72cbbe2bcac6a96e62e9bace0fc1c6b081",
+          "ab8d4a2c8bd035f044ea1f0e1267d5e6fb578225",
+          "79201b51602983725002aa166e29a00e844b0aeb",
+          "e5763566619e71b50315142c0d6f62fb8d76ce2c",
+          "527700bb7f3d5cac8134531d3d5c469f56b95235",
+          "4951a0f94ef676809ca53abdd12aab93c0b7fb22"
+        ]
+      },
+      {
+        "sha": "b699759c57a6fb2a4ebbf7755ab4bd92b4aad7a3",
+        "ancestor?": true,
+        "revs": [
+          "702657255fa4ebbb80fccd8e918b47191e5114b6",
+          "f0619ca5ab39febe4abe6665f7046fd9a91a7dae",
+          "f788e7f9e70704d25e8d8f304c4042256cb7eaae",
+          "d53e190efc77477c6a56b82fd340cf3d9e929fd1",
+          "25e031f5eca73da03e183e04342a774f15a24b7f",
+          "e2b8862523625895b6ca38ca78e78692c7e80432",
+          "9fd6527e0232b94e576f45a85a3a000092c1e0ec",
+          "b8f854de018c4f3c39f12467c304df10f10fe715",
+          "fb1dd2e789a320c7a5e6095b05f028e7f48d9219",
+          "8d7f81b50e9e6b1b3352dec36f984a2585536c4a",
+          "3a2ab683122d18d45ac67f51c6789a54dd895e37",
+          "c53465c7c76df78d6b71c3ae1b25326c620ee4df",
+          "e7a29aaf14e3b3262ceb8fa17721d9950d30a31c"
+        ]
+      },
+      {
+        "sha": "e4a9daf27ab55697584080471a942049d70a4115",
+        "ancestor?": true,
+        "revs": [
+          "702657255fa4ebbb80fccd8e918b47191e5114b6",
+          "f0619ca5ab39febe4abe6665f7046fd9a91a7dae",
+          "f788e7f9e70704d25e8d8f304c4042256cb7eaae",
+          "d53e190efc77477c6a56b82fd340cf3d9e929fd1",
+          "25e031f5eca73da03e183e04342a774f15a24b7f",
+          "e2b8862523625895b6ca38ca78e78692c7e80432",
+          "9fd6527e0232b94e576f45a85a3a000092c1e0ec",
+          "b8f854de018c4f3c39f12467c304df10f10fe715",
+          "fb1dd2e789a320c7a5e6095b05f028e7f48d9219",
+          "8d7f81b50e9e6b1b3352dec36f984a2585536c4a",
+          "3a2ab683122d18d45ac67f51c6789a54dd895e37",
+          "c53465c7c76df78d6b71c3ae1b25326c620ee4df",
+          "e7a29aaf14e3b3262ceb8fa17721d9950d30a31c",
+          "b699759c57a6fb2a4ebbf7755ab4bd92b4aad7a3",
+          "e91f0ee6d3f5138ea5894b78d5a816eacfe742c9",
+          "d5a090ac13b3c1f5254b6ad421f035d1b3f38e2a",
+          "d1b5374f30e270c04047659aa969431eec04480a",
+          "c2b030ee5ff0ffac310022352ae4328621066316",
+          "a1f199edea8b368b231a877fb8b0be8817a3acdd",
+          "9444f3d080136a0ce3eb2a708871c19606dfce47",
+          "6d4e933526f686fd227425a5249053a1f131f89b",
+          "dcc754046b794be8049ee0c59eed881ddb23e173",
+          "64213f38d52a18bdf683c96e198bed752d9777b3",
+          "4e43f5b4893f532c8c6903400190abb311bdfa2c",
+          "e226a8577640ad8c62dff68839b07c469da703ff",
+          "ac20525449020d224d49756f2f92a7e2e9c82486",
+          "61e30eff9065ceead389cc44354be0a8edc03228",
+          "b6e74e261d9b16a4d8b249e4feca44f070e49052",
+          "1550970b8dda0f4c8e349710163924dd9575f11f",
+          "c6bcc58c2884566c5f0233d699bd075a91afc833",
+          "950a86402e7c3f9c8062ce4fc0a2e20ba922053f",
+          "9c7732eb34e1be5380f62214bcbdb4d6bd067c98",
+          "1ac9fe72cbbe2bcac6a96e62e9bace0fc1c6b081",
+          "ab8d4a2c8bd035f044ea1f0e1267d5e6fb578225",
+          "79201b51602983725002aa166e29a00e844b0aeb",
+          "e5763566619e71b50315142c0d6f62fb8d76ce2c",
+          "527700bb7f3d5cac8134531d3d5c469f56b95235",
+          "4951a0f94ef676809ca53abdd12aab93c0b7fb22",
+          "a1ddb05f3cd349970a3812c086a7e944644ee6a6",
+          "cff37d47e429a1a0b6e794d34c3f7b5c460d84ee",
+          "370a87a99d6d761490c070657c856f40575ef7ad",
+          "dd445404f6bc432051d579cfbfb0b197abadd667",
+          "3acf8da3679ea0a2be5644a17ca161be8e3fd480",
+          "75eeb08e7b76ef9446144d35544797ba467a7510",
+          "37714993b5b84c269410ff5f45261f698ebf386c",
+          "d0e2c134a3327a9b98825e4e3990f85d7eba52ae",
+          "f810395ed4be74184f78c831f0c2fbd7c3ce1441",
+          "d5b906aa97503b3951953db77e4ce1a45e6993e6",
+          "5370e1a2bc4666428b06f3b7ddfd505b9ff17072",
+          "2079d3f0510fcd40ee99fffcee13e89602dd055a"
+        ]
+      },
+      {
+        "sha": "f810395ed4be74184f78c831f0c2fbd7c3ce1441",
+        "ancestor?": true,
+        "revs": [
+          "702657255fa4ebbb80fccd8e918b47191e5114b6",
+          "f0619ca5ab39febe4abe6665f7046fd9a91a7dae",
+          "f788e7f9e70704d25e8d8f304c4042256cb7eaae",
+          "d53e190efc77477c6a56b82fd340cf3d9e929fd1",
+          "25e031f5eca73da03e183e04342a774f15a24b7f",
+          "e2b8862523625895b6ca38ca78e78692c7e80432",
+          "9fd6527e0232b94e576f45a85a3a000092c1e0ec",
+          "b8f854de018c4f3c39f12467c304df10f10fe715",
+          "fb1dd2e789a320c7a5e6095b05f028e7f48d9219",
+          "8d7f81b50e9e6b1b3352dec36f984a2585536c4a",
+          "3a2ab683122d18d45ac67f51c6789a54dd895e37",
+          "c53465c7c76df78d6b71c3ae1b25326c620ee4df",
+          "e7a29aaf14e3b3262ceb8fa17721d9950d30a31c",
+          "b699759c57a6fb2a4ebbf7755ab4bd92b4aad7a3",
+          "e91f0ee6d3f5138ea5894b78d5a816eacfe742c9",
+          "d5a090ac13b3c1f5254b6ad421f035d1b3f38e2a",
+          "d1b5374f30e270c04047659aa969431eec04480a",
+          "c2b030ee5ff0ffac310022352ae4328621066316",
+          "a1f199edea8b368b231a877fb8b0be8817a3acdd",
+          "9444f3d080136a0ce3eb2a708871c19606dfce47",
+          "6d4e933526f686fd227425a5249053a1f131f89b",
+          "dcc754046b794be8049ee0c59eed881ddb23e173",
+          "64213f38d52a18bdf683c96e198bed752d9777b3",
+          "4e43f5b4893f532c8c6903400190abb311bdfa2c",
+          "e226a8577640ad8c62dff68839b07c469da703ff",
+          "ac20525449020d224d49756f2f92a7e2e9c82486",
+          "61e30eff9065ceead389cc44354be0a8edc03228",
+          "b6e74e261d9b16a4d8b249e4feca44f070e49052",
+          "1550970b8dda0f4c8e349710163924dd9575f11f",
+          "c6bcc58c2884566c5f0233d699bd075a91afc833",
+          "950a86402e7c3f9c8062ce4fc0a2e20ba922053f",
+          "9c7732eb34e1be5380f62214bcbdb4d6bd067c98",
+          "1ac9fe72cbbe2bcac6a96e62e9bace0fc1c6b081",
+          "ab8d4a2c8bd035f044ea1f0e1267d5e6fb578225",
+          "79201b51602983725002aa166e29a00e844b0aeb",
+          "e5763566619e71b50315142c0d6f62fb8d76ce2c",
+          "527700bb7f3d5cac8134531d3d5c469f56b95235",
+          "4951a0f94ef676809ca53abdd12aab93c0b7fb22",
+          "a1ddb05f3cd349970a3812c086a7e944644ee6a6",
+          "cff37d47e429a1a0b6e794d34c3f7b5c460d84ee",
+          "370a87a99d6d761490c070657c856f40575ef7ad",
+          "dd445404f6bc432051d579cfbfb0b197abadd667",
+          "3acf8da3679ea0a2be5644a17ca161be8e3fd480",
+          "75eeb08e7b76ef9446144d35544797ba467a7510",
+          "37714993b5b84c269410ff5f45261f698ebf386c",
+          "d0e2c134a3327a9b98825e4e3990f85d7eba52ae"
+        ]
+      }
+    ],
+    "main": "702657255fa4ebbb80fccd8e918b47191e5114b6"
+  },
+  "deploys": [
+    {
+      "model": "deploy-dewey",
+      "spec": "inflight",
+      "version": 68,
+      "attributes": {
+        "run": null
+      }
+    },
+    {
+      "model": "deploy-witt",
+      "spec": "inflight",
+      "version": 7,
+      "attributes": {
+        "run": null
+      }
+    },
+    {
+      "model": "deploy-thingstead",
+      "spec": "inflight",
+      "version": 7,
+      "attributes": {
+        "run": null
+      }
+    },
+    {
+      "model": "deploy-james",
+      "spec": "inflight",
+      "version": 14,
+      "attributes": {
+        "run": null
+      }
+    },
+    {
+      "model": "deploy-quine",
+      "spec": "hold",
+      "version": 4,
+      "attributes": {
+        "hold": null,
+        "released": {
+          "by": {
+            "actor": "agent",
+            "label": "t3 59c687e7-481e-4b7b-b33f-623e6deaa9f7"
+          },
+          "reason": "orphaned switch 20261203T132907Z-quine-81f1: T3 restart killed the caller after activation; quine runs and boots ikjmal18 (the run's system), no failed units",
+          "at": "2026-12-03T13:40:15.770Z",
+          "was": {
+            "reason": "unknown",
+            "run": "20261203T132907Z-quine-81f1",
+            "since": "2026-12-03T13:30:08.502Z",
+            "note": "activation finished; the run ended before its checks"
+          }
+        }
+      }
+    },
+    {
+      "model": "deploy-debord",
+      "spec": "inflight",
+      "version": 35,
+      "attributes": {
+        "run": null
+      }
+    },
+    {
+      "model": "deploy-peirce",
+      "spec": "inflight",
+      "version": 56,
+      "attributes": {
+        "run": null
+      }
+    },
+    {
+      "model": "deploy-addams",
+      "spec": "inflight",
+      "version": 27,
+      "attributes": {
+        "run": null
+      }
+    },
+    {
+      "model": "deploy-quine",
+      "spec": "inflight",
+      "version": 98,
+      "attributes": {
+        "run": null
+      }
+    }
+  ],
+  "inventory": {
+    "rev": "388a4e62155d0d64ccf9fe3ad0a0fcea8d90421a",
+    "hosts": [
+      "addams",
+      "debord",
+      "dewey",
+      "james",
+      "ludwig",
+      "mali",
+      "mootforge",
+      "octoprint",
+      "peirce",
+      "quine",
+      "thingstead",
+      "thinkpad1",
+      "witt",
+      "wyoming-satellite-bedroom"
+    ],
+    "guests": [
+      {
+        "name": "anvil",
+        "host": "mootforge"
+      },
+      {
+        "name": "cinder",
+        "host": "mootforge"
+      },
+      {
+        "name": "homestead",
+        "host": "thingstead"
+      },
+      {
+        "name": "immich-home",
+        "host": "dewey"
+      },
+      {
+        "name": "opencloud-home",
+        "host": "dewey"
+      },
+      {
+        "name": "outstead",
+        "host": "thingstead"
+      },
+      {
+        "name": "ward",
+        "host": "debord"
+      },
+      {
+        "name": "workstead",
+        "host": "thingstead"
+      }
+    ]
+  },
+  "boots": [
+    {
+      "host": "addams",
+      "at": "2026-12-03T10:57:12Z"
+    },
+    {
+      "host": "debord",
+      "at": "2026-12-01T06:28:20Z"
+    },
+    {
+      "host": "dewey",
+      "at": "2026-12-02T08:10:31Z"
+    },
+    {
+      "host": "mali",
+      "at": "2026-11-30T18:51:08Z"
+    },
+    {
+      "host": "mootforge",
+      "at": "2026-12-01T12:52:32Z"
+    },
+    {
+      "host": "peirce",
+      "at": "2026-11-30T13:44:12Z"
+    }
+  ],
+  "seen": {
+    "ledger": [
+      {
+        "model": "land-queue",
+        "name": "ledger",
+        "spec": "ledger",
+        "version": 577
+      }
+    ],
+    "deploys": [
+      {
+        "model": "deploy-addams",
+        "name": "inflight",
+        "spec": "inflight",
+        "version": 27
+      },
+      {
+        "model": "deploy-debord",
+        "name": "inflight",
+        "spec": "inflight",
+        "version": 35
+      },
+      {
+        "model": "deploy-dewey",
+        "name": "inflight",
+        "spec": "inflight",
+        "version": 68
+      },
+      {
+        "model": "deploy-james",
+        "name": "inflight",
+        "spec": "inflight",
+        "version": 14
+      },
+      {
+        "model": "deploy-peirce",
+        "name": "inflight",
+        "spec": "inflight",
+        "version": 56
+      },
+      {
+        "model": "deploy-quine",
+        "name": "hold",
+        "spec": "hold",
+        "version": 4
+      },
+      {
+        "model": "deploy-quine",
+        "name": "inflight",
+        "spec": "inflight",
+        "version": 98
+      },
+      {
+        "model": "deploy-thingstead",
+        "name": "inflight",
+        "spec": "inflight",
+        "version": 7
+      },
+      {
+        "model": "deploy-witt",
+        "name": "inflight",
+        "spec": "inflight",
+        "version": 7
+      }
+    ],
+    "runs": [
+      {
+        "model": "deploy-addams",
+        "name": "addams",
+        "spec": "run",
+        "version": 7
+      },
+      {
+        "model": "deploy-debord",
+        "name": "debord",
+        "spec": "run",
+        "version": 4
+      },
+      {
+        "model": "deploy-debord",
+        "name": "ward",
+        "spec": "run",
+        "version": 1
+      },
+      {
+        "model": "deploy-dewey",
+        "name": "opencloud-home",
+        "spec": "run",
+        "version": 10
+      },
+      {
+        "model": "deploy-james",
+        "name": "james",
+        "spec": "run",
+        "version": 2
+      },
+      {
+        "model": "deploy-peirce",
+        "name": "peirce",
+        "spec": "run",
+        "version": 12
+      },
+      {
+        "model": "deploy-quine",
+        "name": "quine",
+        "spec": "run",
+        "version": 15
+      },
+      {
+        "model": "deploy-thingstead",
+        "name": "workstead",
+        "spec": "run",
+        "version": 1
+      },
+      {
+        "model": "deploy-witt",
+        "name": "witt",
+        "spec": "run",
+        "version": 1
+      }
+    ]
+  },
+  "at": "2026-12-03T17:02:26.023711656Z",
+  "runner": {
+    "state": "running",
+    "detail": null,
+    "current": {
+      "id": "20261203-agents-global-rules",
+      "kind": "land"
+    },
+    "held?": false,
+    "generation": 20,
+    "lastRun": {
+      "at": "2026-12-03T16:36:15.036388671Z",
+      "exit": 0,
+      "id": "20261203-local-pkgs-20261203-1729"
+    }
+  },
+  "sweeps": [
+    {
+      "runId": "a4871f00-a8df-4c9e-8dd9-a8c4ed9b6fd7",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T17:00:00.029Z",
+      "completedAt": "2026-12-03T17:00:00.322Z"
+    },
+    {
+      "runId": "674597d3-df04-4bd6-a9b9-7dee0d7539fd",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T16:45:00.038Z",
+      "completedAt": "2026-12-03T16:45:00.346Z"
+    },
+    {
+      "runId": "0650e39a-c704-4cae-b222-576c592f3237",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T16:30:00.044Z",
+      "completedAt": "2026-12-03T16:30:00.392Z"
+    },
+    {
+      "runId": "112bb968-d259-476b-b3f6-4f243a3b1658",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T16:15:00.240Z",
+      "completedAt": "2026-12-03T16:15:00.526Z"
+    },
+    {
+      "runId": "8053d625-c17e-46c1-af63-2415e95120d9",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T16:00:00.105Z",
+      "completedAt": "2026-12-03T16:00:00.703Z"
+    },
+    {
+      "runId": "af2df9fb-22c5-4e07-9694-82146b2126bf",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T15:45:00.234Z",
+      "completedAt": "2026-12-03T15:45:00.493Z"
+    },
+    {
+      "runId": "35eb8d45-ccfd-4bf5-b754-acf78cd0f99e",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T15:30:00.235Z",
+      "completedAt": "2026-12-03T15:30:00.521Z"
+    },
+    {
+      "runId": "02e7ed01-5480-4a27-8350-c14f64b2d051",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T15:15:00.241Z",
+      "completedAt": "2026-12-03T15:15:00.511Z"
+    },
+    {
+      "runId": "3087b918-5ff3-464b-a285-7e6e9330f07b",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T15:00:00.245Z",
+      "completedAt": "2026-12-03T15:00:00.521Z"
+    },
+    {
+      "runId": "d8c23344-858d-4795-b256-225d0e43fb72",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T14:45:01.196Z",
+      "completedAt": "2026-12-03T14:45:02.365Z"
+    },
+    {
+      "runId": "dc2ab5c3-57b0-41df-b02e-25ee93c06ebd",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T14:30:00.238Z",
+      "completedAt": "2026-12-03T14:30:00.507Z"
+    },
+    {
+      "runId": "75cb76c8-1163-4ad4-8bb4-9ff5657f191d",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T14:15:01.201Z",
+      "completedAt": "2026-12-03T14:15:02.922Z"
+    },
+    {
+      "runId": "0ae3ed2e-74c9-4ec7-998c-1898eaea6979",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T14:00:00.350Z",
+      "completedAt": "2026-12-03T14:00:03.674Z"
+    },
+    {
+      "runId": "bdc37ae1-f5dd-4f1b-bb67-a212da31eae1",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T13:45:00.281Z",
+      "completedAt": "2026-12-03T13:45:00.627Z"
+    },
+    {
+      "runId": "e9aa0233-1074-4800-997e-56cbf8374b6a",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T13:30:00.031Z",
+      "completedAt": "2026-12-03T13:30:08.752Z"
+    },
+    {
+      "runId": "a6d6c867-fe6e-4345-bf80-8fca3fa747f4",
+      "status": "failed",
+      "startedAt": "2026-12-03T13:15:00.030Z",
+      "completedAt": "2026-12-03T13:15:00.327Z"
+    },
+    {
+      "runId": "537eb136-d997-47f0-a091-0f1f5cd4203d",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T13:00:00.766Z",
+      "completedAt": "2026-12-03T13:00:01.259Z"
+    },
+    {
+      "runId": "efeb30ed-45dd-42df-937b-f22543e1b305",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T12:45:00.205Z",
+      "completedAt": "2026-12-03T12:45:00.501Z"
+    },
+    {
+      "runId": "710ab137-a939-453a-b43b-d1f548cca99b",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T12:30:00.260Z",
+      "completedAt": "2026-12-03T12:30:00.556Z"
+    },
+    {
+      "runId": "fa4db25c-dbbb-4d90-bf90-fdcd1f470e44",
+      "status": "succeeded",
+      "startedAt": "2026-12-03T12:15:00.248Z",
+      "completedAt": "2026-12-03T12:15:00.531Z"
+    }
+  ],
+  "runs": [
+    {
+      "startedAt": "2026-12-02T17:30:21.025064492Z",
+      "bootId": null,
+      "outcome": "failed-before-activation",
+      "id": "20261202T173021Z-peirce-52cd",
+      "kind": "host",
+      "machine": "peirce",
+      "reached": "prepare",
+      "rebootPending": null,
+      "action": "dry-activate",
+      "error": "peirce is busy: deploy switch peirce rev abc run r7 by t3 thread-2 via swamp",
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "peirce",
+      "finishedAt": "2026-12-02T17:30:21.362802693Z",
+      "collected": null,
+      "sha": "a6f9b7a50d90a97bffe3ffafe077735bcb63af98"
+    },
+    {
+      "startedAt": "2026-12-02T17:32:57.065508422Z",
+      "bootId": "13eae60f-00e6-4907-b242-59c5f83b4cbd",
+      "outcome": "succeeded",
+      "id": "20261202T173257Z-peirce-a949",
+      "kind": "host",
+      "machine": "peirce",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "peirce",
+      "finishedAt": "2026-12-02T17:33:01.447093763Z",
+      "collected": null,
+      "sha": "a6f9b7a50d90a97bffe3ffafe077735bcb63af98"
+    },
+    {
+      "startedAt": "2026-12-02T17:33:20.875278370Z",
+      "bootId": "13eae60f-00e6-4907-b242-59c5f83b4cbd",
+      "outcome": "succeeded",
+      "id": "20261202T173320Z-peirce-7cc0",
+      "kind": "host",
+      "machine": "peirce",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "peirce",
+      "finishedAt": "2026-12-02T17:33:26.143103477Z",
+      "collected": null,
+      "sha": "a6f9b7a50d90a97bffe3ffafe077735bcb63af98"
+    },
+    {
+      "startedAt": "2026-12-03T05:40:56.147106262Z",
+      "bootId": "13eae60f-00e6-4907-b242-59c5f83b4cbd",
+      "outcome": "succeeded",
+      "id": "20261203T054056Z-peirce-773a",
+      "kind": "host",
+      "machine": "peirce",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "peirce",
+      "finishedAt": "2026-12-03T05:40:59.331072611Z",
+      "collected": null,
+      "sha": "14064490822656ef7ec9f81fb498134d9d3783e4"
+    },
+    {
+      "startedAt": "2026-12-03T05:41:11.251634964Z",
+      "bootId": "13eae60f-00e6-4907-b242-59c5f83b4cbd",
+      "outcome": "succeeded",
+      "id": "20261203T054111Z-peirce-9eae",
+      "kind": "host",
+      "machine": "peirce",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "peirce",
+      "finishedAt": "2026-12-03T05:41:16.605245384Z",
+      "collected": null,
+      "sha": "14064490822656ef7ec9f81fb498134d9d3783e4"
+    },
+    {
+      "startedAt": "2026-12-03T06:08:03.102622826Z",
+      "bootId": "b004dfd4-7a9e-4cf2-aa73-a36e5b803959",
+      "outcome": "succeeded",
+      "id": "20261203T060802Z-opencloud-home-a6d6",
+      "kind": "guest",
+      "machine": "dewey",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "opencloud-home",
+      "finishedAt": "2026-12-03T06:08:08.978812901Z",
+      "collected": null,
+      "sha": "14064490822656ef7ec9f81fb498134d9d3783e4"
+    },
+    {
+      "startedAt": "2026-12-03T06:08:22.963658929Z",
+      "bootId": "b004dfd4-7a9e-4cf2-aa73-a36e5b803959",
+      "outcome": "failed",
+      "id": "20261203T060822Z-opencloud-home-17ed",
+      "kind": "guest",
+      "machine": "dewey",
+      "reached": "activate",
+      "rebootPending": null,
+      "action": "switch",
+      "error": "nixcfg-activate.service ended failed (exit-code, exit 4)",
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "opencloud-home",
+      "finishedAt": "2026-12-03T06:08:39.382781295Z",
+      "collected": null,
+      "sha": "14064490822656ef7ec9f81fb498134d9d3783e4"
+    },
+    {
+      "startedAt": "2026-12-03T06:08:42.695784812Z",
+      "bootId": "b004dfd4-7a9e-4cf2-aa73-a36e5b803959",
+      "outcome": "succeeded",
+      "id": "20261203T060842Z-opencloud-home-160f",
+      "kind": "guest",
+      "machine": "dewey",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "rollback",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "opencloud-home",
+      "finishedAt": "2026-12-03T06:09:16.858833802Z",
+      "collected": null,
+      "sha": "14064490822656ef7ec9f81fb498134d9d3783e4"
+    },
+    {
+      "startedAt": "2026-12-03T06:09:20.747628295Z",
+      "bootId": "b004dfd4-7a9e-4cf2-aa73-a36e5b803959",
+      "outcome": "failed",
+      "id": "20261203T060920Z-opencloud-home-e96b",
+      "kind": "guest",
+      "machine": "dewey",
+      "reached": "activate",
+      "rebootPending": null,
+      "action": "switch",
+      "error": "nixcfg-activate.service ended failed (exit-code, exit 4)",
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "opencloud-home",
+      "finishedAt": "2026-12-03T06:11:03.675471939Z",
+      "collected": null,
+      "sha": "14064490822656ef7ec9f81fb498134d9d3783e4"
+    },
+    {
+      "startedAt": "2026-12-03T06:13:20.250540573Z",
+      "bootId": "b004dfd4-7a9e-4cf2-aa73-a36e5b803959",
+      "outcome": "succeeded",
+      "id": "20261203T061320Z-opencloud-home-1b09",
+      "kind": "guest",
+      "machine": "dewey",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "opencloud-home",
+      "finishedAt": "2026-12-03T06:13:24.508072698Z",
+      "collected": null,
+      "sha": "14064490822656ef7ec9f81fb498134d9d3783e4"
+    },
+    {
+      "startedAt": "2026-12-03T06:13:34.039360548Z",
+      "bootId": "b004dfd4-7a9e-4cf2-aa73-a36e5b803959",
+      "outcome": "succeeded",
+      "id": "20261203T061333Z-opencloud-home-ab88",
+      "kind": "guest",
+      "machine": "dewey",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "opencloud-home",
+      "finishedAt": "2026-12-03T06:13:42.631835260Z",
+      "collected": null,
+      "sha": "14064490822656ef7ec9f81fb498134d9d3783e4"
+    },
+    {
+      "startedAt": "2026-12-03T07:47:53.660802190Z",
+      "bootId": "b004dfd4-7a9e-4cf2-aa73-a36e5b803959",
+      "outcome": "succeeded",
+      "id": "20261203T074753Z-opencloud-home-348a",
+      "kind": "guest",
+      "machine": "dewey",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "opencloud-home",
+      "finishedAt": "2026-12-03T07:48:01.380445139Z",
+      "collected": null,
+      "sha": "e4a9daf27ab55697584080471a942049d70a4115"
+    },
+    {
+      "startedAt": "2026-12-03T07:48:15.831095904Z",
+      "bootId": "b004dfd4-7a9e-4cf2-aa73-a36e5b803959",
+      "outcome": "succeeded",
+      "id": "20261203T074815Z-opencloud-home-196b",
+      "kind": "guest",
+      "machine": "dewey",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "opencloud-home",
+      "finishedAt": "2026-12-03T07:48:27.335148448Z",
+      "collected": null,
+      "sha": "e4a9daf27ab55697584080471a942049d70a4115"
+    },
+    {
+      "startedAt": "2026-12-03T07:48:32.618617451Z",
+      "bootId": "b004dfd4-7a9e-4cf2-aa73-a36e5b803959",
+      "outcome": "succeeded",
+      "id": "20261203T074832Z-opencloud-home-4da1",
+      "kind": "guest",
+      "machine": "dewey",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "rollback",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "opencloud-home",
+      "finishedAt": "2026-12-03T07:49:06.905229878Z",
+      "collected": null,
+      "sha": "e4a9daf27ab55697584080471a942049d70a4115"
+    },
+    {
+      "startedAt": "2026-12-03T07:49:12.141216050Z",
+      "bootId": "b004dfd4-7a9e-4cf2-aa73-a36e5b803959",
+      "outcome": "succeeded",
+      "id": "20261203T074912Z-opencloud-home-3aee",
+      "kind": "guest",
+      "machine": "dewey",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "opencloud-home",
+      "finishedAt": "2026-12-03T07:49:22.275903700Z",
+      "collected": null,
+      "sha": "e4a9daf27ab55697584080471a942049d70a4115"
+    },
+    {
+      "startedAt": "2026-12-03T08:11:52.681796351Z",
+      "bootId": "18d9d4a0-098f-4187-8127-99336f2b20cc",
+      "outcome": "succeeded",
+      "id": "20261203T081152Z-witt-fe0f",
+      "kind": "host",
+      "machine": "witt",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "casey",
+        "label": "casey"
+      },
+      "target": "witt",
+      "finishedAt": "2026-12-03T08:11:58.420592898Z",
+      "collected": null,
+      "sha": "f810395ed4be74184f78c831f0c2fbd7c3ce1441"
+    },
+    {
+      "startedAt": "2026-12-03T08:19:33.294779473Z",
+      "bootId": null,
+      "outcome": "failed-before-activation",
+      "id": "20261203T081933Z-addams-c237",
+      "kind": "host",
+      "machine": "addams",
+      "reached": "prepare",
+      "rebootPending": null,
+      "action": "dry-activate",
+      "error": "on addams: stalled",
+      "by": {
+        "actor": "casey",
+        "label": "casey"
+      },
+      "target": "addams",
+      "finishedAt": "2026-12-03T08:49:37.136275929Z",
+      "collected": null,
+      "sha": "f810395ed4be74184f78c831f0c2fbd7c3ce1441"
+    },
+    {
+      "startedAt": "2026-12-03T08:21:34.097970069Z",
+      "bootId": "13eae60f-00e6-4907-b242-59c5f83b4cbd",
+      "outcome": "succeeded",
+      "id": "20261203T082134Z-peirce-5ddd",
+      "kind": "host",
+      "machine": "peirce",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "peirce",
+      "finishedAt": "2026-12-03T08:21:37.217491238Z",
+      "collected": null,
+      "sha": "f810395ed4be74184f78c831f0c2fbd7c3ce1441"
+    },
+    {
+      "startedAt": "2026-12-03T09:47:32.665222606Z",
+      "bootId": "6b0306af-f5e5-4058-897d-74f17cf2d150",
+      "outcome": "succeeded",
+      "id": "20261203T094732Z-james-d168",
+      "kind": "host",
+      "machine": "james",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 2e3ba069-ce57-4b65-88b3-6b559ddf1b33"
+      },
+      "target": "james",
+      "finishedAt": "2026-12-03T09:47:37.306610051Z",
+      "collected": null,
+      "sha": "75eeb08e7b76ef9446144d35544797ba467a7510"
+    },
+    {
+      "startedAt": "2026-12-03T09:47:47.783671486Z",
+      "bootId": "2cbd7576-56a9-482c-8757-76263ab8ae97",
+      "outcome": "succeeded",
+      "id": "20261203T094747Z-quine-861f",
+      "kind": "host",
+      "machine": "quine",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 2e3ba069-ce57-4b65-88b3-6b559ddf1b33"
+      },
+      "target": "quine",
+      "finishedAt": "2026-12-03T09:47:50.148682395Z",
+      "collected": null,
+      "sha": "75eeb08e7b76ef9446144d35544797ba467a7510"
+    },
+    {
+      "startedAt": "2026-12-03T10:27:05.859219671Z",
+      "bootId": "13eae60f-00e6-4907-b242-59c5f83b4cbd",
+      "outcome": "succeeded",
+      "id": "20261203T102705Z-peirce-b9ee",
+      "kind": "host",
+      "machine": "peirce",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "peirce",
+      "finishedAt": "2026-12-03T10:27:10.546196319Z",
+      "collected": null,
+      "sha": "75eeb08e7b76ef9446144d35544797ba467a7510"
+    },
+    {
+      "startedAt": "2026-12-03T10:51:03.124864474Z",
+      "bootId": "c171ee15-15e8-4f28-99cc-f8985241999f",
+      "outcome": "succeeded",
+      "id": "20261203T105103Z-addams-f9dd",
+      "kind": "host",
+      "machine": "addams",
+      "reached": "done",
+      "rebootPending": true,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "casey",
+        "label": "casey"
+      },
+      "target": "addams",
+      "finishedAt": "2026-12-03T10:51:47.609354740Z",
+      "collected": null,
+      "sha": "3acf8da3679ea0a2be5644a17ca161be8e3fd480"
+    },
+    {
+      "startedAt": "2026-12-03T11:04:30.672785578Z",
+      "bootId": "6b0306af-f5e5-4058-897d-74f17cf2d150",
+      "outcome": "succeeded",
+      "id": "20261203T110430Z-james-9307",
+      "kind": "host",
+      "machine": "james",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "casey",
+        "label": "casey"
+      },
+      "target": "james",
+      "finishedAt": "2026-12-03T11:04:41.404515427Z",
+      "collected": null,
+      "sha": "3acf8da3679ea0a2be5644a17ca161be8e3fd480"
+    },
+    {
+      "startedAt": "2026-12-03T11:05:05.735508979Z",
+      "bootId": "2cbd7576-56a9-482c-8757-76263ab8ae97",
+      "outcome": "succeeded",
+      "id": "20261203T110505Z-quine-4c59",
+      "kind": "host",
+      "machine": "quine",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "casey",
+        "label": "casey"
+      },
+      "target": "quine",
+      "finishedAt": "2026-12-03T11:05:20.874031412Z",
+      "collected": null,
+      "sha": "3acf8da3679ea0a2be5644a17ca161be8e3fd480"
+    },
+    {
+      "startedAt": "2026-12-03T11:38:30.268150656Z",
+      "bootId": "a46af809-ea3c-42dc-85ce-22f8213d499b",
+      "outcome": "succeeded",
+      "id": "20261203T113830Z-workstead-0107",
+      "kind": "guest",
+      "machine": "thingstead",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "casey",
+        "label": "casey"
+      },
+      "target": "workstead",
+      "finishedAt": "2026-12-03T11:40:19.404985931Z",
+      "collected": null,
+      "sha": "a1ddb05f3cd349970a3812c086a7e944644ee6a6"
+    },
+    {
+      "startedAt": "2026-12-03T13:11:47.535Z",
+      "bootId": null,
+      "outcome": "unknown",
+      "id": "20261203T131147Z-quine-e9d3",
+      "kind": "host",
+      "machine": "quine",
+      "reached": "lock",
+      "rebootPending": null,
+      "action": "dry-activate",
+      "error": "run 20261203T131147Z-quine-e9d3 left no activation loaded on quine, so whether it activated cannot be told; it is fenced",
+      "by": {
+        "actor": "agent",
+        "label": "t3 thread:delegated-task:command%3Amcp%3A9cdbf138-fbe6-4680-89cb-06f6c604a464%3Adelegate-task%3Anixbot-cli-multi-server"
+      },
+      "target": "quine",
+      "finishedAt": "2026-12-03T13:12:17.532Z",
+      "collected": {
+        "by": "deploy-quine collect",
+        "at": "2026-12-03T13:12:17.532Z"
+      },
+      "sha": "c6bcc58c2884566c5f0233d699bd075a91afc833"
+    },
+    {
+      "startedAt": "2026-12-03T13:12:58.763192876Z",
+      "bootId": "2cbd7576-56a9-482c-8757-76263ab8ae97",
+      "outcome": "succeeded",
+      "id": "20261203T131258Z-quine-25a2",
+      "kind": "host",
+      "machine": "quine",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 thread:delegated-task:command%3Amcp%3A9cdbf138-fbe6-4680-89cb-06f6c604a464%3Adelegate-task%3Anixbot-cli-multi-server"
+      },
+      "target": "quine",
+      "finishedAt": "2026-12-03T13:13:01.117024001Z",
+      "collected": null,
+      "sha": "c6bcc58c2884566c5f0233d699bd075a91afc833"
+    },
+    {
+      "startedAt": "2026-12-03T13:13:16.350864991Z",
+      "bootId": "2cbd7576-56a9-482c-8757-76263ab8ae97",
+      "outcome": "succeeded",
+      "id": "20261203T131316Z-quine-2ac0",
+      "kind": "host",
+      "machine": "quine",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 thread:delegated-task:command%3Amcp%3A9cdbf138-fbe6-4680-89cb-06f6c604a464%3Adelegate-task%3Anixbot-cli-multi-server"
+      },
+      "target": "quine",
+      "finishedAt": "2026-12-03T13:13:23.552151973Z",
+      "collected": null,
+      "sha": "c6bcc58c2884566c5f0233d699bd075a91afc833"
+    },
+    {
+      "startedAt": "2026-12-03T13:28:09.820311007Z",
+      "bootId": null,
+      "outcome": "failed-before-activation",
+      "id": "20261203T132809Z-addams-c54a",
+      "kind": "host",
+      "machine": "addams",
+      "reached": "prepare",
+      "rebootPending": null,
+      "action": "dry-activate",
+      "error": "copy to addams failed: error: failed to start SSH connection to 'addams-lan'",
+      "by": {
+        "actor": "casey",
+        "label": "casey"
+      },
+      "target": "addams",
+      "finishedAt": "2026-12-03T13:28:10.094482447Z",
+      "collected": null,
+      "sha": "61e30eff9065ceead389cc44354be0a8edc03228"
+    },
+    {
+      "startedAt": "2026-12-03T13:28:24.394359025Z",
+      "bootId": null,
+      "outcome": "failed-before-activation",
+      "id": "20261203T132824Z-addams-5e7d",
+      "kind": "host",
+      "machine": "addams",
+      "reached": "prepare",
+      "rebootPending": null,
+      "action": "dry-activate",
+      "error": "copy to addams failed: error: failed to start SSH connection to 'addams-lan'",
+      "by": {
+        "actor": "casey",
+        "label": "casey"
+      },
+      "target": "addams",
+      "finishedAt": "2026-12-03T13:28:24.639855458Z",
+      "collected": null,
+      "sha": "61e30eff9065ceead389cc44354be0a8edc03228"
+    },
+    {
+      "startedAt": "2026-12-03T13:28:54.002255981Z",
+      "bootId": "2cbd7576-56a9-482c-8757-76263ab8ae97",
+      "outcome": "succeeded",
+      "id": "20261203T132853Z-quine-38bc",
+      "kind": "host",
+      "machine": "quine",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 59c687e7-481e-4b7b-b33f-623e6deaa9f7"
+      },
+      "target": "quine",
+      "finishedAt": "2026-12-03T13:28:56.290882611Z",
+      "collected": null,
+      "sha": "61e30eff9065ceead389cc44354be0a8edc03228"
+    },
+    {
+      "startedAt": "2026-12-03T13:29:07.844Z",
+      "bootId": "2cbd7576-56a9-482c-8757-76263ab8ae97",
+      "outcome": "unknown",
+      "id": "20261203T132907Z-quine-81f1",
+      "kind": "host",
+      "machine": "quine",
+      "reached": "activate",
+      "rebootPending": null,
+      "action": "switch",
+      "error": "activation finished; the run ended before its checks",
+      "by": {
+        "actor": "agent",
+        "label": "t3 59c687e7-481e-4b7b-b33f-623e6deaa9f7"
+      },
+      "target": "quine",
+      "finishedAt": "2026-12-03T13:30:08.433652708Z",
+      "collected": {
+        "by": "deploy-quine collect",
+        "at": "2026-12-03T13:30:00.193Z"
+      },
+      "sha": "61e30eff9065ceead389cc44354be0a8edc03228"
+    },
+    {
+      "startedAt": "2026-12-03T13:29:51.389316824Z",
+      "bootId": "13eae60f-00e6-4907-b242-59c5f83b4cbd",
+      "outcome": "succeeded",
+      "id": "20261203T132951Z-peirce-6f2d",
+      "kind": "host",
+      "machine": "peirce",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "peirce",
+      "finishedAt": "2026-12-03T13:29:55.514330393Z",
+      "collected": null,
+      "sha": "61e30eff9065ceead389cc44354be0a8edc03228"
+    },
+    {
+      "startedAt": "2026-12-03T13:30:05.300973297Z",
+      "bootId": "13eae60f-00e6-4907-b242-59c5f83b4cbd",
+      "outcome": "succeeded",
+      "id": "20261203T133005Z-peirce-8482",
+      "kind": "host",
+      "machine": "peirce",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "peirce",
+      "finishedAt": "2026-12-03T13:30:07.909110619Z",
+      "collected": null,
+      "sha": "61e30eff9065ceead389cc44354be0a8edc03228"
+    },
+    {
+      "startedAt": "2026-12-03T13:31:51.648356350Z",
+      "bootId": "00b556e6-d336-4212-b602-bf6a8bcd9e1a",
+      "outcome": "succeeded",
+      "id": "20261203T133151Z-ward-4e85",
+      "kind": "guest",
+      "machine": "debord",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "casey",
+        "label": "casey"
+      },
+      "target": "ward",
+      "finishedAt": "2026-12-03T13:33:07.369921885Z",
+      "collected": null,
+      "sha": "61e30eff9065ceead389cc44354be0a8edc03228"
+    },
+    {
+      "startedAt": "2026-12-03T13:40:42.797029594Z",
+      "bootId": "00b556e6-d336-4212-b602-bf6a8bcd9e1a",
+      "outcome": "succeeded",
+      "id": "20261203T134042Z-debord-dfb4",
+      "kind": "host",
+      "machine": "debord",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 59c687e7-481e-4b7b-b33f-623e6deaa9f7"
+      },
+      "target": "debord",
+      "finishedAt": "2026-12-03T13:40:47.633566400Z",
+      "collected": null,
+      "sha": "e226a8577640ad8c62dff68839b07c469da703ff"
+    },
+    {
+      "startedAt": "2026-12-03T13:41:09.174557933Z",
+      "bootId": "00b556e6-d336-4212-b602-bf6a8bcd9e1a",
+      "outcome": "succeeded",
+      "id": "20261203T134108Z-debord-cb11",
+      "kind": "host",
+      "machine": "debord",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 59c687e7-481e-4b7b-b33f-623e6deaa9f7"
+      },
+      "target": "debord",
+      "finishedAt": "2026-12-03T13:41:54.261802769Z",
+      "collected": null,
+      "sha": "e226a8577640ad8c62dff68839b07c469da703ff"
+    },
+    {
+      "startedAt": "2026-12-03T13:43:28.456096849Z",
+      "bootId": "2cbd7576-56a9-482c-8757-76263ab8ae97",
+      "outcome": "succeeded",
+      "id": "20261203T134328Z-quine-2e41",
+      "kind": "host",
+      "machine": "quine",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 59c687e7-481e-4b7b-b33f-623e6deaa9f7"
+      },
+      "target": "quine",
+      "finishedAt": "2026-12-03T13:43:31.120480741Z",
+      "collected": null,
+      "sha": "e226a8577640ad8c62dff68839b07c469da703ff"
+    },
+    {
+      "startedAt": "2026-12-03T13:43:53.442397760Z",
+      "bootId": "2cbd7576-56a9-482c-8757-76263ab8ae97",
+      "outcome": "succeeded",
+      "id": "20261203T134353Z-quine-2f4f",
+      "kind": "host",
+      "machine": "quine",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 59c687e7-481e-4b7b-b33f-623e6deaa9f7"
+      },
+      "target": "quine",
+      "finishedAt": "2026-12-03T13:44:00.896740094Z",
+      "collected": null,
+      "sha": "e226a8577640ad8c62dff68839b07c469da703ff"
+    },
+    {
+      "startedAt": "2026-12-03T14:04:03.921278838Z",
+      "bootId": "2cbd7576-56a9-482c-8757-76263ab8ae97",
+      "outcome": "succeeded",
+      "id": "20261203T140403Z-quine-a2ae",
+      "kind": "host",
+      "machine": "quine",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "casey",
+        "label": "casey"
+      },
+      "target": "quine",
+      "finishedAt": "2026-12-03T14:04:08.861842851Z",
+      "collected": null,
+      "sha": "d1b5374f30e270c04047659aa969431eec04480a"
+    },
+    {
+      "startedAt": "2026-12-03T14:05:06.467994857Z",
+      "bootId": "bd8e6322-7735-4e27-b329-e9ebc2cfe79b",
+      "outcome": "succeeded",
+      "id": "20261203T140506Z-addams-dcbe",
+      "kind": "host",
+      "machine": "addams",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "casey",
+        "label": "casey"
+      },
+      "target": "addams",
+      "finishedAt": "2026-12-03T14:05:14.382910258Z",
+      "collected": null,
+      "sha": "d1b5374f30e270c04047659aa969431eec04480a"
+    },
+    {
+      "startedAt": "2026-12-03T14:17:47.444497752Z",
+      "bootId": "00b556e6-d336-4212-b602-bf6a8bcd9e1a",
+      "outcome": "succeeded",
+      "id": "20261203T141747Z-debord-c7f2",
+      "kind": "host",
+      "machine": "debord",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 59c687e7-481e-4b7b-b33f-623e6deaa9f7"
+      },
+      "target": "debord",
+      "finishedAt": "2026-12-03T14:17:51.689062469Z",
+      "collected": null,
+      "sha": "b699759c57a6fb2a4ebbf7755ab4bd92b4aad7a3"
+    },
+    {
+      "startedAt": "2026-12-03T14:18:05.807487031Z",
+      "bootId": "00b556e6-d336-4212-b602-bf6a8bcd9e1a",
+      "outcome": "succeeded",
+      "id": "20261203T141805Z-debord-f9c9",
+      "kind": "host",
+      "machine": "debord",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 59c687e7-481e-4b7b-b33f-623e6deaa9f7"
+      },
+      "target": "debord",
+      "finishedAt": "2026-12-03T14:18:13.122277066Z",
+      "collected": null,
+      "sha": "b699759c57a6fb2a4ebbf7755ab4bd92b4aad7a3"
+    },
+    {
+      "startedAt": "2026-12-03T14:22:47.374959166Z",
+      "bootId": "13eae60f-00e6-4907-b242-59c5f83b4cbd",
+      "outcome": "succeeded",
+      "id": "20261203T142247Z-peirce-16b0",
+      "kind": "host",
+      "machine": "peirce",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "peirce",
+      "finishedAt": "2026-12-03T14:22:51.707231755Z",
+      "collected": null,
+      "sha": "b699759c57a6fb2a4ebbf7755ab4bd92b4aad7a3"
+    },
+    {
+      "startedAt": "2026-12-03T14:23:14.055726364Z",
+      "bootId": "13eae60f-00e6-4907-b242-59c5f83b4cbd",
+      "outcome": "succeeded",
+      "id": "20261203T142313Z-peirce-e4e7",
+      "kind": "host",
+      "machine": "peirce",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "peirce",
+      "finishedAt": "2026-12-03T14:23:18.828936153Z",
+      "collected": null,
+      "sha": "b699759c57a6fb2a4ebbf7755ab4bd92b4aad7a3"
+    },
+    {
+      "startedAt": "2026-12-03T15:00:51.204531925Z",
+      "bootId": "13eae60f-00e6-4907-b242-59c5f83b4cbd",
+      "outcome": "succeeded",
+      "id": "20261203T150051Z-peirce-a542",
+      "kind": "host",
+      "machine": "peirce",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 97f51de6-5d28-45fb-8f71-a595bc964a32"
+      },
+      "target": "peirce",
+      "finishedAt": "2026-12-03T15:00:56.135419512Z",
+      "collected": null,
+      "sha": "b699759c57a6fb2a4ebbf7755ab4bd92b4aad7a3"
+    },
+    {
+      "startedAt": "2026-12-03T15:28:38.320138846Z",
+      "bootId": "bd8e6322-7735-4e27-b329-e9ebc2cfe79b",
+      "outcome": "succeeded",
+      "id": "20261203T152838Z-addams-32c8",
+      "kind": "host",
+      "machine": "addams",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "casey",
+        "label": "casey"
+      },
+      "target": "addams",
+      "finishedAt": "2026-12-03T15:28:44.198963959Z",
+      "collected": null,
+      "sha": "b699759c57a6fb2a4ebbf7755ab4bd92b4aad7a3"
+    },
+    {
+      "startedAt": "2026-12-03T15:54:24.929149646Z",
+      "bootId": "bd8e6322-7735-4e27-b329-e9ebc2cfe79b",
+      "outcome": "succeeded",
+      "id": "20261203T155424Z-addams-f988",
+      "kind": "host",
+      "machine": "addams",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "casey",
+        "label": "casey"
+      },
+      "target": "addams",
+      "finishedAt": "2026-12-03T15:54:37.287066189Z",
+      "collected": null,
+      "sha": "8d7f81b50e9e6b1b3352dec36f984a2585536c4a"
+    },
+    {
+      "startedAt": "2026-12-03T16:10:29.926148972Z",
+      "bootId": "2cbd7576-56a9-482c-8757-76263ab8ae97",
+      "outcome": "succeeded",
+      "id": "20261203T161029Z-quine-e799",
+      "kind": "host",
+      "machine": "quine",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "dry-activate",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 59c687e7-481e-4b7b-b33f-623e6deaa9f7"
+      },
+      "target": "quine",
+      "finishedAt": "2026-12-03T16:10:32.323752802Z",
+      "collected": null,
+      "sha": "fb1dd2e789a320c7a5e6095b05f028e7f48d9219"
+    },
+    {
+      "startedAt": "2026-12-03T16:10:46.464417854Z",
+      "bootId": "2cbd7576-56a9-482c-8757-76263ab8ae97",
+      "outcome": "succeeded",
+      "id": "20261203T161046Z-quine-776b",
+      "kind": "host",
+      "machine": "quine",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 59c687e7-481e-4b7b-b33f-623e6deaa9f7"
+      },
+      "target": "quine",
+      "finishedAt": "2026-12-03T16:10:53.400056013Z",
+      "collected": null,
+      "sha": "fb1dd2e789a320c7a5e6095b05f028e7f48d9219"
+    },
+    {
+      "startedAt": "2026-12-03T16:19:21.952146367Z",
+      "bootId": "2cbd7576-56a9-482c-8757-76263ab8ae97",
+      "outcome": "succeeded",
+      "id": "20261203T161921Z-quine-9eda",
+      "kind": "host",
+      "machine": "quine",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 59c687e7-481e-4b7b-b33f-623e6deaa9f7"
+      },
+      "target": "quine",
+      "finishedAt": "2026-12-03T16:19:29.241915241Z",
+      "collected": null,
+      "sha": "b8f854de018c4f3c39f12467c304df10f10fe715"
+    },
+    {
+      "startedAt": "2026-12-03T16:31:07.040101326Z",
+      "bootId": "2cbd7576-56a9-482c-8757-76263ab8ae97",
+      "outcome": "succeeded",
+      "id": "20261203T163106Z-quine-1bce",
+      "kind": "host",
+      "machine": "quine",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 59c687e7-481e-4b7b-b33f-623e6deaa9f7"
+      },
+      "target": "quine",
+      "finishedAt": "2026-12-03T16:31:14.087889628Z",
+      "collected": null,
+      "sha": "f0619ca5ab39febe4abe6665f7046fd9a91a7dae"
+    },
+    {
+      "startedAt": "2026-12-03T16:36:58.048561168Z",
+      "bootId": "2cbd7576-56a9-482c-8757-76263ab8ae97",
+      "outcome": "succeeded",
+      "id": "20261203T163657Z-quine-935b",
+      "kind": "host",
+      "machine": "quine",
+      "reached": "done",
+      "rebootPending": false,
+      "action": "switch",
+      "error": null,
+      "by": {
+        "actor": "agent",
+        "label": "t3 59c687e7-481e-4b7b-b33f-623e6deaa9f7"
+      },
+      "target": "quine",
+      "finishedAt": "2026-12-03T16:37:04.906357121Z",
+      "collected": null,
+      "sha": "702657255fa4ebbb80fccd8e918b47191e5114b6"
+    }
+  ],
+  "main": {
+    "main": "702657255fa4ebbb80fccd8e918b47191e5114b6",
+    "pin": "388a4e62155d0d64ccf9fe3ad0a0fcea8d90421a"
+  },
+  "agents": [
+    {
+      "id": "2e3ba069-ce57-4b65-88b3-6b559ddf1b33",
+      "title": "github webhook setup",
+      "url": "https://app.t3.codes/threads/2ad1a262-3c31-47a8-9cb9-149345822396/2e3ba069-ce57-4b65-88b3-6b559ddf1b33",
+      "read-at": "2026-12-03T16:59:46.944559179Z"
+    },
+    {
+      "id": "59c687e7-481e-4b7b-b33f-623e6deaa9f7",
+      "title": "claude hindsight integration",
+      "url": "https://app.t3.codes/threads/2ad1a262-3c31-47a8-9cb9-149345822396/59c687e7-481e-4b7b-b33f-623e6deaa9f7",
+      "read-at": "2026-12-03T16:59:47.319156601Z"
+    },
+    {
+      "id": "97f51de6-5d28-45fb-8f71-a595bc964a32",
+      "title": "fleet queue",
+      "url": "https://app.t3.codes/threads/2ad1a262-3c31-47a8-9cb9-149345822396/97f51de6-5d28-45fb-8f71-a595bc964a32",
+      "read-at": "2026-12-03T16:59:46.583219478Z"
+    }
+  ],
+  "land-run": {
+    "id": "7ac72267-5397-49ea-83ab-9e6cb9a8f852",
+    "status": "running",
+    "startedAt": "2026-12-03T17:02:20.117Z",
+    "steps": [
+      {
+        "name": "observe-public-local",
+        "status": "succeeded",
+        "startedAt": "2026-12-03T17:02:20.134Z",
+        "completedAt": "2026-12-03T17:02:20.335Z",
+        "artifacts": [
+          "log",
+          "report-swamp-method-summary",
+          "report-swamp-method-summary-json"
+        ]
+      },
+      {
+        "name": "observe-public-origin",
+        "status": "succeeded",
+        "startedAt": "2026-12-03T17:02:20.134Z",
+        "completedAt": "2026-12-03T17:02:21.213Z",
+        "artifacts": [
+          "remote-ref-refs-heads-main",
+          "report-swamp-method-summary",
+          "report-swamp-method-summary-json"
+        ]
+      },
+      {
+        "name": "observe-public-clean",
+        "status": "succeeded",
+        "startedAt": "2026-12-03T17:02:20.134Z",
+        "completedAt": "2026-12-03T17:02:20.280Z",
+        "artifacts": [
+          "status",
+          "report-swamp-method-summary",
+          "report-swamp-method-summary-json"
+        ]
+      },
+      {
+        "name": "observe-private-local",
+        "status": "succeeded",
+        "startedAt": "2026-12-03T17:02:20.134Z",
+        "completedAt": "2026-12-03T17:02:21.381Z",
+        "artifacts": [
+          "log",
+          "report-swamp-method-summary",
+          "report-swamp-method-summary-json"
+        ]
+      },
+      {
+        "name": "observe-private-origin",
+        "status": "succeeded",
+        "startedAt": "2026-12-03T17:02:20.134Z",
+        "completedAt": "2026-12-03T17:02:21.199Z",
+        "artifacts": [
+          "remote-ref-refs-heads-main",
+          "report-swamp-method-summary",
+          "report-swamp-method-summary-json"
+        ]
+      },
+      {
+        "name": "observe-private-clean",
+        "status": "succeeded",
+        "startedAt": "2026-12-03T17:02:20.134Z",
+        "completedAt": "2026-12-03T17:02:20.280Z",
+        "artifacts": [
+          "status",
+          "report-swamp-method-summary",
+          "report-swamp-method-summary-json"
+        ]
+      },
+      {
+        "name": "observe-nixbot",
+        "status": "succeeded",
+        "startedAt": "2026-12-03T17:02:20.134Z",
+        "completedAt": "2026-12-03T17:02:20.339Z",
+        "artifacts": [
+          "probe",
+          "probe-log",
+          "report-swamp-method-summary",
+          "report-swamp-method-summary-json"
+        ]
+      },
+      {
+        "name": "begin",
+        "status": "succeeded",
+        "startedAt": "2026-12-03T17:02:21.383Z",
+        "completedAt": "2026-12-03T17:02:21.525Z",
+        "artifacts": [
+          "ledger",
+          "decision",
+          "begin-log",
+          "report-swamp-method-summary",
+          "report-swamp-method-summary-json",
+          "report-ramblurr-land-queue-status",
+          "report-ramblurr-land-queue-status-json"
+        ]
+      },
+      {
+        "name": "rebase-public",
+        "status": "skipped",
+        "completedAt": "2026-12-03T17:02:21.530Z",
+        "artifacts": []
+      },
+      {
+        "name": "rebase-private",
+        "status": "succeeded",
+        "startedAt": "2026-12-03T17:02:21.530Z",
+        "completedAt": "2026-12-03T17:02:21.623Z",
+        "artifacts": [
+          "rebase-onto",
+          "report-swamp-method-summary",
+          "report-swamp-method-summary-json"
+        ]
+      },
+      {
+        "name": "rebased",
+        "status": "succeeded",
+        "startedAt": "2026-12-03T17:02:21.627Z",
+        "completedAt": "2026-12-03T17:02:21.632Z",
+        "artifacts": []
+      },
+      {
+        "name": "pin",
+        "status": "succeeded",
+        "startedAt": "2026-12-03T17:02:21.636Z",
+        "completedAt": "2026-12-03T17:02:21.788Z",
+        "artifacts": [
+          "pin_result",
+          "pin-log",
+          "report-swamp-method-summary",
+          "report-swamp-method-summary-json"
+        ]
+      },
+      {
+        "name": "commit-pin",
+        "status": "skipped",
+        "completedAt": "2026-12-03T17:02:21.792Z",
+        "artifacts": []
+      },
+      {
+        "name": "lint-public",
+        "status": "skipped",
+        "completedAt": "2026-12-03T17:02:21.636Z",
+        "artifacts": []
+      },
+      {
+        "name": "lint-private",
+        "status": "succeeded",
+        "startedAt": "2026-12-03T17:02:21.797Z",
+        "completedAt": "2026-12-03T17:02:22.797Z",
+        "artifacts": [
+          "lint_result",
+          "lint-log",
+          "report-swamp-method-summary",
+          "report-swamp-method-summary-json"
+        ]
+      },
+      {
+        "name": "quick-checks",
+        "status": "succeeded",
+        "startedAt": "2026-12-03T17:02:22.801Z",
+        "completedAt": "2026-12-03T17:02:22.807Z",
+        "artifacts": []
+      },
+      {
+        "name": "push-candidate-public",
+        "status": "skipped",
+        "completedAt": "2026-12-03T17:02:22.813Z",
+        "artifacts": []
+      },
+      {
+        "name": "push-candidate-private",
+        "status": "succeeded",
+        "startedAt": "2026-12-03T17:02:22.818Z",
+        "completedAt": "2026-12-03T17:02:25.616Z",
+        "artifacts": [
+          "push-queue-20261203-agents-global-rules-1",
+          "report-swamp-method-summary",
+          "report-swamp-method-summary-json"
+        ]
+      },
+      {
+        "name": "nixbot",
+        "status": "running",
+        "startedAt": "2026-12-03T17:02:25.620Z",
+        "artifacts": []
+      },
+      {
+        "name": "build-public",
+        "status": "skipped",
+        "completedAt": "2026-12-03T17:02:22.813Z",
+        "artifacts": []
+      },
+      {
+        "name": "build-private",
+        "status": "skipped",
+        "completedAt": "2026-12-03T17:02:22.818Z",
+        "artifacts": []
+      },
+      {
+        "name": "verified",
+        "status": "pending",
+        "artifacts": []
+      },
+      {
+        "name": "plan",
+        "status": "pending",
+        "artifacts": []
+      },
+      {
+        "name": "fast-forward-public",
+        "status": "pending",
+        "artifacts": []
+      },
+      {
+        "name": "fast-forward-private",
+        "status": "pending",
+        "artifacts": []
+      },
+      {
+        "name": "push-main-public",
+        "status": "pending",
+        "artifacts": []
+      },
+      {
+        "name": "push-main-private",
+        "status": "pending",
+        "artifacts": []
+      },
+      {
+        "name": "promoted",
+        "status": "pending",
+        "artifacts": []
+      },
+      {
+        "name": "finish",
+        "status": "pending",
+        "artifacts": []
+      },
+      {
+        "name": "delete-candidate-public",
+        "status": "pending",
+        "artifacts": []
+      },
+      {
+        "name": "delete-candidate-private",
+        "status": "pending",
+        "artifacts": []
+      }
+    ]
+  }
+}
