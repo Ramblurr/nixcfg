@@ -492,7 +492,7 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
         ctx    {:repos repos :cwd cwd :side side :branch branch :heads heads :dir dir :ledger ledger}
         ;; After a rejection, a side with commits made since the attempt is new work, and the branch
         ;; lands as it is now; with none, the attempt would only repeat.
-        held   (and ended (not= "landed" (:state s))
+        held   (and ended
                     (some (fn [[side tip]] (pos? (unlanded (repos side) tip nil))) heads)
                     (not-any? (fn [[side tip]]
                                 (let [was (get-in s [:tips side])]

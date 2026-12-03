@@ -99,11 +99,6 @@
   [branch s]
   (= (base-id branch (:id s)) (land-id branch (tips s))))
 
-(defn unchanged
-  "Returns the sides that are still at the tip submission `s` recorded for them in `heads`."
-  [s heads]
-  (for [[side tip] (:tips s) :when (= tip (heads side))] side))
-
 (defn same-tips?
   "Returns whether each side that submission `s` holds is still at its recorded tip in `heads`."
   [s heads]
