@@ -50,6 +50,7 @@
    :events       []
    :rev          0
    :first?       true
+   :baseline?    false
    :title        nil
    :fx           {}
    :left-at      nil
@@ -129,7 +130,6 @@
                  (cond-> model
                    (:first? model)
                    (-> (assoc :first? false)
-                       (assoc-in [:ui :alerted] (into #{} (map :id) (get-in data [:state :needs-you])))
                        (assoc-in [:ui :looked-at]
                                  (or (get-in data [:looked (keyword (:client model))])
                                      (get-in model [:ui :looked-at])
@@ -164,37 +164,40 @@
 (defn- apply-stream
   "Returns the model after the drained stream messages `msgs` at `now`, with its effects: a title
   when the title's words changed, one bell and one notification per new needs-you item, and nothing
-  for what the first snapshot already held."
+  for what the first state tower sends already held. A nil state says nothing about the items, so it
+  neither sets nor clears what was alerted."
   [model msgs ^Instant now]
-  (let [first?  (:first? model)
-        alerted (get-in model [:ui :alerted])
-        model   (reduce (fn [m msg] (case (:type msg)
-                                      :sse (cond-> (assoc m :heard-at now)
-                                             true (apply-sse msg now)
-                                             (= "ping" (:event msg)) (apply-ping (:data msg) now))
-                                      :link (apply-link m msg now)
-                                      m))
-                        model msgs)
-        silent? (and (:heard-at model) (get-in model [:ui :link :connected?])
-                     (> (.getSeconds (Duration/between (:heard-at model) now)) silence-seconds))
-        model   (cond-> model
-                  silent? (assoc-in [:ui :link] {:connected? false
-                                                 :since      (str (:heard-at model))
-                                                 :last-msg   (get-in model [:ui :link :last-msg])}))
-        live    (view/live-sections (:state model) (:events model) (:ui model))
-        model   (cond-> model
-                  (not (contains? (set live) (get-in model [:ui :section])))
-                  (assoc-in [:ui :section] (first live)))
-        state   (:state model)
-        fresh   (if (and state (not first?)) (view/new-alerts alerted state) [])
-        model   (assoc-in model [:ui :alerted] (into #{} (map :id) (:needs-you state)))
-        title   (view/title state (:ui model) now)
-        notify  (:notify model)
-        fx      {:title  (when (and (:title notify) (not= title (:title model))) title)
-                 :bells  (if (:bell notify) (count fresh) 0)
-                 :notify (if (:desktop notify)
-                           (mapv #(view/trunc (str (:subject %) " — " (:why %)) 120) fresh) [])}
-        model   (assoc model :title title :fx fx)]
+  (let [baseline? (:baseline? model)
+        alerted   (get-in model [:ui :alerted])
+        model     (reduce (fn [m msg] (case (:type msg)
+                                        :sse (cond-> (assoc m :heard-at now)
+                                               true (apply-sse msg now)
+                                               (= "ping" (:event msg)) (apply-ping (:data msg) now))
+                                        :link (apply-link m msg now)
+                                        m))
+                          model msgs)
+        silent?   (and (:heard-at model) (get-in model [:ui :link :connected?])
+                       (> (.getSeconds (Duration/between (:heard-at model) now)) silence-seconds))
+        model     (cond-> model
+                    silent? (assoc-in [:ui :link] {:connected? false
+                                                   :since      (str (:heard-at model))
+                                                   :last-msg   (get-in model [:ui :link :last-msg])}))
+        live      (view/live-sections (:state model) (:events model) (:ui model))
+        model     (cond-> model
+                    (not (contains? (set live) (get-in model [:ui :section])))
+                    (assoc-in [:ui :section] (first live)))
+        state     (:state model)
+        fresh     (if (and state baseline?) (view/new-alerts alerted state) [])
+        model     (cond-> model
+                    state (-> (assoc :baseline? true)
+                              (assoc-in [:ui :alerted] (into #{} (map :id) (:needs-you state)))))
+        title     (view/title state (:ui model) now)
+        notify    (:notify model)
+        fx        {:title  (when (and (:title notify) (not= title (:title model))) title)
+                   :bells  (if (:bell notify) (count fresh) 0)
+                   :notify (if (:desktop notify)
+                             (mapv #(view/trunc (str (:subject %) " — " (:why %)) 120) fresh) [])}
+        model     (assoc model :title title :fx fx)]
     [model (effects-cmd model fx)]))
 
 (defn- item-id [section item] (if (= :fleet section) (:name item) (:id item)))

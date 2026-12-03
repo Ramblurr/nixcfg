@@ -181,3 +181,17 @@
     (is (= [[false (str at)] (str at)]
            [[(get-in m2 [:ui :link :connected?]) (get-in m2 [:ui :link :since])]
             (get-in m3 [:ui :link :since])]))))
+
+(defn- push [model event data]
+  (first (tui/update-model model {:type :inbox :msgs [{:type :sse :event event :data data}]} now)))
+
+(deftest the-first-state-sets-the-baseline-even-after-an-empty-snapshot
+  (let [state (update (:state world) :needs-you conj {:id "held/x/r" :subject "x" :why "held"})
+        cold  (-> (model)
+                  (push "snapshot" {:rev 0 :state nil :events [] :looked {}})
+                  (push "state" {:rev 1 :state state}))
+        again (-> (with-state (model) state (:events world))
+                  (push "snapshot" {:rev 0 :state nil :events [] :looked {}})
+                  (push "state" {:rev 1 :state state}))]
+    (is (= [[0 []] [0 []]]
+           [[(:bells (:fx cold)) (:notify (:fx cold))] [(:bells (:fx again)) (:notify (:fx again))]]))))
