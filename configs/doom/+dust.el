@@ -1,8 +1,8 @@
 ;;; $DOOMDIR/+dust.el --- DUST and RON from a Stardust checkout -*- lexical-binding: t; -*-
 
-;; Uses dust-mode and ron-mode straight from the mentat repository's
+;; Uses dust-mode and ron-mode straight from a mentat checkout's
 ;; tools/org/vendor directory, with grammars and CLI built from the same
-;; checkout. Formats complete .dust and .ron buffers with `stardust fmt'.
+;; checkout. The packages provide jack-in, formatting and the Doom keys.
 ;;
 ;; M-x my/dust-dev-load   reload the modes from the checkout into this Emacs
 ;; M-x my/dust-dev-build  rebuild grammars and CLI with Nix, then reload
@@ -10,9 +10,6 @@
 ;; From a shell: emacsclient --eval '(my/dust-dev-load)'
 
 (require 'treesit)
-
-(defvar apheleia-formatters)
-(defvar apheleia-mode-alist)
 
 (defvar my/dust-dev-root (expand-file-name "~/src/git.bitflip.ai/stardustdb/mentat")
   "Stardust (mentat) checkout that provides the modes and grammars.")
@@ -28,14 +25,10 @@
     ("tools/org/vendor/emacs-dust-mode" "dust-mode" "dust-bencode" "dust-repl"))
   "Directories under `my/dust-dev-root' and their libraries, in load order.")
 
-(defvar my/stardust-executable
-  (let ((link (expand-file-name "stardust/bin/stardust" my/dust-dev-out)))
-    (if (file-executable-p link) link "stardust"))
-  "Stardust CLI used for formatting. Build it with `my/dust-dev-build'.")
-
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Modes
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+(let ((cli (expand-file-name "stardust/bin/stardust" my/dust-dev-out)))
+  (when (file-executable-p cli)
+    (setq dust-stardust-program cli
+          ron-stardust-program cli)))
 
 (defun my/dust-dev--setup-paths ()
   "Put the checkout's mode directories and grammars ahead of other copies.
@@ -116,42 +109,6 @@ use a rebuilt grammar."
   (add-to-list 'auto-mode-alist '("\\.dust\\'" . dust-mode))
   (add-to-list 'auto-mode-alist '("\\.ron\\'" . ron-mode)))
 
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; Formatting
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-;; `stardust fmt' keeps key order and comments, and rejects invalid input.
-
-(defvar-local my/dust-format-source-buffer nil
-  "Source buffer recorded when DUST or RON mode starts.
-Doom copies buffer-local values when it formats a selection in a
-temporary buffer.")
-
-(defun my/dust-format-source-setup ()
-  "Record the source buffer to distinguish copied fragments."
-  (setq-local my/dust-format-source-buffer (current-buffer)))
-
-(defun my/dust-format-fmt-argument ()
-  "Return the fmt subcommand only for a complete DUST or RON buffer."
-  (unless (and (derived-mode-p 'dust-mode 'ron-mode)
-               (eq my/dust-format-source-buffer (current-buffer))
-               (not buffer-read-only)
-               (not (buffer-narrowed-p))
-               (not (buffer-base-buffer))
-               (not (bound-and-true-p org-src-mode))
-               (not (bound-and-true-p +format-region-range)))
-    (user-error "Format an editable, complete DUST or RON buffer, not a region or embedded block"))
-  "fmt")
-
-(add-hook 'dust-mode-hook #'my/dust-format-source-setup)
-(add-hook 'ron-mode-hook #'my/dust-format-source-setup)
-
-(with-eval-after-load 'apheleia
-  (dolist (entry `((stardust-dust . (my/stardust-executable (my/dust-format-fmt-argument)
-                                     "-" "--from" "dust"))
-                   (stardust-ron . (my/stardust-executable (my/dust-format-fmt-argument)
-                                    "-" "--from" "ron"))))
-    (unless (assq (car entry) apheleia-formatters)
-      (push entry apheleia-formatters)))
-  (dolist (entry '((dust-mode . stardust-dust) (ron-mode . stardust-ron)))
-    (unless (assq (car entry) apheleia-mode-alist)
-      (push entry apheleia-mode-alist))))
+;; Loaded from the checkout, so the package's own autoloads are not generated.
+(with-eval-after-load 'dust-mode
+  (dust-install-doom-keybindings))
