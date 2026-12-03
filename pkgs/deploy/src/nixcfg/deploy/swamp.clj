@@ -185,9 +185,9 @@
          (finally (sun.misc.Signal/handle int old)))))
 
 (def ^:private foreground
-  "The Swamp processes of method runs this command started and has not seen end, the signals that came
-  (`:int`, `:term`), and whether [[handle-signals!]] has run. Changes only under its lock."
-  (atom {:procs #{} :signals #{} :handling? false}))
+  "The Swamp processes of method runs this command started and has not seen end, and the signals that
+  came (`:int`, `:term`). Changes only under its lock."
+  (atom {:procs #{} :signals #{}}))
 
 (defn signals
   "Returns the signals that reached this command since [[note-sigint!]] or [[handle-signals!]]: `:int`,
@@ -223,28 +223,27 @@
     (when (interrupted?) (System/exit 130))))
 
 (defn handle-signals!
-  "Handles SIGINT and SIGTERM for the rest of this command; a later call does nothing. Neither ends it:
-  after either, it starts no Swamp method run and waits for those it started to end. Swamp stops a run
-  at its next step on the first SIGINT or SIGTERM; on the second it settles pending writes, releases its
-  locks and exits. A Ctrl-C reaches Swamp already, as a terminal sends it to the whole foreground job, so
-  no SIGINT goes on to Swamp; the first says with `say` that the command waits. Each SIGTERM goes on to
-  each Swamp process not yet ended, and says so."
+  "Handles SIGINT and SIGTERM for the rest of this command. Neither ends it: after either, it starts no
+  Swamp method run and waits for those it started to end. Swamp stops a run at its next step on the
+  first SIGINT or SIGTERM; on the second it settles pending writes, releases its locks and exits. A
+  Ctrl-C reaches Swamp already, as a terminal sends it to the whole foreground job, so no SIGINT goes on
+  to Swamp; the first says with `say` that the command waits. Each SIGTERM goes on to each Swamp process
+  not yet ended, and says so."
   [say]
-  (when-not (:handling? (first (locking foreground (swap-vals! foreground assoc :handling? true))))
-    (sun.misc.Signal/handle
-     (sun.misc.Signal. "INT")
-     (reify sun.misc.SignalHandler
-       (handle [_ _]
-         (let [[before] (on-signal :int)]
-           (when (empty? (:signals before))
-             (say "interrupt" "waiting for Swamp to end; Ctrl-C again makes it settle pending writes, release its locks and exit"))))))
-    (sun.misc.Signal/handle
-     (sun.misc.Signal. "TERM")
-     (reify sun.misc.SignalHandler
-       (handle [_ _]
-         (let [[_ after] (on-signal :term)]
-           (say "interrupt" "SIGTERM sent on to Swamp; waiting for it to end")
-           (run! #(.destroy ^Process %) (:procs after))))))))
+  (sun.misc.Signal/handle
+   (sun.misc.Signal. "INT")
+   (reify sun.misc.SignalHandler
+     (handle [_ _]
+       (let [[before] (on-signal :int)]
+         (when (empty? (:signals before))
+           (say "interrupt" "waiting for Swamp to end; Ctrl-C again makes it settle pending writes, release its locks and exit"))))))
+  (sun.misc.Signal/handle
+   (sun.misc.Signal. "TERM")
+   (reify sun.misc.SignalHandler
+     (handle [_ _]
+       (let [[_ after] (on-signal :term)]
+         (say "interrupt" "SIGTERM sent on to Swamp; waiting for it to end")
+         (run! #(.destroy ^Process %) (:procs after)))))))
 
 (defn- launch!
   "Starts a Swamp process with `start` and keeps it among those a SIGTERM goes on to, unless a signal
