@@ -15,7 +15,12 @@ let
     (pkgs.formats.json { }).generate "antigravity-mcp-servers.json"
       cfg.antigravity.mcpServers;
   antigravityPackage =
-    if cfg.launchEnv == "" && cfg.antigravity.hooks == { } && cfg.antigravity.mcpServers == { } then
+    if
+      cfg.launchEnv == ""
+      && cfg.antigravity.hooks == { }
+      && cfg.antigravity.mcpServers == { }
+      && cfg.antigravity.plugins == { }
+    then
       packages.antigravity-cli
     else
       pkgs.writeShellScriptBin "agy" ''
@@ -47,6 +52,21 @@ let
                 rm -f "$merged"
               fi
             fi
+          fi
+        ''}
+        ${lib.optionalString (cfg.antigravity.plugins != { }) ''
+          if [ -n "''${GEMINI_HOME:-}" ]; then
+            mkdir -p "$GEMINI_HOME/config/plugins"
+            ${lib.concatStrings (
+              lib.mapAttrsToList (name: plugin: ''
+                plugin="$GEMINI_HOME/config/plugins/${name}"
+                if [ ! -e "$plugin" ] || [ -L "$plugin" ]; then
+                  ln -sfn ${plugin} "$plugin"
+                else
+                  echo "agy: $plugin is not a link, so the Nix plugin was not installed" >&2
+                fi
+              '') cfg.antigravity.plugins
+            )}
           fi
         ''}
         exec ${lib.getExe packages.antigravity-cli} "$@"

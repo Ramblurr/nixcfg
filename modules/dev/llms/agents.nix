@@ -73,6 +73,11 @@ in
         description = "Shared instruction text supplied by the consuming NixOS configuration.";
       };
     };
+    antigravity.plugins = lib.mkOption {
+      type = lib.types.attrsOf lib.types.path;
+      default = { };
+      description = "Antigravity plugin directories keyed by name. The agy launcher links them into config/plugins in the GEMINI_HOME that T3 gives Antigravity.";
+    };
     antigravity.mcpServers = lib.mkOption {
       inherit (json) type;
       default = { };

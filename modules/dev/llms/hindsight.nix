@@ -216,6 +216,19 @@ in
       };
       pi.extensions = [ pkgs.epimetheus ];
       antigravity.mcpServers.hindsight = mcpServer "antigravity-cli";
+      antigravity.plugins.hindsight = pkgs.runCommand "hindsight-antigravity-plugin" { } ''
+        mkdir -p $out/.antigravity-plugin $out/skills
+        cp ${
+          (pkgs.formats.json { }).generate "plugin.json" {
+            "$schema" = "https://antigravity.google/schemas/v1/plugin.json";
+            name = "hindsight";
+            inherit (pkgs.hindsight-coding-agents) version;
+            description = "Hindsight memory: everyday use of the shared memory bank.";
+            license = "MIT";
+          }
+        } $out/.antigravity-plugin/plugin.json
+        cp -r ${share}/skill/hindsight-coding-agent $out/skills/
+      '';
       antigravity.hooks.hindsight =
         lib.mapAttrs
           (_: entry: [
