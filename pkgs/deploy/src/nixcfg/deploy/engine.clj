@@ -110,28 +110,44 @@
          "[ \"$(systemctl is-active " service ")\" = active ] && [ \"$(readlink booted)\" = " (q to) " ]"
          " && [ \"$(" (guest-system-cmd target) ")\" = \"$sys\" ] || systemctl restart " service)))
 
+(defn- hot-switch-script
+  "Returns shell that hot-switches guest `target` with `action`. A switch that fails once the guest
+  runs the target's system sets $switched to its exit status and goes on, so that the next steps
+  install the runner that boots that system, as a host's boot profile is set before it activates."
+  [target action]
+  (let [switch (str (q (str (get-in target [:guest :switch :out]) "/bin/microvm-switch"))
+                    " " (q (str "root@" (get-in target [:guest :vsock]))) " " action)]
+    (str (guest-cmd target "true") " || { echo "
+         (q (str (get-in target [:guest :vsock]) " does not answer as " (:name target)))
+         " >&2; exit 1; }\n"
+         (if (= "switch" action)
+           (str "switched=0\n" switch " || switched=$?\n"
+                "[ \"$switched\" = 0 ] || [ \"$(" (guest-system-cmd target) ")\" = " (q (get-in target [:system :out]))
+                " ] || exit \"$switched\"")
+           switch))))
+
 (defn unit-script
-  "Returns the shell script the activation unit runs for `steps`. A host rollback switches."
+  "Returns the shell script the activation unit runs for `steps`. A host rollback switches. A guest
+  switch that failed after it activated the target's system exits with its status after all steps."
   [target action steps {:keys [pin install-script]}]
   (let [out    (get-in target [:system :out])
         action (if (= "rollback" action) "switch" action)]
-    (str/join "\n" (cons "set -e"
-                         (for [step steps]
-                           (case step
-                             :profile                 (str "nix-env -p /nix/var/nix/profiles/system --set " (q out))
-                             :switch-to-configuration (str (q (str out "/bin/switch-to-configuration")) " " action)
-                             :program                 (str (q (str out "/" (:program target))) " " action " " (q out))
-                             :hot-switch              (str (guest-cmd target "true") " || { echo "
-                                                           (q (str (get-in target [:guest :vsock]) " does not answer as " (:name target)))
-                                                           " >&2; exit 1; }\n"
-                                                           (q (str (get-in target [:guest :switch :out]) "/bin/microvm-switch"))
-                                                           " " (q (str "root@" (get-in target [:guest :vsock]))) " " action)
-                             :install                 (str "bash -e <<'NIXCFG_INSTALL'\n" install-script "\nNIXCFG_INSTALL\n"
-                                                           "rm -f " (q (str (state-dir target) "/rollback-pin")))
-                             :start                   (str "systemctl start " (guest-service target))
-                             :restart                 (str "[ \"$(" (guest-system-cmd target) ")\" = " (q out)
-                                                           " ] || systemctl restart " (guest-service target))
-                             :rollback                (rollback-script target pin)))))))
+    (str/join "\n" (concat
+                    ["set -e"]
+                    (for [step steps]
+                      (case step
+                        :profile                 (str "nix-env -p /nix/var/nix/profiles/system --set " (q out))
+                        :switch-to-configuration (str (q (str out "/bin/switch-to-configuration")) " " action)
+                        :program                 (str (q (str out "/" (:program target))) " " action " " (q out))
+                        :hot-switch              (hot-switch-script target action)
+                        :install                 (str "bash -e <<'NIXCFG_INSTALL'\n" install-script "\nNIXCFG_INSTALL\n"
+                                                      "rm -f " (q (str (state-dir target) "/rollback-pin")))
+                        :start                   (str "systemctl start " (guest-service target))
+                        :restart                 (str "[ \"$(" (guest-system-cmd target) ")\" = " (q out)
+                                                      " ] || systemctl restart " (guest-service target))
+                        :rollback                (rollback-script target pin)))
+                    (when (and (some #{:hot-switch} steps) (= "switch" action))
+                      ["exit \"$switched\""])))))
 
 (defn- parse-props [text]
   (into {} (for [line (str/split-lines text)

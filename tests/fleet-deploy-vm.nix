@@ -42,6 +42,55 @@ let
       echo "stopping the following units: victim.service"
       systemctl stop victim.service
     '';
+    activationFails = system "activation-fails" ''
+      ln -sfn "$self" /run/current-system
+      systemd-run --wait --collect --unit=doomed false || exit 4
+    '';
+  };
+
+  guestTarget =
+    name: system:
+    let
+      runner = "/root/runners/${name}";
+      switch = pkgs.writeShellScriptBin "microvm-switch" ''
+        exec ssh -n "$1" ${system}/bin/switch-to-configuration "$2"
+      '';
+      install = pkgs.writeShellScriptBin "microvm-install-on-host" ''
+        ssh "$1" -- bash -e <<'EOF'
+        mkdir -p ${runner}/bin
+        echo 'exec qemu -append "init=${system}/init"' > ${runner}/bin/microvm-run
+        cd /var/lib/microvms/g
+        rm -f old
+        mv current old
+        ln -sfnT ${runner} current
+        ln -sfnT ${system} toplevel
+        EOF
+      '';
+      built = drv: {
+        out = "${drv}";
+        drv = "${drv}.drv";
+      };
+    in
+    {
+      schema = 1;
+      name = "g";
+      kind = "guest";
+      machine = "target";
+      ssh = "target";
+      approval = "agent";
+      activation = "microvm-hot";
+      program = null;
+      system = built system;
+      guest = {
+        vsock = "localhost";
+        stateDir = "/var/lib/microvms";
+        switch = built switch;
+        install = built install;
+      };
+    };
+
+  guestTargets = {
+    activationFails = guestTarget "activation-fails" systems.activationFails;
   };
 
   target = name: system: {
@@ -72,7 +121,12 @@ let
     esac
   '';
 
-  extraDependencies = builtins.attrValues systems;
+  extraDependencies =
+    builtins.attrValues systems
+    ++ lib.concatMap (g: [
+      g.guest.switch.out
+      g.guest.install.out
+    ]) (builtins.attrValues guestTargets);
 in
 pkgs.testers.runNixOSTest {
   name = "fleet-deploy";
@@ -121,6 +175,7 @@ pkgs.testers.runNixOSTest {
     import json
 
     targets = json.loads('${builtins.toJSON (lib.mapAttrs (_: target "target") systems)}')
+    guest_targets = json.loads('${builtins.toJSON guestTargets}')
 
     start_all()
     target.wait_for_unit("sshd.service")
@@ -293,5 +348,19 @@ pkgs.testers.runNixOSTest {
         assert status == 1 and "localhost answers as target, not as g" in output, output
         assert target.succeed("systemctl show -p InvocationID --value microvm@g.service") != invocation, \
             "a guest address that answers as another guest says nothing about g, so g restarts"
+
+    with subtest("a guest switch whose activation fails still installs the runner of the system it activated"):
+        activated = guest_targets["activationFails"]["system"]["out"]
+        target.succeed("hostname g")
+        use_target("g", guest_targets["activationFails"])
+        status, output = deploy("switch g")
+        assert status == 1, output
+        assert "activating switch activation-fails" in output, output
+        record = records()[-1]
+        assert (record["outcome"], record["unit"]["exitStatus"]) == ("failed", 4), record
+        assert target.succeed("readlink /var/lib/microvms/g/current").strip() == "/root/runners/activation-fails"
+        assert record["systems"]["after"]["runner"]["current"] == "/root/runners/activation-fails", record
+        assert record["systems"]["after"]["current"] == activated, record
+        assert_no_unit(target)
   '';
 }
