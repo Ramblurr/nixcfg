@@ -170,8 +170,8 @@
        :age  (seconds-between (human/instant (get-in ui [:link :since])) now)}
 
       (and state (not (get-in ui [:link :connected?])) (get-in ui [:link :since]))
-      {:what "tower not answering" :failed [] :as-of (human/instant (get-in ui [:link :since]))
-       :age  (seconds-between (human/instant (get-in ui [:link :since])) now)}
+      (let [as-of (or (human/instant (:as-of state)) (human/instant (get-in ui [:link :since])))]
+        {:what "tower not answering" :failed [] :as-of as-of :age (seconds-between as-of now)})
 
       (and state (seq failed))
       {:what   (str (str/join ", " (map name failed)) " unavailable")

@@ -285,3 +285,12 @@
     (is (= [16 true true]
            [(count lines) (str/starts-with? (first lines) " TOWER")
             (boolean (some #(str/includes? % (:command e)) lines))]))))
+
+(deftest a-lost-link-reports-the-age-of-the-cached-data
+  (let [as-of (Instant/parse (get-in calm [:state :as-of]))
+        ui    (assoc base-ui :size [120 40] :link {:connected? false :since (str (.plusSeconds as-of 14))})
+        now   (.plusSeconds as-of 22)
+        text  (plain calm ui now)]
+    (is (= [true "fleet: stale 22s"]
+           [(str/includes? text (str "data as of " (subs (str as-of) 11 19) " (22s old)"))
+            (view/title (:state calm) ui now)]))))
