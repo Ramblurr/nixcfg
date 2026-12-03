@@ -250,10 +250,47 @@
   [conn script & {:as opts}]
   (checked (run conn script opts) (str "on " (:machine conn))))
 
-(defn- sshopts-env
-  "Returns `NIX_SSHOPTS` for an SSH that Nix runs over `conn`: [[ssh-opts]]."
+(defn- nix-ssh!
+  "Returns the `ssh` that Nix runs over `conn`, written once into its control directory. Nix runs
+  `ssh HOST -x NIX_SSHOPTS -oPermitLocalCommand=yes -oLocalCommand='echo started' -S none -- CMD` and
+  waits for `started`. `-S none` would turn off the control connection the run shares, so that SSH
+  would have to authenticate again, and through a control connection SSH runs no LocalCommand. This
+  `ssh` goes only through the control connection (ControlMaster no, no ProxyCommand, so it opens
+  none), drops `-S none` and the LocalCommand, and says `started` itself. Some Nix versions skip
+  waiting for `started` when `ssh -O check` succeeds, so it answers that check no, and every version
+  waits."
   [conn]
-  {"NIX_SSHOPTS" (str/join " " (ssh-opts (control-path (:control-dir conn))))})
+  (let [dir  (fs/path (:control-dir conn) "nix-ssh")
+        file (fs/path dir "ssh")]
+    (when-not (fs/exists? file)
+      (fs/create-dirs dir)
+      (spit (str file)
+            (str "#!/bin/sh\n"
+                 "first=1 drop= started= prev=\n"
+                 "for a in \"$@\"; do\n"
+                 "  if [ \"$prev $a\" = '-O check' ]; then exit 255; fi\n"
+                 "  prev=$a\n"
+                 "  if [ -n \"$first\" ]; then set -- -o ControlMaster=no -o ProxyCommand=false; first=; fi\n"
+                 "  if [ -n \"$drop\" ]; then drop=; [ \"$a\" = none ] && continue; set -- \"$@\" -S; fi\n"
+                 "  case \"$a\" in\n"
+                 "    -S) drop=1; continue;;\n"
+                 "    -oPermitLocalCommand=yes) continue;;\n"
+                 "    '-oLocalCommand=echo started') started=1; continue;;\n"
+                 "  esac\n"
+                 "  set -- \"$@\" \"$a\"\n"
+                 "done\n"
+                 "if [ -n \"$drop\" ]; then set -- \"$@\" -S; fi\n"
+                 "if [ -n \"$started\" ]; then echo started; fi\n"
+                 "exec " (quote-arg (str (fs/which "ssh"))) " \"$@\"\n"))
+      (fs/set-posix-file-permissions file "rwx------"))
+    (str file)))
+
+(defn- sshopts-env
+  "Returns the environment of a Nix command over `conn`: `NIX_SSHOPTS` of [[ssh-opts]], and a `PATH`
+  whose `ssh` is [[nix-ssh!]]."
+  [conn]
+  {"NIX_SSHOPTS" (str/join " " (ssh-opts (control-path (:control-dir conn))))
+   "PATH"        (str (fs/parent (nix-ssh! conn)) ":" (System/getenv "PATH"))})
 
 (defn copy!
   "Copies store `paths` to the machine, once it answers, within [[transfer-ms]]. Does nothing for this host."
@@ -275,7 +312,7 @@
   (when-not (:local? conn) (exec! conn "true"))
   (let [dir      (fs/create-temp-dir {:prefix "nixcfg-install."})
         captured (str (fs/path dir "script"))
-        real-ssh (str (fs/which "ssh"))]
+        real-ssh (if (:local? conn) (str (fs/which "ssh")) (nix-ssh! conn))]
     (try
       (shim! dir "ssh" (str "if [ \"$2 $3 $4\" = '-- bash -e' ]; then exec cat > " (quote-arg captured) "; fi\n"
                             "exec " (str/join " " (map quote-arg (cons real-ssh (rest (ssh-argv conn []))))) " \"$@\""))
@@ -283,7 +320,7 @@
         (shim! dir "nix" (str "[ \"$1\" = copy ] && exit 0\nexec " (quote-arg (str (fs/which "nix"))) " \"$@\"")))
       (checked (call! [(str installer "/bin/microvm-install-on-host") (ssh-target (:alias conn))]
                       :until (+ (now-ms) transfer-ms)
-                      :env (merge {"PATH" (str dir ":" (System/getenv "PATH"))} (when-not (:local? conn) (sshopts-env conn))))
+                      :env (merge (when-not (:local? conn) (sshopts-env conn)) {"PATH" (str dir ":" (System/getenv "PATH"))}))
                "preparing the runner install failed")
       (slurp captured)
       (finally (fs/delete-tree dir)))))

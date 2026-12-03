@@ -1,7 +1,11 @@
 (ns nixcfg.deploy.engine-test
   (:require
+   [babashka.fs :as fs]
+   [babashka.process :as p]
+   [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
-   [nixcfg.deploy.engine :as engine]))
+   [nixcfg.deploy.engine :as engine]
+   [nixcfg.deploy.remote :as remote]))
 
 (defn- units [m] (update-vals m (fn [[load active sub]] {:load load :active active :sub sub})))
 
@@ -90,3 +94,25 @@
   (is (= "ward cannot test: it has no hot switch; it runs a new system only after a restart"
          (ex-message (try (engine/plan {:name "ward" :kind "guest" :activation "microvm-restart"} "test")
                           (catch Exception e e))))))
+
+(deftest gives-nix-an-ssh-that-only-uses-the-shared-connection
+  (let [dir  (str (fs/create-temp-dir {:prefix "nix-ssh-test."}))
+        bin  (fs/path dir "bin")
+        fake (fs/path bin "ssh")]
+    (try
+      (fs/create-dirs bin)
+      (spit (str fake) "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n")
+      (fs/set-posix-file-permissions fake "rwx------")
+      (let [wrapper (with-redefs [fs/which (fn [_] (str fake))] (#'remote/nix-ssh! {:control-dir dir}))
+            out     (:out (p/shell {:out :string} wrapper "root@m" "-x" "-o" "BatchMode=yes" "-o" "ControlPath=/x/cm-%C"
+                                   "-oPermitLocalCommand=yes" "-oLocalCommand=echo started" "-S" "none" "--" "nix-store" "--serve"))]
+        (is (= ["started" "-o" "ControlMaster=no" "-o" "ProxyCommand=false" "root@m" "-x" "-o" "BatchMode=yes"
+                "-o" "ControlPath=/x/cm-%C" "--" "nix-store" "--serve"]
+               (str/split-lines out))
+            "says started, goes only through the control connection, and drops -S none and the LocalCommand")
+        (is (= ["-o" "ControlMaster=no" "-o" "ProxyCommand=false" "h" "-S" "/other" "true"]
+               (str/split-lines (:out (p/shell {:out :string} wrapper "h" "-S" "/other" "true"))))
+            "keeps another -S and says nothing without the LocalCommand")
+        (is (= 255 (:exit (p/shell {:continue true :out :string} wrapper "-O" "check" "root@m")))
+            "answers Nix's master check no, so that Nix waits for started"))
+      (finally (fs/delete-tree dir)))))
