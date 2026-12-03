@@ -121,6 +121,16 @@
          "fi\n"
          "exit $s")))
 
+(defn- own-scope
+  "Returns command `argv` run in a scope of its own, `<machine>` ([[remote/scoped]]). When the user's
+  systemd manager does not answer, says with `say` what that risks and returns `argv` alone, before
+  anything runs."
+  [say machine argv]
+  (or (remote/scoped machine argv)
+      (do (say "warning" (str "no systemd user manager to run Swamp in; this deploy would not survive a restart of"
+                              " the service or session that runs this command"))
+          argv)))
+
 (defn runtime-dir
   "Returns this user's runtime directory."
   []
@@ -371,8 +381,9 @@
   "Runs `method` of `machine`'s definition in `repo` with `input` as data, waiting up to `timeout-ms`
   for the machine's lock. Passes each line the method logs to `on-line`, and says when it holds the lock.
   Swamp writes to files and reads `/dev/null`, with `env` added to its environment. With `detach?`, it
-  runs in a session of its own, with no terminal, and finishes the method and records it even when this
-  command ends first. Without, it runs in this command's process group, which a Ctrl-C at the terminal
+  runs in a session of its own, with no terminal, and in a systemd scope of its own ([[own-scope]]), and
+  finishes the method and records it even when this command, or the service that runs it, ends first.
+  Without, it runs in this command's process group, which a Ctrl-C at the terminal
   reaches, and this returns only once it has ended, whatever happens; no run starts after a signal (see
   [[handle-signals!]]).
   Returns `{:exit :disposition :result :error :executing? :launched? :interrupted?}`: Swamp's exit
@@ -419,7 +430,7 @@
             (if detach?
               (let [[exit cut] (watching say started
                                          (fn [promised]
-                                           (let [proc (try (start (concat ["bash" "--noprofile" "--norc" "-c" own-session "bash" (str started)] argv))
+                                           (let [proc (try (start (own-scope say machine (concat ["bash" "--noprofile" "--norc" "-c" own-session "bash" (str started)] argv)))
                                                            (catch Throwable e (deliver promised nil) (throw e)))]
                                              (deliver promised proc)
                                              (follow proc))))]

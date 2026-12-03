@@ -150,6 +150,10 @@ let
     esac
   '';
 
+  fakeSwamp = pkgs.writeShellScriptBin "swamp" ''
+    exec ${pkgs.babashka}/bin/bb --config /dev/null --classpath ${../pkgs/deploy/test} -m nixcfg.deploy.fake-swamp "$@"
+  '';
+
   sshProbe = pkgs.writeShellScriptBin "ssh" ''
     line="$*"
     printf '%s\n' "''${line//$'\n'/ }" >> /tmp/ssh.log
@@ -293,6 +297,7 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
+    import re
     import shlex
 
     targets = json.loads('${builtins.toJSON (lib.mapAttrs (_: target "target") systems)}')
@@ -422,6 +427,37 @@ pkgs.testers.runNixOSTest {
         assert records()[-1]["outcome"] == "succeeded", records()[-1]
         deployer.fail("pgrep -f 'nixcfg-deploy[.].*mux'")
         target.succeed("rm /run/release")
+
+    with subtest("a deploy through Swamp outlives the stop of the service that ran it, on the connection it authenticated"):
+        use_target("target", targets["held"])
+        world = "/root/swamp-world"
+        user = "XDG_RUNTIME_DIR=/run/user/0"
+        deployer.succeed(f"rm -rf {world} && mkdir -p {world}/swamp/deploy-target", "systemctl start user@0.service")
+        before = accepted()
+        deployer.succeed(
+            f"{user} systemd-run --user --unit=caller -p KillMode=control-group --working-directory=/root/work"
+            f" --setenv=W={world} --setenv=HOME=/root --setenv=XDG_STATE_HOME={world}/state --setenv=T3CODE_THREAD_ID=vm"
+            " --setenv=PATH=${fakeNix}/bin:${sshProbe}/bin:${fakeSwamp}/bin:/run/current-system/sw/bin"
+            " sh -c 'exec deploy switch target > /tmp/caller.log 2>&1'"
+        )
+        target.wait_until_succeeds("systemctl show -p ActiveState --value nixcfg-activate.service | grep -qx activating", timeout=120)
+        swamp = deployer.succeed("cat /proc/$(pgrep -o -f 'nixcfg[.]deploy[.]fake-swamp')/cgroup").strip()
+        mux = deployer.succeed("cat /proc/$(pgrep -o -f 'nixcfg-deploy[.].*mux')/cgroup").strip()
+        assert re.search(r"/app[.]slice/nixcfg-deploy-target-[0-9a-f-]{36}[.]scope$", swamp), swamp
+        assert re.search(r"/app[.]slice/nixcfg-deploy-target-ssh-[0-9a-f-]{36}[.]scope$", mux), mux
+        caller = deployer.succeed(f"{user} systemctl --user show -p MainPID --value caller").strip()
+        deployer.succeed(f"{user} systemctl --user stop caller", f"! kill -0 {caller}")
+        target.succeed("touch /run/release")
+        deployer.wait_until_succeeds(f"! {user} systemctl --user list-units --all --plain --no-legend 'nixcfg-deploy-*' | grep -q .", timeout=45)
+        runs = json.loads(deployer.succeed(f"cat {world}/swamp/deploy-target/runs.json"))
+        assert [(r["action"], r["outcome"]) for r in runs] == [("switch", "succeeded")], (runs, deployer.succeed("cat /tmp/caller.log"))
+        assert accepted() == before + 1, f"{accepted() - before} connections authenticated"
+        deployer.fail("ls /dev/shm/nixcfg-deploy.*")
+        for left in ["lock", "hold.json", "inflight.json"]:
+            deployer.fail(f"test -e {world}/swamp/deploy-target/{left}")
+        assert_no_unit(target)
+        target.succeed("rm /run/release")
+        deployer.succeed("systemctl stop user@0.service")
 
     with subtest("while it runs, deploy uses its connection now and then, only through it; without it, that connects nowhere"):
         use_target("target", targets["held"])

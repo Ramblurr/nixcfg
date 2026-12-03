@@ -1961,6 +1961,30 @@
         (is (str/ends-with? call " lock-timeout=1000")))
       (is (some #{(str "swamp-engine " (System/getenv "DEPLOY"))} (world/log-lines w))))))
 
+(deftest runs-a-deploy-in-a-systemd-scope-of-its-own
+  (testing "with a user manager, the connection a deploy opens and its Swamp run are each in a scope of their own"
+    (let [{:keys [w]} (swamp-world)]
+      (dotimes [_ 2]
+        (let [{:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
+          (is (= 0 exit) (str/join "\n" lines))
+          (is (nil? (line lines "warning")) (str/join "\n" lines))))
+      (is (= ["ssh" "bash" "ssh" "bash"] (world/scopes w)))
+      (is (= ["succeeded" "succeeded"] (map :outcome (world/swamp-runs w "t-peirce"))))))
+  (doseq [[manager file] [["does not answer" "no-manager"] ["hangs" "manager-hangs"]]]
+    (testing (str "when the user manager " manager ", even with a user bus left behind, the deploy says what that risks once and runs as before")
+      (let [{:keys [w]} (swamp-world)
+            bus (str (fs/path w "runtime" "bus"))
+            _ (fs/create-dirs (fs/parent bus))
+            _ (doseq [f [bus (str (fs/path w file))]] (spit f ""))
+            {:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env (assoc as-agent "DBUS_SESSION_BUS_ADDRESS" (str "unix:path=" bus)))]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (= [(str "no systemd user manager to run Swamp in; this deploy would not survive a restart of"
+                     " the service or session that runs this command")]
+               (keep #(when (str/starts-with? % "warning ") (str/trim (subs % 9))) lines))
+            (str/join "\n" lines))
+        (is (= [] (world/scopes w)))
+        (is (= ["succeeded"] (map :outcome (world/swamp-runs w "t-peirce"))))))))
+
 (deftest runs-swamp-where-main-is-checked-out
   (let [{:keys [w]} (swamp-world)
         side (str w "/side")]

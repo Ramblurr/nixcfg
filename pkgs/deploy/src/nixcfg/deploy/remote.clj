@@ -333,16 +333,37 @@
     (exit-master! (control-path dir) (:alias conn))
     (fs/delete-tree dir)))
 
+(def manager-ms
+  "How long [[scoped]] waits for this user's systemd manager to answer."
+  3000)
+
+(def ^:private manager?
+  "Whether this user's systemd manager answered within [[manager-ms]]. Asked once, so that the
+  connections and the Swamp run of a deploy are all in scopes or none is."
+  (delay (zero? (:exit (call! ["systemctl" "--user" "show" "--property=Version"] :until (+ (now-ms) manager-ms))))))
+
+(defn scoped
+  "Returns command `argv` run in a new transient scope of this user's systemd manager, unit
+  `nixcfg-deploy-<name>-<uuid>`, which the manager removes once it is empty, or nil when the manager
+  does not answer within [[manager-ms]]. Outside the cgroup of the service or session that runs this
+  command, `argv` and what it leaves running survive a stop or restart of it. A scope, unlike a service,
+  keeps `argv` a child of this command, with its terminal, environment and files."
+  [name argv]
+  (when @manager?
+    (concat ["systemd-run" "--user" "--scope" "--collect" "--quiet" (str "--unit=nixcfg-deploy-" name "-" (random-uuid)) "--"]
+            argv)))
+
 (defn open!
-  "Opens a control connection to SSH alias `alias` in `dir`, in the foreground, where SSH may ask for a
-  key touch, show a check URL or ask anything else at this terminal. This is the one SSH of a run that
-  may ask. The connection stays open while used and [[persist-ms]] after. Returns nil once SSH says it
-  is open, else why not: no answer within [[auth-ms]], or SSH's exit code. Says nothing; SSH says what
-  went wrong."
-  [dir alias]
-  (let [proc (apply p/process {:in :inherit :out :inherit :err :inherit}
-                    (concat ["ssh" "-o" "ControlMaster=yes" "-o" (str "ControlPath=" (control-path dir)) "-o" (persist)]
-                            alive [(ssh-target alias) "true"]))
+  "Opens a control connection to `machine` through SSH alias `alias` in `dir`, in the foreground, where
+  SSH may ask for a key touch, show a check URL or ask anything else at this terminal. This is the one
+  SSH of a run that may ask. The connection runs in a scope of its own ([[scoped]], `<machine>-ssh`)
+  when it can, so a Swamp run that outlives this command keeps it. It stays open while used and
+  [[persist-ms]] after. Returns nil once SSH says it is open, else why not: no answer within
+  [[auth-ms]], or SSH's exit code. Says nothing; SSH says what went wrong."
+  [dir machine alias]
+  (let [argv (concat ["ssh" "-o" "ControlMaster=yes" "-o" (str "ControlPath=" (control-path dir)) "-o" (persist)]
+                     alive [(ssh-target alias) "true"])
+        proc (apply p/process {:in :inherit :out :inherit :err :inherit} (or (scoped (str machine "-ssh") argv) argv))
         exit (:exit (deref proc auth-ms nil))]
     (cond (nil? exit) (do (kill! proc) (format "no answer within %s s" (quot auth-ms 1000)))
           (pos? exit) (str "ssh exited " exit))))

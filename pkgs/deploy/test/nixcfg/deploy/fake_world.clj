@@ -139,6 +139,15 @@
                      "  while [ ! -e $W/release-wrapper ]; do sleep 0.1; done; fi;; esac\n"
                      "IFS=:; for d in $PATH; do [ \"$d\" = $W/bin ] || [ ! -x \"$d/bash\" ] || { b=$d/bash; break; }; done; unset IFS\n"
                      "exec \"$b\" \"$@\"")
+   ;; As `systemd-run --user --scope` does, runs the command after `--` in this process; names it in `$W/scopes`.
+   "bin/systemd-run" (str "while [ \"$1\" != -- ]; do shift; done; shift\n"
+                          "echo \"$1\" >> $W/scopes\n"
+                          "exec \"$@\"")
+   ;; The user manager answers, unless the test made `no-manager` or `manager-hangs`.
+   "bin/systemctl" (str "[ \"$*\" = '--user show --property=Version' ] || exec " guard-bin "/systemctl \"$@\"\n"
+                        "[ ! -e $W/manager-hangs ] || exec sleep 600\n"
+                        "[ ! -e $W/no-manager ] || { echo 'Failed to connect to user scope bus via local transport: No such file or directory' >&2; exit 1; }\n"
+                        "echo Version=258")
    "remote-bin/mv"
    (str "[ \"$(cat $W/interrupt-at 2>/dev/null)\" != \"$(basename \"$3\")\" ] || { rm $W/interrupt-at; exit 1; }\n"
         "PATH=${PATH#*remote-bin:} exec mv \"$@\"")
@@ -445,6 +454,12 @@
   [w]
   (let [f (fs/path w "swamp-groups")]
     (if (fs/exists? f) (mapv #(str/split % #" ") (str/split-lines (slurp (str f)))) [])))
+
+(defn scopes
+  "Returns the command each `systemd-run` of the world ran in a scope, in order."
+  [w]
+  (let [f (fs/path w "scopes")]
+    (if (fs/exists? f) (str/split-lines (slurp (str f))) [])))
 
 (defn needs-touch!
   "Makes SSH to alias `alias` ask at the terminal for a key touch, a line read from `/dev/tty`, unless a

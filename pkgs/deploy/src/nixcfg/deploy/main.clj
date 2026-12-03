@@ -382,7 +382,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   (doseq [[machine alias] (distinct (map (juxt :machine :ssh) ts))
           :when (not (remote/local? machine))]
     (say "connect" (str machine " as root@" alias))
-    (when-let [why (remote/open! remote/*control-dir* alias)]
+    (when-let [why (remote/open! remote/*control-dir* machine alias)]
       (stop! 1 "refused" (str "could not reach " machine ": " why)))
     (remote/keep-open! remote/*control-dir* alias)))
 
