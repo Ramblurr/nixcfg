@@ -93,7 +93,6 @@
                      (and (lasted? since (:pause-wait opts) now)
                           (or (= "nixbot-unreachable" reason)
                               (and (= "push-pending" reason)
-                                   (not= false (get-in state [:sources :runner :ok?]))
                                    (not= "running" (get-in state [:health :runner :state])))))))
       [(item {:id      (str "queue/" reason "/" since)
               :rule    "queue-casey"
@@ -200,18 +199,26 @@
 
 (defn- agent-abandoned [ctx] (concat (abandoned-landings ctx) (abandoned-deploys ctx)))
 
-(def rules
-  "Every rule, in the order its items show, with the sources it reads."
-  [["touch" touch :connects]
-   ["approval" approval :ledger]
-   ["owed" owed :ledger]
-   ["queue-casey" queue-casey :ledger]
-   ["runner" runner :runner]
-   ["held" held :deploys :inventory]
-   ["rejected-mine" rejected-mine :ledger]
-   ["agent-abandoned" agent-abandoned :runs :deploys :ledger]])
+(defn- queue-reads
+  "Returns the sources `queue-casey` reads: a push-pending pause pages only while the runner is idle."
+  [raw]
+  (if (= "push-pending" (get-in raw [:ledger :queue :paused :reason])) [:ledger :runner] [:ledger]))
 
-(def ^:private evidence (distinct (mapcat #(drop 2 %) rules)))
+(def rules
+  "Every rule, in the order its items show, with the sources it reads, or a function of the raw reads that
+  returns them."
+  [["touch" touch [:connects]]
+   ["approval" approval [:ledger]]
+   ["owed" owed [:ledger]]
+   ["queue-casey" queue-casey queue-reads]
+   ["runner" runner [:runner]]
+   ["held" held [:deploys :inventory]]
+   ["rejected-mine" rejected-mine [:ledger]]
+   ["agent-abandoned" agent-abandoned [:runs :deploys :ledger]]])
+
+(defn- reads [raw sources] (if (fn? sources) (sources raw) sources))
+
+(defn- evidence [raw] (distinct (mapcat (fn [[_ _ sources]] (reads raw sources)) rules)))
 
 (defn- available? [raw source] (not= false (get-in raw [:sources source :ok?])))
 
@@ -222,8 +229,8 @@
   [raw state prev now opts dismissed]
   (let [ctx {:raw raw :state state :now now :opts (merge defaults opts)}]
     (->> rules
-         (mapcat (fn [[rule f & sources]]
-                   (if (every? #(available? raw %) sources)
+         (mapcat (fn [[rule f sources]]
+                   (if (every? #(available? raw %) (reads raw sources))
                      (f ctx)
                      (filter #(= rule (:rule %)) prev))))
          (remove #(and (:dismissable? %) (contains? dismissed (:id %))))
@@ -233,7 +240,8 @@
   "Returns the source status of the items in `raw`: unavailable while a source a rule reads is, and read
   when the oldest of those sources was."
   [raw]
-  (let [down (remove #(available? raw %) evidence)]
+  (let [evidence (evidence raw)
+        down     (remove #(available? raw %) evidence)]
     {:ok?     (empty? down)
      :read-at (first (sort-by human/instant (keep #(get-in raw [:sources % :read-at]) evidence)))
      :error   (when (seq down) (str (str/join ", " (map name down)) " unavailable"))}))

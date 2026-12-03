@@ -154,3 +154,38 @@
 (deftest held-items-cannot-be-dismissed
   (let [hold {:reason "unknown" :run "r" :since (at 20) :note nil}]
     (is (= [["held" "held/addams/r"]] (ids (update calm :deploys conj (hold-record hold)) #{"held/addams/r"})))))
+
+(defn- after-outage
+  "Returns the items that need Casey once sources `failing` are unavailable and `f` changed the reads, after
+  a tick of `raw` with every source available."
+  [raw failing f]
+  (let [prev  (rules/needs-you raw (derive/state raw) [] now {} #{})
+        stale (reduce #(assoc-in %1 [:sources %2 :ok?] false) (f raw) failing)]
+    [(mapv :id prev) (mapv :id (rules/needs-you stale (derive/state stale) prev now {} #{}))]))
+
+(deftest every-rule-keeps-its-items-while-its-inputs-are-unavailable
+  (let [hold    (hold-record {:reason "unknown" :run "r" :since (at 20) :note nil})
+        failed  (deploy-run "20261203T162000Z-witt-aaaa" "witt" "failed" agent-label 40)
+        cases   {"touch"             [(assoc calm :connects [(connect 42 true (at 1))]) [:connects]
+                                      #(assoc % :connects [])]
+                 "approval, owed"    [(assoc-in calm [:ledger :hosts] [(host [approval] owed-switch)]) [:ledger]
+                                      #(assoc-in % [:ledger :hosts] [])]
+                 "queue frozen"      [(paused "frozen" 1) [:ledger] #(assoc-in % [:ledger :queue :paused] nil)]
+                 "queue push"        [(paused "push-pending" 45) [:runner] identity]
+                 "runner"            [(update calm :runner assoc :state "degraded" :since (at 6)) [:runner]
+                                      #(assoc-in % [:runner :state] "idle")]
+                 "held, deploys"     [(update calm :deploys conj hold) [:deploys] #(assoc % :deploys (:deploys calm))]
+                 "held, inventory"   [(update calm :deploys conj hold) [:inventory]
+                                      #(assoc-in % [:inventory :hosts] [])]
+                 "rejected-mine"     [(with-subs (submission "r1" "casey" "fix" "rejected" 10)) [:ledger]
+                                      #(assoc-in % [:ledger :submissions] [])]
+                 "abandoned landing" [(with-subs (submission "r1" "claude" "fix" "rejected" 30)) [:ledger]
+                                      #(assoc-in % [:ledger :submissions] [])]
+                 "abandoned deploy"  [(update calm :runs conj failed) [:runs] #(assoc % :runs (:runs calm))]}]
+    (is (= (update-vals cases (fn [[raw]] (let [[prev] (after-outage raw [] identity)] [prev prev])))
+           (update-vals cases (fn [[raw failing f]] (after-outage raw failing f)))))))
+
+(deftest only-a-push-pending-pause-waits-for-the-runner
+  (let [runner-down #(assoc-in % [:sources :runner :ok?] false)]
+    (is (= [[] [["queue-casey" (str "queue/frozen/" (at 1))]]]
+           [(ids (runner-down (paused "push-pending" 45))) (ids (runner-down (paused "frozen" 1)))]))))
