@@ -108,14 +108,18 @@
     (str "\u001b]8;;" (san/strip-controls url) "\u001b\\" text "\u001b]8;;\u001b\\")
     text))
 
-(defn- paint [ctx color text & {:keys [bold] :or {bold false}}]
-  (let [text (str text)]
-    (if (:color? ctx)
-      (style/styled text :fg (style/ansi256 (palette (if (:stale? ctx) :grey color))) :bold bold)
-      text)))
+(defn- paint
+  "Returns `text` in `color`, a [[palette]] key, or in the terminal's own colour when `color` is nil.
+  Under staleness every colour is grey."
+  [ctx color text & {:keys [bold] :or {bold false}}]
+  (let [text  (str text)
+        color (if (:stale? ctx) :grey color)]
+    (cond (not (:color? ctx)) text
+          color               (style/styled text :fg (style/ansi256 (palette color)) :bold bold)
+          bold                (style/styled text :bold true)
+          :else               text)))
 
-(defn- plain-bold [ctx text]
-  (if (:color? ctx) (style/styled (str text) :bold true) (str text)))
+(defn- plain-bold [ctx text] (paint ctx nil text :bold true))
 
 (defn- spin [ctx] (if (:stale? ctx) "◌" (nth spinner (mod (:tick ctx) (count spinner)))))
 
@@ -261,15 +265,21 @@
   [alerted state]
   (vec (remove #(contains? alerted (:id %)) (:needs-you state))))
 
+(defn needs-unknown?
+  "Returns whether the sources the needs-you rules read are unavailable, so the items are the last known."
+  [state]
+  (false? (get-in state [:sources :needs-you :ok?])))
+
 (defn title
   "Returns the terminal title for `state` under `ui` at `now`: readable from across the room."
   [state ui now]
   (let [n          (count (needs-items state ui))
         stale-info (stale state ui now)]
-    (cond stale-info   (str "fleet: stale " (or (dur (:as-of stale-info) now) ""))
-          (nil? state) "fleet: starting"
-          (pos? n)             (str "fleet: " n (if (= 1 n) " needs you" " need you"))
-          :else                "fleet ok")))
+    (cond stale-info            (str "fleet: stale " (or (dur (:as-of stale-info) now) ""))
+          (nil? state)          "fleet: starting"
+          (pos? n)              (str "fleet: " n (if (= 1 n) " needs you" " need you"))
+          (needs-unknown? state) "fleet: needs you unknown"
+          :else                 "fleet ok")))
 
 (defn- wrap
   "Returns plain `text` wrapped at `w` cells, at most `max-lines` lines, the last cut with an ellipsis."
@@ -337,22 +347,35 @@
                     (links-lines ctx (:links item))))))
 
 (defn- needs-block [ctx state ui]
-  (let [items (needs-items state ui)]
-    (if (empty? items)
+  (let [items    (needs-items state ui)
+        unknown? (needs-unknown? state)
+        source   (get-in state [:sources :needs-you])
+        ctx      (cond-> ctx unknown? (assoc :stale? true))
+        why-down (when unknown?
+                   (paint ctx :grey (str " · " (clean (:error source)) " · last known "
+                                         (or (ago ctx (:read-at source)) "?"))))]
+    (cond
+      (and (empty? items) unknown?)
+      [(str " " (paint ctx :grey "NEEDS YOU unknown" :bold true) why-down)]
+
+      (empty? items)
       [(str " " (paint ctx :dim "ALL CLEAR") (paint ctx :faint " · nothing needs you"))]
-      (vec (concat [(str " " (paint ctx :bad (str "NEEDS YOU (" (count items) ")") :bold true))]
+
+      :else
+      (vec (concat [(str " " (paint ctx :bad (str "NEEDS YOU (" (count items) ")") :bold true) why-down)]
                    (let [[sel] (selected :needs items ui)]
                      (mapcat (fn [item]
-                               (let [on? (= item sel)
-                                   subject-w (min 26 (max 10 (quot (:w ctx) 4)))
-                                   age      (or (short-age (human/instant (:since item)) (:now ctx)) "")]
-                               (concat [(str "  " (marker ctx ui :needs on?) " "
-                                             (paint ctx :bad "✗ ")
-                                             (plain-bold ctx (field (:subject item) subject-w)) " "
-                                             (trunc (:why item)
-                                                    (max 0 (- (:w ctx) subject-w 10 (count age))))
-                                             (paint ctx :faint (str "  " age)))]
-                                       (when (and on? (:detail? ui)) (needs-detail ctx item)))))
+                               (let [on?       (= item sel)
+                                     subject-w (min 26 (max 10 (quot (:w ctx) 4)))
+                                     age       (or (short-age (human/instant (:since item)) (:now ctx)) "")]
+                                 (concat [(str "  " (marker ctx ui :needs on?) " "
+                                               (paint ctx :bad "✗ ")
+                                               (plain-bold ctx (field (:subject item) subject-w)) " "
+                                               (paint ctx nil (trunc (:why item)
+                                                                         (max 0 (- (:w ctx) subject-w 10 (count age)))))
+                                               (paint ctx :faint (str "  " age)))]
+                                         (when (and on? (:detail? ui))
+                                           (needs-detail ctx item)))))
                              items)))))))
 
 (defn- health-age [ctx at]

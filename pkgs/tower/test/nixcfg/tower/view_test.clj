@@ -185,3 +185,22 @@
 
 (deftest fit-cuts-a-styled-line-to-the-pane
   (is (= 10 (width/string-width (view/fit (str "\u001b[31m" (apply str (repeat 30 "x")) "\u001b[0m") 10)))))
+
+(defn- needs-unavailable [state]
+  (assoc-in state [:sources :needs-you] {:ok? false :read-at "2026-12-03T16:40:00Z" :error "deploys unavailable"}))
+
+(deftest needs-you-greys-while-its-sources-are-unavailable
+  (let [ui      (assoc base-ui :size [120 40] :color? true)
+        now     (now-of needs 4)
+        held    (needs-unavailable (:state needs))
+        clear   (needs-unavailable (assoc (:state calm) :needs-you []))
+        block   (str/join "\n" (subvec (view/render held (:events needs) ui now) 1 4))
+        text    (san/strip block)
+        cleared (plain clear (:events calm) (assoc base-ui :size [120 40]) (now-of calm 4))]
+    (is (= [true false true false true "fleet: needs you unknown"]
+           [(str/includes? text "NEEDS YOU (2) · deploys unavailable")
+            (str/includes? block "38;5;203")
+            (str/includes? cleared "NEEDS YOU unknown · deploys unavailable")
+            (str/includes? cleared "ALL CLEAR")
+            (str/includes? block "38;5;245")
+            (view/title clear base-ui (now-of calm 4))]))))
