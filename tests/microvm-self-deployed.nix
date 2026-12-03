@@ -252,11 +252,14 @@ pkgs.testers.runNixOSTest {
         assert running() == before, (running(), before)
 
     with subtest("rollback restarts the guest onto its previous runner"):
+        assert guest("getent passwd root").endswith("/zsh"), "the guest reads run under sh, not root's zsh"
+        assert guest("ls -A /var/lib/systemd/linger") == "", "no user lingers, so a linger glob matches nothing"
         status, answer = deploy_rollback("vm-rollback")
         assert status == 0, answer
         record = answer["record"]
         assert (answer["disposition"], record["outcome"]) == ("succeeded", "succeeded"), answer
         assert record["systems"]["after"]["runner"] == {"current": v1_runner, "old": v2_runner}, record
+        assert record["checks"]["incomplete"] == [], record["checks"]
         clear = json.loads(host.succeed("deploy engine-clear --machine host --ssh localhost --run-id vm-rollback").strip().splitlines()[-1])
         assert clear["disposition"] == "cleared", clear
         boot_guest()

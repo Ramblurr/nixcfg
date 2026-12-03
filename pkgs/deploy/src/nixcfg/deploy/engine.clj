@@ -72,20 +72,25 @@
 
 (defn- guest-service [target] (str "microvm@" (:name target) ".service"))
 
+(defn- in-guest
+  "Returns shell for the VM host that runs `script` with sh in guest `target` over VSOCK, whatever
+  root's login shell is there: zsh, for one, fails on a glob that matches nothing."
+  [target script]
+  (str "ssh -n -o BatchMode=yes -o ConnectTimeout=5 " (q (str "root@" (get-in target [:guest :vsock]))) " "
+       (q (str "sh -c " (q script)))))
+
 (defn- guest-cmd
   "Returns shell for the VM host that runs `cmd` in guest `target` over VSOCK only if the guest there
   has the target's name as its host name. Another guest answering at that address runs nothing."
   [target cmd]
-  (str "ssh -n -o BatchMode=yes -o ConnectTimeout=5 " (q (str "root@" (get-in target [:guest :vsock]))) " "
-       (q (str "[ \"$(cat /proc/sys/kernel/hostname)\" = " (q (:name target)) " ] && " cmd))))
+  (in-guest target (str "[ \"$(cat /proc/sys/kernel/hostname)\" = " (q (:name target)) " ] && " cmd)))
 
 (defn- guest-read-cmd
   "Returns shell for the VM host that runs `cmd` in guest `target` when it answers as itself, prints
   `<prefix>answers-as:<host name>` when another guest answers at its address, and nothing when none does."
   [target cmd prefix]
-  (str "ssh -n -o BatchMode=yes -o ConnectTimeout=5 " (q (str "root@" (get-in target [:guest :vsock]))) " "
-       (q (str "h=$(cat /proc/sys/kernel/hostname); if [ \"$h\" = " (q (:name target)) " ]; "
-               "then " cmd "; else echo \"" prefix "answers-as:$h\"; fi"))
+  (str (in-guest target (str "h=$(cat /proc/sys/kernel/hostname); if [ \"$h\" = " (q (:name target)) " ]; "
+                             "then " cmd "; else echo \"" prefix "answers-as:$h\"; fi"))
        " 2>/dev/null"))
 
 (defn- guest-system-cmd
