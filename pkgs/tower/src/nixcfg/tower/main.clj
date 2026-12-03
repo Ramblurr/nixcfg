@@ -94,8 +94,10 @@ Options:
 (defn -main [& args]
   (let [{:keys [opts args]} (cli/parse-args args {:spec spec})]
     (cond
-      (:version opts)               (println "tower" version)
+      (:help opts)                        (println usage)
+      (:version opts)                     (println "tower" version)
       (or (empty? args) (= ["tui"] args)) (tui! opts)
-      (= ["serve"] args)            (serve! opts)
-      (= ["record"] (butlast args)) (record! (last args) opts)
-      :else                         (println usage))))
+      (= ["serve"] args)                  (serve! opts)
+      (= ["record"] (butlast args))       (record! (last args) opts)
+      :else                               (do (binding [*out* *err*] (println usage))
+                                              (System/exit 2)))))
