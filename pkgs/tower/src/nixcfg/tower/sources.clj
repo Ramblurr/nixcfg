@@ -1,0 +1,344 @@
+(ns nixcfg.tower.sources
+  "Reads the fleet's sources: Swamp serve over its HTTP read route, the land runner, git, the host
+  inventory, Prometheus, T3 and the deploy connect files. Each read returns plain data that survives a
+  JSON round trip. The ledger's outbox and approval code hashes never leave serve."
+  (:require
+   [babashka.fs :as fs]
+   [babashka.http-client :as http]
+   [babashka.process :as p]
+   [cheshire.core :as json]
+   [clojure.string :as str]
+   [clojure.walk :as walk]
+   [nixcfg.tower.derive :as derive])
+  (:import
+   [java.time Duration Instant]))
+
+(def timeout-ms 10000)
+
+(def intervals
+  "The least time between two reads of each source that has no change signal, in seconds."
+  {:sweeps 30 :boots 60 :agents 600})
+
+(defn- elapsed-ms [start] (quot (- (System/nanoTime) start) 1000000))
+
+(defn- now-text [] (str (Instant/now)))
+
+(def ^:private client
+  "Serve answers 400 to the HTTP/2 upgrade the default client asks for."
+  (delay (http/client {:version :http1.1 :connect-timeout timeout-ms})))
+
+(defn- http-json!
+  "Sends `req` and returns its JSON body with keyword keys. Throws on a status other than 200."
+  [req]
+  (let [{:keys [status body]} (http/request (merge {:client @client :timeout timeout-ms :throw false} req))]
+    (when-not (= 200 status)
+      (throw (ex-info (str (:uri req) " answered " status) {:status status})))
+    (json/parse-string body true)))
+
+(defn request!
+  "Sends one request of `type` with `payload` to serve at `url` and returns its data. Throws with the
+  serve error message when serve refuses it."
+  [url type payload]
+  (let [reply (http-json! {:method :post :uri (str url "/api/v1/request")
+                           :body   (json/generate-string {:type type :id "tower" :payload payload})})]
+    (if (= "error" (:type reply))
+      (throw (ex-info (str type ": " (get-in reply [:error :message])) {:type type}))
+      (get-in reply [:payload :data]))))
+
+(defn- rows! [url predicate select]
+  (:rows (:projected (request! url "data.query" {:predicate predicate :select select}))))
+
+(defn ledger-model-id!
+  "Returns the id of the land-queue definition. Workflows make other models of that name, so tower reads
+  the ledger by this id."
+  [url]
+  (:modelId (request! url "data.list" {:modelIdOrName "land-queue"})))
+
+(defn- deploy-predicate [specs]
+  (str "modelType == \"@ramblurr/fleet-deploy\" && specName in " (json/generate-string specs)))
+
+(def ^:private version-select
+  "{\"model\": modelName, \"name\": name, \"spec\": specName, \"version\": version}")
+
+(defn versions!
+  "Returns the version of the ledger and of each newest deploy record. Two queries: serve scans every
+  record for a predicate joined with `||`, ten times slower."
+  [url ledger-id]
+  (->> (concat (rows! url (str "modelId == \"" ledger-id "\" && name == \"ledger\"") version-select)
+               (rows! url (deploy-predicate ["inflight" "hold" "run"]) version-select))
+       (sort-by (juxt :model :spec :name))
+       vec))
+
+(defn- side [s] (some-> s (select-keys [:branch]) (assoc :count (get-in s [:commits :count]))))
+
+(defn- submission [s]
+  (-> (select-keys s [:id :by :kind :state :submittedAt :finishedAt :runId :attempts :history :checks
+                      :landed :reason])
+      (assoc :public (side (:public s)) :private (side (:private s)))))
+
+(defn ledger
+  "Returns the parts of ledger attributes `attrs` that tower uses, without approval code hashes."
+  [{:keys [queue submissions hosts]}]
+  {:queue       queue
+   :submissions (mapv submission submissions)
+   :hosts       (walk/postwalk #(if (map? %) (dissoc % :codeHash) %)
+                               (mapv #(select-keys % [:name :hold :owed]) hosts))})
+
+(defn ledger!
+  "Reads the ledger at its newest version. Serve sends only the queue, submissions and hosts."
+  [url ledger-id]
+  (let [[row] (rows! url (str "modelId == \"" ledger-id "\" && name == \"ledger\"")
+                     (str "{\"version\": version, \"queue\": attributes.queue, "
+                          "\"submissions\": attributes.submissions, \"hosts\": attributes.hosts}"))]
+    (assoc (ledger row) :version (:version row))))
+
+(defn deploys!
+  "Reads the newest inflight and hold record of every deploy definition."
+  [url]
+  (rows! url (deploy-predicate ["inflight" "hold"])
+         "{\"model\": modelName, \"spec\": specName, \"version\": version, \"attributes\": attributes}"))
+
+(defn- run-summary [attrs]
+  (-> attrs
+      (select-keys [:id :target :machine :kind :action :by :startedAt :finishedAt :reached :outcome :collected
+                    :error])
+      (assoc :sha (get-in attrs [:revision :sha])
+             :rebootPending (get-in attrs [:checks :rebootPending])
+             :bootId (get-in attrs [:systems :before :bootId]))))
+
+(defn runs!
+  "Reads every kept version of every deploy run record, each as the fields tower uses."
+  [url]
+  (->> (rows! url (str "modelType == \"@ramblurr/fleet-deploy\" && specName == \"run\" "
+                       "&& (isLatest || !isLatest)")
+              "attributes")
+       (map run-summary)
+       (sort-by :id)
+       vec))
+
+(defn land-run!
+  "Reads land workflow run `run-id` with the status and times of each step."
+  [url run-id]
+  (let [run (request! url "workflow.history.get" {:workflowIdOrName run-id :exactRun true})]
+    (-> (select-keys run [:id :status :startedAt :completedAt])
+        (assoc :steps (vec (for [job (:jobs run) step (:steps job)]
+                             (-> (select-keys step [:name :status :startedAt :completedAt])
+                                 (assoc :artifacts (mapv :name (:dataArtifacts step))))))))))
+
+(defn sweeps!
+  "Reads the newest runs of the fleet-deploy-collect workflow, newest first."
+  [url n]
+  (->> (:results (request! url "workflow.history.search" {:workflow "fleet-deploy-collect"}))
+       (sort-by :startedAt #(compare %2 %1))
+       (take n)
+       (mapv #(select-keys % [:runId :status :startedAt :completedAt]))))
+
+(defn method-log!
+  "Reads the last `n` log lines of the newest method run of definition `model`."
+  [url model n]
+  (vec (get-in (request! url "model.method.history.logs" {:outputIdOrModelName model :tail n}) [:log :lines])))
+
+(defn runner!
+  "Reads the land runner's status."
+  [url]
+  (let [s (http-json! {:method :get :uri (str url "/status")})]
+    (-> (select-keys s [:state :detail :current :held? :generation])
+        (assoc :lastRun (some-> (:last-run s) (select-keys [:at :exit]) (assoc :id (get-in s [:last-run :input :id])))))))
+
+(defn- git! [repo & args]
+  (let [{:keys [exit out err]} (apply p/shell {:out :string :err :string :continue true} "git" "-C" repo args)]
+    (when-not (zero? exit) (throw (ex-info (str "git " (first args) ": " (str/trim err)) {})))
+    (str/trim out)))
+
+(defn main!
+  "Reads private main in `repo` and the public commit its flake.lock pins."
+  [repo]
+  (let [lock (json/parse-string (git! repo "show" "main:flake.lock") true)]
+    {:main (git! repo "rev-parse" "main")
+     :pin  (get-in lock [:nodes :nixcfg :locked :rev])}))
+
+(def behind-cap 200)
+
+(defn behind!
+  "Reads, for deployed commit `sha`, whether main contains it and the private main commits after it, at
+  most `behind-cap` of them."
+  [repo sha]
+  (let [ancestor? (zero? (:exit (p/shell {:continue true :out :string :err :string}
+                                         "git" "-C" repo "merge-base" "--is-ancestor" sha "main")))]
+    {:sha       sha
+     :ancestor? ancestor?
+     :revs      (if ancestor?
+                  (vec (remove str/blank? (str/split-lines (git! repo "rev-list" (str "--max-count=" behind-cap)
+                                                                 (str sha "..main")))))
+                  [])}))
+
+(defn inventory!
+  "Evaluates the hosts and guests of the public repository in `public` at commit `rev`."
+  [public rev]
+  (let [{:keys [exit out err]}
+        (p/shell {:out :string :err :string :continue true}
+                 "nix" "eval" "--json" (str "git+file://" public "?rev=" rev "#lib.nixcfg")
+                 "--apply" "x: { hosts = builtins.attrNames x.hosts; guestHosts = x.guestHosts; }")]
+    (when-not (zero? exit) (throw (ex-info (str "nix eval: " (last (str/split-lines err))) {})))
+    (let [{:keys [hosts guestHosts]} (json/parse-string out true)]
+      {:rev    rev
+       :hosts  (vec (sort hosts))
+       :guests (vec (sort-by :name (for [[g h] guestHosts] {:name (name g) :host h})))})))
+
+(def ^:private boot-query
+  "node_boot_time_seconds * on(instance) group_left(nodename) node_uname_info")
+
+(defn boots!
+  "Reads from Prometheus at `url` when each host that exports node_boot_time_seconds last booted."
+  [url]
+  (let [reply (http-json! {:method :get :uri (str url "/api/v1/query") :query-params {"query" boot-query}})]
+    (->> (get-in reply [:data :result])
+         (mapv (fn [{:keys [metric value]}]
+                 {:host (:nodename metric)
+                  :at   (str (Instant/ofEpochSecond (long (parse-double (second value)))))}))
+         (sort-by :host)
+         vec)))
+
+(defn agent!
+  "Reads the title and link of T3 thread `id`."
+  [t3 id]
+  (let [{:keys [exit out err]} (p/shell {:out :string :err :string :continue true}
+                                        t3 "thread" "show" id "--messages" "0" "--json")]
+    (when-not (zero? exit) (throw (ex-info (str "t3 thread show: " (str/trim err)) {})))
+    (let [thread (:thread (json/parse-string out true))]
+      {:id id :title (:title thread) :url (:link thread)})))
+
+(defn- alive? [pid] (fs/exists? (str "/proc/" pid)))
+
+(defn connects!
+  "Reads the connect files of deploys that wait to reach a machine, with whether each process lives."
+  [runtime-dir]
+  (let [dir (fs/path runtime-dir "nixcfg-deploy")]
+    (if (fs/directory? dir)
+      (vec (for [f (sort (fs/glob dir "connect-*.json"))
+                 :let [pid (second (re-find #"connect-(\d+)\.json$" (str f)))
+                       c   (try (json/parse-string (slurp (str f)) true) (catch Exception _ nil))]
+                 :when c]
+             (-> (select-keys c [:machine :alias :by :action :since])
+                 (assoc :pid (parse-long pid) :alive? (alive? pid)))))
+      [])))
+
+(defn- attempt
+  "Runs `f` and returns `[value status]`, where status records when it ran and how it ended."
+  [f]
+  (let [start (System/nanoTime)]
+    (try
+      [(f) {:ok? true :read-at (now-text) :error nil :ms (elapsed-ms start)}]
+      (catch Exception e
+        [::failed {:ok? false :error (ex-message e) :ms (elapsed-ms start)}]))))
+
+(defn- older-than? [read-at seconds now]
+  (or (nil? read-at)
+      (.isAfter now (.plus (Instant/parse read-at) (Duration/ofSeconds seconds)))))
+
+(defn- read-source
+  "Reads source `k` with `f` into `raw`. On failure the last good value stays, with its read time, and
+  the status records the error."
+  [raw k f]
+  (let [[v status] (attempt f)]
+    (cond-> (assoc-in raw [:sources k] (merge (get-in raw [:sources k]) status))
+      (not= ::failed v) (assoc k v))))
+
+(defn- t3-ids [raw]
+  (->> (concat (map :by (:runs raw))
+               (map #(get-in % [:attributes :run :by]) (:deploys raw))
+               (map :by (get-in raw [:ledger :submissions])))
+       (keep #(derive/thread-id (if (map? %) (:label %) %)))
+       distinct))
+
+(defn- read-agents
+  "Reads each T3 thread a deployer label names, once when first seen and again every ten minutes. A
+  thread that cannot be read is tried again after the same wait, with no title."
+  [raw t3 now]
+  (let [known (into {} (map (juxt :id identity)) (:agents raw))
+        due   (filter #(older-than? (get-in known [% :read-at]) (:agents intervals) now) (t3-ids raw))]
+    (reduce (fn [raw id]
+              (let [[v status] (attempt #(agent! t3 id))
+                    v          (if (= ::failed v) {:id id :title nil :url nil} v)]
+                (-> raw
+                    (update-in [:sources :t3] merge status)
+                    (update :agents #(->> (remove (comp #{id} :id) %)
+                                          (cons (assoc v :read-at (str now)))
+                                          (sort-by :id)
+                                          vec)))))
+            raw due)))
+
+(defn- read-part
+  "Reads serve part `k` with `f` when its `versions` differ from those of its last good read."
+  [raw k versions f]
+  (if (= versions (get-in raw [:seen k]))
+    raw
+    (let [raw (read-source raw k f)]
+      (cond-> raw (get-in raw [:sources k :ok?]) (assoc-in [:seen k] versions)))))
+
+(defn- read-serve
+  "Reads serve: the versions every tick, then each part whose versions moved."
+  [raw {:keys [serve]}]
+  (let [raw (if (:ledger-id raw) raw (read-source raw :ledger-id #(ledger-model-id! serve)))]
+    (if-let [ledger-id (:ledger-id raw)]
+      (let [[versions status] (attempt #(versions! serve ledger-id))
+            raw               (update-in raw [:sources :serve] merge status)
+            of                (fn [pred] (vec (filter pred versions)))]
+        (if (= ::failed versions)
+          raw
+          (-> raw
+              (read-part :ledger (of #(= "ledger" (:spec %))) #(ledger! serve ledger-id))
+              (read-part :deploys (of #(#{"inflight" "hold"} (:spec %))) #(deploys! serve))
+              (read-part :runs (of #(= "run" (:spec %))) #(runs! serve)))))
+      raw)))
+
+(defn- landing-run-id [raw]
+  (some #(when (= "landing" (:state %)) (:runId %)) (get-in raw [:ledger :submissions])))
+
+(defn- read-land-run [raw {:keys [serve]}]
+  (let [id (or (landing-run-id raw)
+               (when (= "running" (get-in raw [:land-run :status])) (get-in raw [:land-run :id])))]
+    (if id (read-source raw :land-run #(land-run! serve id)) raw)))
+
+(defn- in-flight-models [raw]
+  (keep #(when (and (= "inflight" (:spec %)) (get-in % [:attributes :run])) (:model %)) (:deploys raw)))
+
+(defn- read-logs [raw {:keys [serve]}]
+  (read-source raw :logs #(vec (for [m (in-flight-models raw)] {:model m :lines (method-log! serve m 20)}))))
+
+(defn- read-git
+  "Reads main and the commits behind it of each deployed commit, again only when main or the deployed
+  commits move."
+  [raw {:keys [repo]}]
+  (let [raw  (read-source raw :main #(main! repo))
+        shas (sort (distinct (keep :sha (derive/deployed-runs (:runs raw)))))
+        git  (:git raw)]
+    (if (and (= (:main git) (get-in raw [:main :main])) (= shas (map :sha (:behind git))))
+      raw
+      (read-source raw :git #(hash-map :main (get-in raw [:main :main])
+                                       :behind (mapv (partial behind! repo) shas))))))
+
+(defn- read-inventory [raw {:keys [public]}]
+  (let [pin (get-in raw [:main :pin])]
+    (if (and pin (not= pin (get-in raw [:inventory :rev])))
+      (read-source raw :inventory #(inventory! public pin))
+      raw)))
+
+(defn- read-every [raw k now f]
+  (if (older-than? (get-in raw [:sources k :read-at]) (intervals k) now) (read-source raw k f) raw))
+
+(defn tick!
+  "Reads every source due at `now` into `prev`, the raw reads of the last tick, and returns the new raw
+  reads. A source that fails keeps its last value."
+  [prev {:keys [serve runner prometheus runtime-dir t3] :as config} now]
+  (-> (assoc prev :at (str now))
+      (read-serve config)
+      (read-land-run config)
+      (read-logs config)
+      (read-every :sweeps now #(sweeps! serve 20))
+      (read-source :runner #(runner! runner))
+      (read-git config)
+      (read-inventory config)
+      (cond-> prometheus (read-every :boots now #(boots! prometheus)))
+      (read-source :connects #(connects! runtime-dir))
+      (read-agents t3 now)))
