@@ -330,17 +330,15 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
             (do (reset! phase {:at :finished :id id :state state}) s)))))))
 
 (defn- next-after-end
-  "Returns what to do after submission `s` of `branch` was rejected or withdrawn, with the branch at
-  `heads`: a side still at its tip in `s` needs a retry or a fix."
-  [s branch heads]
-  (cond (empty? (core/unchanged s heads)) "land submits the branch as it is now"
-        (core/land-made? branch (:id s))  "land --retry, or commit a fix"
-        :else                             "commit a fix and land"))
+  "Returns what to do after submission `s` of `branch` was rejected or withdrawn and no side of the
+  branch has moved since."
+  [s branch]
+  (if (core/land-made? branch (:id s)) "land --retry, or commit a fix" "commit a fix and land"))
 
 (defn- follow!
   "Waits for submission `id`, starting from `ledger`, says how it ended, rebases after a landing and
   returns the exit code."
-  [{:keys [dir side branch repos heads] :as ctx} id ledger]
+  [{:keys [dir side branch repos] :as ctx} id ledger]
   (let [s (watch! dir id ledger)]
     (case (:state s)
       "landed"
@@ -354,7 +352,7 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
             (rebased-exit ok)))
 
       (do (say (:state s) (or (:reason s) "no reason given"))
-          (say "next" (next-after-end (assoc s :tips (core/tips s)) branch heads))
+          (say "next" (next-after-end s branch))
           1))))
 
 (defn- follow-open!
@@ -486,8 +484,15 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
         latest (core/latest-attempt ledger by branch heads)
         s      (:submission latest)
         ended  (core/ended-states (:state s))
-        ctx    {:repos repos :cwd cwd :side side :branch branch :heads heads :dir dir :ledger ledger}]
-    (when (and s (or retry? (not ended) (seq (core/unchanged s heads))))
+        ctx    {:repos repos :cwd cwd :side side :branch branch :heads heads :dir dir :ledger ledger}
+        ;; After a rejection, a side with commits made since the attempt is new work, and the branch
+        ;; lands as it is now; with none, the attempt would only repeat.
+        held   (and ended (not= "landed" (:state s)) (seq (core/unchanged s heads))
+                    (not-any? (fn [[side tip]]
+                                (let [was (get-in s [:tips side])]
+                                  (and (not= tip was) (pos? (unlanded (repos side) tip was)))))
+                              heads))]
+    (when (and s (or retry? (not ended) held))
       (check-capture! branch s))
     (cond
       (:archived latest)
@@ -500,9 +505,9 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
       (core/open-states (:state s))
       (follow-open! ctx s)
 
-      (and ended (seq (core/unchanged s heads)))
+      held
       (stop! 1 (:state s) (str (:id s) ": " (or (:reason s) "no reason given"))
-             "next" (next-after-end s branch heads))
+             "next" (next-after-end s branch))
 
       :else
       (land-new! ctx s))))

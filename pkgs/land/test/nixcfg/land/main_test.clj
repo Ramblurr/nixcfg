@@ -477,7 +477,13 @@ exec \"$LAND_REAL_GIT\" \"$@\"
         (is (= 1 exit) out)
         (is (= (str id ": Lint failed: nixfmt") (said out "rejected")))
         (is (= "land --retry, or commit a fix" (said out "next")))
-        (is (= 1 (count (submits w))))))))
+        (is (= 1 (count (submits w))))))
+    (testing "a fix on one side lands the branch as it is now, with the unchanged side"
+      (let [fix (commit! pubwt "q" "q2" "q: fix")
+            {:keys [exit out]} (land w wt)]
+        (is (= 0 exit) out)
+        (is (= 2 (count (submits w))))
+        (is (= {:public fix :private priv} (core/tips (last (:submissions (ledger w))))) out)))))
 
 (deftest rebases-only-the-branch-it-checked
   (let [w (world)]
