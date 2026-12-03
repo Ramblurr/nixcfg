@@ -586,18 +586,25 @@
 
 (defn- activate!
   "Starts this run's activation unit, follows it and returns its final state. Sets `activation` to
-  `:submitted` before it asks systemd to start the unit."
-  [conn target action steps extra {:keys [say watching] :as io} update! activation]
+  `:submitted` once the machine has answered this call, just before the command that asks systemd to
+  start the unit may run there. Until then a lost connection is tried again within the reconnect
+  window, and a Ctrl-C stops the run before it submits."
+  [conn target action steps extra {:keys [say watching interrupts] :as io} update! activation]
   (let [rec   (update! assoc :reached "activate")
         start (remote/now-ms)
-        _     (reset! activation :submitted)
-        {:keys [out err]} (remote/run conn (str lock (fenced-script (:id rec)) "systemd-run --unit=" unit
-                                                " --property=Type=oneshot --property=RemainAfterExit=yes"
-                                                " --property=StandardOutput=journal --property=StandardError=journal"
-                                                " --setenv=PATH --no-block --description=" (q (description rec))
-                                                " -- /bin/sh -c " (q (str/replace (unit-script target action steps extra) "$" "$$"))
-                                                "\necho submitted=$?")
-                                      {:once? true})]
+        {:keys [out err exit dispatched?]}
+        (remote/run conn (str lock (fenced-script (:id rec)) "systemd-run --unit=" unit
+                              " --property=Type=oneshot --property=RemainAfterExit=yes"
+                              " --property=StandardOutput=journal --property=StandardError=journal"
+                              " --setenv=PATH --no-block --description=" (q (description rec))
+                              " -- /bin/sh -c " (q (str/replace (unit-script target action steps extra) "$" "$$"))
+                              "\necho submitted=$?")
+                    {:once? true :give-up? #(pos? @interrupts) :dispatch! #(reset! activation :submitted)})]
+    (when-not dispatched?
+      (fail "failed-before-activation" (if (pos? @interrupts)
+                                         "interrupted"
+                                         (str "cannot reach " (:machine conn) ": "
+                                              (or (last (str/split-lines (str/trim (str err)))) (str "exit " exit))))))
     (cond (str/includes? out "lock-failed")
           (fail "failed-before-activation" (str "cannot take the activation lock on " (:machine conn)))
           (= "fenced" (str/trim out))

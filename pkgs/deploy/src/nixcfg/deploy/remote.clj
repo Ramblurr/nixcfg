@@ -1,6 +1,10 @@
 (ns nixcfg.deploy.remote
   "Runs bash scripts on a machine as root: through sudo when the machine is
-  this host, otherwise over SSH with a shared control connection."
+  this host, otherwise over SSH. Only [[open!]], which the `deploy` command
+  runs once at the terminal, lets SSH ask for anything. Every other SSH uses
+  [[ssh-opts]] and runs through [[call!]], where SSH cannot ask: it gets through
+  the control connection [[open!]] made, or opens one that needs nothing, or
+  fails. Each call ends at its deadline. sudo runs with -n."
   (:require
    [babashka.fs :as fs]
    [babashka.process :as p]
@@ -8,6 +12,28 @@
    [clojure.string :as str]))
 
 (def reconnect-ms 120000)
+
+(def auth-ms
+  "How long [[open!]] waits for SSH to authenticate: a key touch, a check URL."
+  90000)
+
+(def persist-ms
+  "How long a control connection stays open after its last session. One that nobody closes ends by
+  itself this long after the run's SSH traffic stops."
+  60000)
+
+(def transfer-ms
+  "How long a copy to a machine, or a guest runner install, may run before it is stopped."
+  1800000)
+
+(def control-env
+  "The variable that names the directory of the run's control connections to the engine run under Swamp."
+  "DEPLOY_SSH_CONTROL_DIR")
+
+(def ^:dynamic *control-dir*
+  "The directory of the control connections the `deploy` command opened for this run with [[open!]], or
+  nil. When set, every SSH of the run uses it."
+  (not-empty (System/getenv control-env)))
 
 (defn quote-arg
   "Returns `s` quoted for a POSIX shell."
@@ -19,24 +45,64 @@
   []
   (quot (System/nanoTime) 1000000))
 
+(defn local?
+  "Returns whether `machine` is this host."
+  [machine]
+  (= machine (str/trim (:out (p/shell {:out :string} "uname" "-n")))))
+
+(defn control-dir!
+  "Creates a directory that only this user can enter, for control connections, and returns it."
+  []
+  (let [base (if (fs/writable? "/dev/shm") "/dev/shm" (str (fs/temp-dir)))]
+    (str (fs/create-temp-dir {:dir base :prefix "nixcfg-deploy." :posix-file-permissions "rwx------"}))))
+
 (defn connect
-  "Returns a connection to `machine` through SSH alias `alias`."
+  "Returns a connection to `machine` through SSH alias `alias`. With [[*control-dir*]], it shares the
+  control connections there, which the `deploy` command closes; without, it has its own, which
+  [[close!]] closes."
   [machine alias]
-  (let [local? (= machine (str/trim (:out (p/shell {:out :string} "uname" "-n"))))
-        base   (if (fs/writable? "/dev/shm") "/dev/shm" (str (fs/temp-dir)))]
+  (let [local? (local? machine)]
     {:machine machine :alias alias :local? local?
-     :control-dir (when-not local? (str (fs/create-temp-dir {:dir base :prefix "nixcfg-deploy."})))}))
+     :shared? (some? *control-dir*)
+     :control-dir (when-not local? (or *control-dir* (control-dir!)))}))
 
-(defn ssh-opts [{:keys [control-dir]}]
-  ["-o" "ConnectTimeout=5" "-o" "ServerAliveInterval=5" "-o" "ServerAliveCountMax=2" "-o" "ControlMaster=auto"
-   "-o" (str "ControlPath=" control-dir "/cm-%C") "-o" "ControlPersist=300"])
+(defn control-path
+  "Returns the control path of the connections in `dir`."
+  [dir]
+  (str dir "/cm-%C"))
 
-(defn- ssh-target [conn] (str "root@" (:alias conn)))
+(defn- persist [] (str "ControlPersist=" (max 1 (quot persist-ms 1000)) "s"))
+
+(def ^:private alive
+  "Keeps a connection through [[reconnect-ms]] of silence."
+  ["-o" "ConnectTimeout=5" "-o" "ServerAliveInterval=5" "-o" (str "ServerAliveCountMax=" (quot reconnect-ms 5000))])
+
+(defn ssh-opts
+  "Returns the SSH options of every SSH a run makes after [[open!]], with control connections at
+  `path`. SSH asks for nothing: no prompt, password, keyboard-interactive or security key, which
+  waits for a touch even in batch mode. It goes through the control connection at `path`, or opens
+  one, which ends [[persist-ms]] after its last session. [[call!]] runs it with no terminal, no
+  input to read from one and no askpass."
+  [path]
+  (into ["-o" "BatchMode=yes" "-o" "PubkeyAcceptedAlgorithms=-sk-*" "-o" "HostbasedAcceptedAlgorithms=-sk-*"
+         "-o" "KbdInteractiveAuthentication=no" "-o" "PasswordAuthentication=no"]
+        (concat alive ["-o" "ControlMaster=auto" "-o" (str "ControlPath=" path) "-o" (persist)])))
+
+(defn- ssh-target [alias] (str "root@" alias))
+
+(defn- ssh-argv
+  "Returns the command line of an SSH over `conn` with `args`."
+  [conn args]
+  (concat ["ssh"] (ssh-opts (control-path (:control-dir conn))) args))
 
 (defn- argv [conn script]
   (if (:local? conn)
-    ["sudo" "bash" "-c" script]
-    (concat ["ssh"] (ssh-opts conn) [(ssh-target conn) "--" (str "bash -c " (quote-arg script))])))
+    ["sudo" "-n" "bash" "-c" script]
+    (ssh-argv conn [(ssh-target (:alias conn)) "--" (str "bash -c " (quote-arg script))])))
+
+(def ^:private quiet-env
+  "The environment every SSH after [[open!]] gets on top of this process's: no askpass."
+  {"SSH_ASKPASS_REQUIRE" "never"})
 
 (def ^:private stalled {:exit 124 :out "" :err "stalled"})
 
@@ -49,45 +115,111 @@
       (run! #(.destroyForcibly ^java.lang.ProcessHandle %) tree)
       (deref proc 1000 nil))))
 
-(defn- attempt
-  "Runs `script` once. Ends it as stalled at `until` or when `give-up?` holds."
-  [conn script in until give-up?]
-  (let [proc (apply p/process {:in in :out :string :err :string} (argv conn script))]
-    (loop []
-      (or (deref proc 100 nil)
-          (if (or (give-up?) (>= (now-ms) until))
-            (do (kill! proc) stalled)
-            (recur))))))
+(defn- start
+  "Starts `cmd` in a session of its own, with no controlling terminal, and the [[quiet-env]] and
+  `env`. Its input is /dev/null, or with `pipe?` a pipe from this process; its output a string, or
+  with `stream?` a stream to read as it comes."
+  [cmd {:keys [env pipe? stream?]}]
+  (apply p/process (cond-> {:err :string :extra-env (merge quiet-env env)}
+                     (not stream?) (assoc :out :string)
+                     (not pipe?)   (assoc :in (fs/file "/dev/null")))
+         "setsid" "-w" cmd))
 
-(defn- reset-master! [conn ms]
-  (apply p/shell {:out :string :err :string :continue true}
-         (concat ["timeout" (str (/ ms 1000.0)) "ssh"] (ssh-opts conn) ["-O" "exit" (ssh-target conn)])))
+(defn- wait!
+  "Returns the result of `proc` once it ends, or stalled after stopping it at `until` or when
+  `give-up?` holds."
+  [proc until give-up?]
+  (loop []
+    (or (deref proc 100 nil)
+        (if (or (give-up?) (>= (now-ms) until))
+          (do (kill! proc) stalled)
+          (recur)))))
+
+(defn call!
+  "Runs `cmd` with [[start]] and returns `{:exit :out :err}`, stalled (exit 124) after stopping it at
+  `until` ([[now-ms]]) or once `give-up?` holds. Starts nothing when either holds already."
+  [cmd & {:keys [until give-up? env] :or {give-up? (constantly false)}}]
+  (if (or (give-up?) (>= (now-ms) until))
+    stalled
+    (wait! (start cmd {:env env}) until give-up?)))
+
+(def ^:private ready
+  "The line a gated script prints before it waits for `go`."
+  "nixcfg-deploy-ready")
+
+(defn- gated
+  "Returns `script` behind a gate: it prints [[ready]], then runs only once it reads `go`."
+  [script]
+  (str "printf '%s\\n' " ready "\nIFS= read -r go && [ \"$go\" = go ] || exit 97\n" script))
+
+(defn- gated-attempt
+  "Runs `script` once behind [[gated]]: calls `dispatch!` and sends `go` only once the machine has
+  printed [[ready]] for this call, before `until` and while `give-up?` does not hold. Returns
+  `{:exit :out :err :dispatched?}`; without `dispatched?`, the script never ran."
+  [conn script until give-up? dispatch!]
+  (let [proc   (start (argv conn (gated script)) {:pipe? true :stream? true})
+        lines  (io/reader (:out proc))
+        seen   (future (loop [] (when-let [line (.readLine ^java.io.BufferedReader lines)]
+                                  (if (= ready line) :ready (recur)))))
+        late?  #(or (give-up?) (>= (now-ms) until))
+        state  (loop [] (let [s (deref seen 100 ::waiting)] (cond (late?) :late (= ::waiting s) (recur) :else s)))]
+    (case state
+      :ready (do (dispatch!)
+                 (with-open [in ^java.io.OutputStream (:in proc)] (.write in (.getBytes "go\n")))
+                 (let [out    (future (slurp lines))
+                       result (wait! proc until give-up?)]
+                   (assoc result :out (if (= 124 (:exit result)) "" @out) :dispatched? true)))
+      :late  (do (kill! proc) (assoc stalled :dispatched? false))
+      (assoc (wait! proc until give-up?) :out "" :dispatched? false))))
+
+(defn- attempt
+  "Runs `script` once, through [[gated-attempt]] with `dispatch!`. Ends it as stalled at `until` or
+  when `give-up?` holds."
+  [conn script until give-up? dispatch!]
+  (if dispatch!
+    (if (or (give-up?) (>= (now-ms) until)) stalled (gated-attempt conn script until give-up? dispatch!))
+    (call! (argv conn script) :until until :give-up? give-up?)))
+
+(defn- exit-master!
+  "Closes the control connection at control `path` to SSH alias `alias`. Returns the exit code, 124
+  after 5 s."
+  [path alias]
+  (:exit (call! (concat ["ssh"] (ssh-opts path) ["-O" "exit" (ssh-target alias)]) :until (+ (now-ms) 5000))))
 
 (defn run
   "Runs `script` with bash on the machine and returns `{:exit :out :err}`. An attempt ends after 25 s;
-  over SSH a failed or stalled one (exit 255 or 124) is tried again unless `once?`. Nothing runs
-  past `deadline` ([[now-ms]], default 120 s from now) or after `give-up?` holds."
-  [conn script & {:keys [in deadline once? give-up?] :or {give-up? (constantly false)}}]
+  over SSH a failed or stalled one (exit 255 or 124) is tried again unless `once?`. Nothing starts
+  past `deadline` ([[now-ms]], default 120 s from now) or after `give-up?` holds; then the result
+  is the last attempt's. With `dispatch!`,
+  the script runs behind a gate and `dispatch!` is called just before it may start: an attempt that
+  never got there is tried again even when `once?`, one that did never is, and the result has
+  `:dispatched?`."
+  [conn script & {:keys [deadline once? give-up? dispatch!] :or {give-up? (constantly false)}}]
   (let [deadline (or deadline (+ (now-ms) reconnect-ms))
-        left     #(- deadline (now-ms))]
-    (loop []
-      (if (or (give-up?) (not (pos? (left))))
-        stalled
-        (let [result (attempt conn script in (min (+ (now-ms) 25000) deadline) give-up?)]
-          (if (and (not once?) (not (:local? conn)) (#{124 255} (:exit result)) (pos? (left)))
-            (let [wake (+ (now-ms) (min 2000 (left)))]
-              (reset-master! conn (min 2000 (left)))
-              (while (and (< (now-ms) wake) (not (give-up?))) (Thread/sleep 100))
-              (recur))
-            result))))))
+        left     #(- deadline (now-ms))
+        sent?    (atom false)
+        dispatch (when dispatch! #(do (reset! sent? true) (dispatch!)))]
+    (loop [before nil]
+      (let [result (if (and before (or (give-up?) (not (pos? (left)))))
+                     before
+                     (attempt conn script (min (+ (now-ms) 25000) deadline) give-up? dispatch))
+            again? (and (not (identical? result before)) (not (:local? conn)) (#{124 255} (:exit result))
+                        (pos? (left)) (not (give-up?)) (not @sent?) (or (not once?) dispatch))]
+        (if again?
+          (let [wake (+ (now-ms) (min 2000 (left)))]
+            (when-not (:shared? conn) (exit-master! (control-path (:control-dir conn)) (:alias conn)))
+            (while (and (< (now-ms) wake) (not (give-up?))) (Thread/sleep 100))
+            (recur result))
+          (cond-> result dispatch (assoc :dispatched? @sent?)))))))
 
 (defn lock!
   "Takes the flock on `file` on the machine without waiting. Returns a function that releases it,
-  or nil when another process holds it."
+  or nil when another process holds it. Its input is a pipe that holds the lock until closed."
   [conn file]
-  (let [holder  (apply p/process {:err :string} (argv conn (str "exec 9>>" (quote-arg file) " || exit 1\nflock -n 9 || "
-                                                                "{ echo busy; exit 0; }\necho held\nexec cat >/dev/null")))
-        release #(do (.close (:in holder)) (or (deref holder 5000 nil) (kill! holder)))]
+  (let [holder  (start (argv conn (str "exec 9>>" (quote-arg file) " || exit 1\nflock -n 9 || "
+                                       "{ echo busy; exit 0; }\necho held\nexec cat >/dev/null"))
+                       {:pipe? true :stream? true})
+        release #(do (.close ^java.io.OutputStream (:in holder)) (or (deref holder 5000 nil) (kill! holder)))]
     (case (deref (future (.readLine (io/reader (:out holder)))) 25000 nil)
       "held" release
       "busy" nil
@@ -105,13 +237,18 @@
   [conn script & {:as opts}]
   (checked (run conn script opts) (str "on " (:machine conn))))
 
+(defn- sshopts-env
+  "Returns `NIX_SSHOPTS` for an SSH that Nix runs over `conn`: [[ssh-opts]]."
+  [conn]
+  {"NIX_SSHOPTS" (str/join " " (ssh-opts (control-path (:control-dir conn))))})
+
 (defn copy!
-  "Copies store `paths` to the machine. Does nothing for this host."
+  "Copies store `paths` to the machine, once it answers, within [[transfer-ms]]. Does nothing for this host."
   [conn paths]
   (when (and (seq paths) (not (:local? conn)))
-    (checked (apply p/shell {:extra-env {"NIX_SSHOPTS" (str/join " " (ssh-opts conn))}
-                             :out :string :err :string :continue true}
-                    "nix" "copy" "--substitute-on-destination" "--to" (str "ssh://" (ssh-target conn)) paths)
+    (exec! conn "true")
+    (checked (call! (concat ["nix" "copy" "--substitute-on-destination" "--to" (str "ssh://" (ssh-target (:alias conn)))] paths)
+                    :until (+ (now-ms) transfer-ms) :env (sshopts-env conn))
              (str "copy to " (:machine conn) " failed"))))
 
 (defn- shim! [dir cmd body]
@@ -119,26 +256,66 @@
   (fs/set-posix-file-permissions (fs/path dir cmd) "rwxr-xr-x"))
 
 (defn install-script!
-  "Runs the guest `installer` here and returns the script it would run on the machine, to which it copies."
+  "Runs the guest `installer` here, once the machine answers, within [[transfer-ms]], and returns the
+  script it would run on the machine, to which it copies."
   [conn installer]
+  (when-not (:local? conn) (exec! conn "true"))
   (let [dir      (fs/create-temp-dir {:prefix "nixcfg-install."})
         captured (str (fs/path dir "script"))
         real-ssh (str (fs/which "ssh"))]
     (try
       (shim! dir "ssh" (str "if [ \"$2 $3 $4\" = '-- bash -e' ]; then exec cat > " (quote-arg captured) "; fi\n"
-                            "exec " (quote-arg real-ssh) " \"$@\""))
+                            "exec " (str/join " " (map quote-arg (cons real-ssh (rest (ssh-argv conn []))))) " \"$@\""))
       (when (:local? conn)
         (shim! dir "nix" (str "[ \"$1\" = copy ] && exit 0\nexec " (quote-arg (str (fs/which "nix"))) " \"$@\"")))
-      (checked (p/shell {:extra-env {"PATH" (str dir ":" (System/getenv "PATH")) "NIX_SSHOPTS" (str/join " " (ssh-opts conn))}
-                         :out :string :err :string :continue true}
-                        (str installer "/bin/microvm-install-on-host") (ssh-target conn))
+      (checked (call! [(str installer "/bin/microvm-install-on-host") (ssh-target (:alias conn))]
+                      :until (+ (now-ms) transfer-ms)
+                      :env (merge {"PATH" (str dir ":" (System/getenv "PATH"))} (when-not (:local? conn) (sshopts-env conn))))
                "preparing the runner install failed")
       (slurp captured)
       (finally (fs/delete-tree dir)))))
 
 (defn close!
-  "Closes the connection's SSH control masters."
+  "Closes the connection's own control connection. One of [[*control-dir*]] is the `deploy` command's
+  to close."
   [conn]
-  (when-let [dir (:control-dir conn)]
-    (reset-master! conn 2000)
+  (when-let [dir (and (not (:shared? conn)) (:control-dir conn))]
+    (exit-master! (control-path dir) (:alias conn))
     (fs/delete-tree dir)))
+
+(defn open!
+  "Opens a control connection to SSH alias `alias` in `dir`, in the foreground, where SSH may ask for a
+  key touch, show a check URL or ask anything else at this terminal. This is the one SSH of a run that
+  may ask. The connection stays open while used and [[persist-ms]] after. Returns nil once SSH says it
+  is open, else why not: no answer within [[auth-ms]], or SSH's exit code. Says nothing; SSH says what
+  went wrong."
+  [dir alias]
+  (let [proc (apply p/process {:in :inherit :out :inherit :err :inherit}
+                    (concat ["ssh" "-o" "ControlMaster=yes" "-o" (str "ControlPath=" (control-path dir)) "-o" (persist)]
+                            alive [(ssh-target alias) "true"]))
+        exit (:exit (deref proc auth-ms nil))]
+    (cond (nil? exit) (do (kill! proc) (format "no answer within %s s" (quot auth-ms 1000)))
+          (pos? exit) (str "ssh exited " exit))))
+
+(def ^:private keepers
+  "The sessions [[keep-open!]] started, by control directory."
+  (atom {}))
+
+(defn keep-open!
+  "Keeps the control connection to SSH alias `alias` in `dir` in use while this process lives: one
+  session through it that ends when [[close-all!]] closes it, or when this process ends and its input
+  closes. Then the connection ends [[persist-ms]] after the run's last other session."
+  [dir alias]
+  (let [proc (start (concat ["ssh"] (ssh-opts (control-path dir)) [(ssh-target alias) "--" "cat >/dev/null"]) {:pipe? true :stream? true})]
+    (swap! keepers update dir conj proc)))
+
+(defn close-all!
+  "Ends the sessions [[keep-open!]] started in `dir`, closes the control connections there, each
+  within 5 s, and removes `dir`."
+  [dir]
+  (doseq [proc (get @keepers dir)]
+    (.close ^java.io.OutputStream (:in proc))
+    (when-not (deref proc 5000 nil) (kill! proc)))
+  (swap! keepers dissoc dir)
+  (doseq [path (fs/glob dir "cm-*")] (exit-master! (str path) "deploy"))
+  (fs/delete-tree dir))

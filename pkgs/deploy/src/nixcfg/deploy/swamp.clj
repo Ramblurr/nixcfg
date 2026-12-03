@@ -6,7 +6,8 @@
    [babashka.fs :as fs]
    [babashka.process :as p]
    [cheshire.core :as json]
-   [clojure.string :as str]))
+   [clojure.string :as str]
+   [nixcfg.deploy.remote :as remote]))
 
 (defn definition [machine] (str "deploy-" machine))
 
@@ -40,7 +41,7 @@
   "The `SWAMP_*` settings Swamp keeps: where its own home and configuration are."
   #{"SWAMP_HOME" "SWAMP_CONFIG_DIR"})
 
-(defn- env
+(defn- swamp-env
   "Returns the environment Swamp runs in: this process's without any `SWAMP_*` setting but [[kept]], as
   one could send it to another repository, server or lock, and without shell startup files, then `extra`."
   [extra]
@@ -67,7 +68,7 @@
 (defn- read!
   "Runs read-only Swamp command `args` in `repo` and returns its JSON output, as [[answer-of]] does."
   [repo & args]
-  (let [{:keys [exit out err]} (apply swamp (partial p/shell {:dir repo :env (env {}) :out :string :err :string :continue true})
+  (let [{:keys [exit out err]} (apply swamp (partial p/shell {:dir repo :env (swamp-env {}) :out :string :err :string :continue true})
                                       (concat args ["--repo-dir" repo "--json"]))]
     (answer-of exit out err)))
 
@@ -102,12 +103,23 @@
   which its disposition says better."
   #"^(deploy|collect|release)(: log: .*| succeeded| failed: .*)$")
 
-(def ^:private own-group
-  "Shell that ignores SIGINT, runs the rest of its arguments in a process group of its own, in this
-  session, writes that group's id to the file `$1`, and exits as they do once they have ended, not when
-  they stop. A Ctrl-C at the terminal reaches the group of the `deploy` command, this shell's, and not
-  Swamp's. Swamp keeps the terminal, which tells an engine Casey is there."
-  "trap '' INT; f=$1; shift; set -m; (trap - INT; exec \"$@\") & echo $! > \"$f.new\"; mv \"$f.new\" \"$f\"; wait -f $!")
+(def ^:private own-session
+  "Shell that ignores SIGINT and SIGHUP, runs the rest of its arguments in a session of its own, with no
+  controlling terminal, writes their pid to the file `$1`, and exits as they do once they have ended.
+  Neither a Ctrl-C nor a hangup at the terminal reaches them, and nothing they start can stop on
+  reading or writing it. When the `deploy` command that started it has ended by then, it closes the
+  SSH control connections that command opened in `$DEPLOY_SSH_CONTROL_DIR`, each within 5 s, which
+  that command closes otherwise. One that neither closes ends by itself ([[remote/persist-ms]])."
+  (let [opts (-> (str/join " " (map remote/quote-arg (remote/ssh-opts "@C@")))
+                 (str/replace (remote/quote-arg "ControlPath=@C@") "\"ControlPath=$c\""))]
+    (str "trap '' INT HUP; f=$1; shift; (trap - INT HUP; exec setsid \"$@\" < /dev/null) & echo $! > \"$f.new\"; mv \"$f.new\" \"$f\"; wait $!; s=$?\n"
+         "d=$DEPLOY_SSH_CONTROL_DIR\n"
+         "if [ -n \"$d\" ] && ! kill -0 \"$PPID\" 2>/dev/null; then\n"
+         "  for c in \"$d\"/cm-*; do [ ! -e \"$c\" ] || SSH_ASKPASS_REQUIRE=never timeout -k 1 5 setsid -w ssh " opts
+         " -O exit deploy < /dev/null > /dev/null 2>&1; done\n"
+         "  rm -rf \"$d\"\n"
+         "fi\n"
+         "exit $s")))
 
 (defn runtime-dir
   "Returns this user's runtime directory."
@@ -132,7 +144,7 @@
       (str file))))
 
 (defn- handed-off?
-  "Waits until the shell of [[own-group]] that `proc` delivers has started Swamp and said so in `started`,
+  "Waits until the shell of [[own-session]] that `proc` delivers has started Swamp and said so in `started`,
   or has ended without it, and returns whether it did. Nil delivered is a shell never started."
   [proc started]
   (let [proc @proc]
@@ -142,7 +154,7 @@
             :else                              (do (Thread/sleep 10) (recur))))))
 
 (defn- watching
-  "Calls `f` with a promise of the process it starts in [[own-group]] with `started`. A Ctrl-C at the
+  "Calls `f` with a promise of the process it starts in [[own-session]] with `started`. A Ctrl-C at the
   terminal reaches only this command. Once the shell has started Swamp, the first says the deploy goes on,
   and the second ends this command, 130, while Swamp still finishes the deploy and records it. Before
   that, the Ctrl-C ended the shell, so Swamp never starts, and `f` sees it end. Returns what `f` returns
@@ -266,7 +278,7 @@
         [out err] (for [n ["out" "err"]] (fs/file dir n))]
     (try
       ;; Files as output, unlike strings, start no thread after the process, as [[launch!]] needs.
-      (let [proc (or (launch! #(apply swamp (partial p/process {:dir repo :env (env {}) :in (fs/file "/dev/null")
+      (let [proc (or (launch! #(apply swamp (partial p/process {:dir repo :env (swamp-env {}) :in (fs/file "/dev/null")
                                                                 :out :write :out-file out :err :write :err-file err})
                                       (concat args ["--repo-dir" repo "--json"])))
                      (throw (ex-info "not read: a signal came first" {:swamp true})))
@@ -358,10 +370,11 @@
 (defn run-method!
   "Runs `method` of `machine`'s definition in `repo` with `input` as data, waiting up to `timeout-ms`
   for the machine's lock. Passes each line the method logs to `on-line`, and says when it holds the lock.
-  Swamp writes to files and reads `/dev/null`. With `detach?`, it runs in a process group of its own,
-  and finishes the method and records it even when this command ends first. Without, it runs in this
-  command's process group, which a Ctrl-C at the terminal reaches, and this returns only once it has
-  ended, whatever happens; no run starts after a signal (see [[handle-signals!]]).
+  Swamp writes to files and reads `/dev/null`, with `env` added to its environment. With `detach?`, it
+  runs in a session of its own, with no terminal, and finishes the method and records it even when this
+  command ends first. Without, it runs in this command's process group, which a Ctrl-C at the terminal
+  reaches, and this returns only once it has ended, whatever happens; no run starts after a signal (see
+  [[handle-signals!]]).
   Returns `{:exit :disposition :result :error :executing? :launched? :interrupted?}`: Swamp's exit
   code, nil when no run started; the method's disposition line parsed, if it printed one; `succeeded`
   or `failed`, as Swamp's `Completed` or `Failed` line said, if it printed one; what Swamp said went
@@ -369,7 +382,7 @@
   printed its `Executing` line; whether this command started Swamp; and whether a Ctrl-C stopped a
   detached run before Swamp started. Throws, once Swamp has ended, when the method printed more than one
   disposition line, or one that is not JSON."
-  [repo machine method input {:keys [timeout-ms skip-reports? detach? say on-line]}]
+  [repo machine method input {:keys [timeout-ms skip-reports? detach? say on-line env]}]
   (let [dir (fs/create-temp-dir {:prefix "deploy-swamp."})
         [out err started] (for [n ["out" "err" "started"]] (fs/file dir n))
         argv (concat ["swamp" "behavior" "run" (definition machine) method "--no-color"]
@@ -378,7 +391,7 @@
                      ["--repo-dir" repo])
         ;; A file as input, unlike text, starts no thread to copy it after the process.
         start (fn [args] (apply p/process {:dir repo
-                                           :env (env {"SWAMP_LOCK_TIMEOUT_MS" (str timeout-ms)})
+                                           :env (merge (swamp-env {"SWAMP_LOCK_TIMEOUT_MS" (str timeout-ms)}) env)
                                            :in  (fs/file "/dev/null")
                                            :out :write :out-file out
                                            :err :write :err-file err}
@@ -406,7 +419,7 @@
             (if detach?
               (let [[exit cut] (watching say started
                                          (fn [promised]
-                                           (let [proc (try (start (concat ["bash" "--noprofile" "--norc" "-c" own-group "bash" (str started)] argv))
+                                           (let [proc (try (start (concat ["bash" "--noprofile" "--norc" "-c" own-session "bash" (str started)] argv))
                                                            (catch Throwable e (deliver promised nil) (throw e)))]
                                              (deliver promised proc)
                                              (follow proc))))]

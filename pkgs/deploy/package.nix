@@ -8,6 +8,7 @@
   makeWrapper,
   nix,
   openssh,
+  util-linux,
 }:
 stdenvNoCC.mkDerivation {
   pname = "fleet-deploy";
@@ -31,6 +32,7 @@ stdenvNoCC.mkDerivation {
           git
           nix
           openssh
+          util-linux
         ]
       } \
       --set DEPLOY_PROGRAM "$out/bin/deploy" \

@@ -290,6 +290,7 @@
 (deftest rides-out-ssh-drops
   (let [{:keys [w]} (world-with)]
     (spit (str (fs/path w "down-t-peirce")) "2")
+    (spit (str (fs/path w "down-t-peirce-when")) "systemctl")
     (is (= 0 (:exit (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent))))))
 
 (deftest activates-this-machine-through-sudo-and-the-unit
@@ -709,7 +710,11 @@
     (testing "with Casey at a terminal, it goes ahead"
       (is (= ["fenced" "r2" nil 0]
              (answer (world/deploy w ["engine-fence" "--machine" "t-peirce" "--run-id" "r2" "--approval" "casey"] :tty? true))))
-      (is (= ["r2"] (fenced-runs w))))))
+      (is (= ["r2"] (fenced-runs w))))
+    (testing "in a deploy Casey approved at the terminal, which Swamp says with --attended, it goes ahead"
+      (is (= ["fenced" "r3" nil 0]
+             (answer (world/deploy w ["engine-fence" "--machine" "t-peirce" "--run-id" "r3" "--approval" "casey" "--attended"]))))
+      (is (= ["r2" "r3"] (fenced-runs w))))))
 
 (deftest ends-every-engine-command-with-its-disposition
   (testing "a busy machine"
@@ -1940,7 +1945,7 @@
         [run] (world/swamp-runs w "t-peirce")]
     (is (= 0 exit) (str/join "\n" lines))
     (is (labelled? lines) (str/join "\n" lines))
-    (is (= ["revision" "build" "target" "lock"] (take 4 (map #(first (str/split % #" ")) lines))))
+    (is (= ["revision" "connect" "build" "target" "lock"] (take 5 (map #(first (str/split % #" ")) lines))))
     (is (= "t-peirce (host)" (line lines "target")))
     (is (= "deploy-t-peirce taken" (line lines "lock")))
     (is (some #(re-matches #"result +succeeded in .*" %) lines))
@@ -2888,3 +2893,242 @@
         (is (= ["switch" "t-peirce" "--wait"] (argv hint)))
         (is (= 0 exit) (str/join "\n" lines))
         (is (= "t-peirce, run r1; waiting for it" (line lines "busy")) (str/join "\n" lines))))))
+
+(def ^:private from-source
+  "The environment of a deploy by an agent that runs from source, which needs to be told its engine."
+  (assoc as-agent "DEPLOY_PROGRAM" (System/getenv "DEPLOY")))
+
+(defn- connections-after
+  "Returns the SSH connections of world `w` after the first `n`, without the host and control directory."
+  [w n]
+  (mapv #(select-keys % [:batch :master :tty]) (drop n (world/ssh-calls w))))
+
+(deftest refuses-a-machine-it-cannot-reach-before-taking-its-lock
+  (doseq [[label opts why] [["at a terminal, nobody touches the key" [:tty? true :stdin? true] "no answer within 2 s"]
+                            ["without a terminal, SSH cannot ask" [] "ssh exited 255"]]]
+    (testing label
+      (let [{:keys [w old]} (swamp-world)
+            _    (world/needs-touch! w "t-peirce")
+            proc (apply world/start w ["switch" "t-peirce"] :env from-source :auth-ms 2000 opts)
+            {:keys [exit out]} (finish-within proc 30000)
+            lines (str/split-lines (str/replace (str out) "\r" ""))]
+        (is (= 1 exit) out)
+        (is (= "t-peirce as root@t-peirce" (line lines "connect")) out)
+        (is (str/includes? out (str "could not reach t-peirce: " why)) out)
+        (is (empty? (method-calls w)) "no Swamp run, so no lock and no run")
+        (is (not (built? w)))
+        (is (nil? (world/swamp-get w "t-peirce" "inflight.json")))
+        (is (= [old old] (systems-of w "t-peirce")))
+        (is (= [{:batch "no" :master "yes" :tty (if (seq opts) "yes" "no")}] (connections-after w 0))
+            "only the connection that may ask was tried")))))
+
+(deftest asks-at-the-terminal-first-and-never-in-the-background
+  (let [{:keys [w new]} (swamp-world)
+        _    (world/needs-touch! w "t-peirce")
+        proc (world/start w ["switch" "t-peirce"] :env from-source :auth-ms 20000 :tty? true :stdin? true)]
+    (is (wait-for #(seq (world/ssh-calls w))))
+    (is (empty? (method-calls w)) "Swamp waits for the touch")
+    (doto ^java.io.OutputStream (:in proc) (.write (.getBytes "\n")) (.flush))
+    (let [{:keys [exit out]} (finish-within proc 30000)
+          [opened & later] (world/ssh-calls w)]
+      (is (= 0 exit) out)
+      (is (str/includes? out "Confirm user presence for key of t-peirce") "SSH asked at the terminal")
+      (is (= ["succeeded"] (map :outcome (world/swamp-runs w "t-peirce"))))
+      (is (= [new new] (systems-of w "t-peirce")))
+      (is (= {:batch "no" :master "yes" :tty "yes"} (select-keys opened [:batch :master :tty])))
+      (is (seq later))
+      (is (every? #(= {:batch "yes" :tty "no"} (select-keys % [:batch :tty])) later)
+          "every later connection is in batch mode, with no terminal to ask at")
+      (is (every? #(= (:dir opened) (:dir %)) later) "the engine uses the connection opened at the terminal")
+      (is (= ["0"] (map #(nth % 5) (world/swamp-groups w))) "Swamp runs with no controlling terminal")
+      (is (not (fs/exists? (:dir opened))) "the connection is closed when the deploy ends"))))
+
+(deftest authenticates-once-per-deploy
+  (doseq [[label make args machine]
+          [["a host switch through Swamp" #(:w (swamp-world)) ["switch" "t-peirce"] "t-peirce"]
+           ["a direct host switch" #(:w (world-with)) (into ["switch" "t-peirce"] direct) "t-peirce"]
+           ["a direct switch that fails its checks" #(:w (world-with :new-opts {:exit 3})) (into ["switch" "t-peirce"] direct) "t-peirce"]
+           ["a diff" #(:w (world-with)) ["diff" "t-peirce"] "t-peirce"]
+           ["a guest switch on its VM host" #(:w (guest-world)) (into ["switch" "g"] direct) "t-dewey"]]]
+    (testing label
+      (let [w     (make)
+            {:keys [out]} (world/deploy w args :env as-agent)
+            calls (filter #(= machine (:host %)) (world/ssh-calls w))
+            [opened] calls]
+        (is (seq (rest calls)) out)
+        (is (= ["yes"] (keep #(when (= "new" (:via %)) (:master %)) calls))
+            "one connection authenticates, the one opened first; copy, activation and checks go through it")
+        (is (= {:master "yes" :via "new"} (select-keys opened [:master :via])))
+        (is (every? #(= (:dir opened) (:dir %)) calls))
+        (is (not (fs/exists? (:dir opened))) "it is closed when the deploy ends")))))
+
+(deftest closes-the-connection-when-swamp-ends-after-the-command
+  (let [{:keys [w]} (swamp-world :new-opts {:hold? true})
+        proc (world/start w ["switch" "t-peirce"] :env as-agent :tty? true :stdin? true)]
+    (is (wait-for #(fs/exists? (fs/path w "started"))))
+    (ctrl-c proc)
+    (Thread/sleep 1500)
+    (ctrl-c proc)
+    (is (= 130 (:exit (finish-within proc 10000))))
+    (let [dir (:dir (first (world/ssh-calls w)))]
+      (is (= ["t-peirce"] (world/masters dir)) "Swamp still has the connection")
+      (is (= "rwx------" (fs/posix->str (fs/posix-file-permissions dir))) "only this user can reach it")
+      (spit (str (fs/path w "release")) "")
+      (is (wait-for #(= ["succeeded"] (map :outcome (world/swamp-runs w "t-peirce")))))
+      (is (wait-for #(not (fs/exists? dir))) "Swamp's wrapper closes it once Swamp ends"))))
+
+(defn- lose-connection
+  "Runs the engine for Casey's target t-peirce at a terminal, attended, through a control connection that
+  is gone `at` (`:before` or `:after` submission), with reconnect window `window-ms`. With `hang?`, every
+  SSH after the loss hangs. Returns `{:result :ms :calls :dir}`: its result, with the lines of its output,
+  how long it ran after the loss, the SSH it ran after the loss, and its control directory."
+  [w at & {:keys [window-ms hang?]}]
+  (let [dir (str (fs/create-temp-dir {:prefix "deploy-cm."}))
+        cm  (fs/path dir "cm-t-peirce")]
+    (spit (str cm) "")
+    (when (= :before at) (spit (str (fs/path w "hold-copy")) ""))
+    (let [proc (apply world/start w ["engine" "--target-json" (str (fs/path w "targets" "t-peirce.json")) "--action" "switch"
+                                     "--run-id" "r1" "--by" "casey" "--revision" "{\"sha\":\"abc\"}" "--attended"]
+                      :env {"DEPLOY_SSH_CONTROL_DIR" dir} :tty? true :stdin? true
+                      (when window-ms [:window-ms window-ms]))]
+      (is (wait-for #(or (fs/exists? (fs/path w "copy-held")) (fs/exists? (fs/path w "started")))))
+      (let [n     (count (world/ssh-calls w))
+            start (System/currentTimeMillis)]
+        (fs/delete cm)
+        (when hang? (spit (str (fs/path w "hang-t-peirce")) ""))
+        (spit (str (fs/path w "release-copy")) "")
+        (spit (str (fs/path w "release")) "")
+        (let [result (finish-within proc 60000)]
+          {:result (assoc result :lines (filter #(str/starts-with? % "{") (str/split-lines (str/replace (str (:out result)) "\r" ""))))
+           :ms     (- (System/currentTimeMillis) start)
+           :calls  (mapv #(select-keys % [:batch :master :tty :via]) (drop n (world/ssh-calls w)))
+           :dir    dir})))))
+
+(def ^:private reopened
+  "The SSH that opens a lost control connection again: one that cannot ask."
+  {:batch "yes" :master "auto" :tty "no" :via "new"})
+
+(deftest opens-a-lost-connection-again-where-ssh-need-not-ask
+  (doseq [[label at hold-opts] [["before submission" :before {}] ["after submission" :after {:hold? true}]]]
+    (testing label
+      (let [{:keys [w new]} (world-with :new-opts hold-opts :target {:approval "casey"})
+            {:keys [result calls dir]} (lose-connection w at)
+            [disposition _ record exit] (answer result)]
+        (is (= [0 "succeeded" "succeeded"] [exit disposition (:outcome record)]) (:out result))
+        (is (= [new new] (systems-of w "t-peirce")))
+        (is (= [reopened] (filter #(= "new" (:via %)) calls))
+            "one connection authenticates again, in batch mode and with no terminal")
+        (is (every? #(= {:batch "yes" :tty "no"} (select-keys % [:batch :tty])) calls))
+        (is (= ["t-peirce"] (world/masters dir)) "at the same control path, which the run closes at its end")))))
+
+(deftest fails-at-the-window-end-when-a-lost-connection-cannot-open-again-without-asking
+  (doseq [[label at hold-opts outcome error]
+          [["before submission" :before {} "failed-before-activation" "Permission denied"]
+           ["after submission" :after {:hold? true} "unknown" "lost t-peirce"]]]
+    (testing label
+      (let [{:keys [w]} (world-with :new-opts hold-opts :target {:approval "casey"})
+            _ (world/needs-touch! w "t-peirce")
+            {:keys [result ms calls dir]} (lose-connection w at :window-ms 3000)
+            [disposition _ record exit] (answer result)]
+        (is (= [1 outcome] [exit (:outcome record)]) (:out result))
+        (is (#{"failed" "unknown"} disposition))
+        (is (str/includes? (str (:error record)) error) (:error record))
+        (is (< ms 15000) "it ends with the reconnect window")
+        (is (seq calls))
+        (is (every? #(= reopened %) calls) "each try is in batch mode, with no terminal, so SSH never asked")
+        (is (= [] (world/masters dir)))))))
+
+(deftest outcome-follows-whether-the-submission-reached-the-machine
+  (testing "the connection is lost at submission, before the machine answered that call"
+    (let [{:keys [w old]} (world-with :target {:approval "casey"})
+          dir (str (fs/create-temp-dir {:prefix "deploy-cm."}))]
+      (spit (str (fs/path dir "cm-t-peirce")) "")
+      (world/needs-touch! w "t-peirce")
+      (spit (str (fs/path w "submit-t-peirce")) "refuse")
+      (let [result (finish-within (world/start w ["engine" "--target-json" (str (fs/path w "targets" "t-peirce.json"))
+                                                  "--action" "switch" "--run-id" "r1" "--by" "casey"
+                                                  "--revision" "{\"sha\":\"abc\"}" "--attended"]
+                                               :env {"DEPLOY_SSH_CONTROL_DIR" dir} :window-ms 3000)
+                                  30000)
+            [_ _ record exit] (answer (assoc result :lines (str/split-lines (:out result))))]
+        (is (= [1 "failed-before-activation"] [exit (:outcome record)]) (:out result))
+        (is (str/includes? (:error record) "cannot reach t-peirce") (:error record))
+        (is (nil? (unit-files w "t-peirce")))
+        (is (= [old old] (systems-of w "t-peirce"))))))
+  (testing "the reply is lost after the machine answered the call and got the submission"
+    (let [{:keys [w]} (world-with)]
+      (spit (str (fs/path w "submit-t-peirce")) "steal")
+      (let [{:keys [exit]} (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent)]
+        (is (= 1 exit))
+        (is (= "unknown" (:outcome (first (world/records w)))))))))
+
+(deftest gives-up-at-the-deadline-when-the-connection-hangs-after-a-loss
+  (let [{:keys [w old]} (world-with :target {:approval "casey"})
+        {:keys [result ms]} (lose-connection w :before :window-ms 3000 :hang? true)
+        [_ _ record exit] (answer result)]
+    (is (= [1 "failed-before-activation"] [exit (:outcome record)]) (:out result))
+    (is (< ms 10000) "a hanging try ends at the deadline, not after 25 s")
+    (is (not (fs/exists? (fs/path w "activations"))))
+    (is (= [old old] (systems-of w "t-peirce")))))
+
+(def ^:private asks-nothing
+  "The options of every SSH after the one that may ask."
+  #{"BatchMode=yes" "PubkeyAcceptedAlgorithms=-sk-*" "HostbasedAcceptedAlgorithms=-sk-*" "KbdInteractiveAuthentication=no"
+    "PasswordAuthentication=no" "ControlMaster=auto" "ConnectTimeout=5"})
+
+(defn- asks-nothing? [{:keys [opts tty in askpass]}]
+  (and (every? opts asks-nothing) (some #(str/starts-with? % "ControlPath=") opts)
+       (= "no" tty) (#{"null" "pipe"} in) (= "never" askpass)))
+
+(deftest every-ssh-but-the-first-asks-for-nothing
+  (doseq [[label make args machine]
+          [["a host switch through Swamp, at a terminal" #(:w (swamp-world :target {:approval "casey"})) ["switch" "t-peirce"] "t-peirce"]
+           ["a guest rollback, direct" #(:w (guest-world)) (into ["rollback" "g"] direct) "t-dewey"]
+           ["a diff" #(:w (world-with)) ["diff" "t-peirce"] "t-peirce"]]]
+    (testing label
+      (let [w     (make)
+            _     (world/needs-touch! w machine)
+            proc  (world/start w args :env from-source :tty? true :stdin? true)
+            _     (is (wait-for #(seq (world/ssh-calls w))))
+            _     (doto ^java.io.OutputStream (:in proc) (.write (.getBytes "\n")) (.flush))
+            {:keys [exit out]} (finish-within proc 30000)
+            ;; A control command names no machine; the ones the guest's VM host runs are not this run's.
+            [first-ssh & later] (filter #(or (= machine (:host %)) (not= "-" (:op %))) (world/ssh-argv w))]
+        (is (= 0 exit) out)
+        (is (contains? (:opts first-ssh) "ControlMaster=yes"))
+        (is (not (contains? (:opts first-ssh) "BatchMode=yes")) "the one SSH at the terminal may ask")
+        (is (seq later))
+        (is (every? asks-nothing? later) (pr-str (remove asks-nothing? later)))
+        (is (some #(= "exit" (:op %)) later) "closing the connection asks for nothing either")))))
+
+(deftest leaves-no-connection-once-the-command-is-terminated
+  (doseq [[label opts started] [["during the build, before Swamp" {} "build-held"]
+                                ["after Swamp took over" {:new-opts {:hold? true}} "started"]]]
+    (testing label
+      (let [{:keys [w]} (apply swamp-world (mapcat identity opts))
+            _    (when (= "build-held" started) (spit (str (fs/path w "hold-build")) ""))
+            ;; Longer than the engine's 2 s between looks at the unit, which keep it in use.
+            proc (world/start w ["switch" "t-peirce"] :env from-source :persist-ms 5000)]
+        (is (wait-for #(fs/exists? (fs/path w started))))
+        (let [dir (:dir (first (world/ssh-calls w)))]
+          (is (= ["t-peirce"] (world/masters dir)))
+          (p/shell "kill" "-TERM" "--" (str "-" (.pid ^Process (:proc proc))))
+          (is (some? (finish-within proc 10000)))
+          (when (= "started" started)
+            (spit (str (fs/path w "release")) "")
+            (is (wait-for #(= ["succeeded"] (map :outcome (world/swamp-runs w "t-peirce"))))
+                "Swamp finishes the deploy without the command"))
+          (is (wait-for #(empty? (world/masters dir))) "the connection ends by itself once nothing uses it"))))))
+
+(deftest passes-casey-s-approval-to-the-engine-not-the-connection
+  (let [{:keys [w new]} (swamp-world :target {:approval "casey"})
+        _    (spit (str (fs/path w "hold-input")) "")
+        proc (world/start w ["switch" "t-peirce"] :env from-source :tty? true :stdin? true)]
+    (is (wait-for #(fs/exists? (fs/path w "input-held"))))
+    (let [dir (:dir (first (world/ssh-calls w)))]
+      (run! fs/delete (fs/glob dir "cm-*"))
+      (spit (str (fs/path w "release-input")) "")
+      (let [{:keys [exit out]} (finish-within proc 30000)]
+        (is (= 0 exit) out)
+        (is (= ["succeeded"] (map :outcome (world/swamp-runs w "t-peirce"))))
+        (is (= [new new] (systems-of w "t-peirce")))))))

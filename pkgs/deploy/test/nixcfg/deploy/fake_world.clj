@@ -57,11 +57,36 @@
 
 (def ^:private scripts
   {"bin/uname"  (str "echo " local-host)
-   "bin/ssh"    (str "while :; do case \"$1\" in -o) shift 2;; -n) shift;; *) break;; esac; done\n"
-                     "[ \"$1\" != -O ] || exit 0\n"
+   "bin/ssh"    (str "cp= cm=no batch=no op= persist= opts=\n"
+                     "while :; do case \"$1\" in\n"
+                     "  -o) opts=\"$opts,$2\"; case \"$2\" in ControlPath=*) cp=${2#*=};; ControlMaster=*) cm=${2#*=};; BatchMode=*) batch=${2#*=};;\n"
+                     "        ControlPersist=*) persist=${2#*=};; esac; shift 2;;\n"
+                     "  -O) op=$2; shift 2;; -n) shift;; *) break;; esac; done\n"
                      "host=${1#root@}; shift; [ \"$1\" != -- ] || shift\n"
+                     "master=$(printf '%s' \"$cp\" | sed \"s/%C/$host/\")\n"
+                     "tty=no; (: < /dev/tty) 2>/dev/null && tty=yes\n"
+                     "case $(readlink /proc/$$/fd/0) in /dev/null) in=null;; pipe:*) in=pipe;; /dev/pts/*|/dev/tty*) in=tty;; *) in=other;; esac\n"
+                     "echo \"$host op=${op:--} tty=$tty in=$in askpass=${SSH_ASKPASS_REQUIRE:-unset} opts=${opts#,}\" >> $W/ssh-argv\n"
+                     "case $op in check) [ -n \"$cp\" ] && [ -e \"$master\" ] && exit 0; exit 255;; exit) [ -e \"$master\" ] || exit 255; rm -f \"$master\"; exit 0;; esac\n"
+                     "via=new; [ -z \"$cp\" ] || [ ! -e \"$master\" ] || [ \"$cm\" = yes ] || via=master\n"
+                     "echo \"$host batch=$batch master=$cm tty=$tty via=$via dir=${cp%/*}\" >> $W/ssh-calls\n"
+                     "if [ $via = new ]; then\n"
+                     "  if [ -e $W/auth-$host ]; then\n"
+                     "    [ \"$batch\" != yes ] || { echo \"root@$host: Permission denied (publickey).\" >&2; exit 255; }\n"
+                     "    echo \"Confirm user presence for key of $host\" >&2\n"
+                     "    read -r touch < /dev/tty || exit 255\n"
+                     "  fi\n"
+                     ;; A master ends `ControlPersist` after its last session, as OpenSSH's does, in a session of its own.
+                     "  case $cm/$cp in yes/?*|auto/?*) : > \"$master\"\n"
+                     "    s=${persist%s}; case $s in ''|no) s=0;; yes) s=999999;; esac\n"
+                     "    setsid sh -c 'i=0; while [ -e \"$1\" ]; do if ls \"$2\".* >/dev/null 2>&1; then i=0; else i=$((i + 1)); fi\n"
+                     "      [ $i -le $(($3 * 10)) ] || { rm -f \"$1\"; exit 0; }; sleep 0.1; done' sh \"$master\" \"${cp%/*}/.s-$host\" \"$s\""
+                     " </dev/null >/dev/null 2>&1 &\n    ;;\n"
+                     "  esac\n"
+                     "fi\n"
+                     "[ -z \"$cp\" ] || { mark=${cp%/*}/.s-$host.$$; : > \"$mark\"; trap 'rm -f \"$mark\"' EXIT; trap 'exit 143' TERM; }\n"
                      "echo \"ssh $host $*\" >> $W/log\n"
-                     "[ ! -e $W/hang-$host ] || { trap '' TERM; exec sleep 600; }\n"
+                     "[ ! -e $W/hang-$host ] || { trap '' TERM; sleep 600; exit 255; }\n"
                      "n=$(cat $W/down-$host 2>/dev/null || echo 0)\n"
                      "case \"$*\" in *\"$(cat $W/down-$host-when 2>/dev/null)\"*) ;; *) n=0;; esac\n"
                      "if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > $W/down-$host; exit 255; fi\n"
@@ -72,17 +97,21 @@
                      "*systemd-run*) mode=$(cat $W/submit-$host 2>/dev/null); rm -f $W/submit-$host;;\n"
                      "*reset-failed*) mode=$(cat $W/clear-$host 2>/dev/null); rm -f $W/clear-$host;;\n"
                      "esac\n"
+                     ;; `lose` runs the script and loses all of its reply after the gate's; `steal` passes the gate, then
+                     ;; another run takes the unit and the reply is lost; `refuse` loses the connection before the gate.
                      "case $mode in\n"
-                     "lose) sh -c \"$script\" >/dev/null 2>&1; exit 255;;\n"
+                     "lose) sh -c \"$script\" 2>/dev/null | grep --line-buffered -x nixcfg-deploy-ready; exit 255;;\n"
+                     "refuse) rm -f \"$master\"; exit 255;;\n"
                      "save-fails) sh -c \"$script\"; s=$?; chmod a-w $W/state/nixcfg-deploy/direct; exit $s;;\n"
-                     "steal) d=$W/m/$m/unit; mkdir -p $d; echo inv-other > $d/inv; echo done > $d/state; echo 0 > $d/status\n"
+                     "steal) echo nixcfg-deploy-ready; read -r go; d=$W/m/$m/unit; mkdir -p $d; echo inv-other > $d/inv; echo done > $d/state; echo 0 > $d/status\n"
                      "  printf 'deploy switch %s run other by t3 thread-8 via swamp' $m > $d/desc; exit 255;;\n"
                      "esac\n"
-                     "exec sh -c \"$script\"")
+                     "sh -c \"$script\"")
    "bin/sudo"   (str "echo \"sudo $*\" >> $W/log\n"
                      "m=" local-host "\n"
                      "export MACHINE=$m PATH=$W/remote-bin:$PATH\n"
-                     "exec bash --noprofile --norc -c \"$(printf '%s' \"$3\" | " rewrite ")\"")
+                     "[ \"$1\" = -n ] || { echo 'sudo: a password is required' >&2; exit 1; }\n"
+                     "exec bash --noprofile --norc -c \"$(printf '%s' \"$4\" | " rewrite ")\"")
    "bin/nix"    (str "echo \"nix $*\" >> $W/log\n"
                      "case \"$1\" in\n"
                      "eval)\n"
@@ -91,12 +120,14 @@
                      "  case \"$2\" in *#deployTargets) cat $d/names.json;; *) cat $d/${2##*.}.json;; esac;;\n"
                      "build)\n"
                      "  [ ! -e $W/build-fails ] || exit 1\n"
+                     "  if [ -e $W/hold-build ]; then rm $W/hold-build; touch $W/build-held; while [ ! -e $W/release-build ] && [ -d $W ]; do sleep 0.1; done; fi\n"
                      "  for a; do case $a in *^out) echo \"${a%.drv^out}\";; esac; done;;\n"
                      "copy) [ ! -e $W/copy-fails ] || { echo 'error: copy failed' >&2; exit 1; }\n"
+                     "  for a; do case $a in ssh://*) ssh $NIX_SSHOPTS \"${a#ssh://}\" true || exit 1;; esac; done\n"
                      "  if [ -e $W/hold-copy ]; then rm $W/hold-copy; touch $W/copy-held; while [ ! -e $W/release-copy ] && [ -d $W ]; do sleep 0.1; done; fi;;\n"
                      "store) [ ! -e $W/diff-fails ] || { echo 'error: path is not valid' >&2; exit 1; }; echo 'hello: 1.0 → 1.1';;\n"
                      "esac")
-   "bin/bash"   (str "case \"$*\" in *'exec \"$@\"'*) if [ -e $W/hold-wrapper ]; then rm $W/hold-wrapper; touch $W/wrapper-held\n"
+   "bin/bash"   (str "case \"$*\" in *'exec setsid \"$@\"'*) if [ -e $W/hold-wrapper ]; then rm $W/hold-wrapper; touch $W/wrapper-held\n"
                      "  while [ ! -e $W/release-wrapper ]; do sleep 0.1; done; fi;; esac\n"
                      "IFS=:; for d in $PATH; do [ \"$d\" = $W/bin ] || [ ! -x \"$d/bash\" ] || { b=$d/bash; break; }; done; unset IFS\n"
                      "exec \"$b\" \"$@\"")
@@ -347,23 +378,26 @@
 
 (defn start
   "Starts the `deploy` command in the world's checkout, or `dir`, without waiting for it, in a
-  process group of its own. With `window-ms`, `settle-ms`, `boot-ms` or `read-ms`, runs it from source
-  with that SSH reconnect window, verify settle time, guest boot wait, or time it waits for the run
-  records status and history read.
+  process group of its own. With `window-ms`, `settle-ms`, `boot-ms`, `read-ms`, `auth-ms` or
+  `persist-ms`, runs it from source with that SSH reconnect window, verify settle time, guest boot
+  wait, time it waits for the run records status and history read, wait for SSH to authenticate or
+  idle time of a control connection.
   With `tty?`, runs it on a terminal of its own, as a person at a terminal would; `stdin?` keeps
   its input open, as `:in` of what it returns, for typing at that terminal. With `out-file` and
   `err-file`, its output goes to those files as it comes, not to `:out` and `:err` of its result; with
   `tty?`, all it prints goes to `out-file`."
-  [w args & {:keys [env window-ms settle-ms boot-ms read-ms tty? dir stdin? out-file err-file]}]
-  (let [argv (concat (if (or window-ms settle-ms boot-ms read-ms)
+  [w args & {:keys [env window-ms settle-ms boot-ms read-ms auth-ms persist-ms tty? dir stdin? out-file err-file]}]
+  (let [argv (concat (if (or window-ms settle-ms boot-ms read-ms auth-ms persist-ms)
                        ["bb" "--config" "/dev/null" "--classpath" classpath "-e"
                         (str "(require 'nixcfg.deploy.main)"
                              (when window-ms (str "(alter-var-root #'nixcfg.deploy.remote/reconnect-ms (constantly " window-ms "))"))
+                             (when auth-ms (str "(some-> (resolve 'nixcfg.deploy.remote/auth-ms) (alter-var-root (constantly " auth-ms ")))"))
                              (when settle-ms (str "(alter-var-root #'nixcfg.deploy.engine/settle-ms (constantly " settle-ms "))"))
                              (when boot-ms (str "(some-> (resolve 'nixcfg.deploy.engine/boot-ms) (alter-var-root (constantly " boot-ms ")))"))
                              (when read-ms
                                (str "(alter-var-root #'nixcfg.deploy.main/status-read-ms (constantly " read-ms "))"
                                     "(alter-var-root #'nixcfg.deploy.main/history-read-ms (constantly " read-ms "))"))
+                             (when persist-ms (str "(alter-var-root #'nixcfg.deploy.remote/persist-ms (constantly " persist-ms "))"))
                              "(apply nixcfg.deploy.main/-main *command-line-args*)")]
                        [(System/getenv "DEPLOY")])
                      args)
@@ -397,11 +431,49 @@
   (some? (live-group pid)))
 
 (defn swamp-groups
-  "Returns the process group, pid and standard input of each Swamp method run the world's fake Swamp
-  started, as `[definition method pgid pid stdin]`, oldest first."
+  "Returns the process group, pid, standard input and controlling terminal (`0` for none) of each Swamp
+  method run the world's fake Swamp started, as `[definition method pgid pid stdin tty]`, oldest first."
   [w]
   (let [f (fs/path w "swamp-groups")]
     (if (fs/exists? f) (mapv #(str/split % #" ") (str/split-lines (slurp (str f)))) [])))
+
+(defn needs-touch!
+  "Makes SSH to alias `alias` ask at the terminal for a key touch, a line read from `/dev/tty`, unless a
+  control connection to it is open. In batch mode it fails at once instead."
+  [w alias]
+  (spit (str (fs/path w (str "auth-" alias))) ""))
+
+(defn ssh-calls
+  "Returns each SSH the world's fake ssh ran, oldest first, as `{:host :batch :master :tty :via :dir}`:
+  whether it ran in batch mode, its ControlMaster setting, whether it had a controlling terminal, `new`
+  when it authenticated a connection of its own or `master` when it went through a control connection,
+  and the directory of its control connections."
+  [w]
+  (let [f (fs/path w "ssh-calls")]
+    (if (fs/exists? f)
+      (vec (for [l (str/split-lines (slurp (str f)))
+                 :let [[host & kvs] (str/split l #" ")]]
+             (into {:host host} (for [kv kvs :let [[k v] (str/split kv #"=" 2)]] [(keyword k) v]))))
+      [])))
+
+(defn ssh-argv
+  "Returns every SSH the world's fake ssh ran, control commands too, oldest first, as `{:host :op :tty
+  :in :askpass :opts}`: its control command or `-`, whether it had a controlling terminal, its input
+  (`null`, `pipe`, `tty`), `SSH_ASKPASS_REQUIRE`, and its `-o` options as a set."
+  [w]
+  (let [f (fs/path w "ssh-argv")]
+    (if (fs/exists? f)
+      (vec (for [l (str/split-lines (slurp (str f)))
+                 :let [[host & kvs] (str/split l #" ")
+                       m (into {:host host} (for [kv kvs :let [[k v] (str/split kv #"=" 2)]] [(keyword k) v]))]]
+             (update m :opts #(set (remove str/blank? (str/split (str %) #","))))))
+      [])))
+
+(defn masters
+  "Returns the hosts that have a control connection open in control directory `dir`, as the fake ssh
+  keeps them."
+  [dir]
+  (sort (for [f (fs/glob dir "cm-*")] (subs (str (fs/file-name f)) 3))))
 
 (defn swamp-signals
   "Returns the signals each Swamp process of the world's fake Swamp has had, as `[pid signal]`, oldest

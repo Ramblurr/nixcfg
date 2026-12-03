@@ -32,6 +32,7 @@ let
     dropped = system "dropped" dropSsh;
     droppedFails = system "dropped-fails" "${dropSsh}\necho 'activation failed' >&2; exit 42";
     held = system "held" "while [ ! -e /run/release ]; do sleep 0.2; done";
+    plain = system "plain" "";
     local = system "local" "echo \"$INVOCATION_ID\" > /run/local-invocation";
     badSetting = system "bad-setting" ''
       mkdir -p /run/systemd/system/victim.service.d
@@ -150,7 +151,8 @@ let
   '';
 
   sshProbe = pkgs.writeShellScriptBin "ssh" ''
-    printf '%s\n' "$*" >> /tmp/ssh.log
+    line="$*"
+    printf '%s\n' "''${line//$'\n'/ }" >> /tmp/ssh.log
     exec ${pkgs.openssh}/bin/ssh "$@"
   '';
 
@@ -331,23 +333,92 @@ pkgs.testers.runNixOSTest {
         node.fail("systemctl is-active nixcfg-activate.service")
         assert "not-found" in node.succeed("systemctl show -p LoadState nixcfg-activate.service")
 
-    with subtest("activation survives an SSH drop and succeeds"):
+    def accepted():
+        return int(target.succeed("journalctl --no-pager -o cat | grep -c 'Accepted publickey for root' || true").strip())
+
+    asks_nothing = [
+        "BatchMode=yes",
+        "PubkeyAcceptedAlgorithms=-sk-*",
+        "HostbasedAcceptedAlgorithms=-sk-*",
+        "KbdInteractiveAuthentication=no",
+        "PasswordAuthentication=no",
+        "ControlMaster=auto",
+        "ControlPersist=60s",
+    ]
+
+    def after_the_first(calls):
+        opened = [c for c in calls if "ControlMaster=yes" in c]
+        assert len(opened) == 1 and "BatchMode=yes" not in opened[0], calls
+        later = [c for c in calls if c not in opened]
+        assert later and all(all(o in c for o in asks_nothing) for c in later), calls
+        return later
+
+    with subtest("a deploy authenticates once, and every later SSH goes through that connection in batch mode"):
+        use_target("target", targets["plain"])
+        deployer.succeed("rm -f /tmp/ssh.log")
+        before = accepted()
+        status, output = deploy("switch target")
+        assert status == 0, output
+        assert accepted() == before + 1, f"{accepted() - before} connections authenticated"
+        later = after_the_first(deployer.succeed("cat /tmp/ssh.log").splitlines())
+        assert any("nix-store --serve" in c for c in later), later
+        assert any("-O exit" in c for c in later), later
+        deployer.fail("ls /dev/shm/nixcfg-deploy.*")
+        assert_no_unit(target)
+
+    def reconnects(before):
+        assert accepted() == before + 2, f"{accepted() - before} connections authenticated"
+        after_the_first(deployer.succeed("cat /tmp/ssh.log").splitlines())
+        deployer.fail("ls /dev/shm/nixcfg-deploy.*")
+
+    with subtest("activation survives an SSH drop and succeeds, through a connection opened again in batch mode"):
         use_target("target", targets["dropped"])
+        deployer.succeed("rm -f /tmp/ssh.log")
+        before = accepted()
         status, output = deploy("switch target")
         assert status == 0, output
         assert "activating switch dropped" in output
         assert records()[-1]["outcome"] == "succeeded"
+        reconnects(before)
         assert_no_unit(target)
 
     with subtest("activation failure after an SSH drop fails the run"):
         target.wait_for_unit("sshd.service")
         use_target("target", targets["droppedFails"])
+        deployer.succeed("rm -f /tmp/ssh.log")
+        before = accepted()
         status, output = deploy("switch target")
         assert status == 1, output
         assert "activation failed" in output
         record = records()[-1]
         assert (record["outcome"], record["unit"]["result"]) == ("failed", "exit-code"), record
+        reconnects(before)
         assert_no_unit(target)
+
+    with subtest("a Ctrl-C at the terminal leaves the connection the deploy opened"):
+        use_target("target", targets["held"])
+        deployer.succeed(
+            "rm -f /tmp/group",
+            "setsid --fork sh -c 'echo $$ > /tmp/group; cd /root/work && T3CODE_THREAD_ID=vm"
+            " PATH=${fakeNix}/bin:${sshProbe}/bin:$PATH exec deploy test target --direct --reason vm"
+            " > /tmp/held-deploy.log 2>&1' < /dev/null",
+        )
+        deployer.wait_until_succeeds("test -s /tmp/group")
+        target.wait_until_succeeds("systemctl show -p ActiveState --value nixcfg-activate.service | grep -qx activating", timeout=120)
+        group = deployer.succeed("cat /tmp/group").strip()
+        mux = deployer.succeed("pgrep -f 'nixcfg-deploy[.].*mux'").split()
+        assert mux, "the connection has its own process"
+        for pid in mux:
+            assert deployer.succeed(f"ps -o pgid= -p {pid}").strip() != group, "it is not in the command's process group"
+        deployer.succeed(f"kill -INT -- -{group}")
+        deployer.wait_until_succeeds("grep -q 'activation keeps running on target' /tmp/held-deploy.log", timeout=30)
+        target.succeed("touch /run/release")
+        deployer.wait_until_succeeds("! pgrep -f 'nixcfg[.]deploy[.]main'", timeout=120)
+        output = deployer.succeed("cat /tmp/held-deploy.log")
+        assert "result    succeeded" in output, output
+        assert records()[-1]["outcome"] == "succeeded", records()[-1]
+        deployer.fail("pgrep -f 'nixcfg-deploy[.].*mux'")
+        target.succeed("rm /run/release")
 
     with subtest("a second activation is refused while the first runs"):
         target.wait_for_unit("sshd.service")

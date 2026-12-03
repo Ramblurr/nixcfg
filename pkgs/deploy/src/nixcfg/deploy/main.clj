@@ -9,6 +9,7 @@
    [clojure.string :as str]
    [nixcfg.deploy.engine :as engine]
    [nixcfg.deploy.human :as human]
+   [nixcfg.deploy.remote :as remote]
    [nixcfg.deploy.swamp :as swamp])
   (:import
    [java.time Instant ZoneOffset]
@@ -55,9 +56,10 @@ For the Swamp method, each ending with a JSON disposition line
                              activation, --target T --revision SHA tells what T runs
                              and whether M shows T's system (persisted). --ssh ALIAS
                              [--approval casey] route it as the run recorded.
-On a target that needs Casey, each answers needs-casey without a terminal and
-connects to nothing. engine-clear, engine-fence, and collect with --ssh, learn
-that from --approval casey.
+On a target that needs Casey, each answers needs-casey and connects to
+nothing, unless given --attended (a deploy Casey approved at the terminal) or
+run at a terminal. engine-clear, engine-fence, and collect with --ssh, learn
+that the target needs Casey from --approval casey.
 
 Options, before or after the command and targets; all after -- are targets
   --wait [DUR]    Wait up to DUR (default 10m; 90s, 10m, 1h) for a busy machine.
@@ -80,7 +82,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                   :format]
                  (repeat {:coerce :string}))
          {:max-jobs {} :cores {} :n {:coerce :long} :wait {:coerce :duration}
-          :direct {:coerce :boolean} :record-only {:coerce :boolean} :show-trace {:coerce :boolean}
+          :direct {:coerce :boolean} :attended {:coerce :boolean} :record-only {:coerce :boolean} :show-trace {:coerce :boolean}
           :help {:alias :h :coerce :boolean}}))
 
 (defn run-id?
@@ -369,6 +371,32 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (apply say (human/parse-line line))
     (do (println line) (flush))))
 
+(defn- reach!
+  "Opens a control connection in [[remote/*control-dir*]] to the machine of each of targets `ts`, a
+  guest's VM host, but this host. SSH may ask here for a key touch or show a check URL, once per
+  deploy: nothing later can ask. Stops, before any lock or run, when it cannot open one within
+  [[remote/auth-ms]]. This command keeps each in use while it runs ([[remote/keep-open!]]) and closes
+  them at its end; one it leaves behind ends by itself once the run's SSH traffic stops."
+  [ts]
+  (doseq [[machine alias] (distinct (map (juxt :machine :ssh) ts))
+          :when (not (remote/local? machine))]
+    (say "connect" (str machine " as root@" alias))
+    (when-let [why (remote/open! remote/*control-dir* alias)]
+      (stop! 1 "refused" (str "could not reach " machine ": " why)))
+    (remote/keep-open! remote/*control-dir* alias)))
+
+(defn- with-connections
+  "Calls `f` with [[remote/*control-dir*]] bound to a new directory, and closes the connections opened
+  there when `f` returns, or with `on-exit?` when this command ends. Without it, a Swamp run this
+  command leaves behind closes them once it ends ([[swamp/run-method!]]). A connection nobody closes
+  ends [[remote/persist-ms]] after its last session."
+  [on-exit? f]
+  (let [dir   (remote/control-dir!)
+        close #(remote/close-all! dir)]
+    (when on-exit? (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable close)))
+    (try (binding [remote/*control-dir* dir] (f))
+         (finally (close)))))
+
 (defn- through-swamp!
   "Deploys `t` with `action` through its machine's Swamp definition and returns the exit code of the
   method's disposition: 0 succeeded, 75 busy or held, 2 needs Casey, else 1. `again` is the command line."
@@ -379,7 +407,8 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                 approval (assoc :approval approval)
                 (not (str/blank? reason)) (assoc :reason reason))
         {:keys [exit disposition error interrupted?]} (swamp/run-method! repo m "deploy" input
-                                                                         {:timeout-ms wait-ms :detach? true :say say :on-line say-line})]
+                                                                         {:timeout-ms wait-ms :detach? true :say say :on-line say-line
+                                                                          :env {remote/control-env remote/*control-dir*}})]
     (cond
       interrupted? (do (say "interrupt" "Swamp never started; nothing was deployed") 130)
       disposition (do (when (and (nil? (:record disposition)) (:reason disposition))
@@ -406,34 +435,37 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         steps    (when (changes action) (mapv #(when-not (back? %) (engine/plan % action)) ts))
         _        (when swamp? (refuse-busy! repo ts again wait?))
         approval (when by (mapv #(approve! % by) ts))]
-    (when (and (changes action) direct)
-      (say "DIRECT" "no Swamp lock, no Swamp record")
-      (say "DIRECT" "the activation unit on each machine still guards it"))
-    (build! (distinct (mapcat (fn [t s] (map :drv (cond (back? t) [] s (engine/artifacts t s) :else [(:system t)])))
-                              ts (or steps (repeat nil))))
-            opts)
-    (cond
-      swamp?
-      (reduce (fn [_ [t ok]]
-                (say "target" (str (:name t) (if (engine/guest? t) (str " (guest on " (:machine t) ")") " (host)")))
-                (let [exit (through-swamp! repo t action {:rev rev :by by :approval ok :reason reason :wait-ms wait-ms
-                                                          :engine engine :again again})]
-                  (if (zero? exit) 0 (reduced exit))))
-              0 (map vector ts approval))
-      (changes action)
-      (let [io (make-io say save-direct! true)]
-        (reduce (fn [_ [t ok]]
-                  (say "target" (str (:name t) (when (engine/guest? t) (str " (guest on " (:machine t) ")"))))
-                  (let [id (run-id (:name t))
-                        {:keys [exit saved?]} (engine/run-target! t action (engine/new-record t action {:id id :rev rev :by by :approval ok
-                                                                                                        :path "direct" :reason reason})
-                                                                  io)]
-                    (say "run" id)
-                    (when saved? (say-saved id))
-                    (if (zero? exit) 0 (reduced exit))))
-                0 (map vector ts approval)))
-      :else
-      (do (when (= action "diff") (doseq [t ts] (say "target" (:name t)) (engine/diff! t say))) 0))))
+    (with-connections (not swamp?)
+      #(do
+         (when-not (= "build" action) (reach! ts))
+         (when (and (changes action) direct)
+           (say "DIRECT" "no Swamp lock, no Swamp record")
+           (say "DIRECT" "the activation unit on each machine still guards it"))
+         (build! (distinct (mapcat (fn [t s] (map :drv (cond (back? t) [] s (engine/artifacts t s) :else [(:system t)])))
+                                   ts (or steps (repeat nil))))
+                 opts)
+         (cond
+           swamp?
+           (reduce (fn [_ [t ok]]
+                     (say "target" (str (:name t) (if (engine/guest? t) (str " (guest on " (:machine t) ")") " (host)")))
+                     (let [exit (through-swamp! repo t action {:rev rev :by by :approval ok :reason reason :wait-ms wait-ms
+                                                               :engine engine :again again})]
+                       (if (zero? exit) 0 (reduced exit))))
+                   0 (map vector ts approval))
+           (changes action)
+           (let [io (make-io say save-direct! true)]
+             (reduce (fn [_ [t ok]]
+                       (say "target" (str (:name t) (when (engine/guest? t) (str " (guest on " (:machine t) ")"))))
+                       (let [id (run-id (:name t))
+                             {:keys [exit saved?]} (engine/run-target! t action (engine/new-record t action {:id id :rev rev :by by :approval ok
+                                                                                                             :path "direct" :reason reason})
+                                                                       io)]
+                         (say "run" id)
+                         (when saved? (say-saved id))
+                         (if (zero? exit) 0 (reduced exit))))
+                     0 (map vector ts approval)))
+           :else
+           (do (when (= action "diff") (doseq [t ts] (say "target" (:name t)) (engine/diff! t say))) 0))))))
 
 (defn- machines-named
   "Returns the machines of `names`: a name with a deploy definition is its machine, any other a target
@@ -751,16 +783,18 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                              :err-term (human/terminal (output-terminal? 2) env))))))
 
 (defn- attended?
-  "Returns whether this process has a controlling terminal, as it has when started at one, even
-  through Swamp, which gives an engine command no terminal input."
-  []
-  (try (.close (java.io.FileInputStream. "/dev/tty")) true (catch Exception _ false)))
+  "Returns whether someone at a terminal started this: `--attended`, which the Swamp method passes on
+  from a deploy that Casey approved at the terminal, or a controlling terminal of its own, as when run
+  by hand. A scheduled sweep has neither."
+  [{:keys [attended]}]
+  (or (true? attended)
+      (try (.close (java.io.FileInputStream. "/dev/tty")) true (catch Exception _ false))))
 
 (defn- unattended-casey
   "Answers `needs-casey` for run `run-id` when `approval` is Casey's and nobody started this at a
-  terminal, as for a scheduled sweep. Returns nil otherwise."
-  [approval what run-id]
-  (when (and (= "casey" approval) (not (attended?)))
+  terminal ([[attended?]] of `opts`), as for a scheduled sweep. Returns nil otherwise."
+  [approval what run-id opts]
+  (when (and (= "casey" approval) (not (attended? opts)))
     (say "refused" (str what " needs Casey"))
     (answer "needs-casey" run-id nil)))
 
@@ -817,7 +851,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         (let [target (json/parse-string (slurp target-json) true)]
           (when-not (or rev (:rollback target))
             (stop! 1 "error" "engine needs --revision with the deployed commit's sha"))
-          (or (unattended-casey (:approval target) (:name target) run-id)
+          (or (unattended-casey (:approval target) (:name target) run-id opts)
               (let [record (engine/new-record target action {:id run-id :by {:actor (or actor "agent") :label (engine/by-label by)}
                                                              :rev rev
                                                              :path (or path "swamp") :reason reason})
@@ -830,7 +864,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   `cleared` when no unit of that run is left: cleared, none loaded, or another run's."
   [{{:keys [machine ssh run-id approval] :as opts} :opts}]
   (need! "engine-clear" opts :machine :run-id)
-  (or (unattended-casey approval machine run-id)
+  (or (unattended-casey approval machine run-id opts)
       (let [result (engine/clear! machine (or ssh machine) run-id)]
         (say "cleanup" (if result (name result) "unknown"))
         (answer (case result (:cleared :absent :foreign) "cleared" :running "busy" :kept "failed" "unknown") run-id nil))))
@@ -840,10 +874,12 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         rev    (revision nil)
         [host] (targets rev [machine])
         _      (approve! host by)
-        {:keys [records exit]} (engine/collect! host {:target-for #(first (targets %2 [%1] true))
-                                                      :record-for read-direct
-                                                      :unfinished #(unfinished-direct machine)}
-                                                {:say say :save save-collected!})]
+        {:keys [records exit]} (with-connections true
+                                 #(do (reach! [host])
+                                      (engine/collect! host {:target-for (fn [t r] (first (targets r [t] true)))
+                                                             :record-for read-direct
+                                                             :unfinished (fn [] (unfinished-direct machine))}
+                                                       {:say say :save save-collected!})))]
     (doseq [r records] (say-saved (:id r)))
     exit))
 
@@ -867,7 +903,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   `busy` while it runs, else the unit's verdict for the caller to collect."
   [{{:keys [machine ssh run-id approval] :as opts} :opts}]
   (need! "engine-fence" opts :machine :run-id)
-  (or (unattended-casey approval machine run-id)
+  (or (unattended-casey approval machine run-id opts)
       (let [{:keys [result boot-id]} (engine/fence! machine (or ssh machine) run-id)]
         (say "fence" (case result
                        :fenced "no activation of this run can start now"
@@ -895,7 +931,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (when-not (re-matches #"[0-9a-f]{7,40}" sha)
       (stop! 1 "error" "collect --record-only needs --revision as a commit sha")))
   (let [host (if ssh {:machine machine :ssh ssh :approval approval} (first (targets (revision nil) [machine])))]
-    (or (unattended-casey (:approval host) machine run-id)
+    (or (unattended-casey (:approval host) machine run-id opts)
         (let [{:keys [disposition run-id record boot-id persisted target-system]}
               (engine/collect! host {:target-for #(first (targets %2 [%1] true)) :record-for read-direct}
                                {:say say :record-only? true :run-id run-id :target-name target :sha sha})]

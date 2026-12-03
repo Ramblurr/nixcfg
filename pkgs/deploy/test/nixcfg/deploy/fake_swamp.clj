@@ -58,11 +58,12 @@
     (fs/create-dirs (fs/path (direct-dir) "imported"))
     (fs/move f (fs/path (direct-dir) "imported" (fs/file-name f)) {:replace-existing true})))
 
-(defn- pgid
-  "Returns this process's process group id."
-  []
+(defn- stat
+  "Returns field `n` of this process's `/proc/self/stat` after its name: 2 its process group, 4 its
+  controlling terminal, 0 for none."
+  [n]
   (let [s (String. (java.nio.file.Files/readAllBytes (fs/path "/proc/self/stat")))]
-    (nth (str/split (str/trim (subs s (inc (str/last-index-of s ")")))) #" ") 2)))
+    (nth (str/split (str/trim (subs s (inc (str/last-index-of s ")")))) #" ") n)))
 
 (defn- pid [] (str (.pid (java.lang.ProcessHandle/current))))
 
@@ -215,15 +216,21 @@
       (spit file (if back
                    (json/generate-string (assoc target :system {:out (:to back) :drv nil} :rollback rollback))
                    targetJson))
-      (let [answer (engine-lines engine (concat ["engine" "--target-json" file "--action" action "--run-id" id
-                                                 "--by" (:label by) "--actor" (:actor by) "--revision" (json/generate-string revision)
-                                                 "--path" "swamp"]
-                                                (when reason ["--reason" reason])))
-            record (some-> (:record answer) (assoc :approval approval))]
+      (let [attended (when approval ["--attended"])
+            answer   (engine-lines engine (concat ["engine" "--target-json" file "--action" action "--run-id" id
+                                                   "--by" (:label by) "--actor" (:actor by) "--revision" (json/generate-string revision)
+                                                   "--path" "swamp"]
+                                                  (when reason ["--reason" reason])
+                                                  attended))
+            record   (some-> (:record answer) (assoc :approval approval))]
         (when record (store-run! definition record))
         (when (fs/exists? (fs/path (dir definition) "extra-disposition"))
           (say (str "disposition " (json/generate-string {:disposition "succeeded" :runId id :record nil}))))
-        (engine-lines engine ["engine-clear" "--machine" (:machine target) "--ssh" (:ssh target) "--run-id" id])
+        ;; A run that never submitted has no unit to clear, as the model has it.
+        (when-not (= "failed-before-activation" (:outcome record))
+          (engine-lines engine (concat ["engine-clear" "--machine" (:machine target) "--ssh" (:ssh target) "--run-id" id]
+                                       (when (= "casey" (:approval target)) ["--approval" "casey"])
+                                       attended)))
         (fs/delete-if-exists (fs/path (dir definition) "inflight.json"))
         (answer! {:disposition (:disposition answer "failed") :runId id :record record
                   :reason (when-not (= "succeeded" (:disposition answer)) (str "run " id " " (:outcome record)))})))))
@@ -247,7 +254,7 @@
 (defn- run-method [[definition method & flags]]
   (reset! running definition)
   (spit (str (fs/path w "swamp-groups"))
-        (str definition " " method " " (pgid) " " (pid) " " (fs/read-link "/proc/self/fd/0") "\n") :append true)
+        (str definition " " method " " (stat 2) " " (pid) " " (fs/read-link "/proc/self/fd/0") " " (stat 4) "\n") :append true)
   (let [input-file (second (drop-while #(not= "--input-file" %) flags))
         _          (hold! "input")
         input      (some-> input-file slurp (json/parse-string true))]
