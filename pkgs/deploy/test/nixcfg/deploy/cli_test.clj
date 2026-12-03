@@ -2425,11 +2425,18 @@
         (is (= ["20261201T100000Z-t-dewey-0001"] (keep #(second (re-matches #"run +(\S+)" %)) lines)))))
     (testing "history of a machine with no runs is empty"
       (is (= {:exit 0 :lines ["history   no runs"]} (select-keys (world/deploy w ["history" "t-peirce"] :env as-agent) [:exit :lines]))))
-    (testing "runs Swamp cannot read still fail the command"
+    (testing "history of every machine goes on past a machine Swamp cannot read, and names it"
+      (world/swamp-put! w "t-mali" "runs.json"
+                        [(assoc (history-run "20261201T090000Z-t-mali-0001" "t-mali" "boot" "succeeded" "/a" "/b") :machine "t-mali")])
       (spit (str (world/swamp-file w "t-dewey" "query-fails")) "")
       (let [{:keys [exit lines]} (world/deploy w ["history"] :env as-agent)]
-        (is (= 1 exit))
-        (is (= "Failed to read data: boom" (line lines "swamp")) (str/join "\n" lines))))))
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (= "t-dewey: Failed to read data: boom" (line lines "swamp")) (str/join "\n" lines))
+        (is (= ["20261201T090000Z-t-mali-0001"] (keep #(second (re-matches #"run +(\S+)" %)) lines)) (str/join "\n" lines))))
+    (testing "history fails when Swamp can read no machine"
+      (let [{:keys [exit lines]} (world/deploy w ["history" "t-dewey"] :env as-agent)]
+        (is (= 1 exit) (str/join "\n" lines))
+        (is (= ["swamp     t-dewey: Failed to read data: boom"] lines))))))
 
 (deftest shows-status-and-history-of-each-machine
   (let [{:keys [w]} (swamp-world)]
@@ -2606,23 +2613,30 @@
             "on one stream, each machine's notice follows its block")))))
 
 (deftest reads-history-from-the-stored-runs
-  (let [{:keys [w]} (swamp-world)
+  (let [{:keys [w new]} (swamp-world)
         first-run (history-run "20261201T090000Z-t-peirce-0001" "t-peirce" "switch" "succeeded" "/a" "/b")
         second-run (assoc (history-run "20261201T100000Z-t-peirce-0002" "t-peirce" "switch" "succeeded" "/b" "/c")
-                          :checks {:rebootPending true :incomplete ["stoppedUnits"]})]
+                          :checks {:rebootPending true :incomplete ["stoppedUnits"]})
+        guest-run (history-run "20261201T093000Z-g-0003" "g" "switch" "failed" "/x" "/y")]
     (world/definitions! w "t-dewey")
+    (world/targets! w [(world/host-target "t-peirce" new) (world/host-target "g" new :kind "guest" :machine "t-peirce")])
     ;; As the sweep imports runs: stored by Swamp, with no method that writes a report.
-    (world/swamp-put! w "t-peirce" "runs.json" [(assoc first-run :outcome "unknown") first-run second-run])
-    (testing "history of a machine has each run Swamp stored, once, as its newest version has it"
+    (world/swamp-put! w "t-peirce" "runs.json" [(assoc first-run :outcome "unknown") first-run guest-run second-run])
+    (testing "history of a machine has each run Swamp stored there, its guests' too, once, as its newest version has it"
       (let [{:keys [exit lines]} (world/deploy w ["history" "t-peirce"] :env as-agent)]
         (is (= 0 exit) (str/join "\n" lines))
-        (is (= [["20261201T100000Z-t-peirce-0002" "succeeded"] ["20261201T090000Z-t-peirce-0001" "succeeded"]]
+        (is (= [["20261201T100000Z-t-peirce-0002" "succeeded"] ["20261201T093000Z-g-0003" "failed"]
+                ["20261201T090000Z-t-peirce-0001" "succeeded"]]
                (map vector (keep #(second (re-matches #"run +(\S+)" %)) lines)
                     (keep #(second (re-matches #"outcome +(\S+)" %)) lines)))
             (str/join "\n" lines)))
       (let [{:keys [lines]} (world/deploy w ["history" "t-peirce" "--format" "human"] :env as-agent)]
-        (is (= 2 (count (filter #(re-find #"t-peirce-000[12]$" %) lines))) (str/join "\n" lines)))
+        (is (= 3 (count (filter #(re-find #"(t-peirce-000[12]|g-0003)$" %) lines))) (str/join "\n" lines)))
       (is (not-any? #(str/includes? % "report get") (world/log-lines w)) "no report is read"))
+    (testing "history of a guest has only that guest's runs"
+      (let [{:keys [exit lines]} (world/deploy w ["history" "g"] :env as-agent)]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (= ["20261201T093000Z-g-0003"] (keep #(second (re-matches #"run +(\S+)" %)) lines)) (str/join "\n" lines))))
     (testing "a run is found while another machine cannot be read"
       (spit (str (world/swamp-file w "t-dewey" "query-fails")) "")
       (let [{:keys [exit lines]} (world/deploy w ["history" "20261201T100000Z-t-peirce-0002"] :env as-agent)]
