@@ -37,11 +37,11 @@
     "io/github/paintparty/supports-color/0.1.1/supports-color-0.1.1.pom": {
       "sha256": "1e7c50ade8e6d3eb6fae30f0e77035594158e79b54e62246a9f48fb57bd6b0eb"
     },
-    "metosin/malli/0.20.3/malli-0.20.3.jar": {
-      "sha256": "87aa0651dc514a70866c22d156a4968c2b764015bd336f41eb270b38ab8f5b81"
+    "metosin/malli/0.20.4/malli-0.20.4.jar": {
+      "sha256": "88401777d80836bf5a97cb96822fc9dc8b1880d8b2962bd17afc0bfc8bee43ba"
     },
-    "metosin/malli/0.20.3/malli-0.20.3.pom": {
-      "sha256": "a82953a90792258cbec31e82abe1fec2d3d7ccc36f76b818ccb32d93b1706eca"
+    "metosin/malli/0.20.4/malli-0.20.4.pom": {
+      "sha256": "bb4ca373196aba90666f4443068e656e921be3792afc0b4dfd6e589238e53233"
     },
     "mvxcvi/arrangement/2.1.0/arrangement-2.1.0.jar": {
       "sha256": "f37251385d220df8951e68d5255abb5197adbcbd8fc6b3d3fca872a2339f39c8"
