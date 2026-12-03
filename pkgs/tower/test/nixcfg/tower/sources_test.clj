@@ -206,6 +206,8 @@
 
 (def ^:private thread-b "0b6c1d2e-0000-4000-8000-00000000000b")
 
+(def ^:private thread-c "0b6c1d2e-0000-4000-8000-00000000000c")
+
 (defn- fake-t3
   "Writes an executable `t3` in `dir` that runs shell `body` and returns its path."
   [dir body]
@@ -240,8 +242,19 @@
           hung  (agent-tick prev (fake-t3 dir "exec sleep 30"))
           read  (agent-tick hung (fake-t3 dir (str "printf '{\"thread\":{\"title\":\"thread %s\","
                                                    "\"link\":\"https://t3.example/%s\"}}' \"$3\" \"$3\"")))]
-      (is (= [[known] [[thread-a (str "thread " thread-a)] [thread-b (str "thread " thread-b)]]]
-             [(:agents hung) (mapv (juxt :id :title) (:agents read))])))))
+      (is (= [[[thread-a "known" "https://t3.example/a"] [thread-b nil nil]]
+              [[thread-a (str "thread " thread-a)] [thread-b (str "thread " thread-b)]]]
+             [(mapv (juxt :id :title :url) (:agents hung)) (mapv (juxt :id :title) (:agents read))])))))
+
+(deftest hung-thread-reads-do-not-starve-the-others
+  (fs/with-temp-dir [dir {}]
+    (let [t3  (fake-t3 dir (str "case \"$3\" in *c) printf '{\"thread\":{\"title\":\"c\"}}';; *) exec sleep 30;; esac"))
+          cfg {:serve "http://127.0.0.1:9" :runner "http://127.0.0.1:9" :repo "/nonexistent"
+               :runtime-dir "/nonexistent" :t3 t3 :read-timeout-ms 300 :tick-budget-ms 400}
+          raw {:runs (mapv #(hash-map :id % :by {:label (str "t3 " %)}) [thread-a thread-b thread-c])}
+          now (Instant/parse "2026-12-03T17:00:00Z")
+          raw (nth (iterate #(sources/tick! % cfg now) raw) 3)]
+      (is (= "c" (:title (some #(when (= thread-c (:id %)) %) (:agents raw))))))))
 
 (deftest unresolved-commits-are-not-branch-deploys
   (fs/with-temp-dir [dir {}]
