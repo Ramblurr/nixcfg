@@ -218,7 +218,7 @@
         "  for f in fails empty; do [ ! -e $W/m/$MACHINE/show-$f-after-stop ] || touch $W/m/$MACHINE/show-$f; done\n"
         "  [ ! -e $d/pid ] || kill -TERM -- -$(cat $d/pid) 2>/dev/null; rm -rf $d;;\n"
         "'reset-failed '*) [ \"$(cat $d/state 2>/dev/null)/$(cat $d/status 2>/dev/null)\" = done/0 ] || [ ! -e $d/status ] || rm -rf $d;;\n"
-        "'is-active '*) echo active;;\n"
+        "'is-active '*) if [ -e $W/m/$MACHINE/vm-down ]; then echo inactive; else echo active; fi;;\n"
         "'restart '*|'start '*) [ \"$(cat $W/interrupt-at 2>/dev/null)\" != restart ] || { rm $W/interrupt-at; exit 1; }\n"
         "  n=${2#microvm@}; n=${n%.service}; cd $W/microvms/$n;"
         " ln -sfn \"$(readlink current)\" booted; ln -sfn \"$(readlink toplevel)\" $W/m/vm-$n/run/current-system;"

@@ -757,8 +757,8 @@
 
 (defn- settled-snapshot
   "Snapshots until nothing is [[settling?]], up to [[settle-ms]], and with `judge-boot?` until the boot
-  is [[ready?]], up to [[boot-ms]]. Then reads the [[guest-unit-details]] of the units its switch `stopped`, again
-  within [[settle-ms]] while they cannot be read. Returns the last snapshot with the [[sample-keys]]
+  is [[ready?]], up to [[boot-ms]]. Then reads the [[guest-unit-details]] of the units its switch
+  `stopped`, again within [[settle-ms]] while they cannot be read. Returns the last snapshot with the [[sample-keys]]
   of the others as `:earlier`."
   [conn target judge-guest? judge-boot? stopped out before]
   (let [start     (remote/now-ms)
@@ -833,14 +833,16 @@
   "Returns why snapshot `after` of `target` does not show the new boot a reboot must leave, as
   `[outcome why]`, or nil when it does: a boot id read `before` the reboot, a boot id now that differs
   from it and is the first new one `seen`, a boot that has finished starting, and its units read.
-  Evidence it cannot read makes the run `unknown`."
+  Evidence it cannot read makes the run `unknown`. A guest whose service does not run is left to
+  [[verify-failures]]."
   [target before after seen]
   (let [[id state] (boot-keys target)
         n     (:name target)
         old   (id before)
         now   (id after)
         units (if (guest? target) (:guest-units after) (:units after))]
-    (cond (nil? old)               ["failed" (str "cannot tell that " n " runs a new boot: its boot id before the reboot is unknown")]
+    (cond (= :none (boot-change target before after)) nil
+          (nil? old)               ["failed" (str "cannot tell that " n " runs a new boot: its boot id before the reboot is unknown")]
           (nil? now)               ["unknown" (str "cannot tell that " n " runs a new boot: its boot id after the reboot is unknown")]
           (= old now)              ["failed" (str n " runs the boot it ran before")]
           (not= (or seen now) now) ["failed" (str n " booted again during the reboot's checks: " seen " gave way to " now)]
@@ -937,7 +939,7 @@
             {:exit 75 :next (when-not (running? state) (str "deploy --direct collect " machine " once that deploy has ended"))}))))
 
 (def reboot-ms
-  "How long a host reboot waits for its machine to answer on a new boot that has finished starting."
+  "How long a host reboot waits for its machine to answer on a new boot."
   600000)
 
 (defn- submit-reboot!

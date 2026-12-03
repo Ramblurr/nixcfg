@@ -3632,3 +3632,12 @@
       (is (= 0 exit) (str/join "\n" lines))
       (is (= ["unknown" {:before {:bootId "boot-t-peirce"} :after {:bootId "boot-t-peirce-2"}}]
              [(:outcome record) (:systems record)])))))
+
+(deftest fails-a-guest-reboot-whose-service-is-down-after-it
+  (let [{:keys [w]} (guest-world)]
+    (spit (str (fs/path w "m" "vm-g" "on-boot")) "touch $W/m/t-dewey/vm-down\n")
+    (let [{:keys [exit lines]} (world/deploy w (into ["reboot" "g"] direct) :env as-agent :settle-ms 4000 :boot-ms 4000)
+          [record] (world/records w)]
+      (is (= 1 exit) (str/join "\n" lines))
+      (is (= "failed" (:outcome record)))
+      (is (some #{"verify    guest service is inactive, expected active"} lines) (str/join "\n" lines)))))
