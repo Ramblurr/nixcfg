@@ -1968,7 +1968,7 @@
         (let [{:keys [exit lines]} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
           (is (= 0 exit) (str/join "\n" lines))
           (is (nil? (line lines "warning")) (str/join "\n" lines))))
-      (is (= ["ssh" "bash" "ssh" "bash"] (world/scopes w)))
+      (is (= ["timeout" "bash" "timeout" "bash"] (world/scopes w)) "the connection, its prompt bounded, then Swamp")
       (is (= ["succeeded" "succeeded"] (map :outcome (world/swamp-runs w "t-peirce"))))))
   (doseq [[manager file] [["does not answer" "no-manager"] ["hangs" "manager-hangs"]]]
     (testing (str "when the user manager " manager ", even with a user bus left behind, the deploy says what that risks once and runs as before")

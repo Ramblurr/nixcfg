@@ -357,13 +357,15 @@
   "Opens a control connection to `machine` through SSH alias `alias` in `dir`, in the foreground, where
   SSH may ask for a key touch, show a check URL or ask anything else at this terminal. This is the one
   SSH of a run that may ask. The connection runs in a scope of its own ([[scoped]], `<machine>-ssh`)
-  when it can, so a Swamp run that outlives this command keeps it. It stays open while used and
+  when it can, so a Swamp run that outlives this command keeps it; there SSH has 5 s more than
+  [[auth-ms]] to authenticate, so a prompt nobody answers ends without this command. It stays open while used and
   [[persist-ms]] after. Returns nil once SSH says it is open, else why not: no answer within
   [[auth-ms]], or SSH's exit code. Says nothing; SSH says what went wrong."
   [dir machine alias]
   (let [argv (concat ["ssh" "-o" "ControlMaster=yes" "-o" (str "ControlPath=" (control-path dir)) "-o" (persist)]
                      alive [(ssh-target alias) "true"])
-        proc (apply p/process {:in :inherit :out :inherit :err :inherit} (or (scoped (str machine "-ssh") argv) argv))
+        bounded (concat ["timeout" "--foreground" (str (+ 5 (quot auth-ms 1000)) "s")] argv)
+        proc (apply p/process {:in :inherit :out :inherit :err :inherit} (or (scoped (str machine "-ssh") bounded) argv))
         exit (:exit (deref proc auth-ms nil))]
     (cond (nil? exit) (do (kill! proc) (format "no answer within %s s" (quot auth-ms 1000)))
           (pos? exit) (str "ssh exited " exit))))
