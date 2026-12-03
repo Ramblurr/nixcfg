@@ -146,6 +146,9 @@ in
     };
     # Temporary CPU-only profile to limit contention between local Hindsight jobs.
     extraEnvironment = {
+      HINDSIGHT_API_RECALL_DECISION_MODEL_PROVIDER = "hindsight";
+      HINDSIGHT_API_RECALL_DECISION_MODEL_FALLBACK = "true";
+
       # Active GPU reranker.
       HINDSIGHT_API_RERANKER_PROVIDER = "tei";
       HINDSIGHT_API_RERANKER_TEI_URL = "http://${builtins.head config.site.net.svc.hosts4.quine}:8082";

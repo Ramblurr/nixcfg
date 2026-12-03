@@ -175,7 +175,17 @@ in
 
   networking.firewall.extraInputRules = ''
     iifname "svc" ip saddr { ${deweyServiceAddress} } tcp dport { ${toString config.services.ollama.port} } accept comment "Ollama for Paperless"
+    iifname "svc" ip saddr { ${debordServiceAddress} } tcp dport { ${toString config.services.prometheus.exporters.nvidia-gpu.port} } accept comment "GPU metrics for Prometheus"
   '';
+
+  services.prometheus.exporters.nvidia-gpu = {
+    enable = true;
+    listenAddress = serviceAddress;
+  };
+  systemd.services.prometheus-nvidia-gpu-exporter = {
+    wants = [ "network-online.target" ];
+    after = [ "network-online.target" ];
+  };
 
   services.ollama = {
     host = serviceAddress;

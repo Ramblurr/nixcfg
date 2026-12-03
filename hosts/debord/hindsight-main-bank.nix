@@ -14,8 +14,11 @@ let
       raw tool output, file contents and source code, logs, model thinking,
       temporary task state, one-off failures with no reusable lesson, and anything
       that came from the memory system itself (recalled or injected memories,
-      memory tool results). Write every fact in English, and keep code,
-      commands, file paths and identifiers verbatim.
+      memory tool results). Do not record test or check results, commit hashes,
+      branch or worktree names, or what an agent was asked to do or reported
+      doing, unless they record a decision or a lasting fact about the system.
+      Write every fact in English, and keep code, commands, file paths and
+      identifiers verbatim.
     ''
   );
 in
@@ -48,6 +51,9 @@ in
       ];
     }
   ];
+
+  recall_decision_model_prune = true;
+  recall_decision_model_dedup = true;
 
   enable_observations = false;
   enable_auto_consolidation = false;

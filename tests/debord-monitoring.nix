@@ -52,6 +52,7 @@ let
             "mootforge"
           ] (_: [ "192.0.2.1" ]);
           prim.hosts4.peirce = [ peircePrimAddress ];
+          svc.hosts4.quine = [ "198.51.100.2" ];
         };
         system.stateVersion = "26.05";
         boot.loader.grub.devices = [ "nodev" ];
@@ -164,7 +165,7 @@ let
       ipmi = exporters.ipmi.port;
     };
     zreplPort = cfg.repo.secrets.home-ops.ports.zrepl-metrics;
-    localAddresses = {
+    jobAddresses = {
       prometheus = "127.0.0.1:${toString cfg.services.prometheus.port}";
       alertmanager = "127.0.0.1:${toString alertmanagerCfg.port}";
       thanos-sidecar = cfg.services.thanos.sidecar.http-address;
@@ -172,6 +173,8 @@ let
       thanos-query = cfg.services.thanos.query.http-address;
       thanos-compact = cfg.services.thanos.compact.http-address;
       hindsight = "127.0.0.1:${toString cfg.modules.services.hindsight.ports.api}";
+      nvidia_gpu = "198.51.100.2:9835";
+      hindsight_decision = "198.51.100.2:4085";
     };
     selectors = lib.unique (
       map (job: { inherit job; }) (

@@ -12,6 +12,7 @@ let
   nodePort = toString config.services.prometheus.exporters.node.port;
   zreplPort = toString config.repo.secrets.home-ops.ports.zrepl-metrics;
 
+  quineService = builtins.head config.site.net.svc.hosts4.quine;
   monitoredHosts = [
     "addams"
     "debord"
@@ -151,5 +152,13 @@ in
     (mkLocalScrape "thanos-query" config.services.thanos.query.http-address)
     (mkLocalScrape "thanos-compact" config.services.thanos.compact.http-address)
     (mkLocalScrape "hindsight" "127.0.0.1:${toString config.modules.services.hindsight.ports.api}")
+    {
+      job_name = "nvidia_gpu";
+      static_configs = [ { targets = [ "${quineService}:9835" ]; } ];
+    }
+    {
+      job_name = "hindsight_decision";
+      static_configs = [ { targets = [ "${quineService}:4085" ]; } ];
+    }
   ];
 }
