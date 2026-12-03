@@ -1103,9 +1103,10 @@
   for run `run-id`. Given the run's `target-name` and revision `sha`, that answer has what the target
   runs now (a guest as read from itself, identity checked), the target's system as `target-system` and
   whether the machine shows it as `persisted`. Without them, or a target not on this machine, all three
-  are unknown: what the machine runs is not what a guest of it runs.
-  Returns `{:disposition :run-id :record}`, with the machine's `boot-id` when record only, else the
-  `records` it saved and the `exit` code."
+  are unknown: what the machine runs is not what a guest of it runs. That answer also has the
+  machine's current `boot-id`.
+  Returns `{:disposition :run-id :record}`, and unless record only, the `records` it saved and the
+  `exit` code."
   [host {:keys [unfinished] :as store} {:keys [say save record-only? run-id target-name sha] :as io}]
   (let [machine (:machine host)
         conn    (remote/connect machine (:ssh host))
@@ -1115,30 +1116,30 @@
       (if-not (reset! release (remote/lock! conn lock-file))
         (do (say "busy" (str machine " is starting or clearing an activation")) {:disposition "busy" :exit 75})
         (let [state (unit-state conn)
-              run   (described state)
-              boot  (when record-only? (boot-id-in (:out (remote/run conn (boot-id)))))]
-          (cond-> (cond
-                    (and (not= "loaded" (state "LoadState")) record-only?)
-                    (let [target (when (and target-name sha) (target-on conn (:target-for store) target-name sha say))
-                          snap   (some->> target (snapshot-now conn))]
-                      (say "collect" (str "no leftover activation on " machine))
-                      {:disposition   "no-unit" :run-id run-id
-                       :record        {:id run-id :machine machine :systems {:after (some-> snap system-facts)}}
-                       :target-system (get-in target [:system :out])
-                       :persisted     (persisted target snap)})
-                    (not= "loaded" (state "LoadState"))
-                    (assoc (collect-unseen! conn (unfinished) (:target-for store) io) :disposition "no-unit")
-                    (not (ended? state))
-                    (do (say "busy" (str machine " has not finished " (state "Description"))) {:disposition "busy" :run-id (:id run) :exit 75})
-                    (nil? run)
-                    (do (say "refused" (str "not a deploy activation: " (state "Description"))) {:disposition "failed" :exit 1})
-                    :else
-                    (let [{:keys [kept?] :as record} (unit-run-record conn state (assoc run :machine machine) store io)
-                          record (dissoc record :kept?)]
-                      (when-not (or kept? record-only?) (save record))
-                      (cond-> {:disposition (:outcome record) :run-id (:id run) :record record}
-                        (not record-only?) (assoc :records (if kept? [] [record]) :exit (clear-collected! conn (:id run) say)))))
-            record-only? (assoc :boot-id boot))))
+              run   (described state)]
+          (cond
+            (and (not= "loaded" (state "LoadState")) record-only?)
+            (let [boot   (boot-id-in (:out (remote/run conn (boot-id))))
+                  target (when (and target-name sha) (target-on conn (:target-for store) target-name sha say))
+                  snap   (some->> target (snapshot-now conn))]
+              (say "collect" (str "no leftover activation on " machine))
+              {:disposition   "no-unit" :run-id run-id
+               :record        {:id run-id :machine machine :systems {:after (some-> snap system-facts)}}
+               :boot-id       boot
+               :target-system (get-in target [:system :out])
+               :persisted     (persisted target snap)})
+            (not= "loaded" (state "LoadState"))
+            (assoc (collect-unseen! conn (unfinished) (:target-for store) io) :disposition "no-unit")
+            (not (ended? state))
+            (do (say "busy" (str machine " has not finished " (state "Description"))) {:disposition "busy" :run-id (:id run) :exit 75})
+            (nil? run)
+            (do (say "refused" (str "not a deploy activation: " (state "Description"))) {:disposition "failed" :exit 1})
+            :else
+            (let [{:keys [kept?] :as record} (unit-run-record conn state (assoc run :machine machine) store io)
+                  record (dissoc record :kept?)]
+              (when-not (or kept? record-only?) (save record))
+              (cond-> {:disposition (:outcome record) :run-id (:id run) :record record}
+                (not record-only?) (assoc :records (if kept? [] [record]) :exit (clear-collected! conn (:id run) say)))))))
       (finally
         (when-let [r @release] (r))
         (remote/close! conn)))))

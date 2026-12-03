@@ -690,9 +690,10 @@
       (is (= "boot-t-peirce" (get-in (first (filter #(= "activate" (:reached %)) progress)) [:systems :before :bootId])))
       (is (= "boot-t-peirce" (get-in (nth (answer result) 2) [:systems :before :bootId])) "the final record keeps it"))
     (spit (str (fs/path w "m" "t-peirce" "boot_id")) "boot-t-peirce-2\n")
-    (testing "engine-fence and collect --record-only answer with the current one"
+    (testing "engine-fence, and collect --record-only without a unit, answer with the current one"
       (is (= "boot-t-peirce-2" (boot-id-in (world/deploy w ["engine-fence" "--machine" "t-peirce" "--run-id" "r9"]))))
-      (is (= "boot-t-peirce-2" (boot-id-in (world/deploy w ["collect" "t-peirce" "--record-only" "--run-id" "r9"] :env as-agent))))
+      (is (nil? (boot-id-in (world/deploy w ["collect" "t-peirce" "--record-only" "--run-id" "r9"] :env as-agent)))
+          "collect of a unit answers without it")
       (world/deploy w ["engine-clear" "--machine" "t-peirce" "--run-id" "r9"])
       (is (= "boot-t-peirce-2" (boot-id-in (world/deploy w ["collect" "t-peirce" "--record-only" "--run-id" "r9"] :env as-agent))))
       (is (= "boot-t-peirce-2" (boot-id-in (world/deploy w ["engine-fence" "--machine" "t-peirce" "--run-id" "r9"])))))))

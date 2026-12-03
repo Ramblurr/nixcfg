@@ -932,7 +932,8 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   Answers the record of the unit's run, `busy` while it runs, or with no unit, `no-unit` for run
   `--run-id`. Given the run's `--target` and `--revision` (a sha), that answer has what the target runs
   now as the record's systems after, its system as `targetSystem`, and whether the machine shows it as
-  `persisted`; each is null when unknown, and all are without `--target`. With `--ssh`, reaches M
+  `persisted`, and the machine's current boot id; each is null when unknown, and all but the boot id
+  are without `--target`. With `--ssh`, reaches M
   through that alias under the run's `--approval`, as engine-clear and engine-fence do, whatever main
   now says of M; else as main has M. Writes no direct record. Refuses `--direct`, and `--record-only`
   other than true, so that no spelling of it can clear a unit."
@@ -950,8 +951,8 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
               (engine/collect! host {:target-for #(first (targets %2 [%1] true)) :record-for read-direct}
                                {:say say :record-only? true :run-id run-id :target-name target :sha sha})]
           (answer disposition run-id record
-                  :facts (cond-> {:bootId boot-id}
-                           (= "no-unit" disposition) (assoc :persisted persisted :targetSystem target-system)))))))
+                  :facts (when (= "no-unit" disposition)
+                           {:bootId boot-id :persisted persisted :targetSystem target-system}))))))
 
 (defn- exit-code
   "Returns the exit code of a command that ended with `exit`: 143 when a SIGTERM reached it, else 130
