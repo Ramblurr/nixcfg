@@ -2,7 +2,7 @@
  NEEDS YOU (2)
   ▸ ✗ land queue           queue paused: frozen, frozen for maintenance (b…  8m
     ✗ quine                activation finished; the run ended before its …  11m
- queue PAUSED frozen 8m · runner idle · nixbot ? · serve ok · sweep 3m · as of 4
+ queue PAUSED frozen 8m·runner idle·nixbot ?·serve ok·sweep 3m·as of 4s
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  IN FLIGHT
    ⏸ parked: landings wait while the queue is paused

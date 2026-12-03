@@ -1,0 +1,161 @@
+(ns nixcfg.tower.tui-test
+  (:require
+   [charm.message :as msg]
+   [clojure.test :refer [deftest is]]
+   [nixcfg.tower.fixtures :as fixtures]
+   [nixcfg.tower.service :as service]
+   [nixcfg.tower.tui :as tui])
+  (:import
+   [java.time Instant]
+   [java.util.concurrent LinkedBlockingQueue]))
+
+(def ^:private now (Instant/parse "2026-12-03T17:00:00Z"))
+
+(def ^:private world
+  (let [raw (fixtures/snapshot "calm")]
+    (:world (service/step {:rev 0 :events []} raw (Instant/parse (:at raw)) 30 {} #{}))))
+
+(defn- model [& {:as opts}]
+  (tui/initial-model (merge {:url "http://127.0.0.1:1" :inbox (LinkedBlockingQueue.)} opts)))
+
+(defn- with-state [model state events]
+  (first (tui/update-model model {:type :inbox
+                                  :msgs [{:type :sse :event "snapshot"
+                                          :data {:rev 1 :state state :events events :looked {}}}]}
+                           now)))
+
+(defn- key [model k & opts] (first (tui/update-model model (apply msg/key-press k opts) now)))
+
+(deftest a-stream-block-parses-at-its-blank-line
+  (is (= [{:event "state" :data {:rev 2}} nil {:event "ping" :data {:at "t"}}]
+         (let [[acc ping] (tui/sse-step {} ": ping {\"at\": \"t\"}")
+               [acc _] (tui/sse-step acc "event: state")
+               [acc _] (tui/sse-step acc "data: {\"rev\": 2}")
+               [_ done] (tui/sse-step acc "")
+               [_ none] (tui/sse-step {} "")]
+           [done none ping]))))
+
+(deftest the-first-snapshot-rings-nothing-and-later-items-ring-once
+  (let [state (:state world)
+        m1    (with-state (model) state (:events world))
+        item  {:id "held/x/r" :rule "held" :subject "x" :why "held" :dismissable? false}
+        m2    (first (tui/update-model m1 {:type :inbox
+                                           :msgs [{:type :sse :event "state"
+                                                   :data {:rev 2 :state (update state :needs-you conj item)}}]}
+                                       now))
+        m3    (first (tui/update-model m2 {:type :inbox
+                                           :msgs [{:type :sse :event "state"
+                                                   :data {:rev 3 :state (update state :needs-you conj item)}}]}
+                                       now))]
+    (is (= [[false (mapv :id (:needs-you state))] [true ["x — held"]] [false []]]
+           [[(boolean (get-in m1 [:fx :bell?])) (vec (get-in m1 [:ui :alerted]))]
+            [(:bell? (:fx m2)) (:notify (:fx m2))]
+            [(:bell? (:fx m3)) (:notify (:fx m3))]]))))
+
+(deftest the-toggles-silence-the-bell-and-the-desktop
+  (let [state (:state world)
+        m1    (with-state (model :notify {:bell false :desktop false}) state (:events world))
+        m2    (first (tui/update-model m1 {:type :inbox
+                                           :msgs [{:type :sse :event "state"
+                                                   :data {:rev 2 :state (assoc state :needs-you
+                                                                               [{:id "new/1" :subject "x" :why "y"}])}}]}
+                                       now))]
+    (is (= [false []] [(:bell? (:fx m2)) (:notify (:fx m2))]))))
+
+(deftest j-and-k-move-the-fleet-selection-and-clamp
+  (let [m (with-state (model) (:state world) (:events world))
+        m (assoc-in m [:ui :section] :fleet)]
+    (is (= [nil "debord" "addams"]
+           [(get-in m [:ui :sel :fleet])
+            (get-in (key m "j") [:ui :sel :fleet])
+            (get-in (key (key m "k") "k") [:ui :sel :fleet])]))))
+
+(deftest enter-opens-the-detail-moving-keeps-it-and-esc-closes-it
+  (let [m (assoc-in (with-state (model) (:state world) (:events world)) [:ui :section] :fleet)]
+    (is (= [false true ["debord" true] false]
+           [(get-in m [:ui :detail?])
+            (get-in (key m :enter) [:ui :detail?])
+            (let [m2 (key (key m :enter) "j")] [(get-in m2 [:ui :sel :fleet]) (get-in m2 [:ui :detail?])])
+            (get-in (key (key m :enter) :escape) [:ui :detail?])]))))
+
+(deftest tab-skips-sections-without-items
+  (let [m (with-state (model) (assoc (:state world) :needs-you []) (:events world))
+        m (assoc-in m [:ui :section] :fleet)]
+    (is (= [:events :fleet]
+           [(get-in (key m :tab) [:ui :section]) (get-in (key (key m :tab) :tab) [:ui :section])]))))
+
+(deftest scrolling-back-pauses-the-tail-and-g-resumes-it
+  (let [m (assoc-in (with-state (model) (:state world) (:events world)) [:ui :section] :events)
+        up (key m "k")]
+    (is (= [[false false] [true true] [false nil]]
+           [[(boolean (get-in m [:ui :paused?])) (boolean (get-in m [:ui :sel :events]))]
+            [(get-in up [:ui :paused?]) (some? (get-in up [:ui :sel :events]))]
+            (let [m2 (key up "g")] [(get-in m2 [:ui :paused?]) (get-in m2 [:ui :sel :events])])]))))
+
+(deftest f-cycles-the-filter-only-in-the-log
+  (let [m (with-state (model) (:state world) (:events world))]
+    (is (= [:problems :all]
+           [(get-in (key (assoc-in m [:ui :section] :events) "f") [:ui :filter])
+            (get-in (key (assoc-in m [:ui :section] :fleet) "f") [:ui :filter])]))))
+
+(deftest a-keypress-and-a-blur-move-the-divider-unless-toggled-off
+  (let [m  (with-state (model) (:state world) (:events world))
+        m2 (key (assoc-in m [:ui :looked-at] nil) "j")
+        m3 (first (tui/update-model (assoc-in m [:ui :looked-at] nil) (msg/blur) now))
+        off (with-state (model :notify {:focus-marks-looked false}) (:state world) (:events world))]
+    (is (= [(str now) (str now) nil]
+           [(get-in m2 [:ui :looked-at]) (get-in m3 [:ui :looked-at])
+            (get-in (key (assoc-in off [:ui :looked-at] nil) "j") [:ui :looked-at])]))))
+
+(def ^:private dismissable-state
+  (assoc (:state world) :needs-you [{:id "rejected/r1" :rule "rejected-mine" :subject "r1"
+                                     :why "rejected" :dismissable? true}]))
+
+(deftest d-dismisses-only-a-dismissable-needs-item
+  (let [m     (assoc-in (with-state (model) dismissable-state (:events world)) [:ui :section] :needs)
+        kept  (update dismissable-state :needs-you (fn [items] [(assoc (first items) :dismissable? false)]))
+        m2    (assoc-in (with-state (model) kept (:events world)) [:ui :section] :needs)]
+    (is (= [["rejected/r1"] []]
+           [(vec (get-in (key m "d") [:ui :pending-dismiss]))
+            (vec (get-in (key m2 "d") [:ui :pending-dismiss]))]))))
+
+(deftest a-failed-dismissal-comes-back
+  (let [m (assoc-in (with-state (model) dismissable-state (:events world)) [:ui :section] :needs)
+        m (key m "d")
+        id (first (get-in m [:ui :pending-dismiss]))]
+    (is (= [[] [id]]
+           [(vec (get-in (first (tui/update-model m {:type :dismiss-result :ok? false :id id} now))
+                         [:ui :pending-dismiss]))
+            (vec (get-in (first (tui/update-model m {:type :dismiss-result :ok? true :id id} now))
+                         [:ui :pending-dismiss]))]))))
+
+(deftest resize-sets-the-size-and-q-returns-a-command
+  (let [m  (model)
+        m2 (first (tui/update-model m (msg/window-size 120 40) now))
+        [_ cmd] (tui/update-model m (msg/key-press "q") now)]
+    (is (= [[120 40] true] [(get-in m2 [:ui :size]) (some? cmd)]))))
+
+(deftest a-ping-moves-the-read-times-so-ages-keep-time
+  (let [m  (with-state (model) (:state world) (:events world))
+        m2 (first (tui/update-model m {:type :inbox
+                                       :msgs [{:type :sse :event "ping"
+                                               :data {:at "2026-12-03T17:00:20Z" :as-of "2026-12-03T17:00:19Z"
+                                                      :source-age-s {:serve 3}}}]}
+                                    now))]
+    (is (= ["2026-12-03T17:00:19Z" "2026-12-03T17:00:17Z"]
+           [(get-in m2 [:state :as-of]) (get-in m2 [:state :sources :serve :read-at])]))))
+
+(deftest silence-past-two-pings-says-tower-is-gone
+  (let [m  (with-state (model) (:state world) (:events world))
+        m2 (first (tui/update-model m {:type :inbox :msgs []} (.plusSeconds now 40)))]
+    (is (= [false (str now)]
+           [(get-in m2 [:ui :link :connected?]) (get-in m2 [:ui :link :since])]))))
+
+(deftest a-lost-stream-marks-the-link-and-keeps-the-first-loss
+  (let [m  (with-state (model) (:state world) (:events world))
+        at (Instant/parse "2026-12-03T17:01:00Z")
+        m2 (first (tui/update-model m {:type :inbox :msgs [{:type :link :connected? false :at at}]} now))
+        m3 (first (tui/update-model m2 {:type :inbox :msgs [{:type :link :connected? false :at now}]} now))]
+    (is (= [[false (str at)] (str at)]
+           [[(get-in m2 [:ui :link :connected?]) (get-in m2 [:ui :link :since])]
+            (get-in m3 [:ui :link :since])]))))

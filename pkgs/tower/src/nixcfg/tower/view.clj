@@ -50,7 +50,7 @@
    :links?          true
    :zone            nil
    :link            {:connected? false :since nil :last-msg nil}
-   :stale-after     {:serve 15 :runner 10 :sweeps 180}})
+   :stale-after     {:serve 35 :runner 30 :sweeps 180}})
 
 (defn clean
   "Returns `text` safe to draw: no escape sequences, no control characters, one line."
@@ -156,8 +156,8 @@
   [state ui ^Instant now]
   (let [after  (:stale-after ui)
         serve  (get-in state [:sources :serve])
-        read   (human/instant (:read-at serve))
-        age    (seconds-between read now)
+        serve-read (human/instant (:read-at serve))
+        age    (seconds-between serve-read now)
         failed (vec (filter #(false? (get-in state [:sources % :ok?])) core-sources))
         last-good (first (sort (keep #(human/instant (get-in state [:sources % :read-at])) failed)))]
     (cond
@@ -171,11 +171,11 @@
 
       (and state (seq failed))
       {:what   (str (str/join ", " (map name failed)) " unavailable")
-       :failed failed :as-of (or last-good read)
-       :age    (seconds-between (or last-good read) now)}
+       :failed failed :as-of (or last-good serve-read)
+       :age    (seconds-between (or last-good serve-read) now)}
 
       (and state age (> age (:serve after 15)))
-      {:what "serve reads have stopped" :failed [:serve] :as-of read :age age})))
+      {:what "serve reads have stopped" :failed [:serve] :as-of serve-read :age age})))
 
 (defn- source-stale? [state ui now k]
   (let [s    (get-in state [:sources k])
@@ -393,7 +393,7 @@
                                  [:land-run :logs :main :git :inventory :boots :t3 :connects]))
         stale-text (when (seq stale-parts)
                      (paint ctx :grey (str "stale " (str/join " " (map name stale-parts)))))]
-    [(str " " (str/join (paint ctx :faint " · ")
+    [(str " " (str/join (paint ctx :faint (if (>= (:w ctx) 95) " · " "·"))
                         (remove nil? [queue-text runner-text nixbot-text serve-text sweep-text
                                       main-text stale-text as-of-text])))]))
 
@@ -600,17 +600,18 @@
     (let [subject-w (if (>= (:w ctx) 110) 30 20)
           kind-color (case (:level row) "ok" :ok "fail" :bad "warn" :warn :info)
           text (str (:text row) (when (> (:n row 1) 1) (str " ×" (:n row))))
-          age (when (>= (:w ctx) 100) (paint ctx :faint (str "  " (or (ago ctx (:at row)) ""))))]
+          age-text (when (>= (:w ctx) 100) (or (ago ctx (:at row)) ""))
+          text-w (max 0 (- (:w ctx) subject-w 20 (if age-text (+ 2 (count age-text)) 0)))]
       (str (if selected? (str (marker ctx ui :events true) " ") "  ")
            (paint ctx :dim (or (clock "HH:mm:ss" ui (human/instant (:at row))) "??:??:??")) "  "
            (paint ctx kind-color (field (:kind row) 6) :bold (#{"fail" "warn"} (:level row))) " "
            (field (:subject row) subject-w) " "
            (case (:level row)
-             "fail" (paint ctx :bad (trunc text (max 0 (- (:w ctx) subject-w 26))) :bold true)
-             "warn" (paint ctx :warn (trunc text (max 0 (- (:w ctx) subject-w 26))))
-             "ok"   (trunc text (max 0 (- (:w ctx) subject-w 26)))
-             (paint ctx :dim (trunc text (max 0 (- (:w ctx) subject-w 26)))))
-           age))))
+             "fail" (paint ctx :bad (trunc text text-w) :bold true)
+             "warn" (paint ctx :warn (trunc text text-w))
+             "ok"   (trunc text text-w)
+             (paint ctx :dim (trunc text text-w)))
+           (when age-text (paint ctx :faint (str "  " age-text)))))))
 
 (defn- events-block
   "Returns the events header, the visible rows and, when open, the selected event's detail. `budget`
@@ -625,12 +626,10 @@
         start (max 0 (- end (max 0 budget)))
         visible (subvec rows start end)
         below (when (:paused? ui) (count (remove :divider (subvec rows end))))
-        detail (when (and sel (:detail? ui) (= :events (:section ui))) (event-detail ctx ui sel))
-        blanks (repeat (max 0 (- budget (count visible))) "")]
+        detail (when (and sel (:detail? ui) (= :events (:section ui))) (event-detail ctx ui sel))]
     (vec (concat [(header ctx ui "EVENTS" :events (str "filter: " (name (:filter ui)))
                           (when (:paused? ui) (str "⏸ paused" (when (pos? below) (str " · " below " new below")) " · g resumes")))]
                  (when (empty? rows) [(str "   " (paint ctx :dim (str "(no " (name (:filter ui)) " events yet)")))])
-                 blanks
                  (map #(event-line ctx ui % (= (:id sel) (:id %))) visible)
                  detail))))
 
@@ -655,6 +654,13 @@
           right (paint ctx :dim (or (clock "HH:mm:ss" ui now) ""))]
       [(str left (apply str (repeat (max 1 (- (:w ctx) (width/string-width left) 9)) " ")) right)])))
 
+(defn- finish
+  "Returns `lines` fitted to `w` cells, the last padded out: the renderer leaves the rest of the last
+  row as it was."
+  [lines w]
+  (let [lines (mapv #(fit % w) lines)]
+    (if (seq lines) (update lines (dec (count lines)) #(width/pad-right % w)) lines)))
+
 (defn render
   "Returns the lines of the dashboard for `state`, `events`, `ui` and instant `now`: one string per
   row, none wider than the pane. Under staleness every age reads against the stale data's time, so
@@ -666,13 +672,12 @@
                     :stale? (some? stale-info)
                     :now    (if (and stale-info (:as-of stale-info)) (:as-of stale-info) now)}]
     (if (nil? state)
-      (mapv #(fit % (:w ctx))
-            (concat (top-line ctx state ui now stale-info)
+      (finish (concat (top-line ctx state ui now stale-info)
                     ["" (str " " (paint ctx :dim (if (get-in ui [:link :connected?])
                                                   "starting — waiting for tower's first tick"
                                                   "tower not answering — retrying")))]
                     (repeat (max 0 (- h 5)) "")
-                    (footer ctx state ui)))
+                    (footer ctx state ui)) (:w ctx))
       (let [fixed (vec (concat (top-line ctx state ui now stale-info)
                                (needs-block ctx state ui)
                                (health-line ctx state ui now)
@@ -690,7 +695,7 @@
             budget (max 0 (- h (count fixed) (count ftr) 1 detail-n))
             body  (take (max 0 (- h (count ftr))) (concat fixed (events-block ctx events ui budget)))
             lines (concat body (repeat (max 0 (- h (count body) (count ftr))) "") ftr)]
-        (mapv #(fit % (:w ctx)) lines)))))
+        (finish lines (:w ctx))))))
 
 (defn render-string
   "Returns [[render]] as one string, as a terminal program draws it."

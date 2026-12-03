@@ -1,6 +1,6 @@
  TOWER  land queue · deploys · fleet · read-only                       17:02:30
  ALL CLEAR · nothing needs you
- queue running · runner running · nixbot ? · serve ok · sweep 2m · as of 4s
+ queue running·runner running·nixbot ?·serve ok·sweep 2m·as of 4s
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  IN FLIGHT   one landing at a time
   ▸ ⠋ 20261203-agents-global-rules  by claude · elapsed 8s

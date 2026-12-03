@@ -1,6 +1,6 @@
  TOWER  land queue · deploys · fleet · read-only                       16:48:40
  ALL CLEAR · nothing needs you
- queue idle · runner idle · nixbot ? · serve ok · sweep 3m · as of 4s
+ queue idle·runner idle·nixbot ?·serve ok·sweep 3m·as of 4s
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  IN FLIGHT
    nothing in flight
