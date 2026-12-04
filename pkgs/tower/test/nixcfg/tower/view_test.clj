@@ -141,6 +141,14 @@
             (str/includes? painted "38;5;203")
             (str/includes? painted "38;5;42m")]))))
 
+(deftest a-url-cut-by-the-wrap-is-not-a-link
+  (let [item    {:id "x" :rule "rejected-mine" :subject "s1" :since nil :links [] :dismissable? true
+                 :why "rejected: https://ci.example.com/repos/github/owner/fleet-with-a-longer-name/builds/549 and more"}
+        painted (view/render-string (assoc (:state calm) :needs-you [item]) []
+                                    (assoc base-ui :size [80 24] :color? true :section :needs :detail? true)
+                                    (now-of calm 4))]
+    (is (not (str/includes? painted "\u001b]8;;https://ci.example.com")))))
+
 (deftest the-landing-id-and-its-build-are-osc-8-links
   (let [state   (update (:state landing) :landing assoc
                         :build {:n 999 :url "https://example.com/builds/999"}
@@ -154,9 +162,10 @@
 
 (deftest a-rejected-landing-links-its-id-and-the-url-in-its-reason
   (let [item    {:id "x" :rule "rejected-mine" :subject "s1" :since nil :links [] :dismissable? true
-                 :subject-url "https://ci.example.com/builds/549"
                  :why "rejected: build 549 failed https://ci.example.com/builds/549."}
-        painted (view/render-string (assoc (:state calm) :needs-you [item]) []
+        state   (assoc (:state calm) :needs-you [item]
+                       :submission-links {:s1 [{:label "nixbot build #549" :url "https://ci.example.com/builds/549"}]})
+        painted (view/render-string state []
                                     (assoc base-ui :size [120 40] :color? true :section :needs :detail? true)
                                     (now-of calm 4))]
     (is (= [true true]

@@ -31,8 +31,7 @@
   (when-let [t (human/instant since)]
     (not (.isBefore now (.plus t (Duration/ofSeconds seconds))))))
 
-(defn- item [m]
-  (merge {:since nil :links [] :subject-url nil :dismissable? (contains? dismissable (:rule m))} m))
+(defn- item [m] (merge {:since nil :links [] :dismissable? (contains? dismissable (:rule m))} m))
 
 (defn- touch [{:keys [raw now opts]}]
   (for [c (:connects raw)
@@ -143,7 +142,6 @@
              :since   at
              :why     (str "your landing was rejected: " (:reason s))
              :command "land --retry, or commit a fix and land"
-             :subject-url (derive/submission-url raw s)
              :links   (derive/submission-links raw s)}))))
 
 (defn- abandoned-landings [{:keys [raw now opts]}]
@@ -162,7 +160,6 @@
              :subject (:id s)
              :since   at
              :why     (str "landing by " (:by s) " rejected and not picked up: " (:reason s))
-             :subject-url (derive/submission-url raw s)
              :links   (into (derive/agent-links raw (:by s)) (derive/submission-links raw s))}))))
 
 (defn- after? [a b]

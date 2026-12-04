@@ -105,24 +105,24 @@
                    (when-let [b (queue-branch s)] (some #(when (= b (:branch %)) (:number %)) (:builds raw))))]
     {:n n :url (some-> (get-in raw [:links :nixbot]) (str n))}))
 
-(defn- queue-url [raw s]
-  (when-let [b (queue-branch s)]
-    (some-> (get-in raw [:links (if (:public s) :public :private)]) (str b))))
+(defn- queue-url
+  "Returns the GitHub URL of the queue branch of submission `s` while it lands and once the run pushed it,
+  in the public repository when it changes that one. The queue deletes the branch when the landing ends."
+  [raw s]
+  (let [run (when (= (:runId s) (get-in raw [:land-run :id])) (:land-run raw))]
+    (when (and (= "landing" (:state s))
+               (some #(and (str/starts-with? (str (:name %)) "push-candidate") (= "succeeded" (:status %)))
+                     (:steps run)))
+      (some-> (get-in raw [:links (if (:public s) :public :private)]) (str (queue-branch s))))))
 
 (defn submission-links
-  "Returns the links of submission `s`: its nixbot build, then its queue branch on GitHub, in the public
-  repository when it changes that one."
+  "Returns the links of submission `s`: its nixbot build, then its queue branch on GitHub."
   [raw s]
   (let [{:keys [n url]} (submission-build raw s)
         branch          (queue-url raw s)]
     (cond-> []
       url    (conj {:label (str "nixbot build #" n) :url url})
       branch (conj {:label (queue-branch s) :url branch}))))
-
-(defn submission-url
-  "Returns where submission `s`'s id links: its nixbot build, else its queue branch, or nil."
-  [raw s]
-  (:url (first (submission-links raw s))))
 
 (defn landing-run-ids
   "Returns the workflow ids named by a submission and its recorded attempts."
@@ -308,4 +308,8 @@
    :deploys   (deploys raw)
    :fleet     (fleet raw)
    :agents    (mapv #(select-keys % [:id :title :url]) (:agents raw))
+   :submission-links (into {} (for [s (get-in raw [:ledger :submissions])
+                                    :let [ls (submission-links raw s)]
+                                    :when (seq ls)]
+                                [(:id s) ls]))
    :needs-you []})

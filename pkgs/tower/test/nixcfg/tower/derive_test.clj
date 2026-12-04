@@ -120,18 +120,21 @@
            {:stages (mapv (juxt :stage :status) (:stages l))
             :view   (dissoc l :stages)}))))
 
-(deftest a-submission-links-its-queue-branch-until-nixbot-builds-it
-  (let [sub {:id "s1" :attempts 2 :public nil :private {:branch "feature" :count 1}}]
-    (is (= [[{:label "queue/s1-2" :url "https://github.com/o/fleet/tree/queue/s1-2"}]
-            [{:label "nixbot build #7" :url "https://ci.example.com/repos/github/o/fleet/builds/7"}
-             {:label "queue/s1-2" :url "https://github.com/o/fleet/tree/queue/s1-2"}]
-            [{:label "nixbot build #9" :url "https://ci.example.com/repos/github/o/fleet/builds/9"}
-             {:label "queue/s1-2" :url "https://github.com/o/fleet/tree/queue/s1-2"}]
+(deftest a-submission-links-its-build-and-its-queue-branch-only-while-the-branch-exists
+  (let [sub    {:id "s1" :state "landing" :runId "run-1" :attempts 2 :public nil :private {:branch "f" :count 1}}
+        pushed {:id "run-1" :steps [{:name "push-candidate-private" :status "succeeded"}]}
+        build  {:label "nixbot build #7" :url "https://ci.example.com/repos/github/o/fleet/builds/7"}
+        branch {:label "queue/s1-2" :url "https://github.com/o/fleet/tree/queue/s1-2"}]
+    (is (= [[]
+            [branch]
+            [build branch]
+            [build]
             []]
            [(derive/submission-links {:links links :builds [{:number 5 :branch "queue/s1-1"}]} sub)
-            (derive/submission-links {:links links :builds [{:number 7 :branch "queue/s1-2"}]} sub)
-            (derive/submission-links {:links links} (assoc sub :checks {:kind "nixbot" :build 9}))
-            (derive/submission-links {} (assoc sub :checks {:kind "nixbot" :build 9}))]))))
+            (derive/submission-links {:links links :land-run pushed} sub)
+            (derive/submission-links {:links links :land-run pushed :builds [{:number 7 :branch "queue/s1-2"}]} sub)
+            (derive/submission-links {:links links} (assoc sub :state "rejected" :checks {:kind "nixbot" :build 7}))
+            (derive/submission-links {} (assoc sub :checks {:kind "nixbot" :build 7}))]))))
 
 (deftest recorded-landing-mid-nixbot
   (let [l (derive/landing (fixtures/snapshot "landing"))]

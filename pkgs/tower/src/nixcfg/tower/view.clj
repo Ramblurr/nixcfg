@@ -291,7 +291,7 @@
                   (nil? word) (conj lines line)
                   (> (width/string-width word) w)
                   (let [parts (mapv #(apply str %) (partition-all (max 1 w) word))]
-                    (recur more (into lines (cond-> [] (seq line) (conj line)) (butlast parts))
+                    (recur more (into (cond-> lines (seq line) (conj line)) (butlast parts))
                            (last parts)))
                   (seq line) (if (> (+ (width/string-width line) 1 (width/string-width word)) w)
                                (recur more (conj lines line) word)
@@ -360,17 +360,29 @@
   (when (:url agent)
     (links-lines ctx [{:label (str "t3: " (clean (or (:title agent) (:id agent)))) :url (:url agent)}])))
 
-(defn- linkify
-  "Returns text line `line` with each whole URL in it linked to itself."
-  [ctx line]
-  (str/replace line #"https?://[^\s…]+[^\s….,;:)]" #(link ctx % %)))
+(def ^:private url-pattern #"https?://[^\s…]+[^\s….,;:)]")
+
+(defn- linked-lines
+  "Returns `text` wrapped to `w` cells with each URL that a line holds whole linked to itself."
+  [ctx text w]
+  (let [urls (set (re-seq url-pattern (str text)))]
+    (for [line (wrap text w)]
+      (str/replace line url-pattern #(if (urls %) (link ctx % %) %)))))
+
+(defn- subject-links
+  "Returns the links of submission `subject`, its nixbot build and queue branch. The state's map has
+  keyword keys once it crossed the stream."
+  [ctx subject]
+  (let [m (:subject-links ctx)] (or (get m subject) (get m (keyword (str subject))))))
+
+(defn- subject-link [ctx subject text] (link ctx (:url (first (subject-links ctx subject))) text))
 
 (defn- needs-detail [ctx item]
   (detail-shell
    ctx (vec (concat [(paint ctx :dim (str (clean (:rule item)) " · since "
                                            (or (ago ctx (:since item)) "?")
                                            (when (:dismissable? item) " · d dismisses")))]
-                    (map #(linkify ctx %) (wrap (:why item) (- (:w ctx) 8)))
+                    (linked-lines ctx (:why item) (- (:w ctx) 8))
                     (when (:command item) (command-lines ctx (:command item)))
                     (links-lines ctx (:links item))))))
 
@@ -398,8 +410,8 @@
                                      age       (or (short-age (human/instant (:since item)) (:now ctx)) "")]
                                  (concat [(str "  " (marker ctx ui :needs on?) " "
                                                (paint ctx :bad "✗ ")
-                                               (link ctx (:subject-url item)
-                                                     (plain-bold ctx (field (:subject item) subject-w))) " "
+                                               (subject-link ctx (:subject item)
+                                                             (plain-bold ctx (field (:subject item) subject-w))) " "
                                                (paint ctx nil (trunc (:why item)
                                                                          (max 0 (- (:w ctx) subject-w 10 (count age)))))
                                                (paint ctx :faint (str "  " age)))]
@@ -669,12 +681,12 @@
 
 (defn- event-detail [ctx ui e]
   (detail-shell
-   ctx (vec (concat (map #(linkify ctx %) (wrap (str (:subject e) " — " (event-text ctx e)) (- (:w ctx) 8)))
+   ctx (vec (concat (linked-lines ctx (str (:subject e) " — " (event-text ctx e)) (- (:w ctx) 8))
                     [(paint ctx :dim (str (or (clock "yyyy-MM-dd HH:mm:ss" ui (human/instant (:at e))) "?")
                                           " · " (clean (:kind e)) " · " (clean (:level e))
                                           (when (:by e) (str " · by " (first (agent-text ctx (:by e) (event-agent ctx e)))))))]
                     (when (:command e) (command-lines ctx (:command e)))
-                    (links-lines ctx (:links e))))))
+                    (links-lines ctx (concat (:links e) (subject-links ctx (:subject e))))))))
 
 (defn- event-line [ctx ui row selected?]
   (if (:divider row)
@@ -688,7 +700,7 @@
       (str (if selected? (str (marker ctx ui :events true) " ") "  ")
            (paint ctx :dim (or (clock "HH:mm:ss" ui (human/instant (:at row))) "??:??:??")) "  "
            (paint ctx kind-color (field (:kind row) 6) :bold (#{"fail" "warn"} (:level row))) " "
-           (link ctx (:subject-url row) (field (:subject row) subject-w)) " "
+           (subject-link ctx (:subject row) (field (:subject row) subject-w)) " "
            (case (:level row)
              "fail" (paint ctx :bad (trunc text text-w) :bold true)
              "warn" (paint ctx :warn (trunc text text-w))
@@ -784,7 +796,7 @@
   (let [[w h]      (:size ui)
         stale-info (stale state ui now)
         ctx        {:w (max 20 w) :color? (:color? ui) :links? (:links? ui) :tick (:tick ui 0)
-                    :agents (:agents state) :stale? (some? stale-info)
+                    :agents (:agents state) :subject-links (:submission-links state) :stale? (some? stale-info)
                     :now    (if (and stale-info (:as-of stale-info)) (:as-of stale-info) now)}]
     (if (nil? state)
       (finish (concat (top-line ctx state ui now stale-info)
