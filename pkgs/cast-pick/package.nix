@@ -12,8 +12,9 @@ writeShellApplication {
     niri
   ];
   text = ''
-    # Pick a window with fuzzel and make it niri's dynamic cast target.
-    # cast-pick               pick a window and cast it
+    # Pick a window and make it niri's dynamic cast target.
+    # cast-pick               click a window with the mouse and cast it
+    # cast-pick --menu        pick the window from a fuzzel menu instead
     # cast-pick --size        also float it and resize it to 1440x900
     # cast-pick --clear       show nothing
     # cast-pick --cycle       float the focused window and step it through
@@ -49,18 +50,29 @@ writeShellApplication {
       float_and_resize "$id" "$width" "$height"
     }
 
-    case ''${1:-} in
-      --clear) exec niri msg action clear-dynamic-cast-target ;;
-      --cycle) cycle 1; exit ;;
-      --cycle-back) cycle -1; exit ;;
-    esac
+    menu=false size=false
+    for arg in "$@"; do
+      case $arg in
+        --clear) exec niri msg action clear-dynamic-cast-target ;;
+        --cycle) cycle 1; exit ;;
+        --cycle-back) cycle -1; exit ;;
+        --menu) menu=true ;;
+        --size) size=true ;;
+        *) echo "cast-pick: unknown argument: $arg" >&2; exit 2 ;;
+      esac
+    done
 
-    choice=$(niri msg -j windows |
-      jq -r '.[] | "\(.id)\t\(.app_id)  \(.title)"' |
-      fuzzel --dmenu --prompt 'cast> ' --with-nth 2 --accept-nth 1) || exit 0
+    if $menu; then
+      choice=$(niri msg -j windows |
+        jq -r '.[] | "\(.id)\t\(.app_id)  \(.title)"' |
+        fuzzel --dmenu --prompt 'cast> ' --with-nth 2 --accept-nth 1) || exit 0
+    else
+      # Prints null when the pick is cancelled with Escape.
+      choice=$(niri msg -j pick-window | jq -r '.id // empty')
+    fi
     [[ -n $choice ]] || exit 0
 
-    if [[ ''${1:-} == --size ]]; then
+    if $size; then
       float_and_resize "$choice" 1440 900
     fi
 
