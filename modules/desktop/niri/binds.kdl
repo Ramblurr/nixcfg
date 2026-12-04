@@ -199,6 +199,8 @@ binds {
     Mod+R { switch-preset-column-width; }
     Mod+Shift+R { switch-preset-column-width-back; }
     Mod+Ctrl+R { reset-window-height; }
+    Mod+Alt+R hotkey-overlay-title="Cycle Window Through Cast Sizes" { spawn "cast-pick" "--cycle"; }
+    Mod+Alt+Shift+R hotkey-overlay-title="Cycle Window Through Cast Sizes Backwards" { spawn "cast-pick" "--cycle-back"; }
     Mod+F { maximize-column; }
     Mod+Shift+F { fullscreen-window; }
 

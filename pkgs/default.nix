@@ -12,6 +12,7 @@ inputs: [
       caddy-with-security = prev.callPackage ./caddy/package.nix {
         inherit (inputs.nixpkgs.legacyPackages.${prev.stdenv.hostPlatform.system}) caddy;
       };
+      cast-pick = prev.callPackage ./cast-pick/package.nix { };
       fleet-explorer = prev.callPackage ./fleet-explorer/package.nix { };
       motd = prev.callPackage ./motd/package.nix { };
       neogrok = prev.callPackage ./neogrok/package.nix { };
