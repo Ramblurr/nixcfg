@@ -141,11 +141,27 @@
             (str/includes? painted "38;5;203")
             (str/includes? painted "38;5;42m")]))))
 
-(deftest agent-and-build-names-are-osc-8-links
-  (let [state   (assoc-in (:state landing) [:landing :build] {:n 999 :url "https://example.com/builds/999"})
+(deftest the-landing-id-and-its-build-are-osc-8-links
+  (let [state   (update (:state landing) :landing assoc
+                        :build {:n 999 :url "https://example.com/builds/999"}
+                        :links [{:label "nixbot build #999" :url "https://example.com/builds/999"}])
         painted (view/render-string state (:events landing)
                                     (assoc base-ui :size [120 40] :color? true) (now-of landing 4))]
-    (is (str/includes? painted "\u001b]8;;https://example.com/builds/999\u001b\\"))))
+    (is (= [true true]
+           [(str/includes? (str/replace painted #"\u001b\[[0-9;]*m" "")
+                           "\u001b]8;;https://example.com/builds/999\u001b\\20261203-agents")
+            (str/includes? (san/strip painted) "nixbot #999")]))))
+
+(deftest a-rejected-landing-links-its-id-and-the-url-in-its-reason
+  (let [item    {:id "x" :rule "rejected-mine" :subject "s1" :since nil :links [] :dismissable? true
+                 :subject-url "https://ci.example.com/builds/549"
+                 :why "rejected: build 549 failed https://ci.example.com/builds/549."}
+        painted (view/render-string (assoc (:state calm) :needs-you [item]) []
+                                    (assoc base-ui :size [120 40] :color? true :section :needs :detail? true)
+                                    (now-of calm 4))]
+    (is (= [true true]
+           [(str/includes? painted "\u001b]8;;https://ci.example.com/builds/549\u001b\\https://ci.example.com/builds/549\u001b]8;;\u001b\\.")
+            (str/includes? (str/replace painted #"\u001b\[[0-9;]*m" "") "\u001b]8;;https://ci.example.com/builds/549\u001b\\s1")]))))
 
 (deftest the-title-mirrors-the-state
   (is (= ["fleet: 2 need you" "fleet ok" "fleet: starting"]

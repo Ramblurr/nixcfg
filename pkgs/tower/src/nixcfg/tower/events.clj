@@ -14,7 +14,7 @@
   5000)
 
 (defn- event [m]
-  (merge {:level "info" :by nil :command nil :links [] :from "record"} m))
+  (merge {:level "info" :by nil :command nil :links [] :subject-url nil :from "record"} m))
 
 (def ^:private landing-levels {"landed" "ok" "rejected" "fail" "parked" "warn" "withdrawn" "warn"})
 
@@ -34,10 +34,10 @@
             :kind    "land"
             :level   (landing-levels (:to h) "info")
             :subject (:id s)
+            :subject-url (derive/submission-url raw s)
             :text    (landing-text s h)
             :by      (:by s)
-            :links   (cond-> (derive/agent-links raw (:by s))
-                       (get-in s [:checks :url]) (conj {:label "nixbot" :url (get-in s [:checks :url])}))})))
+            :links   (into (derive/agent-links raw (:by s)) (derive/submission-links raw s))})))
 
 (defn- stage-events [raw]
   (let [runs (into {} (map (juxt :id identity)) (concat (:land-runs raw) (when-let [run (:land-run raw)] [run])))]
@@ -51,6 +51,7 @@
               :kind    "land"
               :level   (if (= "ok" status) "ok" "fail")
               :subject (:id sub)
+              :subject-url (derive/submission-url raw sub)
               :text    (str stage " " (if (= "ok" status) "passed" "failed"))
               :by      (:by sub)}))))
 

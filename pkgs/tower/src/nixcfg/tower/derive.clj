@@ -49,7 +49,7 @@
 
 (defn- source-status [raw]
   (into {} (for [k [:serve :ledger :deploys :runs :land-run :logs :runner :main :git :inventory :boots :t3 :connects
-                    :sweeps :nixbot]
+                    :sweeps :nixbot :builds]
                  :let [s (get-in raw [:sources k])]
                  :when s]
              [k (select-keys s [:ok? :read-at :error])])))
@@ -92,19 +92,37 @@
            (merge {:stage stage :status (if (seq steps) (stage-status steps) "pending")}
                   (times steps))))))
 
-(defn- build-number [run]
-  (some #(some->> % (re-find #"^build-(\d+)$") second parse-long) (mapcat :artifacts (:steps run))))
+(defn queue-branch
+  "Returns the queue branch the land queue pushed for submission `s`'s latest attempt, or nil."
+  [s]
+  (when (:attempts s) (str "queue/" (:id s) "-" (:attempts s))))
 
-(defn- build
-  "Returns the nixbot build of submission `s`: its recorded checks, or the build the run's nixbot step
-  wrote, linked like the newest recorded build."
-  [s run submissions]
-  (if-let [{:keys [build url]} (when (= "nixbot" (get-in s [:checks :kind])) (:checks s))]
-    {:n build :url url}
-    (when-let [n (build-number run)]
-      {:n   n
-       :url (some->> (keep #(get-in % [:checks :url]) (reverse submissions)) first
-                     (#(str/replace % #"/\d+$" (str "/" n))))})))
+(defn submission-build
+  "Returns the nixbot build of submission `s` as `{:n :url}`: its recorded checks, else the newest build
+  nixbot lists for its queue branch. Nil before nixbot starts one."
+  [raw s]
+  (when-let [n (or (when (= "nixbot" (get-in s [:checks :kind])) (get-in s [:checks :build]))
+                   (when-let [b (queue-branch s)] (some #(when (= b (:branch %)) (:number %)) (:builds raw))))]
+    {:n n :url (some-> (get-in raw [:links :nixbot]) (str n))}))
+
+(defn- queue-url [raw s]
+  (when-let [b (queue-branch s)]
+    (some-> (get-in raw [:links (if (:public s) :public :private)]) (str b))))
+
+(defn submission-links
+  "Returns the links of submission `s`: its nixbot build, then its queue branch on GitHub, in the public
+  repository when it changes that one."
+  [raw s]
+  (let [{:keys [n url]} (submission-build raw s)
+        branch          (queue-url raw s)]
+    (cond-> []
+      url    (conj {:label (str "nixbot build #" n) :url url})
+      branch (conj {:label (queue-branch s) :url branch}))))
+
+(defn submission-url
+  "Returns where submission `s`'s id links: its nixbot build, else its queue branch, or nil."
+  [raw s]
+  (:url (first (submission-links raw s))))
 
 (defn landing-run-ids
   "Returns the workflow ids named by a submission and its recorded attempts."
@@ -120,7 +138,8 @@
    :agent  (agent-of raw (:by s))
    :state  (:state s)
    :since  (:at (last (:history s)))
-   :branch (some :branch [(:public s) (:private s)])})
+   :build  (submission-build raw s)
+   :links  (submission-links raw s)})
 
 (defn landing
   "Returns the submission now landing, with its pipeline, or nil."
@@ -129,11 +148,9 @@
     (when-let [s (some #(when (= "landing" (:state %)) %) subs)]
       (let [run (when (= (:runId s) (get-in raw [:land-run :id])) (:land-run raw))]
         (assoc (submission-view raw s)
-               :run     (:runId s)
                :attempt (:attempts s)
                :started (:at (last (filter #(= "landing" (:to %)) (:history s))))
-               :stages  (pipeline run)
-               :build   (build s run subs))))))
+               :stages  (pipeline run))))))
 
 (defn waiting
   "Returns the queued and parked submissions in the order they were submitted."

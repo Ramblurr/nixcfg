@@ -48,6 +48,7 @@ Options:
    :runtime-dir        (or (env "XDG_RUNTIME_DIR") (str "/run/user/" (env "UID")))
    :state-dir          (str (fs/path (xdg "XDG_STATE_HOME" ".local" "state") "tower"))
    :t3                 "t3"
+   :nixbot-cli         "nixbot-cli"
    :poll               "2s"
    :agent-failure-wait "30m"})
 

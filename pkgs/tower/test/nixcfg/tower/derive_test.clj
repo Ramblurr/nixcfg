@@ -92,8 +92,13 @@
         t                 "2026-12-03T16:30:00Z"]
     {:id    "run-1" :status "running"
      :steps (vec (concat (for [s done] {:name s :status "succeeded" :startedAt t :completedAt t :artifacts []})
-                         [{:name r :status "running" :startedAt t :completedAt nil :artifacts ["build-538"]}]
+                         [{:name r :status "running" :startedAt t :completedAt nil :artifacts []}]
                          (for [s todo] {:name s :status "pending" :startedAt nil :completedAt nil :artifacts []})))}))
+
+(def ^:private links
+  {:nixbot  "https://ci.example.com/repos/github/o/fleet/builds/"
+   :public  "https://github.com/o/nixcfg/tree/"
+   :private "https://github.com/o/fleet/tree/"})
 
 (deftest landing-pipeline-mid-nixbot
   (let [sub {:id "s1" :by "claude" :state "landing" :runId "run-1" :attempts 1 :submittedAt "2026-12-03T16:29:00Z"
@@ -101,23 +106,39 @@
              :checks nil :public {:branch "feature" :count 1} :private nil}
         raw (-> calm
                 (update-in [:ledger :submissions] conj sub)
-                (assoc :land-run (land-run "nixbot")))
+                (assoc :land-run (land-run "nixbot") :links links
+                       :builds [{:number 539 :status "building" :branch "queue/other-1"}
+                                {:number 538 :status "building" :branch "queue/s1-1"}]))
         l   (derive/landing raw)]
     (is (= {:stages [["start" "ok"] ["rebase" "ok"] ["pin" "ok"] ["lint" "ok"] ["nixbot" "running"]
                      ["promote" "pending"]]
-            :build  {:n 538 :url "https://ci.outskirtslabs.com/repos/github/Ramblurr/nixcfg-private/builds/538"}
             :view   {:id "s1" :by "claude" :agent nil :state "landing" :since "2026-12-03T16:30:00Z"
-                     :branch "feature" :run "run-1" :attempt 1 :started "2026-12-03T16:30:00Z"}}
+                     :attempt 1 :started "2026-12-03T16:30:00Z"
+                     :build {:n 538 :url "https://ci.example.com/repos/github/o/fleet/builds/538"}
+                     :links [{:label "nixbot build #538" :url "https://ci.example.com/repos/github/o/fleet/builds/538"}
+                             {:label "queue/s1-1" :url "https://github.com/o/nixcfg/tree/queue/s1-1"}]}}
            {:stages (mapv (juxt :stage :status) (:stages l))
-            :build  (:build l)
-            :view   (dissoc l :stages :build)}))))
+            :view   (dissoc l :stages)}))))
+
+(deftest a-submission-links-its-queue-branch-until-nixbot-builds-it
+  (let [sub {:id "s1" :attempts 2 :public nil :private {:branch "feature" :count 1}}]
+    (is (= [[{:label "queue/s1-2" :url "https://github.com/o/fleet/tree/queue/s1-2"}]
+            [{:label "nixbot build #7" :url "https://ci.example.com/repos/github/o/fleet/builds/7"}
+             {:label "queue/s1-2" :url "https://github.com/o/fleet/tree/queue/s1-2"}]
+            [{:label "nixbot build #9" :url "https://ci.example.com/repos/github/o/fleet/builds/9"}
+             {:label "queue/s1-2" :url "https://github.com/o/fleet/tree/queue/s1-2"}]
+            []]
+           [(derive/submission-links {:links links :builds [{:number 5 :branch "queue/s1-1"}]} sub)
+            (derive/submission-links {:links links :builds [{:number 7 :branch "queue/s1-2"}]} sub)
+            (derive/submission-links {:links links} (assoc sub :checks {:kind "nixbot" :build 9}))
+            (derive/submission-links {} (assoc sub :checks {:kind "nixbot" :build 9}))]))))
 
 (deftest recorded-landing-mid-nixbot
   (let [l (derive/landing (fixtures/snapshot "landing"))]
-    (is (= {:id      "20261203-agents-global-rules" :branch "agents-global-rules" :attempt 1 :build nil
+    (is (= {:id      "20261203-agents-global-rules" :attempt 1 :build nil
             :stages  [["start" "ok"] ["rebase" "ok"] ["pin" "ok"] ["lint" "ok"] ["nixbot" "running"]
                       ["promote" "pending"]]}
-           (-> (select-keys l [:id :branch :attempt :build])
+           (-> (select-keys l [:id :attempt :build])
                (assoc :stages (mapv (juxt :stage :status) (:stages l))))))))
 
 (def ^:private log-lines

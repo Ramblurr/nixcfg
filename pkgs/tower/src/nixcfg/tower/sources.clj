@@ -32,7 +32,7 @@
 
 (def intervals
   "The least time between two reads of each source that has no change signal, in seconds."
-  {:sweeps 30 :nixbot 30 :boots 60 :agents 600})
+  {:sweeps 30 :nixbot 30 :builds 15 :boots 60 :agents 600})
 
 (defn- elapsed-ms [start] (quot (- (System/nanoTime) start) 1000000))
 
@@ -287,6 +287,24 @@
     (let [thread (:thread (json/parse-string out true))]
       {:id id :title (:title thread) :url (public-url (:link thread))})))
 
+(defn builds!
+  "Reads the newest nixbot builds of `repo` with `nixbot-cli`, newest first, each with the branch it
+  built."
+  [nixbot-cli repo]
+  (let [{:keys [exit out]} (shell! nixbot-cli ["builds" "-R" repo "--limit" "30" "--json"])]
+    (when-not (zero? exit) (throw (ex-info "nixbot builds read failed" {:exit exit})))
+    (let [items (:items (json/parse-string out true))]
+      (when-not (vector? items) (throw (ex-info "invalid nixbot builds" {})))
+      (mapv #(select-keys % [:number :status :branch]) items))))
+
+(defn links
+  "Returns the URL prefixes tower links builds and queue branches with, from settings `config`."
+  [{:keys [nixbot github]}]
+  (cond-> {}
+    (:url nixbot)     (assoc :nixbot (str (:url nixbot) "/repos/" (:repo nixbot) "/builds/"))
+    (:public github)  (assoc :public (str "https://github.com/" (:public github) "/tree/"))
+    (:private github) (assoc :private (str "https://github.com/" (:private github) "/tree/"))))
+
 (defn- alive? [pid] (fs/exists? (str "/proc/" pid)))
 
 (defn connects!
@@ -484,11 +502,11 @@
 (defn tick!
   "Reads every source due at `now` into `prev`, the raw reads of the last tick, and returns the new raw
   reads. A source that fails keeps its last value."
-  [prev {:keys [serve prometheus runtime-dir t3 read-timeout-ms tick-budget-ms]
+  [prev {:keys [serve prometheus runtime-dir t3 nixbot nixbot-cli read-timeout-ms tick-budget-ms]
          :or {read-timeout-ms timeout-ms tick-budget-ms 8000} :as config} now]
   (binding [*read-timeout-ms* read-timeout-ms
             *deadline* (+ (System/nanoTime) (* tick-budget-ms 1000000))]
-    (-> (assoc prev :at (str now))
+    (-> (assoc prev :at (str now) :links (links config))
         (read-source :connects #(connects! runtime-dir))
         (read-runner config now)
         (read-serve config)
@@ -499,5 +517,6 @@
         (when-current :serve :sweeps #(read-every % :sweeps now (fn [] (sweeps! serve 20))))
         (when-current :serve :nixbot #(read-every % :nixbot now (fn [] (nixbot! serve))))
         (cond-> prometheus (read-every :boots now #(boots! prometheus)))
+        (cond-> (:repo nixbot) (read-every :builds now #(builds! nixbot-cli (:repo nixbot))))
         (when-current :ledger :land-runs #(read-land-history % serve now))
         (read-agents t3 now))))

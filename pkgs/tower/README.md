@@ -71,13 +71,23 @@ on by default:
           :focus-marks-looked true}}  ; focus moves the "since you last looked" line
 ```
 
-`NO_COLOR=1 tower` draws without colour. Agent names and nixbot builds are
-links (OSC 8).
+Links need two more settings. With them, a submission's id links to its
+nixbot build, or to its queue branch on GitHub before nixbot starts one, and
+tower reads nixbot's builds with `nixbot-cli` every 15 s:
+
+```clojure
+{:nixbot-cli "nixbot-cli"                                         ; the default
+ :nixbot     {:url "https://ci.example.com" :repo "github/owner/fleet"}
+ :github     {:public "owner/nixcfg" :private "owner/fleet"}}
+```
+
+`NO_COLOR=1 tower` draws without colour. Agent names, submission ids, nixbot
+builds and URLs in reasons are links (OSC 8): ctrl-click them in Ghostty.
 
 ## How it fits together
 
 - `sources.clj` reads swamp serve, the land runner, git, the inventory,
-  Prometheus, T3 and the deploy connect files.
+  Prometheus, T3, nixbot's builds and the deploy connect files.
 - `derive.clj`, `rules.clj` and `events.clj` turn the reads into the state,
   the needs-you list and the event log. All three are pure.
 - `service.clj` polls every two seconds and pushes over server-sent events on

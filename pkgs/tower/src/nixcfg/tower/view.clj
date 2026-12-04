@@ -356,12 +356,21 @@
   (for [{:keys [label url]} links]
     (str (paint ctx :info "↗ ") (link ctx url (paint ctx :info (trunc label 60))))))
 
+(defn- agent-links [ctx agent]
+  (when (:url agent)
+    (links-lines ctx [{:label (str "t3: " (clean (or (:title agent) (:id agent)))) :url (:url agent)}])))
+
+(defn- linkify
+  "Returns text line `line` with each whole URL in it linked to itself."
+  [ctx line]
+  (str/replace line #"https?://[^\s…]+[^\s….,;:)]" #(link ctx % %)))
+
 (defn- needs-detail [ctx item]
   (detail-shell
    ctx (vec (concat [(paint ctx :dim (str (clean (:rule item)) " · since "
                                            (or (ago ctx (:since item)) "?")
                                            (when (:dismissable? item) " · d dismisses")))]
-                    (wrap (:why item) (- (:w ctx) 8))
+                    (map #(linkify ctx %) (wrap (:why item) (- (:w ctx) 8)))
                     (when (:command item) (command-lines ctx (:command item)))
                     (links-lines ctx (:links item))))))
 
@@ -389,7 +398,8 @@
                                      age       (or (short-age (human/instant (:since item)) (:now ctx)) "")]
                                  (concat [(str "  " (marker ctx ui :needs on?) " "
                                                (paint ctx :bad "✗ ")
-                                               (plain-bold ctx (field (:subject item) subject-w)) " "
+                                               (link ctx (:subject-url item)
+                                                     (plain-bold ctx (field (:subject item) subject-w))) " "
                                                (paint ctx nil (trunc (:why item)
                                                                          (max 0 (- (:w ctx) subject-w 10 (count age)))))
                                                (paint ctx :faint (str "  " age)))]
@@ -442,7 +452,7 @@
                                        (when (>= (:w ctx) 95) " ago")))
         stale-parts (vec (filter #(and (false? (get-in state [:sources % :ok?]))
                                        (not (contains? (set (concat core-sources [:runner :sweeps])) %)))
-                                 [:land-run :logs :main :git :inventory :boots :t3 :connects]))
+                                 [:land-run :logs :main :git :inventory :boots :t3 :connects :builds]))
         stale-text (when (seq stale-parts)
                      (paint ctx :grey (str "stale " (str/join " " (map name stale-parts)))))]
     [(str " " (str/join (paint ctx :faint (if (>= (:w ctx) 95) " · " "·"))
@@ -474,24 +484,16 @@
         on?    (= item sel)]
     (concat [(str "  " (marker ctx ui :now on?) " " (paint ctx :warn (spin ctx)) " "
                   (let [id (trunc (:id l) 34)]
-                    (link ctx (get-in l [:build :url]) (if on? (plain-bold ctx id) id)))
+                    (link ctx (:url (first (:links l))) (if on? (plain-bold ctx id) id)))
                   "  " by
                   (paint ctx :dim (str " · elapsed " (or (dur (human/instant (:started l)) (:now ctx)) "?")
                                        (when (and (:attempt l) (> (:attempt l) 1))
                                          (str " · attempt " (:attempt l))))))
              (str "      " (str/join (paint ctx :faint " › ") (map #(stage-text ctx % l) (:stages l))))]
             (when (detail-open? ui :now on?)
-              (detail-shell ctx (vec (concat [(paint ctx :dim (str "branch " (clean (:branch l))
-                                                                    " · run " (clean (:run l))
-                                                                    " · landing since "
-                                                                    (or (ago ctx (:started l)) "?")))]
-                                             (when (get-in l [:build :url])
-                                               (links-lines ctx [{:label (str "nixbot build #"
-                                                                               (get-in l [:build :n]))
-                                                                  :url   (get-in l [:build :url])}]))
-                                             (when (get-in l [:agent :url])
-                                               (links-lines ctx [{:label (str "t3: " (clean (get-in l [:agent :title])))
-                                                                  :url   (get-in l [:agent :url])}])))))))))
+              (detail-shell ctx (vec (concat [(paint ctx :dim (str "landing since " (or (ago ctx (:started l)) "?")))]
+                                             (links-lines ctx (:links l))
+                                             (agent-links ctx (:agent l)))))))))
 
 (defn- deploy-line [ctx line open?]
   (let [prefix (str "      " (paint ctx :faint "| ") (paint ctx :dim (str (field (:label line) 9) " ")))
@@ -520,9 +522,7 @@
                                                                               " · machine " (clean (:machine d))
                                                                               " · started "
                                                                               (or (ago ctx (:started d)) "?")))]
-                                                       (when (get-in d [:agent :url])
-                                                         (links-lines ctx [{:label (str "t3: " (clean (get-in d [:agent :title])))
-                                                                            :url   (get-in d [:agent :url])}])))))))))))
+                                                       (agent-links ctx (:agent d)))))))))))
 
 (defn- waiting-lines [ctx ui item sel]
   (let [w      (:data item)
@@ -530,15 +530,13 @@
         on?    (= item sel)]
     (concat [(str "  " (marker ctx ui :now on?) " " (paint ctx :faint "·") " "
                   (paint ctx :dim (str (clean (:state w)) " "))
-                  (trunc (:id w) 34) "  " by
+                  (link ctx (:url (first (:links w))) (trunc (:id w) 34)) "  " by
                   (paint ctx :faint (str "  " (or (ago ctx (:since w)) ""))))]
             (when (detail-open? ui :now on?)
-              (detail-shell ctx (vec (concat [(paint ctx :dim (str "branch " (clean (:branch w))
-                                                                    " · " (clean (:state w)) " since "
+              (detail-shell ctx (vec (concat [(paint ctx :dim (str (clean (:state w)) " since "
                                                                     (or (clock "HH:mm:ss" ui (human/instant (:since w))) "?")))]
-                                             (when (get-in w [:agent :url])
-                                               (links-lines ctx [{:label (str "t3: " (clean (get-in w [:agent :title])))
-                                                                  :url   (get-in w [:agent :url])}])))))))))
+                                             (links-lines ctx (:links w))
+                                             (agent-links ctx (:agent w)))))))))
 
 (defn- now-block [ctx state ui]
   (let [items (now-items state)
@@ -632,9 +630,7 @@
                                              (:more? behind) (str "at least ↓" (:n behind)
                                                                   " landings behind main")
                                              :else (str "↓" (:n behind) " landings behind main")))]
-                      (when (get-in last [:agent :url])
-                        (links-lines ctx [{:label (str "t3: " (clean (get-in last [:agent :title])))
-                                           :url   (get-in last [:agent :url])}])))))))
+                      (agent-links ctx (:agent last)))))))
 
 (defn fleet-columns
   "Returns `machines`, in screen order, as at most `cols` columns of the fewest rows that keep each host
@@ -673,7 +669,7 @@
 
 (defn- event-detail [ctx ui e]
   (detail-shell
-   ctx (vec (concat (wrap (str (:subject e) " — " (event-text ctx e)) (- (:w ctx) 8))
+   ctx (vec (concat (map #(linkify ctx %) (wrap (str (:subject e) " — " (event-text ctx e)) (- (:w ctx) 8)))
                     [(paint ctx :dim (str (or (clock "yyyy-MM-dd HH:mm:ss" ui (human/instant (:at e))) "?")
                                           " · " (clean (:kind e)) " · " (clean (:level e))
                                           (when (:by e) (str " · by " (first (agent-text ctx (:by e) (event-agent ctx e)))))))]
@@ -692,7 +688,7 @@
       (str (if selected? (str (marker ctx ui :events true) " ") "  ")
            (paint ctx :dim (or (clock "HH:mm:ss" ui (human/instant (:at row))) "??:??:??")) "  "
            (paint ctx kind-color (field (:kind row) 6) :bold (#{"fail" "warn"} (:level row))) " "
-           (field (:subject row) subject-w) " "
+           (link ctx (:subject-url row) (field (:subject row) subject-w)) " "
            (case (:level row)
              "fail" (paint ctx :bad (trunc text text-w) :bold true)
              "warn" (paint ctx :warn (trunc text text-w))
