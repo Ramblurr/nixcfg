@@ -112,7 +112,9 @@
   (let [run (when (= (:runId s) (get-in raw [:land-run :id])) (:land-run raw))]
     (when (and (= "landing" (:state s))
                (some #(and (str/starts-with? (str (:name %)) "push-candidate") (= "succeeded" (:status %)))
-                     (:steps run)))
+                     (:steps run))
+               (not-any? #(and (str/starts-with? (str (:name %)) "delete-candidate") (= "succeeded" (:status %)))
+                         (:steps run)))
       (some-> (get-in raw [:links (if (:public s) :public :private)]) (str (queue-branch s))))))
 
 (defn submission-links

@@ -686,7 +686,7 @@
                                           " · " (clean (:kind e)) " · " (clean (:level e))
                                           (when (:by e) (str " · by " (first (agent-text ctx (:by e) (event-agent ctx e)))))))]
                     (when (:command e) (command-lines ctx (:command e)))
-                    (links-lines ctx (concat (:links e) (subject-links ctx (:subject e))))))))
+                    (links-lines ctx (concat (:links e) (when (= "land" (:kind e)) (subject-links ctx (:subject e)))))))))
 
 (defn- event-line [ctx ui row selected?]
   (if (:divider row)
@@ -700,7 +700,8 @@
       (str (if selected? (str (marker ctx ui :events true) " ") "  ")
            (paint ctx :dim (or (clock "HH:mm:ss" ui (human/instant (:at row))) "??:??:??")) "  "
            (paint ctx kind-color (field (:kind row) 6) :bold (#{"fail" "warn"} (:level row))) " "
-           (subject-link ctx (:subject row) (field (:subject row) subject-w)) " "
+           (cond->> (field (:subject row) subject-w)
+             (= "land" (:kind row)) (subject-link ctx (:subject row))) " "
            (case (:level row)
              "fail" (paint ctx :bad (trunc text text-w) :bold true)
              "warn" (paint ctx :warn (trunc text text-w))
