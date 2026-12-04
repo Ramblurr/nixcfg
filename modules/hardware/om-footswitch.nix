@@ -1,6 +1,7 @@
 {
   config,
   lib,
+  pkgs,
   ...
 }:
 with lib;
@@ -29,12 +30,7 @@ in
   };
 
   config = mkIf cfg.enable {
-    services.keyd = {
-      keyboards.om-footswitch = {
-        ids = [ "33a2:0218" ];
-        settings.main."${cfg.keys.right}" = "C-c";
-      };
-    };
+    environment.systemPackages = [ pkgs.footswitch-right ];
 
     services.udev.extraRules = ''
       # OM Digital Solutions HID FootSwitch RS Series (33a2:0218)

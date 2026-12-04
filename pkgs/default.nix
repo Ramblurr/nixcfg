@@ -14,6 +14,7 @@ inputs: [
       };
       cast-pick = prev.callPackage ./cast-pick/package.nix { };
       fleet-explorer = prev.callPackage ./fleet-explorer/package.nix { };
+      footswitch-right = prev.callPackage ./footswitch-right/package.nix { };
       motd = prev.callPackage ./motd/package.nix { };
       neogrok = prev.callPackage ./neogrok/package.nix { };
       code-search-mcp = prev.callPackage ./code-search-mcp/package.nix {
