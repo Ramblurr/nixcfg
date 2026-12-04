@@ -201,6 +201,8 @@ binds {
     Mod+Ctrl+R { reset-window-height; }
     Mod+Alt+R hotkey-overlay-title="Cycle Window Through Cast Sizes" { spawn "cast-pick" "--cycle"; }
     Mod+Alt+Shift+R hotkey-overlay-title="Cycle Window Through Cast Sizes Backwards" { spawn "cast-pick" "--cycle-back"; }
+    Mod+Alt+C hotkey-overlay-title="Click a Window to Cast" { spawn "cast-pick"; }
+    Mod+Alt+Shift+C hotkey-overlay-title="Stop Casting a Window" { spawn "cast-pick" "--clear"; }
     Mod+F { maximize-column; }
     Mod+Shift+F { fullscreen-window; }
 
