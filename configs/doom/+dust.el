@@ -112,3 +112,25 @@ use a rebuilt grammar."
 ;; Loaded from the checkout, so the package's own autoloads are not generated.
 (with-eval-after-load 'dust-mode
   (dust-install-doom-keybindings))
+
+;; Symex in DUST. Symex navigates DUST with its tree-sitter parser, which
+;; keeps a muted \(form) whole; its Lisp primitives would split it. So
+;; dust-mode stays out of `symex-lisp-modes' and only gets the parts below.
+
+;; Paired brackets as in Clojure: `symex-lisp-mode' binds ( [ { " to paredit.
+(add-hook 'dust-mode-hook #'symex-lisp-mode)
+
+;; Paredit leaves \( alone to protect a character literal. DUST has none:
+;; \( starts a muted form.
+(define-advice paredit-in-char-p (:around (orig &rest args) dust)
+  (and (not (derived-mode-p 'dust-mode)) (apply orig args)))
+
+;; Symex's evaluate keys run the DUST REPL commands.
+(with-eval-after-load 'symex-interface
+  (symex-interface-extend
+   '(dust-mode)
+   (list :eval #'dust-eval-last-form
+         :eval-definition #'dust-eval-outermost-form
+         :eval-print #'dust-eval-last-form-to-comment
+         :repl #'dust-switch-to-repl
+         :run #'dust-eval-buffer)))
