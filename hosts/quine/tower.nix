@@ -11,7 +11,10 @@ in
   myhm = hm: {
     home.packages = [ pkgs.tower ];
     xdg.configFile."tower/config.edn".text = ''
-      {:t3 "${hm.config.home.profileDirectory}/bin/t3"}
+      {:t3         "${hm.config.home.profileDirectory}/bin/t3"
+       :nixbot-cli "${lib.getExe pkgs.nixbot-cli}"
+       :nixbot     {:url "https://ci.${domain.work}" :repo "github/Ramblurr/nixcfg-private"}
+       :github     {:public "Ramblurr/nixcfg" :private "Ramblurr/nixcfg-private"}}
     '';
     systemd.user.services.tower = {
       Unit = {
