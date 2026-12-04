@@ -113,6 +113,9 @@ use a rebuilt grammar."
 (with-eval-after-load 'dust-mode
   (dust-install-doom-keybindings))
 
+;; Show #builtin "join" results as join.
+(setq dust-bare-builtins t)
+
 ;; Symex in DUST. Symex navigates DUST with its tree-sitter parser, which
 ;; keeps a muted \(form) whole; its Lisp primitives would split it. So
 ;; dust-mode stays out of `symex-lisp-modes' and only gets the parts below.
