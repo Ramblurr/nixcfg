@@ -25,7 +25,7 @@ binds {
     // XF86AudioPrev hotkey-overlay-title="Toggle Voice Transcribe" { spawn-sh "pkill -USR2 -n handy"; }
     // XF86AudioPrev hotkey-overlay-title="Toggle Voice Transcribe" { spawn-sh "voxtype record toggle"; }
     // Right foot pedal (modules/hardware/om-footswitch.nix): eval in Emacs, Ctrl+C elsewhere.
-    F14 hotkey-overlay-title=null { spawn "footswitch-right"; }
+    XF86Launch5 hotkey-overlay-title=null { spawn "footswitch-right"; }
 
     // Use spawn-sh to run a shell command. Do this if you need pipes, multiple commands, etc.
     // Note: the entire command goes as a single argument. It's passed verbatim to `sh -c`.
