@@ -321,16 +321,6 @@ in
           cudaSupport = true;
           environmentFile = "${credentialDir}/voxtype.env";
           credentialUnits = [ credentialUnit ];
-          extraArgs = [
-            "--engine"
-            "whisper"
-            "--whisper-mode"
-            "remote"
-            "--remote-endpoint"
-            "https://api.mistral.ai"
-            "--remote-model"
-            "voxtral-mini-transcribe-3-0"
-          ];
         };
         #handy.enable = true;
         #handy.autostart.enable = true;
@@ -617,10 +607,11 @@ in
           set -eu
           read=${lib.getExe config.modules.dev.llms.onepasswordConnect.package}
           mistral=$($read op://LLM/Mistral-quine/credential)
+          elevenlabs=$($read op://LLM/ElevenLabs-quine/credential)
           hass=$($read op://home-ops-prod/vmxwbsjwa6ziohzyg63xfbveai/credential)
           mqtt=$($read op://home-ops-prod/ln3ygj3s5aeexoma6trqfdgbkq/password)
           ${pkgs.coreutils}/bin/mkdir -p ${credentialDir}
-          printf 'VOXTYPE_WHISPER_API_KEY=%s\n' "$mistral" > ${credentialDir}/voxtype.env
+          printf 'VOXTYPE_WHISPER_API_KEY=%s\nELEVENLABS_API_KEY=%s\n' "$mistral" "$elevenlabs" > ${credentialDir}/voxtype.env
           printf 'HASS_TOKEN=%s\nHASS_DEVICE_NAME=quine\n' "$hass" > ${credentialDir}/hacompanion.env
           printf '%s' "$mqtt" > ${credentialDir}/homeassistant-mqtt-password
           ${lib.concatStrings (
