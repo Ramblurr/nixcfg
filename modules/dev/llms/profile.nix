@@ -171,6 +171,8 @@ let
     storageCleanup = {
       worktreeAfterDays = 90;
       worktreeOnMerge = true;
+      worktreeOnDelete = true;
+      worktreeUnchanged = true;
     };
     projectSettingsFolded = true;
     idleCompaction = "onReturn";
