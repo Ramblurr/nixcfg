@@ -74,12 +74,15 @@ in
           package
         ]
         ++ lib.optional cfg.desktop.enable (pkgs.t3code-desktop.override { t3code = package; });
-        home.sessionVariables.T3CODE_HOME = t3Home;
+        home.sessionVariables = {
+          T3CODE_HOME = t3Home;
+          T3CODE_TELEMETRY_ENABLED = "false";
+        };
 
         xdg.desktopEntries.t3code = lib.mkIf cfg.desktop.enable {
           name = "T3 Code";
           comment = "Control surface for coding agents";
-          exec = ''${pkgs.coreutils}/bin/env "T3CODE_HOME=${hm.config.xdg.configHome}/t3-desktop" ${package.desktop}/bin/t3code-desktop %U'';
+          exec = ''${pkgs.coreutils}/bin/env "T3CODE_HOME=${hm.config.xdg.configHome}/t3-desktop" T3CODE_TELEMETRY_ENABLED=false ${package.desktop}/bin/t3code-desktop %U'';
           icon = "t3code";
           categories = [ "Development" ];
           settings.StartupWMClass = "t3code";
@@ -117,6 +120,7 @@ in
               ) " --tailscale-serve --tailscale-serve-port ${toString cfg.tailscaleServePort}";
             Environment = [
               "T3CODE_HOME=${t3Home}"
+              "T3CODE_TELEMETRY_ENABLED=false"
             ]
             ++
               lib.optional (cfg.tailscaleServePort != null)
