@@ -169,6 +169,7 @@ let
   t3Settings = {
     enableProviderUpdateChecks = false;
     storageCleanup = {
+      worktreeKeepWhen = "any-local-files";
       worktreeAfterDays = 90;
       worktreeOnMerge = true;
       worktreeOnDelete = true;
