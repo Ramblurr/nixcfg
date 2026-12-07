@@ -6,6 +6,38 @@
 }:
 let
   llmProxyHost = lib.removePrefix "https://" config.modules.dev.llms.proxy.url;
+  socatForward =
+    {
+      description,
+      from,
+      to,
+      extraFamilies ? [ ],
+    }:
+    {
+      inherit description;
+      wants = [ "network-online.target" ];
+      after = [
+        "network-online.target"
+        "tailscaled.service"
+      ];
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        ExecStart = "${lib.getExe pkgs.socat} ${from} ${to}";
+        DynamicUser = true;
+        Restart = "always";
+        RestartSec = 5;
+        RestrictAddressFamilies = [
+          "AF_VSOCK"
+          "AF_INET"
+        ]
+        ++ extraFamilies;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        NoNewPrivileges = true;
+        CapabilityBoundingSet = "";
+      };
+    };
   localZfsStorageXml = pkgs.writeText "zfs-local.xml" ''
     <pool type='zfs'>
       <name>zfs-local</name>
@@ -80,36 +112,23 @@ in
 
   boot.kernelModules = [ "vfio-pci" ];
 
-  systemd.services.work-vm-llm-proxy = {
-    description = "Work VM (vsock CID 3) plain HTTP on vsock 8317 to the LLM proxy over TLS";
-    wants = [ "network-online.target" ];
-    after = [
-      "network-online.target"
-      "tailscaled.service"
-    ];
-    wantedBy = [ "multi-user.target" ];
-    serviceConfig = {
-      ExecStart = lib.concatStringsSep " " [
-        (lib.getExe pkgs.socat)
-        "VSOCK-LISTEN:8317,reuseaddr,fork"
-        "OPENSSL:${llmProxyHost}:443,verify=1,cafile=/etc/ssl/certs/ca-certificates.crt"
-      ];
-      DynamicUser = true;
-      Restart = "always";
-      RestartSec = 5;
-      RestrictAddressFamilies = [
-        "AF_VSOCK"
-        "AF_INET"
+  systemd.services = lib.mapAttrs (_: socatForward) {
+    work-vm-llm-proxy = {
+      description = "Work VM (vsock CID 3) plain HTTP on vsock 8317 to the LLM proxy over TLS";
+      from = "VSOCK-LISTEN:8317,reuseaddr,fork";
+      to = "OPENSSL:${llmProxyHost}:443,verify=1,cafile=/etc/ssl/certs/ca-certificates.crt";
+      extraFamilies = [
         "AF_INET6"
         "AF_UNIX"
       ];
-      ProtectSystem = "strict";
-      ProtectHome = true;
-      PrivateTmp = true;
-      NoNewPrivileges = true;
-      CapabilityBoundingSet = "";
+    };
+    work-vm-t3 = {
+      description = "Quine loopback port 3783 to the work VM's T3 server over vsock";
+      from = "TCP-LISTEN:3783,bind=127.0.0.1,reuseaddr,fork";
+      to = "VSOCK-CONNECT:3:3773";
     };
   };
+
   #services.nfs.server.enable = true;
 
   # Add firewall exception for VirtualBox provider
