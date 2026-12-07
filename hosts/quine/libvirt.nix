@@ -112,22 +112,43 @@ in
 
   boot.kernelModules = [ "vfio-pci" ];
 
-  systemd.services = lib.mapAttrs (_: socatForward) {
-    work-vm-llm-proxy = {
-      description = "Work VM (vsock CID 3) plain HTTP on vsock 8317 to the LLM proxy over TLS";
-      from = "VSOCK-LISTEN:8317,reuseaddr,fork";
-      to = "OPENSSL:${llmProxyHost}:443,verify=1,cafile=/etc/ssl/certs/ca-certificates.crt";
-      extraFamilies = [
-        "AF_INET6"
-        "AF_UNIX"
-      ];
+  systemd.services =
+    lib.mapAttrs (_: socatForward) {
+      work-vm-llm-proxy = {
+        description = "Work VM (vsock CID 3) plain HTTP on vsock 8317 to the LLM proxy over TLS";
+        from = "VSOCK-LISTEN:8317,reuseaddr,fork";
+        to = "OPENSSL:${llmProxyHost}:443,verify=1,cafile=/etc/ssl/certs/ca-certificates.crt";
+        extraFamilies = [
+          "AF_INET6"
+          "AF_UNIX"
+        ];
+      };
+      work-vm-t3 = {
+        description = "Quine loopback port 3783 to the work VM's T3 server over vsock";
+        from = "TCP-LISTEN:3783,bind=127.0.0.1,reuseaddr,fork";
+        to = "VSOCK-CONNECT:3:3773";
+      };
+    }
+    // {
+      work-vm-t3-serve = {
+        description = "Tailscale Serve HTTPS 8445 for the work VM's T3 server; T3 rejects loopback addresses for remote environments";
+        wants = [ "tailscaled.service" ];
+        after = [
+          "tailscaled.service"
+          "work-vm-t3.service"
+        ];
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStartPre = "${lib.getExe config.services.tailscale.package} wait --timeout=5m";
+          ExecStart = "${lib.getExe config.services.tailscale.package} serve --bg --https=8445 http://127.0.0.1:3783";
+          ExecStop = "${lib.getExe config.services.tailscale.package} serve --https=8445 off";
+          Restart = "on-failure";
+          RestartSec = "30s";
+        };
+      };
     };
-    work-vm-t3 = {
-      description = "Quine loopback port 3783 to the work VM's T3 server over vsock";
-      from = "TCP-LISTEN:3783,bind=127.0.0.1,reuseaddr,fork";
-      to = "VSOCK-CONNECT:3:3773";
-    };
-  };
 
   #services.nfs.server.enable = true;
 
