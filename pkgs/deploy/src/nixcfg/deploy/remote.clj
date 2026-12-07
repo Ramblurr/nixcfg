@@ -251,11 +251,14 @@
 
 (defn- nix-ssh!
   "Returns the `ssh` that Nix runs over `conn`, written once into its control directory. Nix runs
-  `ssh HOST -x NIX_SSHOPTS -oPermitLocalCommand=yes -oLocalCommand='echo started' -S none -- CMD` and
-  waits for `started`. `-S none` would turn off the control connection the run shares, so that SSH
-  would have to authenticate again, and through a control connection SSH runs no LocalCommand. This
-  `ssh` goes only through the control connection (ControlMaster no, no ProxyCommand, so it opens
-  none), drops `-S none` and the LocalCommand, and says `started` itself. Some Nix versions skip
+  `ssh HOST -x NIX_SSHOPTS -oPermitLocalCommand=yes -oLocalCommand='echo started' -S PATH -- CMD`
+  and waits for `started`. `PATH` is `none` for an `ssh://` store; for an `ssh-ng://` store Nix first
+  starts its own master, `ssh HOST -M -N ... -S PATH`, and every session then names that master's
+  socket. Any `-S` replaces the control path of the connection the run shares, so that SSH would
+  have to authenticate again, and through a control connection SSH runs no LocalCommand. This `ssh`
+  goes only through the shared connection (ControlMaster no, no ProxyCommand, so it opens none),
+  drops every `-S` and the LocalCommand, and says `started` itself. Nix's own master would only
+  duplicate the shared connection, so for `-M` it says `started` and exits. Some Nix versions skip
   waiting for `started` when `ssh -O check` succeeds, so it answers that check no, and every version
   waits."
   [conn]
@@ -265,21 +268,22 @@
       (fs/create-dirs dir)
       (spit (str file)
             (str "#!/bin/sh\n"
-                 "first=1 drop= started= prev=\n"
+                 "first=1 drop= started= prev= master=\n"
                  "for a in \"$@\"; do\n"
                  "  if [ \"$prev $a\" = '-O check' ]; then exit 255; fi\n"
                  "  prev=$a\n"
                  "  if [ -n \"$first\" ]; then set -- -o ControlMaster=no -o ProxyCommand=false; first=; fi\n"
-                 "  if [ -n \"$drop\" ]; then drop=; [ \"$a\" = none ] && continue; set -- \"$@\" -S; fi\n"
+                 "  if [ -n \"$drop\" ]; then drop=; continue; fi\n"
                  "  case \"$a\" in\n"
                  "    -S) drop=1; continue;;\n"
+                 "    -M) master=1; continue;;\n"
                  "    -oPermitLocalCommand=yes) continue;;\n"
                  "    '-oLocalCommand=echo started') started=1; continue;;\n"
                  "  esac\n"
                  "  set -- \"$@\" \"$a\"\n"
                  "done\n"
-                 "if [ -n \"$drop\" ]; then set -- \"$@\" -S; fi\n"
                  "if [ -n \"$started\" ]; then echo started; fi\n"
+                 "if [ -n \"$master\" ]; then exit 0; fi\n"
                  "exec " (quote-arg (str (fs/which "ssh"))) " \"$@\"\n"))
       (fs/set-posix-file-permissions file "rwx------"))
     (str file)))

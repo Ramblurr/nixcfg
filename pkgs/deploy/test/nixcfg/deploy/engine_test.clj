@@ -110,9 +110,19 @@
                 "-o" "ControlPath=/x/cm-%C" "--" "nix-store" "--serve"]
                (str/split-lines out))
             "says started, goes only through the control connection, and drops -S none and the LocalCommand")
-        (is (= ["-o" "ControlMaster=no" "-o" "ProxyCommand=false" "h" "-S" "/other" "true"]
+        (is (= ["started" "-o" "ControlMaster=no" "-o" "ProxyCommand=false" "root@m" "-x"
+                "-o" "ControlPath=/x/cm-%C" "--" "nix-daemon" "--stdio"]
+               (str/split-lines (:out (p/shell {:out :string} wrapper "root@m" "-x" "-o" "ControlPath=/x/cm-%C"
+                                               "-oPermitLocalCommand=yes" "-oLocalCommand=echo started"
+                                               "-S" "/tmp/nix-1/ssh.sock" "--" "nix-daemon" "--stdio"))))
+            "drops the ssh-ng master's socket, so the session goes through the shared connection")
+        (is (= ["-o" "ControlMaster=no" "-o" "ProxyCommand=false" "h" "true"]
                (str/split-lines (:out (p/shell {:out :string} wrapper "h" "-S" "/other" "true"))))
-            "keeps another -S and says nothing without the LocalCommand")
+            "drops any -S and says nothing without the LocalCommand")
+        (let [master (p/shell {:continue true :out :string} wrapper "root@m" "-M" "-N" "-oControlPersist=no"
+                              "-oPermitLocalCommand=yes" "-oLocalCommand=echo started" "-S" "/tmp/nix-1/ssh.sock")]
+          (is (= [0 ["started"]] [(:exit master) (str/split-lines (:out master))])
+              "answers Nix's own master with started and starts no SSH"))
         (is (= 255 (:exit (p/shell {:continue true :out :string} wrapper "-O" "check" "root@m")))
             "answers Nix's master check no, so that Nix waits for started"))
       (finally (fs/delete-tree dir)))))
