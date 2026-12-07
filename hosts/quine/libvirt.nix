@@ -1,8 +1,11 @@
 {
+  config,
+  lib,
   pkgs,
   ...
 }:
 let
+  llmProxyHost = lib.removePrefix "https://" config.modules.dev.llms.proxy.url;
   localZfsStorageXml = pkgs.writeText "zfs-local.xml" ''
     <pool type='zfs'>
       <name>zfs-local</name>
@@ -76,6 +79,37 @@ in
   };
 
   boot.kernelModules = [ "vfio-pci" ];
+
+  systemd.services.work-vm-llm-proxy = {
+    description = "Work VM (vsock CID 3) plain HTTP on vsock 8317 to the LLM proxy over TLS";
+    wants = [ "network-online.target" ];
+    after = [
+      "network-online.target"
+      "tailscaled.service"
+    ];
+    wantedBy = [ "multi-user.target" ];
+    serviceConfig = {
+      ExecStart = lib.concatStringsSep " " [
+        (lib.getExe pkgs.socat)
+        "VSOCK-LISTEN:8317,reuseaddr,fork"
+        "OPENSSL:${llmProxyHost}:443,verify=1,cafile=/etc/ssl/certs/ca-certificates.crt"
+      ];
+      DynamicUser = true;
+      Restart = "always";
+      RestartSec = 5;
+      RestrictAddressFamilies = [
+        "AF_VSOCK"
+        "AF_INET"
+        "AF_INET6"
+        "AF_UNIX"
+      ];
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      PrivateTmp = true;
+      NoNewPrivileges = true;
+      CapabilityBoundingSet = "";
+    };
+  };
   #services.nfs.server.enable = true;
 
   # Add firewall exception for VirtualBox provider
