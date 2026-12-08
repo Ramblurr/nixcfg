@@ -32,7 +32,7 @@
                 com.datomic/dev.datafy        {:git/sha "02f8520"
                                                :git/tag "v0.1"
                                                :git/url "https://github.com/Datomic/dev.datafy.git"}
-                etaoin/etaoin                 {:mvn/version "1.1.43"}
+                etaoin/etaoin                 {:mvn/version "1.1.44"}
                 my/dev-repl                   {:git/sha "18ab64bec161618ca6d4f3d3ac432b42467dcf6a"
                                                :git/url "https://github.com/Ramblurr/clojure-dev-repl.git"}}
    :main-opts  ["-m" "ol.dev.repl"]}
