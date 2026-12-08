@@ -612,8 +612,7 @@ in
       wantedBy = [ "timers.target" ];
       unitConfig.ConditionUser = name;
       timerConfig = {
-        OnBootSec = "1min";
-        OnUnitActiveSec = "15min";
+        OnCalendar = "*:0/15";
         Persistent = true;
       };
     };

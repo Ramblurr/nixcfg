@@ -190,6 +190,12 @@ assert lib.assertMsg (
   && !(bareHost.networking.nftables.tables ? moot-nodes)
   && !(bareHost.boot.kernel.sysctl ? "net.ipv4.conf.all.forwarding")
 ) "a host without node records keeps its firewall and sysctls";
+assert lib.assertMsg (
+  cfg.systemd.user.timers.harness-plugins-sync.timerConfig == {
+    OnCalendar = "*:0/15";
+    Persistent = true;
+  }
+) "the plugin sync timer fires on wall-clock time, not boot-relative monotonic time";
 pkgs.testers.runNixOSTest {
   name = "moot-wright";
   node.specialArgs = { inherit inputs; };
@@ -587,6 +593,18 @@ pkgs.testers.runNixOSTest {
         for want in [":discover-t3 true", ":peers []", '"harness-plugins" {:url']:
             assert want in edn, edn
         wright("systemctl --user is-active harness-plugins-sync.timer")
+        timer = dict(
+            line.split("=", 1)
+            for line in wright(
+                "systemctl --user show -p SubState -p Persistent -p TimersCalendar -p NextElapseUSecRealtime harness-plugins-sync.timer"
+            ).splitlines()
+            if "=" in line
+        )
+        assert timer["Persistent"] == "yes", timer
+        assert "OnCalendar=*-*-* *:00/15:00" in timer.get("TimersCalendar", ""), timer
+        assert timer["SubState"] in {"waiting", "running"}, timer
+        if timer["SubState"] == "waiting":
+            assert timer.get("NextElapseUSecRealtime"), timer
 
     with subtest("managed settings merge over the wright's own"):
         t3_path = f"{home}/.t3/userdata/settings.json"

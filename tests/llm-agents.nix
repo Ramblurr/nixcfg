@@ -293,6 +293,12 @@ assert lib.hasInfix "Verify remembered technical facts"
   memoryHm.home.file."/home/test/.config/pi/agent/AGENTS.md".text;
 assert memoryHm.xdg.configFile ? "claude/skills/hindsight-coding-agent";
 assert memory.config.environment.etc ? "codex/skills/hindsight-coding-agent";
+assert
+  profileHm.systemd.user.timers.harness-plugins-sync.Timer == {
+    OnCalendar = "*:0/15";
+    Persistent = true;
+  };
+assert !(profileHm.systemd.user.services.harness-plugins-sync.Unit ? After);
 pkgs.runCommand "llm-agents-test"
   {
     nativeBuildInputs = [

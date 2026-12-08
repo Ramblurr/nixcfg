@@ -214,10 +214,10 @@ in
         default = true;
         description = "Run `harness-plugins-sync sync` periodically via a systemd user timer.";
       };
-      interval = lib.mkOption {
+      calendar = lib.mkOption {
         type = lib.types.str;
-        default = "15min";
-        description = "Systemd timer interval between automatic sync runs.";
+        default = "*:0/15";
+        description = "Systemd OnCalendar schedule for automatic sync runs.";
       };
     };
   };
@@ -244,7 +244,6 @@ in
       systemd.user.services.harness-plugins-sync = lib.mkIf syncCfg.timer.enable {
         Unit = {
           Description = "Sync agent plugin packs and update harness bindings";
-          After = [ "network-online.target" ];
         };
         Service = {
           Type = "oneshot";
@@ -257,8 +256,7 @@ in
           Description = "Periodically sync agent plugin packs";
         };
         Timer = {
-          OnBootSec = "1min";
-          OnUnitActiveSec = syncCfg.timer.interval;
+          OnCalendar = syncCfg.timer.calendar;
           Persistent = true;
         };
         Install.WantedBy = [ "timers.target" ];
