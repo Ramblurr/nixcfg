@@ -119,7 +119,47 @@
   ;; Show me projects in LIFO order
   (setq projectile-sort-order 'recently-active)
   ;;(add-to-list 'projectile-globally-ignored-directories ".ccls-cache")
-  )
+
+  ;; Projectile walks the search path in Elisp, which takes ages over a few
+  ;; thousand repos. bfs finds the same git repos in well under a second.
+  (advice-add #'projectile-discover-projects-in-search-path
+              :override #'my/projectile-discover-projects)
+
+  ;; Projectile resolves the true name of every known project on each switch
+  ;; to apply the ignore rules, which it already applied when adding them.
+  (advice-add #'projectile-relevant-known-projects :around
+              (lambda (fn)
+                (let (projectile-ignored-projects projectile-ignored-project-function)
+                  (funcall fn)))
+              '((name . my/projectile-skip-ignore-check))))
+
+(defun my/projectile-discover-projects ()
+  "Add every git repo under `projectile-project-search-path' to the known projects."
+  (interactive)
+  (unless projectile-known-projects
+    (projectile-load-known-projects))
+  (let ((before (length projectile-known-projects))
+        found)
+    (pcase-dolist (`(,dir . ,depth) projectile-project-search-path)
+      (dolist (git (ignore-errors
+                     (process-lines "bfs" "-L" (expand-file-name dir)
+                                    "-maxdepth" (number-to-string (1+ depth))
+                                    "-name" ".git" "-type" "d"
+                                    "-exclude" "-name" "node_modules"
+                                    "-exclude" "-name" "vendor"
+                                    "-exclude" "-name" "dist"
+                                    "-exclude" "-name" "build"
+                                    "-exclude" "-name" "target"
+                                    "-exclude" "-name" ".cache"
+                                    "-exclude" "-name" ".direnv")))
+        (push (abbreviate-file-name (file-name-directory git)) found)))
+    (setq projectile-known-projects
+          (seq-uniq (append projectile-known-projects (nreverse found))))
+    (projectile-merge-known-projects)
+    (message "Discovered %d new projects"
+             (- (length projectile-known-projects) before))))
+
+(map! :leader "p D" #'my/projectile-discover-projects)
 
 
 ;; ensure identically named files are shown in the buffer switcher with a directory disambiguation
