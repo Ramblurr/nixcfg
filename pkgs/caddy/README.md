@@ -51,7 +51,7 @@ pins; change only the version(s) you intend to update:
 ```sh
 go get github.com/caddyserver/caddy/v2@v2.11.9 \
   github.com/caddy-dns/desec@v1.1.0 \
-  github.com/greenpau/caddy-security@v1.6.2
+  github.com/greenpau/caddy-security@v1.8.1
 go mod tidy
 go mod verify
 ```
