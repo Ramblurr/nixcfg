@@ -6,19 +6,19 @@
 
 buildNpmPackage (_finalAttrs: {
   pname = "pi-lens";
-  version = "4.5.3";
+  version = "4.6.0";
 
   # The npm release includes compiled code and grammars; no prepare script needed.
   src = fetchurl {
-    url = "https://registry.npmjs.org/pi-lens/-/pi-lens-4.5.3.tgz";
-    hash = "sha256-VIkbKzh7zuqqSnUdbsq1HJdC/Z8xEFPsj3+DUym8q70=";
+    url = "https://registry.npmjs.org/pi-lens/-/pi-lens-4.6.0.tgz";
+    hash = "sha256-mASuQ4wfFwiNsS5sGYaV334JsYELGEFUUOhbLLh944s=";
   };
   sourceRoot = "package";
 
   postPatch = ''
     cp ${./package-lock.json} package-lock.json
   '';
-  npmDepsHash = "sha256-6meDMNVGIeRBOCdkZqg3n0jkAo7jDwgVBeOl3gK+57k=";
+  npmDepsHash = "sha256-24kihG2RKNV5ZtEgHIFKECGg+ZfKcnXwlZn6xoc6wY0=";
   npmDepsFetcherVersion = 2;
   npmFlags = [ "--legacy-peer-deps" ];
   npmInstallFlags = [
