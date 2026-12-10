@@ -150,7 +150,7 @@ let
 in
 python3Packages.buildPythonPackage rec {
   pname = "linux-voice-assistant";
-  version = "1.1.18";
+  version = "2.2.1";
   pyproject = true;
 
   disabled = python3Packages.pythonOlder "3.11";
@@ -159,7 +159,7 @@ python3Packages.buildPythonPackage rec {
     owner = "OHF-Voice";
     repo = "linux-voice-assistant";
     rev = "v${version}";
-    hash = "sha256-QFg0mWZB6o/19fSaRfdfCF82Or7fWHK6m5DWwqdIYBc=";
+    hash = "sha256-bj3Wzh9IM/XZHsvk80YXMjmf0FGFK0j99KJ/oniWrVw=";
   };
 
   # Upstream output-only mode still imports SoundCard and opens a microphone.
