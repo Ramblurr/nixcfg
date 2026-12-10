@@ -33,7 +33,10 @@ The scenarios are `calm`, `needs-you`, `fake-down-serve` and `nixbot-old`.
 
 - `tab` and `shift+tab` move between NEEDS YOU, IN FLIGHT, FLEET and EVENTS.
   Sections with nothing in them are skipped.
-- `j` and `k`, the arrows, and `PgUp` and `PgDn` move the selection.
+- `j` and `k`, the arrows, `PgUp`/`PgDn`, and the mouse wheel (in EVENTS) move
+  the selection. Clicking any item selects it; clicking the selected item
+  toggles its detail. Clicking the EVENTS filter or paused badge cycles the
+  filter or resumes the tail.
 - `enter` opens the selected item's detail: the reason in full, the command,
   links and live deploy lines. With the detail open, moving the selection
   shows the next item's detail. With it closed, moving opens nothing. `esc`
@@ -95,11 +98,9 @@ builds and URLs in reasons are links (OSC 8): ctrl-click them in Ghostty.
   appends, and an `event: ping` every 15 s with the sources' ages.
   `POST /looked` and `POST /dismiss` are its only writes. They take JSON
   (`Content-Type: application/json`) from a local origin.
-- `view.clj` is the pure render, `(render state events ui now)`.
-- `tui.clj` is the charm program: the stream client, the keys and the
-  terminal effects.
+- `view.clj` is the pure Bramble hiccup view, `(view db)`.
+- `tui.clj` is the Briar app: the SSE stream reader, keymaps, mouse actions,
+  and terminal effects.
 
-The tests run in the `tower` flake check. Golden renders of every fake
-scenario at 120x40 and 80x24 live in `test/golden/`. Regenerate them by
-running the view tests with `TOWER_UPDATE_GOLDEN=1`, and read the diff
-before committing it.
+The tests run in the `tower` flake check, including headless OpenTUI driver
+tests through `ol.briar.test/with-driver`.

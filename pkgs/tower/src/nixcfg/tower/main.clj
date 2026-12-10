@@ -11,7 +11,7 @@
   (:import
    [java.time Instant]))
 
-(def version "0.1.0")
+(def version "0.2.0")
 
 (def usage
   "Usage: tower [COMMAND] [OPTIONS]

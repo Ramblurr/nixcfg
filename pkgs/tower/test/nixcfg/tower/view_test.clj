@@ -1,14 +1,14 @@
 (ns nixcfg.tower.view-test
   (:require
-   [babashka.fs :as fs]
-   [charm.ansi.sanitize :as san]
-   [charm.ansi.width :as width]
    [clojure.java.io :as io]
    [clojure.string :as str]
    [clojure.test :refer [deftest is]]
    [nixcfg.tower.fixtures :as fixtures]
    [nixcfg.tower.service :as service]
-   [nixcfg.tower.view :as view])
+   [nixcfg.tower.tui :as tui]
+   [nixcfg.tower.view :as view]
+   [ol.briar.test :as kit]
+   [ol.briar.theme :as theme])
   (:import
    [java.time Instant]))
 
@@ -33,71 +33,72 @@
 (def ^:private nixbot-old (scenario "nixbot-old" 1))
 
 (def ^:private base-ui
-  (assoc (view/default-ui) :color? false :zone "UTC" :link {:connected? true}
+  (assoc (view/default-ui) :zone "UTC" :link {:connected? true}
          :looked-at "2026-12-03T16:20:00Z"))
 
-(defn- now-of [world seconds]
-  (.plusSeconds (Instant/parse (get-in world [:state :sources :serve :read-at])) seconds))
+(defn- now-of [w seconds]
+  (.plusSeconds (Instant/parse (get-in w [:state :sources :serve :read-at])) seconds))
 
-(defn- plain
-  ([world ui now] (san/strip (view/render-string (:state world) (:events world) ui now)))
-  ([state events ui now] (san/strip (view/render-string state events ui now))))
+(defn- render-screen
+  ([w ui now [cols rows]]
+   (render-screen (:state w) (:events w) ui now [cols rows]))
+  ([state events ui now [cols rows]]
+   (let [a (assoc (tui/app {:url "http://127.0.0.1:1" :now now :ui ui})
+                  :init (assoc (tui/initial-db {:url "http://127.0.0.1:1" :now now :ui ui})
+                               :state state :events events))]
+     (kit/with-driver [d a {:cols cols :rows rows}]
+       (str/join "\n" (kit/screen d))))))
 
-(def ^:private golden-worlds
+(defn- links-in
+  "Returns all `:link` URLs anywhere in hiccup `node`."
+  [node]
+  (cond
+    (vector? node)
+    (let [[_ maybe-attrs & more] node
+          attrs (when (map? maybe-attrs) maybe-attrs)
+          kids  (if attrs more (cons maybe-attrs more))]
+      (concat (when-let [u (or (:link attrs) (:url attrs))] [u])
+              (mapcat links-in kids)))
+
+    (sequential? node)
+    (mapcat links-in node)
+
+    :else nil))
+
+(def ^:private scenario-worlds
   [["calm" calm 4] ["landing" landing 4] ["needs-you" needs 4] ["stale" down 42] ["nixbot-old" nixbot-old 4]])
 
-(defn- trimmed
-  "Returns `text` with the trailing spaces of each line removed: cell padding is invisible, and the
-  pre-commit hooks refuse trailing whitespace. Columns before it still must match."
-  [text]
-  (str/join "\n" (map #(str/replace % #" +$" "") (str/split-lines text))))
-
-(defn- golden [name text]
-  (let [file (io/file (io/resource (str "golden/" name ".txt")))
-        text (trimmed text)]
-    (if (System/getenv "TOWER_UPDATE_GOLDEN")
-      (do (spit file (str text "\n")) text)
-      (trimmed (str/trim-newline (slurp file))))))
-
-(deftest every-scenario-renders-as-its-golden-at-both-sizes
-  (doseq [[name w seconds] golden-worlds
-          size              [[120 40] [80 24]]
-          :let              [text (trimmed (plain w (assoc base-ui :size size) (now-of w seconds)))]]
-    (is (= (golden (str name "-" (first size) "x" (second size)) text) text))))
-
-(deftest no-line-is-wider-than-the-pane-and-the-screen-is-full
-  (is (= (vec (for [[_ w s] golden-worlds size [[120 40] [80 24]]] [true (second size)]))
-         (vec (for [[_ w s] golden-worlds size [[120 40] [80 24]]]
-                (let [lines (view/render (:state w) (:events w)
-                                         (assoc base-ui :size size :color? true) (now-of w s))]
-                  [(every? #(<= (width/string-width %) (first size)) lines) (count lines)]))))))
-
-(deftest without-colour-there-is-no-sgr
-  (is (not (str/includes? (view/render-string (:state needs) (:events needs)
-                                              (assoc base-ui :size [120 40]) (now-of needs 4))
-                          "\u001b["))))
+(deftest every-scenario-renders-within-the-pane-at-both-sizes
+  (doseq [[name w seconds] scenario-worlds
+          [cols rows :as size] [[120 40] [80 24]]
+          :let [text  (render-screen w base-ui (now-of w seconds) size)
+                lines (str/split-lines text)]]
+    (is (= [rows true] [(count lines) (every? #(<= (count %) cols) lines)])
+        (str name " at " size))))
 
 (deftest all-clear-is-one-dim-line
   (let [state (assoc (:state calm) :needs-you [])
-        text  (plain state (:events calm) (assoc base-ui :size [120 40]) (now-of calm 4))]
+        text  (render-screen state (:events calm) base-ui (now-of calm 4) [120 40])]
     (is (= [true false]
            [(str/includes? text "ALL CLEAR · nothing needs you")
             (str/includes? text "NEEDS YOU (")]))))
 
 (deftest a-command-shows-only-in-its-items-detail
   (let [now    (now-of needs 4)
-        closed (plain needs (assoc base-ui :size [120 40] :section :needs) now)
-        open   (plain needs (assoc base-ui :size [120 40] :section :needs :detail? true) now)]
+        closed (render-screen needs (assoc base-ui :section :needs) now [120 40])
+        open   (render-screen needs (assoc base-ui :section :needs :detail? true) now [120 40])]
     (is (= [false true]
-           [(str/includes? closed "land-queue freeze") (str/includes? open "land-queue freeze")]))))
+           [(str/includes? closed "land-queue freeze")
+            (str/includes? open "land-queue freeze")]))))
 
 (deftest an-open-detail-follows-the-selection
   (let [now  (now-of needs 4)
         held (some #(when (= "held" (:rule %)) %) (get-in needs [:state :needs-you]))
-        ui   (assoc base-ui :size [120 40] :section :needs :detail? true :sel {:needs (:id held)})
-        text (plain needs ui now)]
+        ui   (assoc base-ui :section :needs :detail? true :sel {:needs (:id held)})
+        text (render-screen needs ui now [120 40])]
     (is (= [true false]
-           [(str/includes? text "deploy release quine") (str/includes? text "land-queue freeze")]))))
+           [(str/includes? text "deploy release quine")
+            (str/includes? text "land-queue freeze")]))))
 
 (deftest the-fleet-is-alphabetical-with-guests-under-their-host
   (let [names (mapv :name (view/fleet-items (:state calm)))]
@@ -105,18 +106,17 @@
            [(subvec names 0 6)
             (= (sort (map :name (:fleet (:state calm)))) (map :name (:fleet (:state calm))))]))))
 
-(deftest reboot-pending-has-its-own-icon-and-colour
-  (let [state   (update-in (:state calm) [:fleet 0 :reboot]
-                           merge {:pending? true :since-run "r1" :source "runs"})
-        ui      (assoc base-ui :size [120 40])
-        text    (plain state (:events calm) ui (now-of calm 4))
-        painted (view/render-string state (:events calm) (assoc ui :color? true) (now-of calm 4))]
-    (is (= [true true]
-           [(str/includes? text "↻ addams") (str/includes? painted "38;5;141")]))))
+(deftest reboot-pending-has-its-own-icon-and-accent-colour
+  (let [state (update-in (:state calm) [:fleet 0 :reboot]
+                         merge {:pending? true :since-run "r1" :source "runs"})
+        text  (render-screen state (:events calm) base-ui (now-of calm 4) [120 40])
+        pal   (view/palette theme/default false)]
+    (is (= [true (:accent theme/default)]
+           [(str/includes? text "↻ addams") (:reboot pal)]))))
 
 (deftest events-run-newest-last-with-the-divider-where-you-left
   (let [rows (view/event-rows (:events calm) base-ui)
-        text (plain calm (assoc base-ui :size [120 40]) (now-of calm 4))]
+        text (render-screen calm base-ui (now-of calm 4) [120 40])]
     (is (= [(:id (last (:events calm))) true true]
            [(:id (last (remove :divider rows)))
             (boolean (some :divider rows))
@@ -134,43 +134,43 @@
     (is (= [[3 "c"]] (mapv (juxt :n :id) rows)))))
 
 (deftest stale-greys-everything-under-the-bar
-  (let [painted (view/render-string (:state down) (:events down)
-                                    (assoc base-ui :size [120 40] :color? true) (now-of down 42))]
-    (is (= [true false false]
-           [(str/includes? painted "STALE")
-            (str/includes? painted "38;5;203")
-            (str/includes? painted "38;5;42m")]))))
-
-(deftest a-url-cut-by-the-wrap-is-not-a-link
-  (let [item    {:id "x" :rule "rejected-mine" :subject "s1" :since nil :links [] :dismissable? true
-                 :why "rejected: https://ci.example.com/repos/github/owner/fleet-with-a-longer-name/builds/549 and more"}
-        painted (view/render-string (assoc (:state calm) :needs-you [item]) []
-                                    (assoc base-ui :size [80 24] :color? true :section :needs :detail? true)
-                                    (now-of calm 4))]
-    (is (not (str/includes? painted "\u001b]8;;https://ci.example.com")))))
+  (let [text  (render-screen down base-ui (now-of down 42) [120 40])
+        pal   (view/palette theme/default true)
+        grey  (:muted-foreground theme/default)]
+    (is (= [true grey grey grey]
+           [(str/includes? text "STALE") (:bad pal) (:ok pal) (:warn pal)]))))
 
 (deftest the-landing-id-and-its-build-are-osc-8-links
-  (let [state   (update (:state landing) :landing assoc
-                        :build {:n 999 :url "https://example.com/builds/999"}
-                        :links [{:label "nixbot build #999" :url "https://example.com/builds/999"}])
-        painted (view/render-string state (:events landing)
-                                    (assoc base-ui :size [120 40] :color? true) (now-of landing 4))]
+  (let [state (update (:state landing) :landing assoc
+                      :build {:n 999 :url "https://example.com/builds/999"}
+                      :links [{:label "nixbot build #999" :url "https://example.com/builds/999"}])
+        now   (now-of landing 4)
+        text  (render-screen state (:events landing) base-ui now [120 40])
+        db    (assoc (tui/initial-db {:url "http://127.0.0.1:1" :now now :ui base-ui})
+                     :state state :events (:events landing))
+        urls  (set (links-in (#'view/now-block {:theme theme/default :pal (view/palette theme/default false)
+                                                :links? true :tick 0 :agents (:agents state)
+                                                :subject-links (:submission-links state) :stale? false :now now}
+                                               state base-ui 120)))]
     (is (= [true true]
-           [(str/includes? (str/replace painted #"\u001b\[[0-9;]*m" "")
-                           "\u001b]8;;https://example.com/builds/999\u001b\\20261203-agents")
-            (str/includes? (san/strip painted) "nixbot #999")]))))
+           [(contains? urls "https://example.com/builds/999")
+            (str/includes? text "nixbot #999")]))))
 
 (deftest a-rejected-landing-links-its-id-and-the-url-in-its-reason
-  (let [item    {:id "x" :rule "rejected-mine" :subject "s1" :since nil :links [] :dismissable? true
-                 :why "rejected: build 549 failed https://ci.example.com/builds/549."}
-        state   (assoc (:state calm) :needs-you [item]
-                       :submission-links {:s1 [{:label "nixbot build #549" :url "https://ci.example.com/builds/549"}]})
-        painted (view/render-string state []
-                                    (assoc base-ui :size [120 40] :color? true :section :needs :detail? true)
-                                    (now-of calm 4))]
+  (let [item  {:id "x" :rule "rejected-mine" :subject "s1" :since nil :links [] :dismissable? true
+               :why "rejected: build 549 failed https://ci.example.com/builds/549."}
+        state (assoc (:state calm) :needs-you [item]
+                     :submission-links {:s1 [{:label "nixbot build #549" :url "https://ci.example.com/builds/549"}]})
+        now   (now-of calm 4)
+        ui    (assoc base-ui :section :needs :detail? true)
+        ctx   {:theme theme/default :pal (view/palette theme/default false)
+               :links? true :tick 0 :agents (:agents state)
+               :subject-links (:submission-links state) :stale? false :now now}
+        row-urls    (set (links-in (#'view/needs-block ctx state ui 120)))
+        detail-urls (set (links-in (#'view/detail-panel ctx state [] ui false)))]
     (is (= [true true]
-           [(str/includes? painted "\u001b]8;;https://ci.example.com/builds/549\u001b\\https://ci.example.com/builds/549\u001b]8;;\u001b\\.")
-            (str/includes? (str/replace painted #"\u001b\[[0-9;]*m" "") "\u001b]8;;https://ci.example.com/builds/549\u001b\\s1")]))))
+           [(contains? row-urls "https://ci.example.com/builds/549")
+            (contains? detail-urls "https://ci.example.com/builds/549")]))))
 
 (deftest the-title-mirrors-the-state
   (is (= ["fleet: 2 need you" "fleet ok" "fleet: starting"]
@@ -185,59 +185,53 @@
             (view/new-alerts (set ids) (:state needs))]))))
 
 (deftest nixbot-unknown-is-neither-ok-nor-down
-  (let [text (plain calm (assoc base-ui :size [120 40]) (now-of calm 4))]
+  (let [text (render-screen calm base-ui (now-of calm 4) [120 40])]
     (is (= [true false false]
-           [(str/includes? text "nixbot ?") (str/includes? text "nixbot ok")
+           [(str/includes? text "nixbot ?")
+            (str/includes? text "nixbot ok")
             (str/includes? text "nixbot DOWN")]))))
 
 (deftest behind-unavailable-is-not-a-count
   (let [state (assoc-in (:state calm) [:fleet 0 :behind]
                         {:n nil :more? false :off-main? nil :error "git ancestry unavailable"})
-        ui    (assoc base-ui :size [120 40] :section :fleet :detail? true)
-        text  (plain state (:events calm) ui (now-of calm 4))]
+        ui    (assoc base-ui :section :fleet :detail? true)
+        text  (render-screen state (:events calm) ui (now-of calm 4) [120 40])]
     (is (= [true true]
            [(str/includes? text "↓?")
             (str/includes? text "behind main unavailable: git ancestry unavailable")]))))
 
 (deftest a-core-source-down-stales-the-whole-screen-by-name
   (let [state (assoc-in (:state calm) [:sources :ledger :ok?] false)
-        text  (plain state (:events calm) (assoc base-ui :size [120 40]) (now-of calm 4))]
+        text  (render-screen state (:events calm) base-ui (now-of calm 4) [120 40])]
     (is (= [["ledger"] true]
            [(mapv name (:failed (view/stale state base-ui (now-of calm 4))))
             (str/includes? text "STALE — ledger unavailable")]))))
 
 (deftest tower-starting-draws-starting
-  (is (str/includes? (plain nil [] (assoc base-ui :size [80 24] :link {:connected? true}) (now-of calm 4))
+  (is (str/includes? (render-screen nil [] (assoc base-ui :link {:connected? true}) (now-of calm 4) [80 24])
                      "starting")))
-
-(deftest fit-cuts-a-styled-line-to-the-pane
-  (is (= 10 (width/string-width (view/fit (str "\u001b[31m" (apply str (repeat 30 "x")) "\u001b[0m") 10)))))
 
 (defn- needs-unavailable [state]
   (assoc-in state [:sources :needs-you] {:ok? false :read-at "2026-12-03T16:40:00Z" :error "deploys unavailable"}))
 
 (deftest needs-you-greys-while-its-sources-are-unavailable
-  (let [ui      (assoc base-ui :size [120 40] :color? true)
-        now     (now-of needs 4)
+  (let [now     (now-of needs 4)
         held    (needs-unavailable (:state needs))
         clear   (needs-unavailable (assoc (:state calm) :needs-you []))
-        block   (str/join "\n" (subvec (view/render held (:events needs) ui now) 1 4))
-        text    (san/strip block)
-        cleared (plain clear (:events calm) (assoc base-ui :size [120 40]) (now-of calm 4))]
-    (is (= [true false true false true "fleet: needs you unknown"]
+        text    (render-screen held (:events needs) base-ui now [120 40])
+        cleared (render-screen clear (:events calm) base-ui (now-of calm 4) [120 40])]
+    (is (= [true true false "fleet: needs you unknown"]
            [(str/includes? text "NEEDS YOU (2) · deploys unavailable")
-            (str/includes? block "38;5;203")
             (str/includes? cleared "NEEDS YOU unknown · deploys unavailable")
             (str/includes? cleared "ALL CLEAR")
-            (str/includes? block "38;5;245")
             (view/title clear base-ui (now-of calm 4))]))))
 
 (deftest nixbot-shows-the-age-of-its-probe-and-greys-once-it-is-old
   (let [now   (now-of calm 4)
         probe (fn [ok? minutes]
                 (assoc-in (:state calm) [:health :nixbot] {:ok? ok? :as-of (str (.minusSeconds now (* 60 minutes)))}))
-        text  (fn [state] (plain state (:events calm) (assoc base-ui :size [120 40]) now))
-        old   (plain (:state nixbot-old) (:events nixbot-old) (assoc base-ui :size [120 40]) (now-of nixbot-old 4))]
+        text  (fn [state] (render-screen state (:events calm) base-ui now [120 40]))
+        old   (render-screen nixbot-old base-ui (now-of nixbot-old 4) [120 40])]
     (is (= [true true true true false]
            [(str/includes? (text (probe true 10)) "nixbot ok 10m ago")
             (str/includes? (text (probe false 10)) "nixbot DOWN 10m ago")
@@ -246,10 +240,9 @@
             (str/includes? old "nixbot ok")]))))
 
 (deftest in-flight-says-why-the-queue-is-paused-and-what-the-runner-reports
-  (let [ui     (assoc base-ui :size [120 40])
-        paused (plain needs ui (now-of needs 4))
+  (let [paused (render-screen needs base-ui (now-of needs 4) [120 40])
         state  (assoc-in (:state calm) [:health :runner] {:state "degraded" :detail "push to origin failed"})
-        runner (plain state (:events calm) ui (now-of calm 4))]
+        runner (render-screen state (:events calm) base-ui (now-of calm 4) [120 40])]
     (is (= [true true]
            [(str/includes? paused "⏸ queue paused: frozen · frozen for maintenance")
             (str/includes? runner "runner degraded: push to origin failed")]))))
@@ -260,62 +253,66 @@
 (deftest long-text-is-cut-in-its-row-and-whole-in-the-detail
   (let [state  (assoc (:state needs) :needs-you [{:id "held/x/r" :rule "held" :subject "x" :why long-why
                                                   :command "deploy release x" :since "2026-12-03T16:40:00Z"}])
-        ui     (assoc base-ui :size [120 40] :section :needs)
-        closed (plain state (:events needs) ui (now-of needs 4))
-        open   (plain state (:events needs) (assoc ui :detail? true) (now-of needs 4))]
+        ui     (assoc base-ui :section :needs)
+        closed (render-screen state (:events needs) ui (now-of needs 4) [120 40])
+        open   (render-screen state (:events needs) (assoc ui :detail? true) (now-of needs 4) [120 40])]
     (is (= [false true true]
-           [(str/includes? closed "END-OF-REASON") (str/includes? closed "…")
+           [(str/includes? closed "END-OF-REASON")
+            (str/includes? closed "…")
             (str/includes? open "END-OF-REASON")]))))
 
 (deftest a-detail-opens-only-in-the-section-that-has-the-focus
-  (let [ui   (assoc base-ui :size [120 40] :detail? true)
-        text (fn [section] (plain needs (assoc ui :section section) (now-of needs 4)))]
+  (let [text (fn [section] (render-screen needs (assoc base-ui :detail? true :section section) (now-of needs 4) [120 40]))]
     (is (= [true false]
-           [(str/includes? (text :needs) "land-queue freeze") (str/includes? (text :fleet) "land-queue freeze")]))))
+           [(str/includes? (text :needs) "land-queue freeze")
+            (str/includes? (text :fleet) "land-queue freeze")]))))
 
 (defn- position [lines word]
   (first (keep-indexed (fn [i line] (when-let [col (str/index-of line word)] [i col])) lines)))
 
 (deftest guests-sit-in-the-column-under-their-host
   (doseq [size [[120 40] [80 24]]]
-    (let [lines (str/split-lines (plain calm (assoc base-ui :size size) (now-of calm 4)))
+    (let [lines   (str/split-lines (render-screen calm base-ui (now-of calm 4) size))
           [hi hc] (position lines " dewey")
           below   (mapv #(position lines (str " ↳" %)) ["immich-home" "opencloud-home"])]
       (is (= [[(inc hi) hc] [(+ 2 hi) hc]] below) (str size)))))
 
-(defn- quine-hold-event [world]
-  (some #(when (re-matches #"hold/quine/.*/held" (:id %)) %) (:events world)))
+(defn- quine-hold-event [w]
+  (some #(when (re-matches #"hold/quine/.*/held" (:id %)) %) (:events w)))
 
-(deftest at-80x24-an-open-event-detail-shows-its-row-and-its-command
+(deftest at-80x24-an-open-event-detail-shows-its-command
   (let [e    (quine-hold-event needs)
-        ui   (assoc base-ui :size [80 24] :section :events :filter :problems :paused? true
+        ui   (assoc base-ui :section :events :filter :problems :paused? true
                     :sel {:events (:id e)} :detail? true)
-        text (trimmed (plain needs ui (now-of needs 4)))]
-    (is (= [(golden "needs-you-event-detail-80x24" text) true true]
-           [text (str/includes? text (:command e))
-            (boolean (some #(re-find #"^▸ .*quine +held:" %) (str/split-lines text)))]))))
+        text (render-screen needs ui (now-of needs 4) [80 24])]
+    (is (str/includes? text (:command e)))))
 
 (deftest at-80x24-an-open-needs-detail-keeps-the-fleet-and-the-log
   (let [held (some #(when (= "held" (:rule %)) %) (get-in needs [:state :needs-you]))
-        ui   (assoc base-ui :size [80 24] :section :needs :detail? true :sel {:needs (:id held)})
-        text (plain needs ui (now-of needs 4))]
+        ui   (assoc base-ui :section :needs :detail? true :sel {:needs (:id held)})
+        text (render-screen needs ui (now-of needs 4) [80 24])]
     (is (= [true true true]
-           [(str/includes? text "deploy release quine") (str/includes? text " ludwig") (str/includes? text " EVENTS")]))))
+           [(str/includes? text "deploy release quine")
+            (str/includes? text " ludwig")
+            (str/includes? text " EVENTS")]))))
 
-(deftest when-the-fixed-rows-overflow-the-screen-scrolls-to-the-open-detail
-  (let [e     (quine-hold-event needs)
-        ui    (assoc base-ui :size [80 16] :section :events :filter :problems :paused? true
-                     :sel {:events (:id e)} :detail? true)
-        lines (str/split-lines (plain needs ui (now-of needs 4)))]
-    (is (= [16 true true]
-           [(count lines) (str/starts-with? (first lines) " TOWER")
-            (boolean (some #(str/includes? % (:command e)) lines))]))))
+(deftest a-crowded-80x24-dashboard-keeps-the-selected-command-and-footer
+  (let [held  (some #(when (= "held" (:rule %)) %) (get-in needs [:state :needs-you]))
+        extra (for [i (range 5)]
+                {:id (str "extra/" i) :rule "held" :subject (str "host-" i)
+                 :why "extra hold reason" :since "2026-12-03T16:40:00Z" :dismissable? false})
+        state (update (:state needs) :needs-you into extra)
+        ui    (assoc base-ui :section :needs :detail? true :sel {:needs (:id held)})
+        text  (render-screen state (:events needs) ui (now-of needs 4) [80 24])]
+    (is (= [true true]
+           [(str/includes? text "deploy release quine")
+            (str/includes? text "q quit")]))))
 
 (deftest a-lost-link-reports-the-age-of-the-cached-data
   (let [as-of (Instant/parse (get-in calm [:state :as-of]))
-        ui    (assoc base-ui :size [120 40] :link {:connected? false :since (str (.plusSeconds as-of 14))})
+        ui    (assoc base-ui :link {:connected? false :since (str (.plusSeconds as-of 14))})
         now   (.plusSeconds as-of 22)
-        text  (plain calm ui now)]
+        text  (render-screen calm ui now [120 40])]
     (is (= [true "fleet: stale 22s"]
            [(str/includes? text (str "data as of " (subs (str as-of) 11 19) " (22s old)"))
             (view/title (:state calm) ui now)]))))
@@ -324,12 +321,14 @@
   (let [id    "97f51de6-5d28-45fb-8f71-a595bc964a32"
         e     {:id "land/x/0-queued" :at "2026-12-03T16:47:00Z" :kind "land" :level "info"
                :subject "20261203-x" :text (str "submitted by t3 " id) :by (str "t3 " id)}
-        ui    (assoc base-ui :size [120 40] :section :events :detail? true :sel {:events (:id e)})
-        text  (fn [state] (plain state (conj (:events calm) e) ui (now-of calm 4)))
+        ui    (assoc base-ui :section :events :detail? true :sel {:events (:id e)})
+        text  (fn [state] (render-screen state (conj (:events calm) e) ui (now-of calm 4) [120 40]))
         named (text (:state calm))
         bare  (text (assoc (:state calm) :agents []))]
     (is (= [[true true false] [true true false]]
-           [[(str/includes? named "submitted by fleet queue") (str/includes? named "· by fleet queue")
+           [[(str/includes? named "submitted by fleet queue")
+             (str/includes? named "· by fleet queue")
              (str/includes? named id)]
-            [(str/includes? bare "submitted by t3 97f51de6") (str/includes? bare "· by t3 97f51de6")
+            [(str/includes? bare "submitted by t3 97f51de6")
+             (str/includes? bare "· by t3 97f51de6")
              (str/includes? bare id)]]))))

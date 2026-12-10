@@ -1,2 +1,10 @@
 {:paths ["src" "test" "../deploy/src"]
- :deps  {io.github.TimoKramer/charm.clj {:git/sha "2116edb562624f726348380f893b0df5be77cd26"}}}
+ :deps  {ol/tendril {:git/url "https://git.outskirtslabs.com/ol/bramble.git"
+                     :git/sha "9caf8d781b880c148159d813bffd4cd0ab765be5"
+                     :deps/root "libs/tendril"}
+         ol/bramble {:git/url "https://git.outskirtslabs.com/ol/bramble.git"
+                     :git/sha "9caf8d781b880c148159d813bffd4cd0ab765be5"
+                     :deps/root "libs/bramble"}
+         ol/briar   {:git/url "https://git.outskirtslabs.com/ol/bramble.git"
+                     :git/sha "9caf8d781b880c148159d813bffd4cd0ab765be5"
+                     :deps/root "libs/briar"}}}
