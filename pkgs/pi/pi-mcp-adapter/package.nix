@@ -18,7 +18,7 @@ buildNpmPackage (_finalAttrs: {
   postPatch = ''
     cp ${./package-lock.json} package-lock.json
   '';
-  npmDepsHash = "sha256-hbut/3gHHEjTkmiL1bZJjnivO98DHc4ypKUsb+yQQ1k=";
+  npmDepsHash = "sha256-zjRRZBgzTsAA+8zKgHv4DIl4vm4l6Pkg7FiX0ErWJ4s=";
   npmDepsFetcherVersion = 2;
   npmFlags = [ "--legacy-peer-deps" ];
   npmInstallFlags = [ "--omit=dev" ];
