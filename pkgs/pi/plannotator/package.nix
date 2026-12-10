@@ -6,18 +6,18 @@
 
 buildNpmPackage (_finalAttrs: {
   pname = "plannotator-pi-extension";
-  version = "0.29.8";
+  version = "0.29.28";
 
   src = fetchurl {
-    url = "https://registry.npmjs.org/@plannotator/pi-extension/-/pi-extension-0.29.8.tgz";
-    hash = "sha256-FaTpYahXogsNBrrVbR6qQ8kSlB3HaAlJUJf4S/VRnB4=";
+    url = "https://registry.npmjs.org/@plannotator/pi-extension/-/pi-extension-0.29.28.tgz";
+    hash = "sha256-uq+VwlxAawJMNI/j52/+GBoim6PZbjRHu+z7jWr6FXw=";
   };
   sourceRoot = "package";
 
   postPatch = ''
     cp ${./package-lock.json} package-lock.json
   '';
-  npmDepsHash = "sha256-nzdlAvh52x+gDL1JLdxIEIf5JHUr7H2/t5vCDCNic8E=";
+  npmDepsHash = "sha256-frdX9dlJQDqhhCw5QYqDbb91Q9Aa9eZ9aKqGx+YdtbM=";
   npmDepsFetcherVersion = 2;
   npmFlags = [ "--legacy-peer-deps" ];
   npmInstallFlags = [ "--omit=dev" ];
