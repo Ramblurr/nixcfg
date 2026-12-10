@@ -14,63 +14,79 @@ let
   antigravityMcpServers =
     (pkgs.formats.json { }).generate "antigravity-mcp-servers.json"
       cfg.antigravity.mcpServers;
-  antigravityPackage =
-    if
-      cfg.launchEnv == ""
-      && cfg.antigravity.hooks == { }
-      && cfg.antigravity.mcpServers == { }
-      && cfg.antigravity.plugins == { }
-    then
-      packages.antigravity-cli
-    else
-      pkgs.writeShellScriptBin "agy" ''
-        ${cfg.launchEnv}
-        ${lib.optionalString (cfg.antigravity.hooks != { }) ''
-          if [ -n "''${GEMINI_HOME:-}" ]; then
-            hooks="$GEMINI_HOME/config/hooks.json"
-            if [ ! -e "$hooks" ] || [ -L "$hooks" ]; then
-              mkdir -p "$GEMINI_HOME/config"
-              ln -sfn ${antigravityHooks} "$hooks"
+  antigravityInstructionsEnabled = cfg.agents.enable && cfg.antigravity.agents.enable;
+  antigravityAgents = pkgs.writeText "antigravity-AGENTS.md" cfg.antigravity.agents.text;
+  antigravityPackage = pkgs.writeShellScriptBin "agy" ''
+    ${cfg.launchEnv}
+    if [ -n "''${GEMINI_HOME:-}" ]; then
+      agents="$GEMINI_HOME/config/AGENTS.md"
+      case "$(${lib.getExe' pkgs.coreutils "readlink"} "$agents" 2>/dev/null || true)" in
+        ${builtins.storeDir}/*-antigravity-AGENTS.md)
+          ${
+            if antigravityInstructionsEnabled then
+              ''ln -sfn ${antigravityAgents} "$agents"''
             else
-              echo "agy: $hooks is not a link to the Nix hooks, so they were not installed" >&2
-            fi
-          fi
-        ''}
-        ${lib.optionalString (cfg.antigravity.mcpServers != { }) ''
-          if [ -n "''${GEMINI_HOME:-}" ]; then
-            mcp="$GEMINI_HOME/config/mcp_config.json"
-            if [ -L "$mcp" ]; then
-              echo "agy: $mcp is a link, so the Nix MCP servers were not merged into it" >&2
-            else
+              ''rm -f "$agents"''
+          }
+          ;;
+        *)
+          ${lib.optionalString antigravityInstructionsEnabled ''
+            if [ ! -e "$agents" ] && [ ! -L "$agents" ]; then
               mkdir -p "$GEMINI_HOME/config"
-              merged=$(mktemp "$mcp.XXXXXX")
-              if { [ -s "$mcp" ] && cat "$mcp" || echo '{}'; } \
-                | ${lib.getExe pkgs.jq} --slurpfile nix ${antigravityMcpServers} '.mcpServers = ((.mcpServers // { }) + $nix[0])' >"$merged" \
-                && ! ${lib.getExe' pkgs.diffutils "cmp"} -s "$merged" "$mcp"; then
-                mv "$merged" "$mcp"
-              else
-                rm -f "$merged"
-              fi
+              ln -sfn ${antigravityAgents} "$agents"
+            else
+              echo "agy: $agents is not a link to the Nix instructions, so they were not installed" >&2
             fi
+          ''}
+          ;;
+      esac
+    fi
+    ${lib.optionalString (cfg.antigravity.hooks != { }) ''
+      if [ -n "''${GEMINI_HOME:-}" ]; then
+        hooks="$GEMINI_HOME/config/hooks.json"
+        if [ ! -e "$hooks" ] || [ -L "$hooks" ]; then
+          mkdir -p "$GEMINI_HOME/config"
+          ln -sfn ${antigravityHooks} "$hooks"
+        else
+          echo "agy: $hooks is not a link to the Nix hooks, so they were not installed" >&2
+        fi
+      fi
+    ''}
+    ${lib.optionalString (cfg.antigravity.mcpServers != { }) ''
+      if [ -n "''${GEMINI_HOME:-}" ]; then
+        mcp="$GEMINI_HOME/config/mcp_config.json"
+        if [ -L "$mcp" ]; then
+          echo "agy: $mcp is a link, so the Nix MCP servers were not merged into it" >&2
+        else
+          mkdir -p "$GEMINI_HOME/config"
+          merged=$(mktemp "$mcp.XXXXXX")
+          if { [ -s "$mcp" ] && cat "$mcp" || echo '{}'; } \
+            | ${lib.getExe pkgs.jq} --slurpfile nix ${antigravityMcpServers} '.mcpServers = ((.mcpServers // { }) + $nix[0])' >"$merged" \
+            && ! ${lib.getExe' pkgs.diffutils "cmp"} -s "$merged" "$mcp"; then
+            mv "$merged" "$mcp"
+          else
+            rm -f "$merged"
           fi
-        ''}
-        ${lib.optionalString (cfg.antigravity.plugins != { }) ''
-          if [ -n "''${GEMINI_HOME:-}" ]; then
-            mkdir -p "$GEMINI_HOME/config/plugins"
-            ${lib.concatStrings (
-              lib.mapAttrsToList (name: plugin: ''
-                plugin="$GEMINI_HOME/config/plugins/${name}"
-                if [ ! -e "$plugin" ] || [ -L "$plugin" ]; then
-                  ln -sfn ${plugin} "$plugin"
-                else
-                  echo "agy: $plugin is not a link, so the Nix plugin was not installed" >&2
-                fi
-              '') cfg.antigravity.plugins
-            )}
-          fi
-        ''}
-        exec ${lib.getExe packages.antigravity-cli} "$@"
-      '';
+        fi
+      fi
+    ''}
+    ${lib.optionalString (cfg.antigravity.plugins != { }) ''
+      if [ -n "''${GEMINI_HOME:-}" ]; then
+        mkdir -p "$GEMINI_HOME/config/plugins"
+        ${lib.concatStrings (
+          lib.mapAttrsToList (name: plugin: ''
+            plugin="$GEMINI_HOME/config/plugins/${name}"
+            if [ ! -e "$plugin" ] || [ -L "$plugin" ]; then
+              ln -sfn ${plugin} "$plugin"
+            else
+              echo "agy: $plugin is not a link, so the Nix plugin was not installed" >&2
+            fi
+          '') cfg.antigravity.plugins
+        )}
+      fi
+    ''}
+    exec ${lib.getExe cfg.antigravity.package} "$@"
+  '';
   opRead =
     if cfg.onepasswordConnect.tokenFile == null then
       "${lib.getExe pkgs._1password-cli} read"
@@ -209,6 +225,20 @@ let
   };
 in
 {
+  options.modules.dev.llms.antigravity = {
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = packages.antigravity-cli;
+      description = "Underlying Antigravity CLI package.";
+    };
+    finalPackage = lib.mkOption {
+      type = lib.types.package;
+      readOnly = true;
+      default = antigravityPackage;
+      description = "Antigravity package with the launch environment and the files it links into GEMINI_HOME.";
+    };
+  };
+
   options.modules.dev.llms.profile = {
     enable = lib.mkEnableOption "the shared Codex, Claude, Pi, and T3 Code client setup with harness-plugins skills";
     piProviderCredentials = lib.mkOption {
@@ -235,6 +265,9 @@ in
   config = lib.mkIf cfg.profile.enable {
     myhm = {
       home.packages = [ antigravityPackage ];
+      home.file = lib.optionalAttrs antigravityInstructionsEnabled {
+        ".gemini/config/AGENTS.md".source = antigravityAgents;
+      };
       # Stops the modern-web-guidance CLI sending search queries to Google. The
       # t3code copy changes its unit, so the deploy that adds the skill also
       # restarts T3, and the agents it starts never run without the opt-out.

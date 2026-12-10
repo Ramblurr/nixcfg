@@ -12,24 +12,51 @@ let
     default = [ ];
     description = "Markdown files appended to the agent instructions, in order.";
   };
-  instructionOptions = label: filename: {
-    inherit extraFiles;
-    enable = lib.mkOption {
-      type = lib.types.bool;
-      default = true;
-      description = "Manage ${filename}.";
+  instructionOptions =
+    label: filename:
+    lib.mkOption {
+      default = { };
+      description = "Global instructions rendered to ${filename}.";
+      type = lib.types.submodule (
+        { config, ... }:
+        {
+          options = {
+            inherit extraFiles;
+            enable = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Manage ${filename}.";
+            };
+            preamble = lib.mkOption {
+              type = lib.types.lines;
+              default = "# ${label} Defaults\n\nThese instructions apply to every ${label} session for this user.";
+              description = "Text rendered at the start of ${filename}.";
+            };
+            extraText = lib.mkOption {
+              type = lib.types.lines;
+              default = "";
+              description = "Additional text appended to ${filename}.";
+            };
+            text = lib.mkOption {
+              type = lib.types.str;
+              readOnly = true;
+              default = lib.concatStringsSep "\n\n" (
+                lib.filter (s: s != "") (
+                  [
+                    cfg.agents.preamble
+                    config.preamble
+                    cfg.agents.extraText
+                    config.extraText
+                  ]
+                  ++ map builtins.readFile (cfg.agents.extraFiles ++ config.extraFiles)
+                )
+              );
+              description = "Rendered ${filename}: the shared instructions, then these.";
+            };
+          };
+        }
+      );
     };
-    preamble = lib.mkOption {
-      type = lib.types.lines;
-      default = "# ${label} Defaults\n\nThese instructions apply to every ${label} session for this user.";
-      description = "Text rendered at the start of ${filename}.";
-    };
-    extraText = lib.mkOption {
-      type = lib.types.lines;
-      default = "";
-      description = "Additional text appended to ${filename}.";
-    };
-  };
   toolOptions = {
     extraArgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
@@ -73,6 +100,7 @@ in
         description = "Shared instruction text supplied by the consuming NixOS configuration.";
       };
     };
+    antigravity.agents = instructionOptions "Antigravity" "~/.gemini/config/AGENTS.md";
     antigravity.plugins = lib.mkOption {
       type = lib.types.attrsOf lib.types.path;
       default = { };

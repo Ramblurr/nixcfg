@@ -53,12 +53,12 @@ let
         )
       ];
     };
-  evaluate =
-    overrides:
+  homeOf =
+    system:
     (inputs.home-manager.lib.homeManagerConfiguration {
       inherit pkgs;
       modules = [
-        (evaluateSystem overrides).config.myhm
+        system.config.myhm
         {
           home.username = "test";
           home.homeDirectory = "/home/test";
@@ -66,6 +66,7 @@ let
         }
       ];
     }).config;
+  evaluate = overrides: homeOf (evaluateSystem overrides);
 
   # Records each Codex CLI call so the test can check what the activation asked of it.
   loggingCodex = pkgs.writeShellScriptBin "codex" ''echo "$*" >> "$CODEX_HOME/calls"'';
@@ -146,18 +147,7 @@ let
     proxy.enable = true;
   };
   profile = profileSystem.config.modules.dev.llms;
-  profileHm =
-    (inputs.home-manager.lib.homeManagerConfiguration {
-      inherit pkgs;
-      modules = [
-        profileSystem.config.myhm
-        {
-          home.username = "test";
-          home.homeDirectory = "/home/test";
-          home.stateVersion = "26.05";
-        }
-      ];
-    }).config;
+  profileHm = homeOf profileSystem;
   generatedSyncConfig =
     pkgs.writeText "ol-plugins-sync-config.edn"
       profileHm.xdg.configFile."ol-plugins-sync/config.edn".text;
@@ -218,18 +208,7 @@ let
     };
   memory = memorySystem ''test "$1" = op://LLM/Hindsight/credential && echo fixture-key'';
   memoryReadFails = memorySystem "echo leaked-key; exit 1";
-  memoryHm =
-    (inputs.home-manager.lib.homeManagerConfiguration {
-      inherit pkgs;
-      modules = [
-        memory.config.myhm
-        {
-          home.username = "test";
-          home.homeDirectory = "/home/test";
-          home.stateVersion = "26.05";
-        }
-      ];
-    }).config;
+  memoryHm = homeOf memory;
   launchers =
     system:
     let
@@ -246,6 +225,31 @@ let
 
   activation = name: pkgs.writeText name configured.home.activation.${name}.data;
   piFile = instance: name: configured.home.file."/home/test/.config/${instance}/agent/${name}".text;
+
+  antigravityProfile =
+    overrides:
+    let
+      system = evaluateSystem (
+        lib.recursiveUpdate {
+          profile.enable = true;
+          antigravity.package = pkgs.writeShellScriptBin "agy" "echo agy-ok";
+        } overrides
+      );
+      home = homeOf system;
+    in
+    {
+      launcher = lib.getExe system.config.modules.dev.llms.antigravity.finalPackage;
+      inherit home;
+      files = home.home.file;
+    };
+  antigravity = antigravityProfile {
+    antigravity.agents.extraText = "Antigravity-only rule.";
+  };
+  antigravityOff = map antigravityProfile [
+    { agents.enable = false; }
+    { antigravity.agents.enable = false; }
+  ];
+  antigravityAgents = home: home.home.file.".gemini/config/AGENTS.md".source;
 in
 assert
   configured.xdg.configFile."codex/AGENTS.md".text
@@ -293,6 +297,12 @@ assert lib.hasInfix "Verify remembered technical facts"
   memoryHm.home.file."/home/test/.config/pi/agent/AGENTS.md".text;
 assert memoryHm.xdg.configFile ? "claude/skills/hindsight-coding-agent";
 assert memory.config.environment.etc ? "codex/skills/hindsight-coding-agent";
+assert lib.all (text: !(lib.hasInfix "Antigravity-only rule." text)) [
+  antigravity.home.xdg.configFile."claude/CLAUDE.md".text
+  antigravity.home.xdg.configFile."codex/AGENTS.md".text
+  antigravity.files."/home/test/.config/pi/agent/AGENTS.md".text
+];
+assert lib.all (profile: !(profile.files ? ".gemini/config/AGENTS.md")) antigravityOff;
 assert
   profileHm.systemd.user.timers.harness-plugins-sync.Timer == {
     OnCalendar = "*:0/15";
@@ -313,6 +323,49 @@ pkgs.runCommand "llm-agents-test"
 
     # The launcher passes the placeholder proxy key and extra arguments.
     test "$(${codexWrapper})" = invoked
+
+    for agents in ${antigravityAgents profileHm} ${antigravityAgents memoryHm}; do
+      grep -qx '# Antigravity Defaults' "$agents"
+      grep -qx '## Plannotator Inbox' "$agents"
+    done
+    grep -qx 'Antigravity-only rule.' ${antigravityAgents antigravity.home}
+    grep -qF 'Verify remembered technical facts' ${antigravityAgents memoryHm}
+
+    geminiHome="$TMPDIR/gemini-home"
+    test "$(GEMINI_HOME="$geminiHome" ${antigravity.launcher})" = agy-ok
+    test "$(readlink "$geminiHome/config/AGENTS.md")" = ${
+      antigravity.files.".gemini/config/AGENTS.md".source
+    }
+    handHome="$TMPDIR/hand-written-gemini-home"
+    mkdir -p "$handHome/config"
+    echo mine > "$handHome/config/AGENTS.md"
+    test "$(GEMINI_HOME="$handHome" ${antigravity.launcher} 2> agy.err)" = agy-ok
+    test ! -L "$handHome/config/AGENTS.md"
+    grep -qx mine "$handHome/config/AGENTS.md"
+    grep -qF "agy: $handHome/config/AGENTS.md is not a link to the Nix instructions" agy.err
+
+    userLinkHome="$TMPDIR/user-link-gemini-home"
+    mkdir -p "$userLinkHome/config"
+    userAgents="$TMPDIR/user-agents.md"
+    echo custom-link > "$userAgents"
+    ln -s "$userAgents" "$userLinkHome/config/AGENTS.md"
+    test "$(GEMINI_HOME="$userLinkHome" ${antigravity.launcher} 2> agy-link.err)" = agy-ok
+    test "$(readlink "$userLinkHome/config/AGENTS.md")" = "$userAgents"
+    grep -qF "agy: $userLinkHome/config/AGENTS.md is not a link to the Nix instructions" agy-link.err
+
+    for launcher in ${lib.escapeShellArgs (map (profile: profile.launcher) antigravityOff)}; do
+      offHome=$(mktemp -d)
+      test "$(GEMINI_HOME="$offHome" "$launcher")" = agy-ok
+      test ! -e "$offHome/config/AGENTS.md"
+
+      test "$(GEMINI_HOME="$offHome" ${antigravity.launcher})" = agy-ok
+      test -L "$offHome/config/AGENTS.md"
+      test "$(GEMINI_HOME="$offHome" "$launcher")" = agy-ok
+      test ! -e "$offHome/config/AGENTS.md" && test ! -L "$offHome/config/AGENTS.md"
+
+      test "$(GEMINI_HOME="$userLinkHome" "$launcher")" = agy-ok
+      test "$(readlink "$userLinkHome/config/AGENTS.md")" = "$userAgents"
+    done
 
     errorEcho() { echo "$@" >&2; }
     export -f errorEcho

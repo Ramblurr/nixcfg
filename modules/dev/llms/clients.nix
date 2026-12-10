@@ -22,19 +22,6 @@ let
       package;
   codexPackage = wrap "codex" cfg.codex.package "CLIPROXY_API_KEY" cfg.codex.extraArgs;
   claudePackage = wrap "claude" cfg.claude.package "ANTHROPIC_AUTH_TOKEN" cfg.claude.extraArgs;
-  instructions =
-    tool:
-    lib.concatStringsSep "\n\n" (
-      lib.filter (s: s != "") (
-        [
-          cfg.agents.preamble
-          tool.agents.preamble
-          cfg.agents.extraText
-          tool.agents.extraText
-        ]
-        ++ map builtins.readFile (cfg.agents.extraFiles ++ tool.agents.extraFiles)
-      )
-    );
 in
 {
   options.modules.dev.llms = {
@@ -112,10 +99,10 @@ in
           // lib.optionalAttrs cfg.claude.enable { CLAUDE_CONFIG_DIR = claudeHome; };
         xdg.configFile =
           lib.optionalAttrs (cfg.codex.enable && cfg.agents.enable && cfg.codex.agents.enable) {
-            "codex/AGENTS.md".text = instructions cfg.codex;
+            "codex/AGENTS.md".text = cfg.codex.agents.text;
           }
           // lib.optionalAttrs (cfg.claude.enable && cfg.agents.enable && cfg.claude.agents.enable) {
-            "claude/CLAUDE.md".text = instructions cfg.claude;
+            "claude/CLAUDE.md".text = cfg.claude.agents.text;
           }
           // lib.optionalAttrs cfg.claude.enable (
             lib.mapAttrs' (name: source: {

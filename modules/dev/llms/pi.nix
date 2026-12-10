@@ -7,17 +7,6 @@
 }:
 let
   cfg = config.modules.dev.llms;
-  instructions = lib.concatStringsSep "\n\n" (
-    lib.filter (s: s != "") (
-      [
-        cfg.agents.preamble
-        cfg.pi.agents.preamble
-        cfg.agents.extraText
-        cfg.pi.agents.extraText
-      ]
-      ++ map builtins.readFile (cfg.agents.extraFiles ++ cfg.pi.agents.extraFiles)
-    )
-  );
 in
 {
   options.modules.dev.llms.pi = {
@@ -64,7 +53,7 @@ in
           instance
           // {
             instructions = lib.optionalString (cfg.agents.enable && cfg.pi.agents.enable) (
-              instance.instructions or instructions
+              instance.instructions or cfg.pi.agents.text
             );
             settings =
               let
