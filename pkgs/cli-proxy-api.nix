@@ -5,16 +5,16 @@
 # (the fork's flake.nix carries the current value).
 { cli-proxy-api }:
 let
-  version = "8.0.66-unstable-2026-12-08-optional-five-hour";
+  version = "8.1.20-unstable-2026-12-10";
   src = builtins.fetchGit {
     url = "https://git.outskirtslabs.com/forks/cliproxyapi.git";
     ref = "main";
-    rev = "461a5611c020e812ad8c0f3701392fc6640e0026";
+    rev = "b42fbd4cfb9d2d73d65ac69c45cc1f118223bafb";
   };
 in
 cli-proxy-api.overrideAttrs {
   inherit version src;
-  vendorHash = "sha256-02Qqrs9lQ0kE+Tnk/SWvlkLXGSh8RQPxRawFZogRYNc=";
+  vendorHash = "sha256-WUbMD30d1CU1KWFey8dIG0K/lO4TCObiuDJowITRwk8=";
   ldflags = [
     "-s"
     "-w"
