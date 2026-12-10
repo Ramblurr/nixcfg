@@ -14,13 +14,13 @@
 # Modified to set PATH to include node (See https://github.com/andoriyu/flakes/pull/258)
 buildNpmPackage rec {
   pname = "mcp-inspector";
-  version = "2.17.0";
+  version = "2.18.0";
 
   src = fetchFromGitHub {
     owner = "modelcontextprotocol";
     repo = "inspector";
     rev = version;
-    hash = "sha256-XRcz1Z7Aj92Q3lWel9mm/1GnZ6ywxL/WH5/hRR7un5I=";
+    hash = "sha256-c5shzenxeaaVBZE7wcqrSS5yCj9WpGM791SA8je4Bkw=";
   };
 
   makeWrapperArgs = [
@@ -31,7 +31,7 @@ buildNpmPackage rec {
     }"
   ];
 
-  npmDepsHash = "sha256-WeaWA/85uIIPgzK7keT46TIwPVXitPtUHE5huxDWHVQ=";
+  npmDepsHash = "sha256-gckeveFFAA1mp0rY9jzdZ5l9kBk/XAPPOeMvLlU919k=";
 
   # Each v2 client has its own lockfile; install it without the postinstall cascade.
   # The launcher has no dependencies and uses the root package's build tools.
@@ -50,8 +50,8 @@ buildNpmPackage rec {
       {
         cli = "sha256-Fbi/6HLq4Q6sSgUeySa66LDHepcA5GdvsR9RIMHOubE=";
         mcpdo = "sha256-ikB1o5YxQ8qO3VTtY3F8cNY9Sycx09L0vttetA2QEkw=";
-        tui = "sha256-q5MDOAxiESmoH3Z91uzFi9FlwTOR9a9mo6Qtx1oi9Tg=";
-        web = "sha256-k8uI5cSuhEKAMFl+UMPElvu9RB9zbapwp+yd/4PJX7A=";
+        tui = "sha256-DO/tb98H15i12rClqUvBzgeXF/8SDNCqW3B1zqreuvI=";
+        web = "sha256-qSkRPeit1VFZ+gfApss+ZQfm4BtaIqdT/pRAYgh7h4Q=";
       };
   postConfigure = lib.concatStringsSep "\n" (
     lib.mapAttrsToList (client: deps: ''
