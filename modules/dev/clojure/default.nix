@@ -59,7 +59,6 @@ in
           leiningen
           babashka
           bbin
-          polylith
           gtk3
           libxxf86vm
           jdt-language-server
