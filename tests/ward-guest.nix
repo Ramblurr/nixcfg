@@ -98,6 +98,20 @@ assert lib.assertMsg (lib.all
   (reference: hostSecrets.${baseNameOf cliproxy.credentials.${reference}} == reference)
   (opReferences cliproxy.settings)
 ) "Each CLIProxyAPI reference reads the file debord materializes from that same reference";
+assert lib.assertMsg (
+  let
+    subq = lib.findFirst (
+      upstream: upstream.name == "subq"
+    ) null cliproxy.settings.api-keys.openai-compatibility;
+  in
+  subq != null
+  && subq.base-url == "https://api.subq.ai/v1"
+  &&
+    lib.sort lib.lessThan (map (model: model.name) subq.models) == [
+      "subq-savant-1.4"
+      "subq-savant-latest"
+    ]
+) "CLIProxyAPI routes both Savant models to SubQ";
 assert lib.assertMsg (lib.all (
   service: builtins.elem mountPoint cfg.systemd.services.${service}.unitConfig.RequiresMountsFor
 ) services) "Every consumer waits for the host-secrets mount";

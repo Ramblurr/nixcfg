@@ -1,3 +1,36 @@
+let
+  savantBase = {
+    api = "openai-completions";
+    contextWindow = 4000000;
+    maxTokens = 32768;
+    reasoning = true;
+    input = [
+      "text"
+      "image"
+    ];
+    cost = {
+      input = 0.1;
+      output = 0.5;
+      cacheRead = 0.01;
+      cacheWrite = 0;
+    };
+    compat = {
+      maxTokensField = "max_tokens";
+      supportsDeveloperRole = false;
+      supportsReasoningEffort = true;
+      thinkingFormat = "openai";
+    };
+    thinkingLevelMap = {
+      off = null;
+      minimal = null;
+      low = "low";
+      medium = null;
+      high = "high";
+      xhigh = null;
+      max = "max";
+    };
+  };
+in
 rec {
   defaults = {
     pi = "gpt-6.2-sol";
@@ -49,45 +82,21 @@ rec {
     # Every other model the proxy advertised on 2026-11-20, as Pi's discovery
     # recorded them. OpenRouter prices are that day's OpenRouter list prices.
     advertised = builtins.fromJSON (builtins.readFile ./cliproxy-advertised.json);
-    routed = [
-      subq.savant
-      mistral.large4
-    ];
+    routed = subq.savantModels ++ [ mistral.large4 ];
   };
 
-  subq.savant = {
+  subq.savant = savantBase // {
     id = "subq-savant-1.4";
     name = "SubQ Savant 1.4";
-    api = "openai-completions";
-    contextWindow = 4000000;
-    maxTokens = 32768;
-    reasoning = true;
-    input = [
-      "text"
-      "image"
-    ];
-    cost = {
-      input = 0.1;
-      output = 0.5;
-      cacheRead = 0.01;
-      cacheWrite = 0;
-    };
-    compat = {
-      maxTokensField = "max_tokens";
-      supportsDeveloperRole = false;
-      supportsReasoningEffort = true;
-      thinkingFormat = "openai";
-    };
-    thinkingLevelMap = {
-      off = null;
-      minimal = null;
-      low = "low";
-      medium = null;
-      high = "high";
-      xhigh = null;
-      max = "max";
-    };
   };
+  subq.savantLatest = savantBase // {
+    id = "subq-savant-latest";
+    name = "SubQ Savant Latest";
+  };
+  subq.savantModels = [
+    subq.savant
+    subq.savantLatest
+  ];
 
   mistral.large4 = {
     id = "mistral-large-4";

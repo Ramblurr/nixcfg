@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 MISTRAL = "fixture-mistral"
 SAVANT = "subq-savant-1.4"
+SAVANT_LATEST = "subq-savant-latest"
 RESPONSES = "gpt-6.2-sol"
 ANTHROPIC = "claude-opus-5-5"
 OPENROUTER = "google/gemini-4-carbon"
@@ -23,28 +24,33 @@ SNAP_EXTENSION = """
 export default function (pi) {
   pi.registerCommand("fixture-snap", {
     async handler(_args, ctx) {
-      const model = ctx.modelRegistry.getModelOfType("classifier", "subq", "subq-snap-1.2");
-      if (!model || model.api !== "typesafe-system-one" || model.baseUrl !== "https://api.subq.ai/v1") {
-        throw new Error("Unexpected Snap model: " + JSON.stringify(model));
+      if (ctx.modelRegistry.getModelOfType("classifier", "subq", "subq-snap-1.2")) {
+        throw new Error("SubQ Snap 1.2 is still registered");
       }
-      const result = await ctx.modelRegistry.classify(model, {
-        state: { text: "Fixture" },
-        questions: {
-          match: { type: "bool", instructions: "Is this a fixture?", criteria: { true: "Yes", false: "No" } },
-        },
-      }, {
-        async fetch(url, init) {
-          const payload = JSON.parse(init.body);
-          if (String(url) !== "https://api.subq.ai/v1/systemone" ||
-              payload.model !== model.id ||
-              new Headers(init.headers).get("authorization") !== "Bearer fixture-token") {
-            throw new Error("Unexpected direct classifier request");
-          }
-          return Response.json({ answers: { match: { type: "noul", noul: 0.95 } } });
-        },
-      });
-      if (result.stopReason !== "stop" || result.answers.match.probability !== 0.95) {
-        throw new Error("Unexpected classifier result: " + JSON.stringify(result));
+      for (const id of ["subq-snap-1.3", "subq-snap-latest"]) {
+        const model = ctx.modelRegistry.getModelOfType("classifier", "subq", id);
+        if (model?.id !== id || model.api !== "typesafe-system-one" || model.baseUrl !== "https://api.subq.ai/v1") {
+          throw new Error("Unexpected Snap model for " + id + ": " + JSON.stringify(model));
+        }
+        const result = await ctx.modelRegistry.classify(model, {
+          state: { text: "Fixture" },
+          questions: {
+            match: { type: "bool", instructions: "Is this a fixture?", criteria: { true: "Yes", false: "No" } },
+          },
+        }, {
+          async fetch(url, init) {
+            const payload = JSON.parse(init.body);
+            if (String(url) !== "https://api.subq.ai/v1/systemone" ||
+                payload.model !== model.id ||
+                new Headers(init.headers).get("authorization") !== "Bearer fixture-token") {
+              throw new Error("Unexpected direct classifier request for " + id);
+            }
+            return Response.json({ answers: { match: { type: "noul", noul: 0.95 } } });
+          },
+        });
+        if (result.stopReason !== "stop" || result.answers.match.probability !== 0.95) {
+          throw new Error("Unexpected classifier result for " + id + ": " + JSON.stringify(result));
+        }
       }
     },
   });
@@ -127,9 +133,9 @@ class PiRpc:
     async def select(self, model_id):
         return await self.command("set_model", provider="cliproxy", modelId=model_id)
 
-    async def available(self):
+    async def available(self, provider="cliproxy"):
         response = await self.command("get_available_models")
-        return {model["id"]: model for model in response["models"] if model["provider"] == "cliproxy"}
+        return {model["id"]: model for model in response["models"] if model["provider"] == provider}
 
     async def classify(self):
         disposition = await self.command("prompt", message="/fixture-snap")
@@ -203,12 +209,14 @@ async def check_profiles(pi, profiles, directory, server, stale):
         assert len(profile["settings"]["packages"]) == 1, name
         agent_dir = directory / name
         configured = setup(agent_dir, profile, proxy_url, stale_url)
-        assert {MISTRAL, SAVANT, RESPONSES, ANTHROPIC, OPENROUTER} <= configured.keys(), name
+        assert {MISTRAL, SAVANT, SAVANT_LATEST, RESPONSES, ANTHROPIC, OPENROUTER} <= configured.keys(), name
 
         async with pi_rpc(pi, agent_dir) as rpc:
             assert (await rpc.select(MISTRAL))["api"] == "mistral-conversations"
             models = await rpc.available()
             assert models.keys() == configured.keys(), models.keys() ^ configured.keys()
+            subq_models = await rpc.available("subq")
+            assert {SAVANT, SAVANT_LATEST} <= subq_models.keys(), subq_models.keys()
             for model_id, model in configured.items():
                 assert models[model_id]["baseUrl"] == model["baseUrl"], model_id
             await rpc.prompt(server, RESPONSES, "/v1/responses")
@@ -219,9 +227,13 @@ async def check_profiles(pi, profiles, directory, server, stale):
             assert math.isclose(cost["input"], 200 * 2e-6), message
             assert math.isclose(cost["cacheRead"], 800 * 0.1e-6), message
             assert math.isclose(cost["output"], 100 * 10e-6), message
-            message = await rpc.prompt(server, SAVANT, "/configured/v1/chat/completions")
-            assert message["usage"]["cacheRead"] == 800, message
-            assert math.isclose(message["usage"]["cost"]["cacheRead"], 800 * 0.01e-6), message
+            for model_id, path in (
+                (SAVANT, "/configured/v1/chat/completions"),
+                (SAVANT_LATEST, "/v1/chat/completions"),
+            ):
+                message = await rpc.prompt(server, model_id, path)
+                assert message["usage"]["cacheRead"] == 800, message
+                assert math.isclose(message["usage"]["cost"]["cacheRead"], 800 * 0.01e-6), message
             await rpc.classify()
         print(f"{name}: first RPC, request paths, pricing, and Snap OK", flush=True)
 

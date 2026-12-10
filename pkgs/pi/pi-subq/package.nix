@@ -5,13 +5,13 @@
 }:
 stdenvNoCC.mkDerivation {
   pname = "pi-subq";
-  version = "0.1.0-unstable-2026-11-20";
+  version = "0.1.0-unstable-2026-12-10";
 
   src = fetchFromGitHub {
     owner = "Ramblurr";
     repo = "pi-extensions";
-    rev = "d179663f8417122eefb6f0f893dfbef353127349";
-    hash = "sha256-v1YKg+4BrMnbprwm1mYlaIrdkXW0TFk/0p7vntWJI/A=";
+    rev = "f6da5eaa640f6e44066bb5b2b52f0f6b11beab2f";
+    hash = "sha256-Y2vQQ1FfxECx3MkTPqM/SNBfgtCNcPK1BUQeL/mhaP0=";
   };
   sourceRoot = "source/pi-subq";
 

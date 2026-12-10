@@ -33,7 +33,7 @@ in
         name = "subq";
         base-url = "https://api.subq.ai/v1";
         keys = [ { api-key = "op://mootward/Subq/credential"; } ];
-        models = [ { name = models.subq.savant.id; } ];
+        models = map (model: { name = model.id; }) models.subq.savantModels;
       }
       {
         name = "mistral";
