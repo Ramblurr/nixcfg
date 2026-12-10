@@ -11,10 +11,10 @@
 
 let
   pname = "bb-desktop";
-  version = "0.50.1";
+  version = "0.52.0";
   src = fetchurl {
     url = "https://github.com/get-bb/bb/releases/download/desktop-v${version}/bb-${version}-x86_64.AppImage";
-    hash = "sha256-cGPRh4F6uv9xCvq6A5vteJI+RkqQBqOSMf8E0XZECKg=";
+    hash = "sha256-CvXYAGek/2Z6WFiT3efPBKArYg7dcy4YbsSX15oGzIc=";
   };
   contents = appimageTools.extract { inherit pname version src; };
 in
