@@ -25,7 +25,10 @@ pkgs.testers.runNixOSTest {
         ../modules/services/cliproxy-api.nix
       ];
       virtualisation.memorySize = 2048;
-      environment.systemPackages = [ pkgs.curl ];
+      environment.systemPackages = [
+        pkgs.curl
+        pkgs.yq-go
+      ];
       modules.services.cliproxy-api = {
         enable = true;
         authKeyFile = "${dir}/authkey";
@@ -67,6 +70,7 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
+    from uuid import UUID
 
     API = "http://127.0.0.1:8317"
     CONFIG = "/run/cliproxyapi/config.yaml"
@@ -88,12 +92,13 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed("stat -c %s ${dir}/empty").strip() == "0"
 
     with subtest("op:// references render from the loaded credentials"):
-        rendered = json.loads(machine.succeed(f"cat {CONFIG}"))
+        rendered = json.loads(machine.succeed(f"yq -o=json '.' {CONFIG}"))
         assert rendered["access"]["api-keys"] == ["${clientKey}"], rendered["access"]
         # CLIProxyAPI replaces the plaintext management secret with its bcrypt hash.
         assert rendered["management"]["secret-key"].startswith("$2"), rendered["management"]
         compat = rendered["api-keys"]["openai-compatibility"][0]
         assert compat["keys"] == [{"api-key": "${upstreamKey}"}], compat
+        assert UUID(rendered["server"].pop("server-id")).version == 4
         assert rendered["server"] == {
             "host": "127.0.0.1",
             "port": 8317,
