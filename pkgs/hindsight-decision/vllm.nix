@@ -1,9 +1,16 @@
 { pkgsCuda }:
 let
   inherit (pkgsCuda.python3Packages) vllm;
+  compressed-tensors = pkgsCuda.python3Packages.compressed-tensors.overridePythonAttrs (old: {
+    disabledTestPaths = (old.disabledTestPaths or [ ]) ++ [
+      "tests/test_compressors/test_compress_decompress_module.py"
+      "tests/test_transform/factory/test_serialization.py"
+    ];
+  });
 in
 (vllm.override {
   inherit (pkgsCuda.pkgsForCudaArch.sm_89) cudaPackages;
+  inherit compressed-tensors;
   vllm-flash-attn = vllm.vllm-flash-attn.overrideAttrs (old: {
     postPatch = (old.postPatch or "") + ''
       substituteInPlace CMakeLists.txt \

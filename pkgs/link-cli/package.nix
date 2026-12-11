@@ -14,20 +14,20 @@
 }:
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "link-cli";
-  version = "1.6.0";
+  version = "1.7.1";
 
   src = fetchFromGitHub {
     owner = "stripe";
     repo = "link-cli";
     tag = "@stripe/link-cli@${finalAttrs.version}";
-    hash = "sha256-lC0trEkzsD1PuVssA3gfn/kx/4y55JmGJAwB8yDBj/I=";
+    hash = "sha256-6YsIpRxC5b+sU7HHTexXZdcbZ5+aQC46MOlLus1I6mU=";
   };
 
   pnpmDeps = fetchPnpmDeps {
     inherit (finalAttrs) pname version src;
     pnpm = pnpm_10;
     fetcherVersion = 3;
-    hash = "sha256-IBW0/FREGidhl4B32UIU1A6/RgdTH9yEQCPR85pMr18=";
+    hash = "sha256-zyN0nbKqs6t0yTon55XKbVQqE0W2M0Pceffp6VHScSE=";
   };
 
   nativeBuildInputs = [
