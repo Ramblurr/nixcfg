@@ -32,11 +32,11 @@
     "http-kit/http-kit/2.9.0-beta4/http-kit-2.9.0-beta4.pom": {
       "sha256": "d40e6298c22763b1c97a4498bcc8abec40ceb01d893276a0c7dff6300bdfddff"
     },
-    "org/clojure/clojure/1.12.7/clojure-1.12.7.jar": {
-      "sha256": "97dd1a679d96c426133b4e4b7d39ee1ad8c49ad7ef5c5d7aaf691b56e6af8f0a"
+    "org/clojure/clojure/1.12.8/clojure-1.12.8.jar": {
+      "sha256": "7fbd2337e34ac57cb501d1b2238ca2544535e2cd62de271d3800f8d2afcfffb7"
     },
-    "org/clojure/clojure/1.12.7/clojure-1.12.7.pom": {
-      "sha256": "8c03f6c3ad2788015aa82ec182b33deaacaf43370791e6b50e5ba384c31ab72b"
+    "org/clojure/clojure/1.12.8/clojure-1.12.8.pom": {
+      "sha256": "ae6a264ba1e49a550b76c6f7f17591c97197c5a51b4ad78a5274cc69b7248c2d"
     },
     "org/clojure/core.specs.alpha/0.4.74/core.specs.alpha-0.4.74.jar": {
       "sha256": "eb73ac08cf49ba840c88ba67beef11336ca554333d9408808d78946e0feb9ddb"
