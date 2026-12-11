@@ -709,11 +709,11 @@
     "org/clojure/clojure/1.12.5/clojure-1.12.5.pom": {
       "sha256": "278c51d977c1968493d8d4cb0c5c60e2cb2550d60485c3813cf161e56af68858"
     },
-    "org/clojure/clojure/1.12.7/clojure-1.12.7.jar": {
-      "sha256": "97dd1a679d96c426133b4e4b7d39ee1ad8c49ad7ef5c5d7aaf691b56e6af8f0a"
+    "org/clojure/clojure/1.12.8/clojure-1.12.8.jar": {
+      "sha256": "7fbd2337e34ac57cb501d1b2238ca2544535e2cd62de271d3800f8d2afcfffb7"
     },
-    "org/clojure/clojure/1.12.7/clojure-1.12.7.pom": {
-      "sha256": "8c03f6c3ad2788015aa82ec182b33deaacaf43370791e6b50e5ba384c31ab72b"
+    "org/clojure/clojure/1.12.8/clojure-1.12.8.pom": {
+      "sha256": "ae6a264ba1e49a550b76c6f7f17591c97197c5a51b4ad78a5274cc69b7248c2d"
     },
     "org/clojure/core.async/1.8.741/core.async-1.8.741.jar": {
       "sha256": "288489a4f0e580f43e1913cba842b32959ef01e2d1bc3a01db2e97c79c9c655a"
