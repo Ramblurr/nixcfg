@@ -27,6 +27,9 @@ in
       extraOptions = ''
         # Ensure we can still build when missing-server is not accessible
         fallback = true
+        # TODO(ncps): remove once kalbasit/ncps fixes 404s on LRU-evicted opaque-URL
+        # NARs (Attic/Cachix) when clients hold cached positive narinfo entries.
+        narinfo-cache-positive-ttl = 0
       '';
     };
   };
