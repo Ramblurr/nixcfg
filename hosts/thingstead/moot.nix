@@ -3,6 +3,9 @@ let
   ward = lib.head config.site.net.svc.hosts4.ward;
   mootforge = lib.head config.site.net.data.hosts4.mootforge;
   steads = import ../../config/moot-wrights.nix;
+  members = import ../../config/moot-members.nix;
+  membersOf = vm: members.${vm} or [ ];
+  authKeySocket = config.modules.services.onepassword-systemd-credentials.socketPath;
 in
 {
   modules.microvm-host = {
@@ -46,8 +49,18 @@ in
             hostAddress = "172.31.255.${toString (4 * i + 1)}";
             nodeAddress = "172.31.255.${toString (4 * i + 2)}";
           };
-          authKeyFile = config.modules.services.onepassword-systemd-credentials.socketPath;
+          authKeyFile = authKeySocket;
           dnsResolver = "1.1.1.1";
+          members = lib.listToAttrs (
+            map (
+              member:
+              lib.nameValuePair member.id {
+                hostname = member.name;
+                authKeyFile = authKeySocket;
+                inherit (member) proxyPort t3Port;
+              }
+            ) (membersOf vm)
+          );
         }
       ) steads
     );
@@ -58,11 +71,19 @@ in
   modules.services.onepassword-systemd-credentials = {
     enable = true;
     consumers = lib.listToAttrs (
-      map (
+      lib.concatMap (
         vm:
-        lib.nameValuePair "moot-node@${vm}" {
-          ts-authkey = "op://thingstead/thingstead-bootstrap/${vm}-authkey";
-        }
+        [
+          (lib.nameValuePair "moot-node@${vm}" {
+            ts-authkey = "op://thingstead/thingstead-bootstrap/${vm}-authkey";
+          })
+        ]
+        ++ map (
+          member:
+          lib.nameValuePair "moot-node@${vm}-${member.id}" {
+            ts-authkey = "op://thingstead/thingstead-bootstrap/${vm}-${member.id}-authkey";
+          }
+        ) (membersOf vm)
       ) steads
     );
   };
