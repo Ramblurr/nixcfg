@@ -16,6 +16,7 @@ in
     ./disk-config.nix
     ./guests.nix
     ./immich-home.nix
+    ./moot-home-git.nix
     ./opencloud-home.nix
     ../../config
     ../../config/home-ops.nix
