@@ -7,13 +7,19 @@ let
     hostPath = ./fixtures/moot-wright;
     extraModules = [
       {
-        modules.microvm-guest.mootWright.homeAssistant = {
-          enable = true;
-          frontHostKey = sshKeys.snakeOilEd25519PublicKey;
+        modules.microvm-guest.mootWright = {
+          homeAssistant = {
+            enable = true;
+            frontHostKey = sshKeys.snakeOilEd25519PublicKey;
+          };
+          inherit members;
         };
+        microvm.mem = lib.mkForce 4096;
       }
     ];
   };
+  members = (import ../config/moot-members.nix).homestead;
+  memberKey = member: "/run/keys/${member.name}-ts-authkey";
   cfg = guest.config;
   inherit (cfg.modules.microvm-guest.mootWright) name;
   inherit (cfg.modules.microvm-guest.mootVm) network;
@@ -37,7 +43,19 @@ let
     advertiseTags = [ "tag:moot-wright" ];
     authKeyFile = "/run/keys/${name}-ts-authkey";
     inherit (network) dnsResolver;
+    members = lib.listToAttrs (
+      map (
+        member:
+        lib.nameValuePair member.id {
+          hostname = member.name;
+          authKeyFile = memberKey member;
+          inherit (member) proxyPort t3Port;
+        }
+      ) members
+    );
   };
+  casey = lib.head members;
+  memberUnit = member: "moot-node@${name}-${member.id}";
   mkBareHost =
     extra:
     (inputs.nixpkgs.lib.nixosSystem {
@@ -86,6 +104,7 @@ let
   host = nodeHost { ${name} = record; };
   hostUnit = n: host.systemd.services.${n};
   envFile = c: c.environment.etc."moot-nodes/${name}.env".text;
+  memberEnvFile = member: host.environment.etc."moot-nodes/${name}-${member.id}.env".text;
   other = lib.recursiveUpdate record {
     uplink = {
       id = "mn-other";
@@ -186,6 +205,46 @@ assert lib.assertMsg (
   )
 ) "a pre-tagged auth key starts the node without tags";
 assert lib.assertMsg (
+  lib.any (lib.hasInfix "disagrees with its guest on its members") (nodeFailures {
+    nodes.${name} = lib.recursiveUpdate record { members.${casey.id}.t3Port = 3790; };
+  })
+  && lib.any (lib.hasInfix "share proxy ports: 1056") (nodeFailures {
+    guests = { };
+    nodes.a = lib.recursiveUpdate record { members.${casey.id}.proxyPort = 1056; };
+  })
+  && lib.any (lib.hasInfix "share node names: a-x") (nodeFailures {
+    guests = { };
+    nodes = {
+      a = lib.recursiveUpdate record {
+        members.x = {
+          hostname = "x";
+          authKeyFile = "/run/keys/x";
+          proxyPort = 1070;
+          t3Port = 3790;
+        };
+      };
+      a-x = other;
+    };
+  })
+) "member nodes agree with the guest's members and clash with nothing";
+assert lib.assertMsg (lib.all (
+  member:
+  let
+    u = hostUnit (memberUnit member);
+  in
+  u.serviceConfig.NetworkNamespacePath == "/run/netns/${netns}"
+  && builtins.elem "moot-node-netns@${name}.service" u.bindsTo
+  && builtins.elem "${memberUnit member}.service" (hostUnit "microvm@${name}").wants
+  && lib.hasInfix "MOOT_TRANSPARENT=\n" (memberEnvFile member)
+  && lib.hasInfix "MOOT_HOSTNAME=${member.name}\n" (memberEnvFile member)
+) members) "member nodes live in the stead's namespace, start with its VM, and capture nothing";
+assert lib.assertMsg (
+  lib.hasInfix "MOOT_TRANSPARENT=127.0.0.1:15001\n" (envFile host)
+  && lib.hasInfix "MOOT_PROXY_PORTS=${lib.concatMapStringsSep "," toString ([ 1056 ] ++ map (m: m.proxyPort) members)}\n" (
+    envFile host
+  )
+) "only the stead's own node captures, and its namespace admits every member proxy";
+assert lib.assertMsg (
   !bareHost.networking.nftables.enable
   && !(bareHost.networking.nftables.tables ? moot-nodes)
   && !(bareHost.boot.kernel.sysctl ? "net.ipv4.conf.all.forwarding")
@@ -284,7 +343,7 @@ pkgs.testers.runNixOSTest {
     ];
     virtualisation = {
       cores = 4;
-      memorySize = 5120;
+      memorySize = 6144;
       emptyDiskImages = [ 8192 ];
       qemu.options = [
         "-cpu"
@@ -330,6 +389,16 @@ pkgs.testers.runNixOSTest {
     localapi = f"/var/lib/private/moot-nodes/{name}/localapi.sock"
     in_node = f"ip netns exec {netns}"
     as_wright = f"setpriv --reuid={uid} --regid={uid} --init-groups"
+    members = json.loads('${builtins.toJSON members}')
+    member_key = {m["id"]: f"tskey-auth-moot-member-{m['id']}-test" for m in members}
+
+
+    def as_user(uid):
+        return f"setpriv --reuid={uid} --regid={uid} --init-groups"
+
+
+    def member_unit(m):
+        return f"moot-node@{name}-{m['id']}.service"
     targets = {
         "internet": ("198.51.100.10", 80),
         "lan": ("192.168.1.2", 80),
@@ -400,6 +469,8 @@ pkgs.testers.runNixOSTest {
         f" && printf %s {authkey} > /run/keys/{name}-ts-authkey"
         f" && chmod 0400 /run/keys/{name}-ts-authkey"
     )
+    for m in members:
+        host.succeed(f"printf %s {member_key[m['id']]} > /run/keys/{m['name']}-ts-authkey && chmod 0400 /run/keys/{m['name']}-ts-authkey")
     host.succeed(f"systemctl start microvm@{name}.service")
     host.wait_until_succeeds(f"{ssh} true", timeout=600)
     host.wait_for_unit(node)
@@ -692,6 +763,90 @@ pkgs.testers.runNixOSTest {
         known = guest("cat /etc/ssh/ssh_known_hosts")
         assert "moot-ha.example.ts.net" in known and "home.int.example.test" in known, known
 
+    with subtest("each member node runs in the stead's namespace under its own identity"):
+        for m in members:
+            unit = member_unit(m)
+            host.wait_for_unit(unit)
+            pid = host_pid(unit)
+            assert host.succeed(f"ip netns identify {pid}").strip() == netns, unit
+            assert f"moot-node-netns@{name}.service" in host.succeed(f"systemctl show -P BindsTo {unit}"), unit
+            environ = host.succeed(f"tr '\\0' '\\n' < /proc/{pid}/environ")
+            assert f"TS_AUTHKEY={member_key[m['id']]}" in environ.splitlines(), "the member node did not get its own auth key"
+            cmdline = host.succeed(f"tr '\\0' ' ' < /proc/{pid}/cmdline")
+            for want in [
+                f"-hostname {m['name']} ",
+                f"-https-port 443:{guest_addr}:{m['t3Port']} ",
+                f"-http-proxy {tap_host}:{m['proxyPort']} ",
+                "-exit-node ward ",
+                "-dns-resolver 198.51.100.10:53 ",
+                f"-localapi-socket /var/lib/moot-nodes/{name}-{m['id']}/localapi.sock ",
+            ]:
+                assert want in cmdline, f"{want}: {cmdline}"
+            for unwanted in [" -transparent", " -port ", " -static-endpoint", " -advertise-tags"]:
+                assert unwanted not in cmdline, f"{unwanted}: {cmdline}"
+            host.succeed(f"test -d /var/lib/private/moot-nodes/{name}-{m['id']}")
+            guest(f"rc=0; grep -rlFs -D skip -e {member_key[m['id']]} /etc /var /home /run || rc=$?; test $rc -eq 1")
+
+    with subtest("each member's T3 runs as the member and answers its own node's inbound path"):
+        for m in members:
+            user, home_m = m["name"], f"/home/{m['name']}"
+            guest(f"systemctl start moot-wright-config-{user}.service t3-{user}.service")
+            guest(f"systemctl is-active t3-{user}.service user@{m['uid']}.service")
+            assert guest(f"systemctl show -P User t3-{user}.service").strip() == user
+            host.wait_until_succeeds(
+                f"{in_node} curl -s -o /dev/null -w '%{{http_code}}' http://{guest_addr}:{m['t3Port']}/ | grep -qv '^000$'",
+                timeout=300,
+            )
+            assert guest(f"stat -c '%U %a' {home_m}").strip() == f"{user} 700"
+            t3_env = guest(f"tr '\\0' '\\n' < /proc/{main_pid('t3-' + user)}/environ")
+            assert f"HTTPS_PROXY=http://{tap_host}:{m['proxyPort']}" in t3_env, t3_env
+            assert "HASS_SERVER" not in t3_env, t3_env
+            guest(f"! test -e {home_m}/.ssh/id_ed25519")
+            claude_mcp = json.loads(guest(f"cat {home_m}/.config/claude/.claude.json"))["mcpServers"]
+            assert "code-search" in claude_mcp and "home-assistant" not in claude_mcp, claude_mcp
+            guest(f"runuser -l {user} -c 'systemctl --user is-active harness-plugins-sync.timer'")
+            env = guest(f"runuser -l {user} -c 'echo $HTTPS_PROXY $MOOT_MATRIX_ID'").split()
+            assert env == [f"http://{tap_host}:{m['proxyPort']}", f"@{user}:moot.land"], env
+
+    with subtest("a member reaches only its own node's proxy, and each T3 only its owner"):
+        nodes = [node] + [member_unit(m) for m in members]
+        host.succeed(f"systemctl stop {' '.join(nodes)}")
+        host.succeed(f"systemd-run --unit=member-capture-tcp {in_node} ${lib.getExe pkgs.socat} TCP-LISTEN:15001,bind=127.0.0.1,ip-transparent,reuseaddr,fork SYSTEM:'echo captured'")
+        host.succeed(f"systemd-run --unit=member-capture-udp {in_node} ${lib.getExe pkgs.socat} -u UDP-RECV:15001,bind=127.0.0.1,ip-transparent,reuseaddr OPEN:/run/member-captured-udp,creat,append")
+        proxies = {"base": 1056} | {m["id"]: m["proxyPort"] for m in members}
+        for who, port in proxies.items():
+            host.succeed(f"systemd-run --unit=member-proxy-probe-{who} {in_node} ${lib.getExe pkgs.socat} TCP-LISTEN:{port},bind={tap_host},reuseaddr,fork SYSTEM:'echo proxy-{who}'")
+        host.succeed("sleep 1")
+        t3_ports = {"base": (uid, 3780)} | {m["id"]: (m["uid"], m["t3Port"]) for m in members}
+        for m in members:
+            me = as_user(m["uid"])
+            assert guest(f"{me} {tcp(tap_host, m['proxyPort'])}").strip() == f"proxy-{m['id']}", m
+            guest(f"{me} {tcp(guest_addr, m['t3Port'])}")
+            assert guest(f"{me} {tcp('127.0.0.1', 7000)}").strip() == "guest", "loopback"
+            for who, port in proxies.items():
+                if who != m["id"]:
+                    guest_fail(f"{me} {tcp(tap_host, port)}")
+            for who, (_, port) in t3_ports.items():
+                if who != m["id"]:
+                    guest_fail(f"{me} {tcp(guest_addr, port)}")
+            for label, (addr, port) in targets.items():
+                guest_fail(f"{me} {tcp(addr, port)}")
+            guest(f"{me} sh -c {shlex.quote(udp('member-' + m['id'], '198.51.100.10', 9999))} || true")
+            guest(f"{me} sh -c {shlex.quote(udp('member-dns-' + m['id'], '198.51.100.10', 53))} || true")
+            guest(f"{me} sh -c {shlex.quote(udp('member-proxy-' + m['id'], tap_host, m['proxyPort']))} || true")
+        for owner, (owner_uid, port) in t3_ports.items():
+            for other, (other_uid, _) in t3_ports.items():
+                if other != owner:
+                    guest_fail(f"{as_user(other_uid)} {tcp(guest_addr, port)}")
+            guest_fail(tcp(guest_addr, port))
+        guest(f"{as_wright} {tcp(guest_addr, 3780)}")
+        assert guest(f"{as_wright} {tcp('198.51.100.10', 80)}").strip() == "captured", "the stead's own wright lost its capture"
+        guest(udp("root-udp", "198.51.100.10", 9999))
+        host.wait_until_succeeds("grep -aq root-udp /run/member-captured-udp")
+        host.succeed("sleep 2; ! grep -aq member /run/member-captured-udp")
+        host.succeed(f"systemctl stop member-capture-tcp member-capture-udp {' '.join('member-proxy-probe-' + w for w in proxies)}")
+        host.succeed(f"systemctl start {' '.join(nodes)}")
+
     with subtest("deploy still hot-switches the guest over VSOCK"):
         host.succeed(f"timeout 600 ${cfg.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")
         assert guest("cat /proc/sys/kernel/random/boot_id").strip() == boot_id, "the guest rebooted"
@@ -704,11 +859,15 @@ pkgs.testers.runNixOSTest {
         host.fail("nft list table inet moot-nodes")
         for unit in [f"moot-node-netns@{name}", f"microvm@{name}", f"microvm-tap-interfaces@{name}", f"moot-node@{name}"]:
             host.fail(f"systemctl is-active {unit}.service")
+        for m in members:
+            host.fail(f"systemctl is-active {member_unit(m)}")
         host.fail(f"ip netns list | grep -qw {netns}")
         host.succeed("systemctl start nftables.service")
         host.succeed(f"systemctl start microvm@{name}.service")
         host.wait_until_succeeds(f"{ssh} true", timeout=600)
         host.wait_for_unit(node)
+        for m in members:
+            host.wait_for_unit(member_unit(m))
         host.succeed(f"{in_node} nft list table inet moot-node")
         guest_fail(tcp("198.51.100.10", 80))
         guest_fail(tcp(tap_host, 8080))
