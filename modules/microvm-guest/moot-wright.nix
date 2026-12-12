@@ -403,6 +403,10 @@ let
       user:
       "  oifname \"lo\" tcp dport ${toString user.t3Port} meta skuid != ${toString user.uid} counter reject"
     ) wrights
+    ++ map (
+      user:
+      "  ip daddr ${vm.network.hostAddress} tcp dport ${toString user.proxyPort} meta skuid != ${toString user.uid} counter reject"
+    ) members
     ++ map (user: "  meta skuid ${toString user.uid} jump ${user.name}") members
     ++ [ "}" ]
     ++ lib.concatMap (user: [
