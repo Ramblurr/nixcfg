@@ -8,8 +8,20 @@ let
   ipv4 = import ../../lib/ipv4.nix { inherit lib; };
   uplink = "uplink";
   mac = lib.my.generateMacAddress "1-moot-${config.networking.hostName}";
-  proxy = "http://${cfg.network.hostAddress}:${toString cfg.network.proxyPort}";
   noProxy = "localhost,127.0.0.1,::1";
+  proxyEnvFor =
+    port:
+    let
+      proxy = "http://${cfg.network.hostAddress}:${toString port}";
+    in
+    {
+      HTTPS_PROXY = proxy;
+      HTTP_PROXY = proxy;
+      https_proxy = proxy;
+      http_proxy = proxy;
+      NO_PROXY = noProxy;
+      no_proxy = noProxy;
+    };
 in
 {
   options.modules.microvm-guest.mootVm = {
@@ -48,10 +60,10 @@ in
         default = 1056;
         description = "Port of the node's HTTP proxy at hostAddress, which resolves tailnet names.";
       };
-      ingressPort = lib.mkOption {
-        type = lib.types.port;
+      ingressPorts = lib.mkOption {
+        type = lib.types.listOf lib.types.port;
         internal = true;
-        description = "Guest port the node forwards its tailnet ingress to; set by the VM's role.";
+        description = "Guest ports the VM's nodes forward their tailnet ingress to; set by the VM's role.";
       };
     };
 
@@ -77,15 +89,16 @@ in
       type = lib.types.attrsOf lib.types.str;
       readOnly = true;
       internal = true;
-      default = {
-        HTTPS_PROXY = proxy;
-        HTTP_PROXY = proxy;
-        https_proxy = proxy;
-        http_proxy = proxy;
-        NO_PROXY = noProxy;
-        no_proxy = noProxy;
-      };
+      default = proxyEnvFor cfg.network.proxyPort;
       description = "Variables that send a process's HTTP through the node's proxy.";
+    };
+
+    proxyEnvFor = lib.mkOption {
+      type = lib.types.functionTo (lib.types.attrsOf lib.types.str);
+      readOnly = true;
+      internal = true;
+      default = proxyEnvFor;
+      description = "Variables that send a process's HTTP through the proxy on the given port of the tap host.";
     };
   };
 
@@ -134,7 +147,7 @@ in
         };
       };
     };
-    networking.firewall.interfaces.${uplink}.allowedTCPPorts = [ cfg.network.ingressPort ];
+    networking.firewall.interfaces.${uplink}.allowedTCPPorts = cfg.network.ingressPorts;
     services.resolved.enable = false;
     networking.resolvconf.enable = false;
     environment.etc."resolv.conf".text = ''

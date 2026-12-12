@@ -33,7 +33,7 @@ in
     modules.microvm-guest = {
       mootVm = {
         enable = true;
-        network.ingressPort = cfg.daemonPort;
+        network.ingressPorts = [ cfg.daemonPort ];
       };
       mounts = [ "var/lib" ];
     };

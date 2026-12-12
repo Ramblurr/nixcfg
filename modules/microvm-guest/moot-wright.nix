@@ -20,19 +20,7 @@ let
   models = import ../dev/llms/models.nix;
   json = pkgs.formats.json { };
 
-  uid = 2001;
-  home = "/home/${name}";
-  configHome = "${home}/.config";
   proxyAddress = "${vm.network.hostAddress}:${toString vm.network.proxyPort}";
-
-  pluginsStateDir = "${home}/.local/share/ol-plugins-sync";
-  t3Home = "${home}/.t3";
-  dirs = {
-    claude = "${configHome}/claude";
-    codex = "${configHome}/codex";
-    pi = "${configHome}/pi/agent";
-    piT3 = "${configHome}/pi-t3/agent";
-  };
 
   # The egress signs decrypted flows with its own CA. Node keeps its own
   # roots, so it needs the CA named on top of the system bundle.
@@ -41,28 +29,6 @@ let
     SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
     NODE_EXTRA_CA_CERTS = "${egressCa}";
   };
-  wrightEnv =
-    vm.proxyEnv
-    // caEnv
-    // lib.genAttrs cfg.credentials (n: "TS_EGRESS_PLACEHOLDER_${n}")
-    // lib.optionalAttrs cfg.homeAssistant.enable { HASS_SERVER = fronts.ha; }
-    // {
-      # Node's fetch ignores the proxy variables without this, and tailnet
-      # names resolve only through the proxy.
-      NODE_USE_ENV_PROXY = "1";
-      XDG_RUNTIME_DIR = "/run/user/${toString uid}";
-      DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/${toString uid}/bus";
-      MOOT_MATRIX_ID = cfg.identity.matrixId;
-      CLAUDE_CONFIG_DIR = dirs.claude;
-      CODEX_HOME = dirs.codex;
-      PI_CODING_AGENT_DIR = dirs.pi;
-      T3CODE_HOME = t3Home;
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
-      DISABLE_AUTOUPDATER = "1";
-      DISABLE_TELEMETRY = "1";
-      T3CODE_TELEMETRY_ENABLED = "false";
-      DO_NOT_TRACK = "1";
-    };
   exports =
     env:
     lib.concatStringsSep "\n" (lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}") env);
@@ -82,8 +48,10 @@ let
     export PATH=${lib.makeBinPath [ pkgs.git ]}:$PATH
     export NIXBOT_URL=${fronts.ci}
     export NIXBOT_CLI_DEFAULT_FORGE=gitea
+    proxy=''${HTTPS_PROXY:-http://${proxyAddress}}
+    proxy=''${proxy#http://}
     exec ${lib.getExe pkgs.babashka} \
-      -Dhttps.proxyHost=${vm.network.hostAddress} -Dhttps.proxyPort=${toString vm.network.proxyPort} \
+      -Dhttps.proxyHost="''${proxy%:*}" -Dhttps.proxyPort="''${proxy##*:}" \
       ${pkgs.nixbot-cli.src}/nixbot-cli "$@"
   '';
   antigravity = agents.antigravity-cli;
@@ -108,188 +76,344 @@ let
     promptCacheTtl = "1h";
     env.ANTHROPIC_BASE_URL = cfg.cliproxy.url;
   };
-  claudeState.mcpServers = lib.mapAttrs (_: server: {
-    type = "http";
-    inherit (server) url;
-  }) cfg.mcpServers;
-  codexSettings = {
-    model = models.defaults.codex;
-    model_provider = "cliproxy";
-    model_providers.cliproxy = {
-      name = "CLIProxyAPI";
-      base_url = "${cfg.cliproxy.url}/v1";
-      wire_api = "responses";
-      requires_openai_auth = false;
-      env_key = "CLIPROXY_API_KEY";
-    };
-    mcp_servers = lib.mapAttrs (_: server: { inherit (server) url; }) cfg.mcpServers;
-  };
   piDefaults = {
     defaultProvider = "cliproxy";
     defaultModel = models.defaults.pi;
     defaultThinkingLevel = "high";
   };
-  piPackages = profile: {
-    packages = [
-      "${pluginsStateDir}/profiles/${profile}"
-      "${pkgs.pi-mcp-adapter}"
-    ];
-  };
-  piMcp.mcpServers = cfg.mcpServers;
   piModels.providers.cliproxy = import ../dev/llms/cliproxy-pi-provider.nix {
     inherit (cfg.cliproxy) url;
   };
-  t3Settings = {
-    linkedEnvironmentsEnabled = true;
-    enableProviderUpdateChecks = false;
-    providerInstances = {
-      claudeAgent = {
-        driver = "claudeAgent";
-        config.homePath = dirs.claude;
-      };
-      codex = {
-        driver = "codex";
-        config.homePath = dirs.codex;
-      };
-      pi = {
-        driver = "pi";
-        environment = [
-          {
-            name = "PI_CODING_AGENT_DIR";
-            value = dirs.piT3;
-            sensitive = false;
-          }
-        ];
-      };
-      antigravity = {
-        driver = "antigravity";
-        config.binaryPath = lib.getExe antigravity;
-      };
-    };
-  };
-  t3Defaults.providerInstances =
-    lib.mapAttrs (_: _: { enabled = true; }) t3Settings.providerInstances
-    // {
-      pi = {
-        displayName = "Pi";
-        enabled = true;
-      };
-    };
   t3Environment = ''
     .providerInstances.pi.environment = [
       ($user.providerInstances.pi.environment // [])[]
       | select(.name | IN($managed[0].providerInstances.pi.environment[].name) | not)
     ] + $managed[0].providerInstances.pi.environment
   '';
-  pluginsSyncConfig = pkgs.writeText "ol-plugins-sync.edn" ''
-    {:state-dir ${builtins.toJSON pluginsStateDir}
-     :t3-settings ${builtins.toJSON "${t3Home}/userdata/settings.json"}
-     :discover-t3 true
-     :include-antigravity-global true
-     :codex-bin ${builtins.toJSON (lib.getExe agents.codex)}
-     :retain-revs 2
-     :peers []
-     :packs {"harness-plugins" {:url ${builtins.toJSON "${fronts.git}/ramblurr/skills.git"} :branch "main"}}
-     :defaults {:plugins ["my@harness-plugins" "pstack@harness-plugins" "tstack@harness-plugins"]}
-     :profiles {"pi-cli" {:harness :pi :dir ${builtins.toJSON dirs.pi}}}}
-  '';
 
   json5 = pkgs.python3Packages.toPythonApplication pkgs.python3Packages.json5;
   jq = lib.getExe pkgs.jq;
   remarshal = lib.getExe' pkgs.remarshal "remarshal";
-  # Paths are relative to the home directory: creating any component of the
-  # /home mount fails on virtiofs, even when it exists.
-  rel = lib.removePrefix "${home}/";
-  mergeJson =
-    absolute:
-    {
-      managed,
-      defaults ? { },
-      filter ? ".",
-    }:
-    let
-      path = rel absolute;
-    in
-    ''
-      install -d -m 0700 "$(dirname ${path})"
-      [ -s ${path} ] || echo '{}' > ${path}
-      ${lib.getExe json5} --as-json < ${path} \
-        | ${jq} \
-          --slurpfile defaults ${json.generate "defaults.json" defaults} \
-          --slurpfile managed ${json.generate "managed.json" managed} \
-          ${lib.escapeShellArg "($defaults[0] * .) as $user | $user * $managed[0] | ${filter}"} > ${path}.new
-      mv ${path}.new ${path}
-    '';
-  mergeToml =
-    absolute: settings:
-    let
-      path = rel absolute;
-    in
-    ''
-      install -d -m 0700 "$(dirname ${path})"
-      [ -s ${path} ] || : > ${path}
-      ${remarshal} -if toml -of json < ${path} \
-        | ${jq} --slurpfile static ${json.generate "config.json" settings} '. * $static[0]' \
-        | ${remarshal} -if json -of toml > ${path}.new
-      mv ${path}.new ${path}
-    '';
-  writeConfig = absolute: file: ''
-    install -D -m 0644 ${file} ${rel absolute}
-  '';
-  configure = pkgs.writeShellScript "moot-wright-config" ''
-    set -euo pipefail
-    umask 077
-    cd ${home}
-    ${mergeJson "${dirs.claude}/settings.json" {
-      managed = claudeSettings;
-      filter = "del(.env.ANTHROPIC_AUTH_TOKEN, .env.ANTHROPIC_API_KEY)";
-    }}
-    ${mergeJson "${dirs.claude}/.claude.json" { managed = claudeState; }}
-    ${mergeToml "${dirs.codex}/config.toml" codexSettings}
-    ${mergeJson "${t3Home}/userdata/settings.json" {
-      managed = t3Settings;
-      defaults = t3Defaults;
-      filter = t3Environment;
-    }}
-    ${lib.concatMapStrings
-      (
-        { dir, profile }:
-        mergeJson "${dir}/settings.json" {
-          managed = piPackages profile;
-          defaults = piDefaults;
-        }
-        + mergeJson "${dir}/models.json" {
-          managed = piModels;
-          filter = ".providers.cliproxy = $managed[0].providers.cliproxy";
-        }
-        + mergeJson "${dir}/mcp.json" { managed = piMcp; }
-      )
-      [
-        {
-          dir = dirs.pi;
-          profile = "pi-cli";
-        }
-        {
-          dir = dirs.piT3;
-          profile = "pi";
-        }
-      ]
-    }
-    ${writeConfig "${configHome}/ol-plugins-sync/config.edn" pluginsSyncConfig}
-    ${lib.optionalString cfg.homeAssistant.enable ''
-      install -d -m 0700 .ssh
-      if [ ! -s .ssh/id_ed25519 ]; then
-        rm -f .ssh/id_ed25519 .ssh/id_ed25519.pub
-        ${sshKeygen} -q -t ed25519 -N "" -C ${name} -f .ssh/id_ed25519
-      fi
-      [ -s .ssh/id_ed25519.pub ] || ${sshKeygen} -y -f .ssh/id_ed25519 > .ssh/id_ed25519.pub
-    ''}
-  '';
-
   sshKeygen = lib.getExe' pkgs.openssh "ssh-keygen";
   viaProxy = "${lib.getExe' pkgs.netcat-openbsd "nc"} -X connect -x ${proxyAddress} %h %p";
-  configUnit = "moot-wright-config.service";
   builder = cfg.nix.remoteBuilder;
+
+  base = {
+    inherit name;
+    uid = 2001;
+    inherit (vm.network) proxyPort;
+    inherit (cfg) t3Port;
+    inherit (cfg.identity) matrixId;
+    homeAssistant = cfg.homeAssistant.enable;
+    configService = "moot-wright-config";
+  };
+  members = map (member: {
+    inherit (member)
+      name
+      uid
+      proxyPort
+      t3Port
+      ;
+    matrixId = "@${member.name}:moot.land";
+    homeAssistant = false;
+    configService = "moot-wright-config-${member.name}";
+  }) cfg.members;
+  wrights = [ base ] ++ members;
+
+  envFile = user: "moot-wright/${user}.env";
+
+  wright =
+    user:
+    let
+      inherit (user) name uid;
+      home = "/home/${name}";
+      configHome = "${home}/.config";
+      pluginsStateDir = "${home}/.local/share/ol-plugins-sync";
+      t3Home = "${home}/.t3";
+      dirs = {
+        claude = "${configHome}/claude";
+        codex = "${configHome}/codex";
+        pi = "${configHome}/pi/agent";
+        piT3 = "${configHome}/pi-t3/agent";
+      };
+      configUnit = "${user.configService}.service";
+
+      mcpServers =
+        if user.homeAssistant then cfg.mcpServers else removeAttrs cfg.mcpServers [ "home-assistant" ];
+      env =
+        vm.proxyEnvFor user.proxyPort
+        // caEnv
+        // lib.genAttrs cfg.credentials (n: "TS_EGRESS_PLACEHOLDER_${n}")
+        // lib.optionalAttrs user.homeAssistant { HASS_SERVER = fronts.ha; }
+        // {
+          NODE_USE_ENV_PROXY = "1";
+          XDG_RUNTIME_DIR = "/run/user/${toString uid}";
+          DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/${toString uid}/bus";
+          MOOT_MATRIX_ID = user.matrixId;
+          CLAUDE_CONFIG_DIR = dirs.claude;
+          CODEX_HOME = dirs.codex;
+          PI_CODING_AGENT_DIR = dirs.pi;
+          T3CODE_HOME = t3Home;
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
+          DISABLE_AUTOUPDATER = "1";
+          DISABLE_TELEMETRY = "1";
+          T3CODE_TELEMETRY_ENABLED = "false";
+          DO_NOT_TRACK = "1";
+        };
+
+      claudeState.mcpServers = lib.mapAttrs (_: server: {
+        type = "http";
+        inherit (server) url;
+      }) mcpServers;
+      codexSettings = {
+        model = models.defaults.codex;
+        model_provider = "cliproxy";
+        model_providers.cliproxy = {
+          name = "CLIProxyAPI";
+          base_url = "${cfg.cliproxy.url}/v1";
+          wire_api = "responses";
+          requires_openai_auth = false;
+          env_key = "CLIPROXY_API_KEY";
+        };
+        mcp_servers = lib.mapAttrs (_: server: { inherit (server) url; }) mcpServers;
+      };
+      piPackages = profile: {
+        packages = [
+          "${pluginsStateDir}/profiles/${profile}"
+          "${pkgs.pi-mcp-adapter}"
+        ];
+      };
+      piMcp.mcpServers = mcpServers;
+      t3Settings = {
+        linkedEnvironmentsEnabled = true;
+        enableProviderUpdateChecks = false;
+        providerInstances = {
+          claudeAgent = {
+            driver = "claudeAgent";
+            config.homePath = dirs.claude;
+          };
+          codex = {
+            driver = "codex";
+            config.homePath = dirs.codex;
+          };
+          pi = {
+            driver = "pi";
+            environment = [
+              {
+                name = "PI_CODING_AGENT_DIR";
+                value = dirs.piT3;
+                sensitive = false;
+              }
+            ];
+          };
+          antigravity = {
+            driver = "antigravity";
+            config.binaryPath = lib.getExe antigravity;
+          };
+        };
+      };
+      t3Defaults.providerInstances =
+        lib.mapAttrs (_: _: { enabled = true; }) t3Settings.providerInstances
+        // {
+          pi = {
+            displayName = "Pi";
+            enabled = true;
+          };
+        };
+      pluginsSyncConfig = pkgs.writeText "ol-plugins-sync.edn" ''
+        {:state-dir ${builtins.toJSON pluginsStateDir}
+         :t3-settings ${builtins.toJSON "${t3Home}/userdata/settings.json"}
+         :discover-t3 true
+         :include-antigravity-global true
+         :codex-bin ${builtins.toJSON (lib.getExe agents.codex)}
+         :retain-revs 2
+         :peers []
+         :packs {"harness-plugins" {:url ${builtins.toJSON "${fronts.git}/ramblurr/skills.git"} :branch "main"}}
+         :defaults {:plugins ["my@harness-plugins" "pstack@harness-plugins" "tstack@harness-plugins"]}
+         :profiles {"pi-cli" {:harness :pi :dir ${builtins.toJSON dirs.pi}}}}
+      '';
+
+      rel = lib.removePrefix "${home}/";
+      mergeJson =
+        absolute:
+        {
+          managed,
+          defaults ? { },
+          filter ? ".",
+        }:
+        let
+          path = rel absolute;
+        in
+        ''
+          install -d -m 0700 "$(dirname ${path})"
+          [ -s ${path} ] || echo '{}' > ${path}
+          ${lib.getExe json5} --as-json < ${path} \
+            | ${jq} \
+              --slurpfile defaults ${json.generate "defaults.json" defaults} \
+              --slurpfile managed ${json.generate "managed.json" managed} \
+              ${lib.escapeShellArg "($defaults[0] * .) as $user | $user * $managed[0] | ${filter}"} > ${path}.new
+          mv ${path}.new ${path}
+        '';
+      mergeToml =
+        absolute: settings:
+        let
+          path = rel absolute;
+        in
+        ''
+          install -d -m 0700 "$(dirname ${path})"
+          [ -s ${path} ] || : > ${path}
+          ${remarshal} -if toml -of json < ${path} \
+            | ${jq} --slurpfile static ${json.generate "config.json" settings} '. * $static[0]' \
+            | ${remarshal} -if json -of toml > ${path}.new
+          mv ${path}.new ${path}
+        '';
+      writeConfig = absolute: file: ''
+        install -D -m 0644 ${file} ${rel absolute}
+      '';
+      configure = pkgs.writeShellScript "moot-wright-config" ''
+        set -euo pipefail
+        umask 077
+        cd ${home}
+        ${mergeJson "${dirs.claude}/settings.json" {
+          managed = claudeSettings;
+          filter = "del(.env.ANTHROPIC_AUTH_TOKEN, .env.ANTHROPIC_API_KEY)";
+        }}
+        ${mergeJson "${dirs.claude}/.claude.json" { managed = claudeState; }}
+        ${mergeToml "${dirs.codex}/config.toml" codexSettings}
+        ${mergeJson "${t3Home}/userdata/settings.json" {
+          managed = t3Settings;
+          defaults = t3Defaults;
+          filter = t3Environment;
+        }}
+        ${lib.concatMapStrings
+          (
+            { dir, profile }:
+            mergeJson "${dir}/settings.json" {
+              managed = piPackages profile;
+              defaults = piDefaults;
+            }
+            + mergeJson "${dir}/models.json" {
+              managed = piModels;
+              filter = ".providers.cliproxy = $managed[0].providers.cliproxy";
+            }
+            + mergeJson "${dir}/mcp.json" { managed = piMcp; }
+          )
+          [
+            {
+              dir = dirs.pi;
+              profile = "pi-cli";
+            }
+            {
+              dir = dirs.piT3;
+              profile = "pi";
+            }
+          ]
+        }
+        ${writeConfig "${configHome}/ol-plugins-sync/config.edn" pluginsSyncConfig}
+        ${lib.optionalString user.homeAssistant ''
+          install -d -m 0700 .ssh
+          if [ ! -s .ssh/id_ed25519 ]; then
+            rm -f .ssh/id_ed25519 .ssh/id_ed25519.pub
+            ${sshKeygen} -q -t ed25519 -N "" -C ${name} -f .ssh/id_ed25519
+          fi
+          [ -s .ssh/id_ed25519.pub ] || ${sshKeygen} -y -f .ssh/id_ed25519 > .ssh/id_ed25519.pub
+        ''}
+      '';
+    in
+    {
+      environment.extraInit = ''
+        if [ "$(id -u)" = ${toString uid} ]; then
+        ${exports env}
+        fi
+      '';
+      environment.etc.${envFile name}.text = lib.concatStrings (
+        lib.mapAttrsToList (k: v: "${k}=${lib.escapeShellArg v}\n") env
+      );
+
+      users = {
+        groups.${name}.gid = uid;
+        users.${name} = {
+          isNormalUser = true;
+          inherit uid home;
+          group = name;
+          createHome = true;
+          linger = true;
+        };
+      };
+      systemd.tmpfiles.rules = [ "d ${home} 0700 ${name} ${name} -" ];
+
+      systemd.services = {
+        ${user.configService} = {
+          description = "Merge managed agent settings for ${name}";
+          wantedBy = [ "multi-user.target" ];
+          after = [ "systemd-tmpfiles-setup.service" ];
+          unitConfig.RequiresMountsFor = [ home ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            User = name;
+            Group = name;
+            ExecStart = configure;
+          };
+        };
+
+        "user@${toString uid}" = {
+          overrideStrategy = "asDropin";
+          wants = [ configUnit ];
+          after = [ configUnit ];
+        };
+
+        "t3-${name}" = {
+          description = "T3 Code server for ${name}";
+          wantedBy = [ "multi-user.target" ];
+          wants = [
+            "network-online.target"
+            "user@${toString uid}.service"
+          ];
+          after = [
+            "network-online.target"
+            "user@${toString uid}.service"
+          ];
+          path = providers ++ [
+            t3
+            pkgs.git
+            pkgs.bash
+          ];
+          environment = env // {
+            HOME = home;
+          };
+          serviceConfig = {
+            User = name;
+            Group = name;
+            WorkingDirectory = home;
+            ExecStart = "${lib.getExe' t3 "t3"} serve --host ${vm.network.guestAddress} --port ${toString user.t3Port} ${home}";
+            Restart = "on-failure";
+            RestartSec = 5;
+          };
+        };
+      };
+    };
+
+  memberFirewall = lib.concatLines (
+    [
+      "chain output {"
+      "  type filter hook output priority filter; policy accept;"
+    ]
+    ++ map (
+      user:
+      "  oifname \"lo\" tcp dport ${toString user.t3Port} meta skuid != ${toString user.uid} counter reject"
+    ) wrights
+    ++ map (user: "  meta skuid ${toString user.uid} jump ${user.name}") members
+    ++ [ "}" ]
+    ++ lib.concatMap (user: [
+      "chain ${user.name} {"
+      "  ct direction reply accept"
+      "  oifname \"lo\" accept"
+      "  ip daddr ${vm.network.hostAddress} tcp dport ${toString user.proxyPort} accept"
+      "  counter reject"
+      "}"
+    ]) members
+  );
 in
 {
   options.modules.microvm-guest.mootWright = {
@@ -306,6 +430,42 @@ in
       type = lib.types.port;
       default = 3780;
       description = "Port T3 listens on at the guest address, the target of the node's tailnet HTTPS.";
+    };
+
+    members = lib.mkOption {
+      default = [ ];
+      description = ''
+        Member wrights: one per family member, each a Unix user with its own
+        T3 server, reaching the tailnet only through its own member node on
+        the host. The records come from config/moot-members.nix, which the
+        host's node records read too.
+      '';
+      type = lib.types.listOf (
+        lib.types.submodule {
+          options = {
+            id = lib.mkOption {
+              type = lib.types.strMatching "[a-z][a-z0-9-]*";
+              description = "Member id, the key of its member node on the host.";
+            };
+            name = lib.mkOption {
+              type = lib.types.strMatching "[a-z][a-z0-9-]{0,31}";
+              description = "Unix user and group, and the member node's tailnet hostname.";
+            };
+            uid = lib.mkOption {
+              type = lib.types.ints.between 1000 59999;
+              description = "Unix uid and gid.";
+            };
+            proxyPort = lib.mkOption {
+              type = lib.types.port;
+              description = "Port of the member node's HTTP proxy on the tap host; the member's only way out.";
+            };
+            t3Port = lib.mkOption {
+              type = lib.types.port;
+              description = "Port the member's T3 listens on at the guest address.";
+            };
+          };
+        }
+      );
     };
 
     cliproxy.url = lib.mkOption {
@@ -444,177 +604,124 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
-    modules.motd.units = [ config.systemd.services."t3-${name}".name ];
-    modules.microvm-guest = {
-      mootWright.mcpServers = {
-        code-search = {
-          url = "${fronts.src}/mcp/read";
-          description = "Search code across the mirrored dependency repositories.";
+  config = lib.mkIf cfg.enable (
+    lib.mkMerge [
+      {
+        modules.motd.units = map (user: "t3-${user.name}.service") wrights;
+        users = lib.mkMerge (map (user: (wright user).users) wrights);
+        systemd = lib.mkMerge (map (user: (wright user).systemd) wrights);
+        environment = lib.mkMerge (map (user: (wright user).environment) wrights);
+      }
+      {
+        modules.microvm-guest = {
+          mootWright.mcpServers = {
+            code-search = {
+              url = "${fronts.src}/mcp/read";
+              description = "Search code across the mirrored dependency repositories.";
+            };
+            home-assistant = lib.mkIf cfg.homeAssistant.enable {
+              url = "${fronts.ha}/api/webhook/mcp_${name}";
+              description = "Inspect and control Home Assistant. Its REST API is at ${fronts.ha}/api/ with no token needed, and `ssh ${homeAssistant.sshHost}` reaches its host as root.";
+            };
+          };
+          mootVm = {
+            enable = true;
+            network.ingressPorts = map (user: user.t3Port) wrights;
+          };
+          mounts = [
+            "var/lib"
+            "home"
+          ];
         };
-        home-assistant = lib.mkIf cfg.homeAssistant.enable {
-          url = "${fronts.ha}/api/webhook/mcp_${name}";
-          description = "Inspect and control Home Assistant. Its REST API is at ${fronts.ha}/api/ with no token needed, and `ssh ${homeAssistant.sshHost}` reaches its host as root.";
+
+        programs.git = {
+          enable = true;
+          config = {
+            user.name = cfg.identity.gitName;
+            user.email = cfg.identity.gitEmail;
+            init.defaultBranch = "main";
+            url = {
+              "${fronts.git}/".insteadOf = "https://git.${work}/";
+              "${fronts.src}/".insteadOf = "https://src.${work}/";
+            };
+          };
         };
-      };
-      mootVm = {
-        enable = true;
-        network.ingressPort = cfg.t3Port;
-      };
-      mounts = [
-        "var/lib"
-        "home"
-      ];
-    };
 
-    programs.git = {
-      enable = true;
-      config = {
-        user.name = cfg.identity.gitName;
-        user.email = cfg.identity.gitEmail;
-        init.defaultBranch = "main";
-        url = {
-          "${fronts.git}/".insteadOf = "https://git.${work}/";
-          "${fronts.src}/".insteadOf = "https://src.${work}/";
+        environment.systemPackages =
+          providers
+          ++ [
+            t3
+            pkgs.harness-plugins-sync
+            nixbotCli
+          ]
+          ++ cfg.extraPackages;
+        nix = {
+          settings.max-jobs = cfg.nix.maxJobs;
+          distributedBuilds = builder != null;
+          buildMachines = lib.optional (builder != null) {
+            inherit (builder)
+              hostName
+              systems
+              maxJobs
+              speedFactor
+              supportedFeatures
+              ;
+            protocol = "ssh-ng";
+          };
         };
-      };
-    };
+        programs.ssh = lib.mkMerge [
+          (lib.mkIf (builder != null) {
+            knownHosts.${builder.hostName}.publicKey = builder.publicHostKey;
+            extraConfig = ''
+              Host ${builder.hostName}
+                ProxyCommand ${viaProxy}
+            '';
+          })
+          (lib.mkIf (cfg.homeAssistant.enable && cfg.homeAssistant.frontHostKey != null) {
+            knownHosts = {
+              ${homeAssistant.front}.publicKey = cfg.homeAssistant.frontHostKey;
+              ${homeAssistant.sshHost}.publicKey = lib.fileContents ../../config/ssh/home-assistant-host.pub;
+            };
+            extraConfig = ''
+              Host ${homeAssistant.front}
+                ProxyCommand ${viaProxy}
+              Host ${homeAssistant.sshHost}
+                User root
+                ProxyCommand ${lib.getExe' config.programs.ssh.package "ssh"} -T ${homeAssistant.front}
+            '';
+          })
+        ];
 
-    environment.systemPackages =
-      providers
-      ++ [
-        t3
-        pkgs.harness-plugins-sync
-        nixbotCli
-      ]
-      ++ cfg.extraPackages;
-    environment.extraInit = ''
-      if [ "$(id -u)" = ${toString uid} ]; then
-      ${exports wrightEnv}
-      fi
-    '';
+        systemd.user.services.harness-plugins-sync = {
+          description = "Sync agent plugin packs and update harness bindings";
+          unitConfig.ConditionPathExists = "/etc/${envFile "%u"}";
+          path = [ pkgs.git ];
+          serviceConfig = {
+            Type = "oneshot";
+            EnvironmentFile = "/etc/${envFile "%u"}";
+            ExecStart = "${lib.getExe pkgs.harness-plugins-sync} sync";
+          };
+        };
+        systemd.user.timers.harness-plugins-sync = {
+          description = "Periodically sync agent plugin packs";
+          wantedBy = [ "timers.target" ];
+          unitConfig.ConditionPathExists = "/etc/${envFile "%u"}";
+          timerConfig = {
+            OnCalendar = "*:0/15";
+            Persistent = true;
+          };
+        };
+      }
 
-    nix = {
-      settings.max-jobs = cfg.nix.maxJobs;
-      distributedBuilds = builder != null;
-      buildMachines = lib.optional (builder != null) {
-        inherit (builder)
-          hostName
-          systems
-          maxJobs
-          speedFactor
-          supportedFeatures
-          ;
-        protocol = "ssh-ng";
-      };
-    };
-    programs.ssh = lib.mkMerge [
-      (lib.mkIf (builder != null) {
-        knownHosts.${builder.hostName}.publicKey = builder.publicHostKey;
-        extraConfig = ''
-          Host ${builder.hostName}
-            ProxyCommand ${viaProxy}
-        '';
+      (lib.mkIf (members != [ ]) {
+        networking.nftables = {
+          enable = true;
+          tables.moot-wright-members = {
+            family = "inet";
+            content = memberFirewall;
+          };
+        };
       })
-      (lib.mkIf (cfg.homeAssistant.enable && cfg.homeAssistant.frontHostKey != null) {
-        knownHosts = {
-          ${homeAssistant.front}.publicKey = cfg.homeAssistant.frontHostKey;
-          ${homeAssistant.sshHost}.publicKey = lib.fileContents ../../config/ssh/home-assistant-host.pub;
-        };
-        extraConfig = ''
-          Host ${homeAssistant.front}
-            ProxyCommand ${viaProxy}
-          Host ${homeAssistant.sshHost}
-            User root
-            ProxyCommand ${lib.getExe' config.programs.ssh.package "ssh"} -T ${homeAssistant.front}
-        '';
-      })
-    ];
-
-    users = {
-      groups.${name}.gid = uid;
-      users.${name} = {
-        isNormalUser = true;
-        inherit uid home;
-        group = name;
-        createHome = true;
-        # T3 starts agents in scopes under this user's systemd manager.
-        linger = true;
-      };
-    };
-    systemd.tmpfiles.rules = [ "d ${home} 0700 ${name} ${name} -" ];
-
-    systemd.services = {
-      moot-wright-config = {
-        description = "Merge managed agent settings for ${name}";
-        wantedBy = [ "multi-user.target" ];
-        after = [ "systemd-tmpfiles-setup.service" ];
-        unitConfig.RequiresMountsFor = [ home ];
-        serviceConfig = {
-          Type = "oneshot";
-          RemainAfterExit = true;
-          User = name;
-          Group = name;
-          ExecStart = configure;
-        };
-      };
-
-      "user@${toString uid}" = {
-        overrideStrategy = "asDropin";
-        wants = [ configUnit ];
-        after = [ configUnit ];
-      };
-
-      "t3-${name}" = {
-        description = "T3 Code server for ${name}";
-        wantedBy = [ "multi-user.target" ];
-        # T3 probes for agent scopes once at startup, so the user manager
-        # must already be running.
-        wants = [
-          "network-online.target"
-          "user@${toString uid}.service"
-        ];
-        after = [
-          "network-online.target"
-          "user@${toString uid}.service"
-        ];
-        path = providers ++ [
-          t3
-          pkgs.git
-          pkgs.bash
-        ];
-        environment = wrightEnv // {
-          HOME = home;
-        };
-        serviceConfig = {
-          User = name;
-          Group = name;
-          WorkingDirectory = home;
-          ExecStart = "${lib.getExe' t3 "t3"} serve --host ${vm.network.guestAddress} --port ${toString cfg.t3Port} ${home}";
-          Restart = "on-failure";
-          RestartSec = 5;
-        };
-      };
-    };
-
-    systemd.user.services.harness-plugins-sync = {
-      description = "Sync agent plugin packs and update harness bindings";
-      unitConfig.ConditionUser = name;
-      environment = wrightEnv;
-      path = [ pkgs.git ];
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${lib.getExe pkgs.harness-plugins-sync} sync";
-      };
-    };
-    systemd.user.timers.harness-plugins-sync = {
-      description = "Periodically sync agent plugin packs";
-      wantedBy = [ "timers.target" ];
-      unitConfig.ConditionUser = name;
-      timerConfig = {
-        OnCalendar = "*:0/15";
-        Persistent = true;
-      };
-    };
-  };
+    ]
+  );
 }
