@@ -442,7 +442,9 @@ in
         Member wrights: one per family member, each a Unix user with its own
         T3 server, reaching the tailnet only through its own member node on
         the host. The records come from config/moot-members.nix, which the
-        host's node records read too.
+        host's node records read too. Members may not use the Nix daemon:
+        its fixed-output builders share the guest's network under build
+        uids, outside the members' firewall rules.
       '';
       type = lib.types.listOf (
         lib.types.submodule {
@@ -718,6 +720,10 @@ in
       }
 
       (lib.mkIf (members != [ ]) {
+        nix.settings.allowed-users = [
+          "root"
+          name
+        ];
         networking.nftables = {
           enable = true;
           tables.moot-wright-members = {
