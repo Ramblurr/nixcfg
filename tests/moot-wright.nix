@@ -416,8 +416,12 @@ pkgs.testers.runNixOSTest {
         host.fail(f"{ssh} {shlex.quote(cmd)}")
 
 
+    def as_login(user, cmd):
+        return f"runuser -l {user} -c {shlex.quote(cmd)}"
+
+
     def wright(cmd):
-        return guest(f"runuser -l {name} -c {shlex.quote(cmd)}")
+        return guest(as_login(name, cmd))
 
 
     def tcp(addr, port, opts=""):
@@ -445,6 +449,11 @@ pkgs.testers.runNixOSTest {
         rules = json.loads(host.succeed(f"{in_node} nft -j list chain inet moot-node prerouting"))["nftables"]
         exprs = [r["rule"]["expr"] for r in rules if "rule" in r]
         return sum(e["counter"]["packets"] for expr in exprs if any("drop" in e for e in expr) for e in expr if "counter" in e)
+
+
+    def member_rejects(m):
+        rules = json.loads(guest(f"nft -j list chain inet moot-wright-members {m['name']}"))["nftables"]
+        return sum(e["counter"]["packets"] for r in rules if "rule" in r for e in r["rule"]["expr"] if "counter" in e)
 
 
     def peer_accepts():
@@ -545,6 +554,16 @@ pkgs.testers.runNixOSTest {
         drv = 'derivation { name = "moot-local"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo built > $out" ]; }'
         out = guest(f"NIX_REMOTE=daemon nix-build --no-out-link --option substitute false -E {shlex.quote(drv)}").strip()
         assert guest(f"cat {out}").strip() == "built"
+        out = wright(f"NIX_REMOTE=daemon nix-build --no-out-link --option substitute false -E {shlex.quote(drv.replace('moot-local', 'moot-local-wright'))}").strip()
+        assert guest(f"cat {out}").strip() == "built"
+
+    with subtest("members may not use the nix-daemon"):
+        for m in members:
+            user = m["name"]
+            drv_m = shlex.quote(drv.replace("moot-local", f"moot-local-{m['id']}"))
+            guest_fail(as_login(user, "NIX_REMOTE=daemon nix-store -q --hash /run/current-system"))
+            guest_fail(as_login(user, f"NIX_REMOTE=daemon nix-build --no-out-link --option substitute false -E {drv_m}"))
+            guest(f"journalctl -u nix-daemon.service --no-pager | grep -qF \"'{user}' is not allowed to connect\"")
 
     with subtest("with the node stopped, nothing leaves the VM"):
         host.succeed(f"systemctl stop {node}")
@@ -815,7 +834,7 @@ pkgs.testers.runNixOSTest {
         host.succeed(f"systemd-run --unit=member-capture-udp {in_node} ${lib.getExe pkgs.socat} -u UDP-RECV:15001,bind=127.0.0.1,ip-transparent,reuseaddr OPEN:/run/member-captured-udp,creat,append")
         proxies = {"base": 1056} | {m["id"]: m["proxyPort"] for m in members}
         for who, port in proxies.items():
-            host.succeed(f"systemd-run --unit=member-proxy-probe-{who} {in_node} ${lib.getExe pkgs.socat} TCP-LISTEN:{port},bind={tap_host},reuseaddr,fork SYSTEM:'echo proxy-{who}'")
+            host.succeed(f"systemd-run --unit=member-proxy-probe-{who} {in_node} ${lib.getExe pkgs.socat} TCP-LISTEN:{port},bind={tap_host},reuseaddr,fork SYSTEM:'echo hit >> /run/proxy-hits-{who}; echo proxy-{who}'")
         host.succeed("sleep 1")
         t3_ports = {"base": (uid, 3780)} | {m["id"]: (m["uid"], m["t3Port"]) for m in members}
         for m in members:
@@ -841,6 +860,31 @@ pkgs.testers.runNixOSTest {
             guest_fail(tcp(guest_addr, port))
         guest(f"{as_wright} {tcp(guest_addr, 3780)}")
         assert guest(f"{as_wright} {tcp('198.51.100.10', 80)}").strip() == "captured", "the stead's own wright lost its capture"
+        builder = as_user(guest("id -u nixbld1").strip())
+        for m in members:
+            for prefix in [as_wright, builder, ""]:
+                guest_fail(f"{prefix} {tcp(tap_host, m['proxyPort'])}")
+        guest("sysctl -qw net.ipv6.conf.uplink.disable_ipv6=0 && ip -6 addr add fd00::3/64 dev uplink nodad && ip -6 route replace default dev uplink")
+        for m in members:
+            before = member_rejects(m)
+            guest_fail(f"{as_user(m['uid'])} socat -T3 - 'TCP6:[2001:db8::10]:80,connect-timeout=3' </dev/null")
+            assert member_rejects(m) > before, f"the guest firewall did not reject {m['name']}'s IPv6"
+        guest("ip -6 addr del fd00::3/64 dev uplink")
+        for m in members:
+            user = m["name"]
+            host.succeed("rm -f /run/proxy-hits-*")
+            guest(f"{as_login(user, 'timeout 120 systemctl --user start harness-plugins-sync.service')} || true")
+            show = dict(
+                line.split("=", 1)
+                for line in guest(as_login(user, "systemctl --user show -p ConditionResult -p EnvironmentFiles -p ExecMainStartTimestampMonotonic harness-plugins-sync.service")).splitlines()
+                if "=" in line
+            )
+            assert show["ConditionResult"] == "yes", show
+            assert f"/etc/moot-wright/{user}.env" in show["EnvironmentFiles"], show
+            assert int(show["ExecMainStartTimestampMonotonic"]) > 0, show
+            host.wait_until_succeeds(f"test -s /run/proxy-hits-{m['id']}", timeout=30)
+            hits = host.succeed("cd /run && ls proxy-hits-*").split()
+            assert hits == [f"proxy-hits-{m['id']}"], f"{user}'s plugin sync left through {hits}"
         guest(udp("root-udp", "198.51.100.10", 9999))
         host.wait_until_succeeds("grep -aq root-udp /run/member-captured-udp")
         host.succeed("sleep 2; ! grep -aq member /run/member-captured-udp")
