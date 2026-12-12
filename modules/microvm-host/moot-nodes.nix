@@ -15,7 +15,42 @@ let
   ip = lib.getExe' pkgs.iproute2 "ip";
   transparentAddress = "127.0.0.1:15001";
   netnsUnit = vm: "moot-node-netns@${vm}.service";
-  etcFile = vm: suffix: "moot-nodes/${vm}.${suffix}";
+  etcFile = instance: suffix: "moot-nodes/${instance}.${suffix}";
+  duplicates = list: lib.filter (x: lib.count (y: y == x) list > 1) (lib.unique list);
+
+  memberInstance = vm: id: "${vm}-${id}";
+  instances = lib.concatMapAttrs (
+    vm: node:
+    {
+      ${vm} = {
+        inherit vm node;
+        inherit (node)
+          hostname
+          advertiseTags
+          authKeyFile
+          endpoint
+          builder
+          proxyPort
+          t3Port
+          ;
+        capture = true;
+      };
+    }
+    // lib.mapAttrs' (
+      id: member:
+      lib.nameValuePair (memberInstance vm id) (
+        member
+        // {
+          inherit vm node;
+          endpoint = null;
+          builder = null;
+          capture = false;
+        }
+      )
+    ) node.members
+  ) nodes;
+  proxyPorts = node: [ node.proxyPort ] ++ lib.mapAttrsToList (_: m: m.proxyPort) node.members;
+  t3Ports = node: [ node.t3Port ] ++ lib.mapAttrsToList (_: m: m.t3Port) node.members;
 
   linkOption =
     description:
@@ -45,10 +80,7 @@ let
 
   endpoints = lib.filterAttrs (_: node: node.endpoint != null) nodes;
   endpointString = node: "${node.endpoint.address}:${toString node.endpoint.port}";
-  endpointList = lib.mapAttrsToList (_: endpointString) endpoints;
-  duplicateEndpoints = lib.filter (ep: lib.count (x: x == ep) endpointList > 1) (
-    lib.unique endpointList
-  );
+  duplicateEndpoints = duplicates (lib.mapAttrsToList (_: endpointString) endpoints);
   peerElements = map (peer: "${peer.address} . ${toString peer.port}") cfg.mootNodePeers;
   endpointDnat = lib.concatStrings (
     lib.mapAttrsToList (_: node: ''
@@ -56,10 +88,33 @@ let
     '') endpoints
   );
 
-  uplinkIdList = lib.mapAttrsToList (_: node: node.uplink.id) nodes;
-  duplicateUplinkIds = lib.filter (id: lib.count (x: x == id) uplinkIdList > 1) (
-    lib.unique uplinkIdList
+  duplicateUplinkIds = duplicates (lib.mapAttrsToList (_: node: node.uplink.id) nodes);
+  duplicateInstances = duplicates (
+    lib.concatLists (
+      lib.mapAttrsToList (
+        vm: node: [ vm ] ++ map (memberInstance vm) (builtins.attrNames node.members)
+      ) nodes
+    )
   );
+  memberFailures =
+    vm: node:
+    let
+      scope = "modules.microvm-host.mootNodes.${vm}";
+      clash =
+        what: ports:
+        lib.optional (duplicates ports != [ ])
+          "${scope} and its members share ${what}: ${
+            lib.concatMapStringsSep ", " toString (duplicates ports)
+          }";
+    in
+    lib.optionals (node.members != { }) (
+      lib.optional (node.builder != null) "${scope} is a builder's node and cannot have members."
+      ++ clash "proxy ports" (proxyPorts node)
+      ++ clash "T3 ports" (t3Ports node)
+      ++ map (id: "${scope}.members.${id} needs an id of lowercase letters, digits and dashes.") (
+        lib.filter (id: builtins.match "[a-z][a-z0-9-]*" id == null) (builtins.attrNames node.members)
+      )
+    );
   uplinkSubnets = lib.mapAttrsToList (vm: node: {
     inherit vm;
     subnet = ipv4.subnet node.uplink.hostAddress node.uplink.prefixLength;
@@ -90,6 +145,12 @@ let
               node.t3Port
               guest.mootWright.t3Port
             ];
+            members = [
+              (lib.mapAttrs (_: m: { inherit (m) proxyPort t3Port; }) node.members)
+              (lib.listToAttrs (
+                map (m: lib.nameValuePair m.id { inherit (m) proxyPort t3Port; }) (guest.mootWright.members or [ ])
+              ))
+            ];
           }
         else
           {
@@ -98,6 +159,10 @@ let
             port.daemonPort = [
               node.builder.daemonPort
               guest.mootBuilder.daemonPort
+            ];
+            members = [
+              { }
+              { }
             ];
           };
       shared = {
@@ -137,7 +202,10 @@ let
           lib.optional (lib.head values != lib.last values)
             "modules.microvm-host.mootNodes.${vm} disagrees with its guest on ${field}: ${toString (lib.head values)} here, ${toString (lib.last values)} in the guest."
         ) shared
-      );
+      )
+      ++ lib.optional (
+        lib.head role.members != lib.last role.members
+      ) "modules.microvm-host.mootNodes.${vm} disagrees with its guest on its members' ids or ports.";
 
   failures =
     lib.optional (nodes != { } && cfg.mootNodeUplinks == [ ])
@@ -151,6 +219,10 @@ let
     ++
       lib.optional (overlappingUplinks != [ ])
         "modules.microvm-host.mootNodes have overlapping uplink subnets: ${lib.concatStringsSep ", " overlappingUplinks}"
+    ++
+      lib.optional (duplicateInstances != [ ])
+        "modules.microvm-host.mootNodes and their members share node names: ${lib.concatStringsSep ", " duplicateInstances}"
+    ++ lib.concatLists (lib.mapAttrsToList memberFailures nodes)
     ++ lib.concatLists (lib.mapAttrsToList linkFailures nodes)
     ++ lib.concatLists (
       lib.mapAttrsToList guestFailures (lib.filterAttrs (vm: _: guests ? ${vm}) nodes)
@@ -176,7 +248,7 @@ let
         meta nfproto != ipv4 counter drop
         ip saddr != $MOOT_GUEST counter drop
         ct direction reply ip daddr $MOOT_TAP_HOST accept
-        ip daddr $MOOT_TAP_HOST tcp dport $MOOT_PROXY_PORT accept
+        ip daddr $MOOT_TAP_HOST tcp dport { $MOOT_PROXY_PORTS } accept
         meta l4proto { tcp, udp } tproxy ip to ${transparentAddress} meta mark set 1 accept
         counter drop
       }
@@ -213,8 +285,7 @@ let
       -http-proxy "$MOOT_TAP_HOST:$MOOT_PROXY_PORT" \
       -exit-node "$MOOT_EXIT_NODE" \
       -dns-resolver "$MOOT_DNS_RESOLVER:53" \
-      -transparent-tcp ${transparentAddress} \
-      -transparent-udp ${transparentAddress} \
+      ''${MOOT_TRANSPARENT:+-transparent-tcp "$MOOT_TRANSPARENT" -transparent-udp "$MOOT_TRANSPARENT"} \
       -localapi-socket "$STATE_DIRECTORY/localapi.sock" \
       ''${MOOT_PORT:+-port "$MOOT_PORT"} \
       ''${MOOT_STATIC_ENDPOINT:+-static-endpoint "$MOOT_STATIC_ENDPOINT"} \
@@ -375,6 +446,44 @@ in
                 default = 1056;
                 description = "Port of the node's HTTP proxy on the tap.";
               };
+              members = lib.mkOption {
+                default = { };
+                description = ''
+                  Member nodes of an agent VM, keyed by member id, one per
+                  member wright. Each runs as moot-node@<vm>-<id> in the VM's
+                  namespace under its own tailnet identity, with an HTTP proxy
+                  on the tap and HTTPS on 443 to the member's T3. Only the
+                  VM's own node captures the VM's other flows, and the member
+                  nodes share its exit node and DNS resolver.
+                '';
+                type = lib.types.attrsOf (
+                  lib.types.submodule {
+                    options = {
+                      hostname = lib.mkOption {
+                        type = lib.types.strMatching "[a-zA-Z0-9-]+";
+                        description = "Tailnet hostname of the member node.";
+                      };
+                      advertiseTags = lib.mkOption {
+                        type = lib.types.listOf (lib.types.strMatching "tag:[a-zA-Z0-9-]+");
+                        default = [ ];
+                        description = "ACL tags the member node requests; empty for a pre-tagged auth key.";
+                      };
+                      authKeyFile = lib.mkOption {
+                        type = lib.types.strMatching "/.+";
+                        description = "Host path of the member node's Tailscale auth key.";
+                      };
+                      proxyPort = lib.mkOption {
+                        type = lib.types.port;
+                        description = "Port of the member node's HTTP proxy on the tap.";
+                      };
+                      t3Port = lib.mkOption {
+                        type = lib.types.port;
+                        description = "Guest port of the member's T3, served on the member node's tailnet 443.";
+                      };
+                    };
+                  }
+                );
+              };
             };
           }
         )
@@ -395,36 +504,40 @@ in
         # networkd writes its global setting over the sysctl when one is set.
         systemd.network.config.networkConfig.IPv4Forwarding = true;
 
-        environment.etc = lib.concatMapAttrs (vm: node: {
-          ${etcFile vm "env"}.text = ''
-            MOOT_TAP=${node.tap.id}
-            MOOT_TAP_HOST=${node.tap.hostAddress}
-            MOOT_GUEST=${node.tap.guestAddress}
-            MOOT_UPLINK=${node.uplink.id}
-            MOOT_UPLINK_HOST=${node.uplink.hostAddress}
-            MOOT_UPLINK_NODE=${node.uplink.nodeAddress}
-            MOOT_UPLINK_PREFIX=${toString node.uplink.prefixLength}
-            MOOT_HOSTNAME=${node.hostname}
-            MOOT_ADVERTISE_TAGS=${lib.concatStringsSep "," node.advertiseTags}
-            MOOT_PORT=${lib.optionalString (node.endpoint != null) (toString node.endpoint.port)}
-            MOOT_STATIC_ENDPOINT=${lib.optionalString (node.endpoint != null) (endpointString node)}
-            MOOT_EXIT_NODE=${node.exitNode}
-            MOOT_DNS_RESOLVER=${node.dnsResolver}
-            MOOT_T3_PORT=${lib.optionalString (node.builder == null) (toString node.t3Port)}
-            MOOT_SSH_STDIO=${
-              lib.optionalString (
-                node.builder != null
-              ) "${node.tap.guestAddress}:${toString node.builder.daemonPort}"
-            }
-            MOOT_SSH_ALLOW_TAGS=${
-              lib.optionalString (node.builder != null) (lib.concatStringsSep "," node.builder.allowTags)
-            }
-            MOOT_PROXY_PORT=${toString node.proxyPort}
+        environment.etc = lib.concatMapAttrs (name: instance: {
+          ${etcFile name "env"}.text =
+            let
+              inherit (instance) node endpoint builder;
+            in
+            ''
+              MOOT_TAP=${node.tap.id}
+              MOOT_TAP_HOST=${node.tap.hostAddress}
+              MOOT_GUEST=${node.tap.guestAddress}
+              MOOT_UPLINK=${node.uplink.id}
+              MOOT_UPLINK_HOST=${node.uplink.hostAddress}
+              MOOT_UPLINK_NODE=${node.uplink.nodeAddress}
+              MOOT_UPLINK_PREFIX=${toString node.uplink.prefixLength}
+              MOOT_HOSTNAME=${instance.hostname}
+              MOOT_ADVERTISE_TAGS=${lib.concatStringsSep "," instance.advertiseTags}
+              MOOT_PORT=${lib.optionalString (endpoint != null) (toString endpoint.port)}
+              MOOT_STATIC_ENDPOINT=${lib.optionalString (endpoint != null) (endpointString instance)}
+              MOOT_EXIT_NODE=${node.exitNode}
+              MOOT_DNS_RESOLVER=${node.dnsResolver}
+              MOOT_T3_PORT=${lib.optionalString (builder == null) (toString instance.t3Port)}
+              MOOT_SSH_STDIO=${
+                lib.optionalString (builder != null) "${node.tap.guestAddress}:${toString builder.daemonPort}"
+              }
+              MOOT_SSH_ALLOW_TAGS=${
+                lib.optionalString (builder != null) (lib.concatStringsSep "," builder.allowTags)
+              }
+              MOOT_PROXY_PORT=${toString instance.proxyPort}
+              MOOT_PROXY_PORTS=${lib.concatMapStringsSep "," toString (proxyPorts node)}
+              MOOT_TRANSPARENT=${lib.optionalString instance.capture transparentAddress}
+            '';
+          ${etcFile name "resolv.conf"}.text = ''
+            nameserver ${instance.node.dnsResolver}
           '';
-          ${etcFile vm "resolv.conf"}.text = ''
-            nameserver ${node.dnsResolver}
-          '';
-        }) nodes;
+        }) instances;
 
         environment.persistence."/persist".directories = [ "/var/lib/private/moot-nodes" ];
 
@@ -457,12 +570,9 @@ in
             };
           };
           "moot-node@" = {
-            description = "Tailnet node of Moot MicroVM %i";
-            bindsTo = [ "moot-node-netns@%i.service" ];
-            after = [ "moot-node-netns@%i.service" ];
+            description = "Tailnet node %i of a Moot MicroVM";
             environment.TS_NO_LOGS_NO_SUPPORT = "true";
             serviceConfig = {
-              NetworkNamespacePath = "/run/netns/moot-%i";
               EnvironmentFile = "/etc/${etcFile "%i" "env"}";
               BindReadOnlyPaths = [ "/etc/${etcFile "%i" "resolv.conf"}:/etc/resolv.conf" ];
               DynamicUser = true;
@@ -487,19 +597,23 @@ in
         }
         // lib.concatMapAttrs (vm: node: {
           "microvm@${vm}" = inNamespace vm // {
-            wants = [ "moot-node@${vm}.service" ];
+            wants = [
+              "moot-node@${vm}.service"
+            ]
+            ++ map (id: "moot-node@${memberInstance vm id}.service") (builtins.attrNames node.members);
           };
           "microvm-tap-interfaces@${vm}" = lib.recursiveUpdate (inNamespace vm) {
             serviceConfig.ExecStartPost = "${ip} addr replace ${node.tap.hostAddress}/${toString node.tap.prefixLength} dev ${node.tap.id}";
           };
-          "moot-node@${vm}" = {
-            overrideStrategy = "asDropin";
+        }) nodes
+        // lib.concatMapAttrs (name: instance: {
+          "moot-node@${name}" = lib.recursiveUpdate (inNamespace instance.vm) {
             serviceConfig.LoadCredential = [
-              "ts-authkey:${node.authKeyFile}"
+              "ts-authkey:${instance.authKeyFile}"
             ]
-            ++ lib.optional (node.builder != null) "ssh-host-key:${node.builder.hostKeyFile}";
+            ++ lib.optional (instance.builder != null) "ssh-host-key:${instance.builder.hostKeyFile}";
           };
-        }) nodes;
+        }) instances;
 
         networking.nftables.enable = true;
         networking.nftables.tables.moot-nodes = {
