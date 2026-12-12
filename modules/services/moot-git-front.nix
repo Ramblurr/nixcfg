@@ -15,6 +15,8 @@ let
       header_up Host ${forgejo.domain}
       header_up -Authorization
       header_up -Cookie
+      header_up -Signature
+      header_up -X-Ssh-Certificate
       header_down -Set-Cookie
       flush_interval -1
     }
