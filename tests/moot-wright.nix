@@ -871,6 +871,10 @@ pkgs.testers.runNixOSTest {
             assert member_rejects(m) > before, f"the guest firewall did not reject {m['name']}'s IPv6"
         guest("ip -6 addr del fd00::3/64 dev uplink")
         for m in members:
+            before = member_rejects(m)
+            guest(f"{as_user(m['uid'])} timeout 10 getent hosts member-dns-{m['id']}.example || true")
+            assert member_rejects(m) > before, f"{m['name']}'s hostname lookup left under another uid"
+        for m in members:
             user = m["name"]
             host.succeed("rm -f /run/proxy-hits-*")
             guest(f"{as_login(user, 'timeout 120 systemctl --user start harness-plugins-sync.service')} || true")

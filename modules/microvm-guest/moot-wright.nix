@@ -724,6 +724,7 @@ in
           "root"
           name
         ];
+        systemd.services.nscd.serviceConfig.Environment = [ "NSNCD_IGNORE_HOSTS=true" ];
         networking.nftables = {
           enable = true;
           tables.moot-wright-members = {
