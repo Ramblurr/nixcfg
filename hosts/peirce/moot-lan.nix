@@ -1,25 +1,10 @@
-{
-  config,
-  lib,
-  pkgs,
-  ...
-}:
+{ config, ... }:
 let
   inherit (import ../../config/moot-lan.nix) nodes;
-  forgejo = config.modules.services.forgejo;
   mirror = config.modules.services.dependency-mirror;
   neogrok = config.modules.services.neogrok;
   codeSearch = config.modules.services.code-search-mcp;
-  gitSocketDir = "/run/moot-lan-git";
-  proxyForgejo = ''
-    uri query -token
-    uri query -access_token
-    ${proxyAs forgejo.domain "unix/${config.services.forgejo.settings.server.HTTP_ADDR}"}
-  '';
-  ports = {
-    git = 3410;
-    src = 3411;
-  };
+  ports.src = 3411;
   loopback = port: "http://:${toString port}";
   proxyAs = host: upstream: ''
     reverse_proxy ${upstream} {
@@ -32,13 +17,12 @@ let
   '';
 in
 {
-  modules.services.forgejo.proxyAuthHeader = "Tailscale-Node-User";
   services.forgejo.settings.repository.ENABLE_PUSH_CREATE_USER = true;
 
+  modules.services.mootGitFront.enable = true;
   modules.services.mootLanFronts = {
     git = {
       hostname = nodes.git;
-      upstream = "unix:${gitSocketDir}/http.sock";
       nodeUsers = {
         tag = "tag:moot-wright";
         names = import ../../config/moot-wrights.nix;
@@ -51,54 +35,6 @@ in
   };
 
   modules.services.caddy.adminSocket = true;
-  systemd.services.caddy.serviceConfig = {
-    ExecStartPre = [
-      "+${lib.getExe' pkgs.coreutils "install"} -d -o ${config.services.caddy.user} -g moot-lan -m 0750 ${gitSocketDir}"
-    ];
-    ReadWritePaths = [ "-${gitSocketDir}" ];
-  };
-
-  services.caddy.virtualHosts.${loopback ports.git} = {
-    listenAddresses = [ "unix/${gitSocketDir}/http.sock|0222" ];
-    logFormat = null;
-    extraConfig = ''
-      @git_refs {
-        method GET
-        path_regexp ^/[^/]+/[^/]+/info/refs$
-        expression `{http.request.uri.query}.matches('^service=git-(upload|receive)-pack$')`
-      }
-      @git_rpc {
-        method POST
-        path_regexp ^/[^/]+/[^/]+/git-(upload|receive)-pack$
-        header_regexp Content-Type ^application/x-git-(upload|receive)-pack-request$
-      }
-      @encoded expression `{http.request.uri}.matches('(?i)%2f|%5c|\\.\\.')`
-      @api_read {
-        method GET
-        path_regexp ^/api/v1/repos/[^/]+/[^/]+(/(branches(/[^/]+)?|commits(/[^/]+(/(status|statuses))?)?|statuses/[^/]+|contents(/.*)?|raw/.+|issues(/[0-9]+(/comments)?)?|pulls(/[0-9]+(/(files|commits|reviews))?)?))?$
-      }
-
-      handle @encoded {
-        respond 403
-      }
-      handle @git_refs {
-        ${proxyForgejo}
-      }
-      handle @git_rpc {
-        request_body {
-          max_size 1GB
-        }
-        ${proxyForgejo}
-      }
-      handle @api_read {
-        ${proxyForgejo}
-      }
-      handle {
-        respond 403
-      }
-    '';
-  };
-
   services.caddy.virtualHosts.${loopback ports.src} = {
     listenAddresses = [ "127.0.0.1" ];
     logFormat = null;

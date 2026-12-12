@@ -42,6 +42,7 @@ pkgs.testers.runNixOSTest {
         ../modules/services/caddy.nix
         ../modules/services/onepassword-systemd-credentials.nix
         ../modules/services/forgejo.nix
+        ../modules/services/moot-git-front.nix
         ../modules/services/moot-lan-fronts.nix
         ../hosts/peirce/moot-lan.nix
       ];
