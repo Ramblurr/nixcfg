@@ -32,8 +32,8 @@
 
 (defn- fake-t3-state []
   (atom {:events [] :sequence 100 :channels {} :uploads {} :commands [] :sends [] :attachment-sends []
-         :dispatched #{} :queued [] :dropped-steers [] :drops-steers? false :untaken-steers [] :in-tool-call? false
-         :answered #{} :answers [] :failing-answers 0 :stops 0 :rejected #{} :tokens-seen #{}
+         :archived? false :dispatched #{} :queued [] :dropped-steers [] :drops-steers? false :untaken-steers []
+         :in-tool-call? false :answered #{} :answers [] :failing-answers 0 :stops 0 :rejected #{} :tokens-seen #{}
          :subscriptions [] :down? false :refuse-protocol? false :withhold-answer-replies? false
          :interrupt-answer-replies 0 :withhold-stop-replies? false}))
 
@@ -62,8 +62,11 @@
         key-of {"message.updated" :messages "run.created" :runs "run.updated" :runs
                 "runtime-request.updated" :runtimeRequests "turn-item.updated" :turnItems}]
     (reduce (fn [p {{:keys [type payload]} :event}]
-              (if-let [k (key-of type)] (update p k upsert payload) p))
-            {:thread {:id thread-id} :messages [] :runs [] :runtimeRequests [] :turnItems []}
+              (cond
+                (key-of type) (update p (key-of type) upsert payload)
+                (#{"thread.archived" "thread.unarchived"} type) (assoc-in p [:thread :archivedAt] (:archivedAt payload))
+                :else p))
+            {:thread {:id thread-id :archivedAt nil} :messages [] :runs [] :runtimeRequests [] :turnItems []}
             events)))
 
 (defn agent-says! [state text]
@@ -85,14 +88,22 @@
 
 (defn- run-is!
   "Set the live run's `status`. When it ends, T3 requeues the steers the agent dropped, then runs
-  the queued turns in order."
+  the queued turns in order, unless the thread is archived: T3 starts no queued run of an archived
+  thread, and unarchiving it does not start one either."
   [state status]
   (run-event! state "run.updated" "run-live" "msg-live" status)
   (when (#{"completed" "interrupted" "failed" "cancelled"} status)
     (let [[{:keys [dropped-steers]}] (swap-vals! state assoc :dropped-steers [])]
       (run! #(queue-turn! state %) dropped-steers))
-    (let [[{:keys [queued]}] (swap-vals! state assoc :queued [])]
-      (run! (fn [[run-id command]] (run-turn! state run-id command)) queued))))
+    (when-not (:archived? @state)
+      (let [[{:keys [queued]}] (swap-vals! state assoc :queued [])]
+        (run! (fn [[run-id command]] (run-turn! state run-id command)) queued)))))
+
+(defn- archive-in-t3!
+  "Archive the thread at the desk, in T3's own UI."
+  [state]
+  (swap! state assoc :archived? true)
+  (emit! state "thread.archived" {:id thread-id :archivedAt "2026-12-13T00:00:02.000Z"}))
 
 (defn- ask! [state request-id questions]
   (emit! state "turn-item.updated" {:id (str "item-" request-id) :type "user_input_request"
@@ -215,7 +226,13 @@
       (throw (ex-info (str "Runtime request " requestId " was not found.") {})))
 
     "thread.stop"
-    (swap! state update :stops inc))
+    (swap! state update :stops inc)
+
+    "thread.unarchive"
+    (if (:archived? @state)
+      (do (swap! state assoc :archived? false)
+          (emit! state "thread.unarchived" {:id thread-id :archivedAt nil}))
+      (throw (ex-info (str "Thread " thread-id " is not archived.") {}))))
   {:sequence (:sequence @state)})
 
 (defn- rpc-request [state ch {:keys [id tag payload]}]
@@ -895,7 +912,50 @@
     (let [{:keys [id]} (await-frame phone (typed "ack"))]
       (is (= {:type "read" :id id} (await-frame phone (typed "read"))))
       (is (= "read" (delivery-after id 0))))
+    (is (not-any? #(= "thread.unarchive" (:type %)) (:commands (t3-state))) "a thread not archived stays as it is")
     (close! phone)))
+
+(defn- unarchives []
+  (filterv #(= "thread.unarchive" (:type %)) (:commands (t3-state))))
+
+(deftest a-message-sent-while-a-run-starts-on-an-archived-thread-is-answered
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (archive-in-t3! state)
+    (let [{:keys [id]} (send-while-run-is! phone "starting" "still there?")]
+      (is (= {:type "delivered" :id id} (await-frame phone receipt?)) "T3 queued it")
+      (run-is! state "completed")
+      (is (= {:type "read" :id id} (await-frame phone receipt?)) "its turn starts after the one ahead")
+      (is (some? (await-frame phone (message-with "echo: still there?")))))
+    (is (= 1 (count (unarchives))) "the phone brought the thread back")
+    (is (false? (:archived? (t3-state))))
+    (let [{:keys [id]} (send-while-run-is! phone "starting" "and this")]
+      (await-frame phone receipt?)
+      (run-is! state "completed")
+      (is (= {:type "read" :id id} (await-frame phone receipt?))))
+    (is (= 1 (count (unarchives))) "a thread no longer archived is not unarchived again")
+    (close! phone)))
+
+(deftest a-thread-archived-while-the-bridge-was-down-takes-the-next-message
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (send-frame! phone {:type "message" :client_id "c1" :text "before"})
+    (await-frame phone (message-with "echo: before"))
+    (close! phone)
+    (restart-bridge! #(archive-in-t3! state))
+    (let [phone (connect!)]
+      (hello! phone 0)
+      (run-is! state "starting")
+      (await-frame phone #(= {:type "activity" :state "thinking"} (select-keys % [:type :state])))
+      (send-frame! phone {:type "message" :client_id "c2" :text "after"})
+      (let [{:keys [id]} (await-frame phone (typed "ack"))]
+        (is (= {:type "delivered" :id id} (await-frame phone receipt?)) "T3 queued it")
+        (run-is! state "completed")
+        (is (= {:type "read" :id id} (await-frame phone receipt?)))
+        (is (= ["before" "after"] (:sends (t3-state)))))
+      (close! phone))))
 
 (deftest a-stop-t3-never-answers-tells-the-phone
   (with-redefs [t3/request-timeout-ms 1000]
