@@ -27,6 +27,15 @@ let
           default = tag;
           description = "ACL tag the front's node advertises; its auth key must allow it.";
         };
+        user = lib.mkOption {
+          type = lib.types.strMatching "[a-z][a-z0-9-]{0,31}";
+          default = "moot-lan";
+          description = ''
+            User and group the front's ts-plug runs as. Its proxy's socket
+            is reachable only by this group, so a front with a user of its
+            own cannot be reached from another front's ts-plug.
+          '';
+        };
         authKey = lib.mkOption {
           type = lib.types.strMatching "op://.+";
           default = "op://home-ops-prod/moot-lan/auth-key";
@@ -83,8 +92,8 @@ let
           description = ''
             A Caddy of the front's own as its upstream, apart from the host's
             main Caddy: its own unit with its own credentials, with the admin
-            API off, listening on a Unix socket only the moot-lan group (the
-            fronts' ts-plug) can reach, so no other local process can send it
+            API off, listening on a Unix socket only the front's group (its
+            ts-plug) can reach, so no other local process can send it
             requests.
           '';
           type = lib.types.nullOr (
@@ -209,8 +218,8 @@ let
         Restart = "always";
         RestartSec = 5;
 
-        User = "moot-lan";
-        Group = "moot-lan";
+        User = front.user;
+        Group = front.user;
         StateDirectory = front.unit;
         StateDirectoryMode = "0700";
         UMask = "0077";
@@ -252,7 +261,7 @@ let
         RestartSec = 5;
 
         DynamicUser = true;
-        Group = "moot-lan";
+        Group = front.user;
         RuntimeDirectory = unit;
         RuntimeDirectoryMode = "0750";
         Environment = [
@@ -284,11 +293,15 @@ in
   };
 
   config = lib.mkIf (cfg != { }) {
-    users.users.moot-lan = {
-      isSystemUser = true;
-      group = "moot-lan";
-    };
-    users.groups.moot-lan = { };
+    users = lib.mkMerge (
+      map (user: {
+        users.${user} = {
+          isSystemUser = true;
+          group = user;
+        };
+        groups.${user} = { };
+      }) (lib.unique (lib.mapAttrsToList (_: front: front.user) cfg))
+    );
 
     modules.services.onepassword-systemd-credentials.consumers =
       lib.mapAttrs' (_: front: lib.nameValuePair front.unit { ${authKeyCredential} = front.authKey; }) cfg
