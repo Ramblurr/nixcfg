@@ -720,6 +720,36 @@ in
       }
 
       (lib.mkIf (members != [ ]) {
+        users.users = lib.listToAttrs (
+          map (user: lib.nameValuePair user.name { packages = [ pkgs.babashka ]; }) members
+        );
+        systemd.user.services.mycroft-sync = {
+          description = "Pull the Mycroft source and sync its kernel into the member's repo";
+          unitConfig.ConditionPathExists = "%h/mycroft/src/bin/mycroft-sync";
+          path = [
+            pkgs.babashka
+            pkgs.git
+            pkgs.gnutar
+          ];
+          environment.MYCROFT_HOME_DOMAIN = config.repo.secrets.global.domain.home;
+          serviceConfig = {
+            Type = "oneshot";
+            EnvironmentFile = "/etc/${envFile "%u"}";
+            ExecStart = [
+              "${lib.getExe pkgs.git} -C %h/mycroft/src pull -q --ff-only"
+              "%h/mycroft/src/bin/mycroft-sync"
+            ];
+          };
+        };
+        systemd.user.timers.mycroft-sync = {
+          description = "Nightly Mycroft kernel sync";
+          wantedBy = [ "timers.target" ];
+          unitConfig.ConditionUser = map (user: "|${user.name}") members;
+          timerConfig = {
+            OnCalendar = "*-*-* 02:30:00";
+            Persistent = true;
+          };
+        };
         nix.settings.allowed-users = [
           "root"
           name
