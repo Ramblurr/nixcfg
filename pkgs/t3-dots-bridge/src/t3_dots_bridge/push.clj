@@ -284,42 +284,58 @@
   (try (:errno (json/parse-string (str body) true)) (catch Exception _ nil)))
 
 (defn- outcome
-  "What to do after `response` to a push: `:sent`, `:gone`, `:dropped` or `:retry`."
-  [{:keys [status] :as response}]
+  "What to do after `response` to a push, or its transport failure `{:error e}`:
+  `:sent`, `:gone`, `:dropped` or `:retry`."
+  [{:keys [status error]}]
   (cond
-    (nil? response) :retry
+    error :retry
     (<= 200 status 299) :sent
     (#{401 403 404 410} status) :gone
     (or (= 429 status) (<= 500 status 599)) :retry
     :else :dropped))
 
-(defn- settle!
-  "Act on `response` to the push in `slot`, queued under `k`, unless a newer push replaced it there."
-  [{:keys [store state now log] :as pusher} k {:keys [sub chat attempt expires] :as slot} response]
-  (let [done! #(swap! state update :slots (fn [slots] (if (identical? slot (get slots k)) (dissoc slots k) slots)))
-        endpoint (:endpoint sub)]
-    (case (outcome response)
-      :sent (do (store/transaction store #(store/kv-put! store (sent-key chat) (max (:seq slot) (store/kv store (sent-key chat) 0))))
-                (done!))
-      :gone (do (log "Push endpoint gone, HTTP" (:status response) "- dropping it:" endpoint)
-                (unregister! pusher endpoint))
-      :dropped (do (log "Push refused, HTTP" (:status response) "errno" (errno response) "- dropping it")
-                   (done!))
-      :retry (let [wait (or (retry-after-ms (get-in response [:headers "retry-after"]))
-                            (when (and (= 503 (:status response)) (= 202 (errno response))) 0)
-                            (get retry-ms attempt (peek retry-ms)))
-                   at (+ (now) wait)]
-               (log "Push failed," (if (:error response) (ex-message (:error response)) (str "HTTP " (:status response)))
-                    "- retrying in" (quot wait 1000) "s")
-               (if (> at expires)
-                 (done!)
-                 (swap! state update :slots #(if (identical? slot (get % k))
-                                               (assoc % k (assoc slot :attempt (inc attempt) :retry-at at))
-                                               %)))))))
+(defn- done!
+  "Forget the push in `slot`, queued under `k`, unless a newer push replaced it there."
+  [{:keys [state]} k slot]
+  (swap! state update :slots #(if (identical? slot (get % k)) (dissoc % k) %)))
 
-(defn- send-ready! [{:keys [state now] :as pusher}]
+(defn- retry!
+  "Wait before trying the push in `slot`, queued under `k`, again after `response`
+  or its failure `{:error e}`, unless a newer push replaced it there. Forget it
+  when the wait ends after it expires."
+  [{:keys [state now log] :as pusher} k {:keys [attempt expires] :as slot} response]
+  (let [wait (or (retry-after-ms (get-in response [:headers "retry-after"]))
+                 (when (and (= 503 (:status response)) (= 202 (errno response))) 0)
+                 (get retry-ms attempt (peek retry-ms)))
+        at (+ (now) wait)]
+    (log "Push failed," (if-let [e (:error response)] (str (.getName (class e)) " " (ex-message e)) (str "HTTP " (:status response)))
+         "- retrying in" (quot wait 1000) "s")
+    (if (> at expires)
+      (done! pusher k slot)
+      (swap! state update :slots #(if (identical? slot (get % k))
+                                    (assoc % k (assoc slot :attempt (inc attempt) :retry-at at))
+                                    %)))))
+
+(defn- settle!
+  "Act on `response` to the push in `slot`, queued under `k`, or on its failure `{:error e}`."
+  [{:keys [store log] :as pusher} k {:keys [sub chat] :as slot} response]
+  (case (outcome response)
+    :sent (do (store/transaction store #(store/kv-put! store (sent-key chat) (max (:seq slot) (store/kv store (sent-key chat) 0))))
+              (done! pusher k slot))
+    :gone (do (log "Push endpoint gone, HTTP" (:status response) "- dropping it:" (:endpoint sub))
+              (unregister! pusher (:endpoint sub)))
+    :dropped (do (log "Push refused, HTTP" (:status response) "errno" (errno response) "- dropping it")
+                 (done! pusher k slot))
+    :retry (retry! pusher k slot response)))
+
+(defn- send-ready!
+  "Try every push whose retry time has come. Whatever happens to one, it waits
+  for its next try and the others still go."
+  [{:keys [state now] :as pusher}]
   (doseq [[k slot] (:slots @state) :when (<= (:retry-at slot) (now))]
-    (settle! pusher k slot (try (post! pusher slot) (catch Exception e {:error e})))))
+    (try
+      (settle! pusher k slot (try (post! pusher slot) (catch Exception e {:error e})))
+      (catch Exception e (retry! pusher k slot {:error e})))))
 
 (defn- run-thread! [{:keys [running log] :as pusher}]
   (while @running

@@ -1812,12 +1812,12 @@
       [(json/parse-string (String. (unb64url claims) "UTF-8") true) k])))
 
 (defn- push-server!
-  "Start a fake push server. It answers each push with the next of `replies`, then 201.
+  "Start a fake push server on `port`. It answers each push with the next of `replies`, then 201.
   Return `{:url :pushes :stop}`; `pushes` holds each request's path, headers and body bytes."
   ([] (push-server! []))
-  ([replies]
-   (let [port (free-port)
-         pushes (atom [])
+  ([replies] (push-server! replies (free-port)))
+  ([replies port]
+   (let [pushes (atom [])
          replies (atom replies)
          stop (http/run-server (fn [{:keys [uri headers body]}]
                                  (swap! pushes conj {:path uri :headers headers
@@ -2064,6 +2064,26 @@
           (is (= "try again" (:body (json/parse-string (decrypt keys (:body (second pushes))) true)))))
         (advance! (* 5 push/interval-ms))
         (is (= 2 (count (pushes-after server 500))) "the push it took is not sent again")))))
+
+(deftest an-unreachable-push-server-backs-off-without-holding-up-the-others
+  (with-push-server []
+    (fn [server]
+      (let [keys (phone-keys)
+            closed-port (free-port)]
+        (subscribe! {:url (str "http://127.0.0.1:" closed-port)} keys "/sub/closed")
+        (subscribe! server keys "/sub/open")
+        (agent-says! (:state *env*) "anyone there?")
+        (Thread/sleep 300)
+        (advance! push/debounce-ms)
+        (is (= ["/sub/open"] (map :path (await-pushes server 1))) "the reachable endpoint gets its push")
+        (let [late (push-server! [] closed-port)]
+          (try
+            (is (empty? (pushes-after late 500)) "the refused push waits for its retry")
+            (advance! 5000)
+            (is (= ["/sub/closed"] (map :path (await-pushes late 1))) "and is retried once it is due")
+            (is (= 1 (count (pushes-after late 500))))
+            (finally ((:stop late)))))
+        (is (= 1 (count @(:pushes server))) "the reachable endpoint is not pushed again")))))
 
 (deftest a-restart-neither-repeats-nor-loses-a-push
   (with-push-server []
