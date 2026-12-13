@@ -11,6 +11,10 @@ What crosses the bridge:
 
 - Markdown messages, both ways. A message typed in T3's own UI also shows on
   the phone.
+- Delivery receipts for what the phone sends: sent once the bridge stores it,
+  delivered once T3 takes it, which may queue it behind a running turn, and
+  read once it is in the thread. A reconnecting phone gets each message's
+  current state.
 - Files and voice notes, both ways. A voice note reaches the thread as an audio
   file, without transcription.
 - T3 questions to the user. A request whose every question has choices

@@ -141,7 +141,10 @@
 (defn ack [client-id {:keys [id seq ts chat]}]
   {:type "ack" :client_id client-id :id id :seq seq :ts ts :chat chat})
 
-(defn read-receipt [id] {:type "read" :id id})
+(defn receipt
+  "Return the receipt frame saying phone message `id` reached `delivery`, `\"delivered\"` or `\"read\"`."
+  [delivery id]
+  {:type delivery :id id})
 
 (defn activity [chat state] {:type "activity" :chat chat :state state})
 

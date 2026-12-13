@@ -150,10 +150,27 @@
 
 (defn- thread-of [config chat] (get-in config [:chats chat :thread-id]))
 
+(def ^:private delivery-rank
+  "How far a phone message got: stored (`sent`), taken by T3 (`delivered`), in the T3 thread (`read`)."
+  {"sent" 0 "delivered" 1 "read" 2})
+
+(defn- advance-delivery!
+  "Move phone message `id` on to `delivery` and send the apps its receipt. A message already there or
+  further along, or not from the phone, stays as it is."
+  [{:keys [store] :as bridge} id delivery]
+  (store/transaction
+   store
+   (fn []
+     (when-let [old (:delivery (store/event store id))]
+       (when (< (delivery-rank old) (delivery-rank delivery))
+         (store/update-event! store id assoc :delivery delivery)
+         (broadcast! bridge (dots/receipt delivery id) nil))))))
+
 (defn- import-message!
   "Turn a T3 thread message into a phone event, once per message id.
 
-  A message the phone sent is already recorded under its id, so it is not shown twice."
+  A message the phone sent is already recorded under its id, so it is not shown twice; it is read
+  now that it is in the thread."
   [{:keys [store] :as bridge} chat {:keys [id role text turn]}]
   (store/transaction
    store
@@ -167,6 +184,8 @@
                                          :else (:id (publish! bridge (dots/agent-message
                                                                       chat text
                                                                       (some->> turn (str "turn:") (store/kv store))))))))]
+       (when (= role :user)
+         (advance-delivery! bridge event-id "read"))
        (when (and (= role :user) turn (not= "none" event-id))
          (store/kv-put! store (str "turn:" turn) event-id))))))
 
@@ -334,7 +353,7 @@
               #(t3/send-message! t3 (thread-of config chat)
                                  {:id id :text text
                                   :files (if (dots/blob-name event) [(attachment store event)] [])})
-              #(broadcast! bridge (dots/read-receipt id) nil)
+              #(advance-delivery! bridge id "delivered")
               #(notice! bridge chat (str "T3 refused the message: " (ex-message %)))))
 
 (defn- answer!
@@ -412,7 +431,7 @@
    (fn []
      (if-let [old-ack (store/kv store (str "ack:" client-id))]
        (store/after-commit! store #(dots/send! ch old-ack))
-       (let [event (publish! bridge (assoc (make-event) :client_id client-id) ch)
+       (let [event (publish! bridge (assoc (make-event) :client_id client-id :delivery "sent") ch)
              ack (dots/ack client-id event)]
          (store/kv-put! store (str "ack:" client-id) ack)
          (store/kv-put! store (str "msg:" (:id event)) (:id event))
