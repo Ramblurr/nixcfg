@@ -198,7 +198,6 @@ let
       bank
       phone
       splitterPort
-      phonePort
       phoneMcpPort
       ;
     matrixId = "@${member.name}:moot.land";
@@ -217,7 +216,6 @@ let
   ++ lib.concatMap (user: [
     user.t3Port
     user.splitterPort
-    user.phonePort
     user.phoneMcpPort
   ]) members;
   clashingPorts = lib.filter (port: lib.count (p: p == port) memberPorts > 1) (
@@ -227,6 +225,7 @@ let
   splitterUnit = user: "phone-splitter-${user.id}";
   bridgeUnit = user: "phone-bridge-${user.id}";
   bridgeState = user: "/home/${user.name}/.local/state/t3-dots-bridge";
+  bridgeSocket = user: "/run/user/${toString user.uid}/${bridgeUnit user}/dots.sock";
   phoneToken = user: "${bridgeState user}/phone-token";
   splitterConfig =
     user:
@@ -241,9 +240,9 @@ let
       }
 
       http://:${toString user.splitterPort} {
-        bind ${vm.network.guestAddress}
+        bind fd/3
         handle /dots/* {
-          reverse_proxy 127.0.0.1:${toString user.phonePort}
+          reverse_proxy unix/${bridgeSocket user}
         }
         handle {
           reverse_proxy ${vm.network.guestAddress}:${toString user.t3Port}
@@ -271,7 +270,7 @@ let
         mv ${token}.new ${token}
       fi
       cat > "$RUNTIME_DIRECTORY/config.edn" <<EOF
-      {:listen {:ip "127.0.0.1" :port ${toString user.phonePort}}
+      {:listen {:socket "${bridgeSocket user}"}
        :phone-token-file "${token}"
        :state-dir "${state}"
        :agent-name "Mycroft"
@@ -654,7 +653,6 @@ let
       "  oifname \"lo\" tcp dport { ${
           lib.concatMapStringsSep ", " toString [
             user.splitterPort
-            user.phonePort
             user.phoneMcpPort
           ]
         } } meta skuid != ${toString user.uid} counter reject"
@@ -740,10 +738,6 @@ in
             splitterPort = lib.mkOption {
               type = lib.types.port;
               description = "Port the member's splitter listens on at the guest address, the member node's target when the phone bridge is on.";
-            };
-            phonePort = lib.mkOption {
-              type = lib.types.port;
-              description = "Loopback port of the member's phone bridge, the Dots WebSocket at /dots/ws.";
             };
             phoneMcpPort = lib.mkOption {
               type = lib.types.port;
@@ -1163,31 +1157,51 @@ in
       })
 
       (lib.mkIf (phoneMembers != [ ]) {
-        systemd.user.services = lib.listToAttrs (
-          lib.concatMap (user: [
-            (lib.nameValuePair (splitterUnit user) {
+        systemd.services = lib.listToAttrs (
+          map (
+            user:
+            lib.nameValuePair (splitterUnit user) {
               description = "Send ${user.name}'s tailnet HTTPS at /dots/ to the phone bridge and the rest to T3";
-              wantedBy = [ "default.target" ];
-              unitConfig.ConditionUser = user.name;
               serviceConfig = {
+                User = user.name;
+                Group = user.name;
                 ExecStart = "${lib.getExe pkgs.caddy} run --adapter caddyfile --config ${splitterConfig user}";
                 Restart = "on-failure";
                 RestartSec = 5;
               };
-            })
-            (lib.nameValuePair (bridgeUnit user) {
+            }
+          ) phoneMembers
+        );
+        systemd.sockets = lib.listToAttrs (
+          map (
+            user:
+            lib.nameValuePair (splitterUnit user) {
+              description = "Hold ${user.name}'s splitter port for the splitter";
+              wantedBy = [ "sockets.target" ];
+              socketConfig = {
+                ListenStream = "${vm.network.guestAddress}:${toString user.splitterPort}";
+                FreeBind = true;
+              };
+            }
+          ) phoneMembers
+        );
+        systemd.user.services = lib.listToAttrs (
+          map (
+            user:
+            lib.nameValuePair (bridgeUnit user) {
               description = "Dots phone bridge to ${user.name}'s main Mycroft thread";
               unitConfig.ConditionUser = user.name;
               path = [ pkgs.coreutils ];
               serviceConfig = {
                 EnvironmentFile = "/etc/${envFile user.name}";
                 RuntimeDirectory = bridgeUnit user;
+                RuntimeDirectoryMode = "0700";
                 ExecStart = bridgeStart user;
                 Restart = "on-failure";
                 RestartSec = 5;
               };
-            })
-          ]) phoneMembers
+            }
+          ) phoneMembers
         );
         systemd.user.paths = lib.listToAttrs (
           map (

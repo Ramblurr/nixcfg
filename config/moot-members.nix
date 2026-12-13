@@ -16,7 +16,6 @@ let
     proxyPort = 1057 + slot;
     t3Port = 3781 + slot;
     splitterPort = 3881 + slot;
-    phonePort = 8781 + slot;
     phoneMcpPort = 8881 + slot;
     phone = builtins.elem id (phones.${stead} or [ ]);
   };

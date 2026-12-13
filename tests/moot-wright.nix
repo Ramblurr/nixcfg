@@ -16,6 +16,7 @@ let
   bridgeStub = pkgs.writeShellScriptBin "t3-dots-bridge" ''
     exec ${lib.getExe pkgs.babashka} ${pkgs.writeText "t3-dots-bridge-stub.clj" ''
       (require '[clojure.edn :as edn] '[clojure.string :as str] '[org.httpkit.server :as http])
+      (import '[java.net StandardProtocolFamily UnixDomainSocketAddress] '[java.nio.channels ServerSocketChannel])
       (let [config (edn/read-string (slurp (first *command-line-args*)))
             bearer (str "Bearer " (str/trim (slurp (:phone-token-file config))))]
         (http/run-server
@@ -24,7 +25,8 @@ let
              (not= bearer (get-in request [:headers "authorization"])) {:status 401 :body "no token"}
              (:websocket? request) (http/as-channel request {:on-open #(http/send! % "dots")})
              :else {:status 200 :body (str "dots " (:uri request) " " (get-in request [:headers "x-forwarded-proto"]))}))
-         (:listen config))
+         {:address-finder #(UnixDomainSocketAddress/of (get-in config [:listen :socket]))
+          :channel-factory (fn [_] (ServerSocketChannel/open StandardProtocolFamily/UNIX))})
         (http/run-server (constantly {:status 200 :body "phone-mcp"})
                          {:ip "127.0.0.1" :port (get-in config [:agent-mcp :port])})
         @(promise))
@@ -407,7 +409,7 @@ assert lib.assertMsg (
         phone.package = lib.mkForce null;
         members = lib.mkForce [
           casey
-          (viki // { phonePort = casey.t3Port; })
+          (viki // { splitterPort = casey.t3Port; })
         ];
       };
     };
@@ -1098,9 +1100,10 @@ pkgs.testers.runNixOSTest {
             if not m["phone"]:
                 assert "phone" not in claude_mcp and "phone" not in codex_mcp, (claude_mcp, codex_mcp)
                 assert all("phone" not in pi for pi in pi_mcps), pi_mcps
-                guest_fail(as_member(f"systemctl --user cat phone-splitter-{m['id']}.service"))
+                for unit in ["service", "socket"]:
+                    guest_fail(f"systemctl cat phone-splitter-{m['id']}.{unit}")
                 guest_fail(as_member(f"systemctl --user cat phone-bridge-{m['id']}.path"))
-                for port in [m["splitterPort"], m["phonePort"], m["phoneMcpPort"]]:
+                for port in [m["splitterPort"], m["phoneMcpPort"]]:
                     guest(f"! ss -Htln | grep -q ':{port} '")
                 continue
 
@@ -1113,14 +1116,19 @@ pkgs.testers.runNixOSTest {
             main_thread = f"{home_m}/mycroft/{m['id']}/.mycroft/main-thread"
             state_m = f"{home_m}/.local/state/t3-dots-bridge"
             splitter = f"http://{guest_addr}:{m['splitterPort']}"
+            run_dir = f"/run/user/{uid_m}/phone-bridge-{m['id']}"
+            sock = f"{run_dir}/dots.sock"
+            others = [as_user(o["uid"]) for o in members if o is not m] + [as_wright]
+            splitter_unit = f"phone-splitter-{m['id']}"
 
             def status(path, opts=""):
                 return host.succeed(f"{in_node} curl -s -o /dev/null -w '%{{http_code}}' {opts} {splitter}{path} || true").strip()
 
-            guest(as_member(f"systemctl --user is-active phone-splitter-{m['id']}.service phone-bridge-{m['id']}.path"))
+            guest(f"systemctl is-active {splitter_unit}.socket")
+            guest(as_member(f"systemctl --user is-active phone-bridge-{m['id']}.path"))
             guest(f"! test -e {main_thread} && ! test -e {state_m}")
             guest_fail(as_member(f"systemctl --user is-active phone-bridge-{m['id']}.service"))
-            guest(f"! ss -Htln | grep -q ':{m['phonePort']} '")
+            guest(f"! test -e {run_dir}")
             host.fail(f"{in_node} curl -s --connect-timeout 3 http://{guest_addr}:{m['t3Port']}/")
             assert status("/") not in {"000", "502"}, status("/")
             assert status("/dots/ws") == "502", "the splitter reached a bridge that should not run yet"
@@ -1133,9 +1141,9 @@ pkgs.testers.runNixOSTest {
             bridge_active = as_member(f"systemctl --user is-active phone-bridge-{m['id']}.service")
             host.wait_until_succeeds(f"{ssh} {shlex.quote(bridge_active)}", timeout=60)
             guest(f"timeout 60 sh -c 'until ss -Htln | grep -qE \"127\\.0\\.0\\.1\\]?:{m['phoneMcpPort']} \"; do sleep 1; done'")
-            config = guest(f"cat /run/user/{uid_m}/phone-bridge-{m['id']}/config.edn")
+            config = guest(f"cat {run_dir}/config.edn")
             for want in [
-                f'{{:listen {{:ip "127.0.0.1" :port {m["phonePort"]}}}',
+                f'{{:listen {{:socket "{sock}"}}',
                 f':phone-token-file "{state_m}/phone-token"',
                 f':state-dir "{state_m}"',
                 ':agent-name "Mycroft"',
@@ -1152,10 +1160,22 @@ pkgs.testers.runNixOSTest {
             guest(f"rc=0; grep -rlFs -e {token} /nix/store /etc || rc=$?; test $rc -eq 1")
             guest(as_member(f"systemctl --user restart phone-bridge-{m['id']}.service"))
             assert guest(f"cat {state_m}/phone-token").strip() == token, "a restart replaced the phone token"
-            guest(f"timeout 60 sh -c 'until ss -Htln | grep -qE \"127\\.0\\.0\\.1\\]?:{m['phonePort']} \"; do sleep 1; done'")
+            guest(f"timeout 60 sh -c 'until test -S {sock}; do sleep 1; done'")
+            assert guest(f"stat -c '%U %a' /run/user/{uid_m} {run_dir} {sock}").split("\n")[:2] == [f"{user} 700"] * 2
+            assert guest(f"stat -c '%U %a %F' {sock}").strip() == f"{user} 700 socket"
+            for prefix in others:
+                guest_fail(f"{prefix} ls {run_dir}")
+                guest_fail(f"{prefix} socat -T3 - UNIX-CONNECT:{sock} </dev/null")
 
-            upgrade = host.succeed(f"{in_node} curl -s {ws} -H 'Authorization: Bearer {token}' {splitter}/dots/ws || true")
-            assert upgrade.startswith("HTTP/1.1 101") and "dots" in upgrade, upgrade
+            def upgrade():
+                reply = host.succeed(f"{in_node} curl -s {ws} -H 'Authorization: Bearer {token}' {splitter}/dots/ws || true")
+                assert reply.startswith("HTTP/1.1 101") and "dots" in reply, reply
+
+            upgrade()
+            guest(f"systemctl stop {splitter_unit}.service")
+            guest_fail(f"systemctl is-active {splitter_unit}.service")
+            upgrade()
+            assert sorted(guest(f"systemctl show -p User -p ActiveState {splitter_unit}.service").split()) == ["ActiveState=active", f"User={user}"]
             assert status("/dots/ws", ws) == "401", "the bridge took a phone without the token"
             echo = host.succeed(f"{in_node} curl -s -H 'Authorization: Bearer {token}' -H 'X-Forwarded-Proto: https' {splitter}/dots/echo")
             assert echo == "dots /dots/echo https", echo
@@ -1163,13 +1183,45 @@ pkgs.testers.runNixOSTest {
 
             me = as_user(uid_m)
             guest(f"{me} {tcp(guest_addr, m['splitterPort'])}")
-            for port in [m["phonePort"], m["phoneMcpPort"]]:
-                guest(f"{me} {tcp('127.0.0.1', port)}")
-                host.fail(f"{in_node} {tcp(guest_addr, port)}")
-            for prefix in [as_user(o["uid"]) for o in members if o is not m] + [as_wright, ""]:
+            guest(f"{me} {tcp('127.0.0.1', m['phoneMcpPort'])}")
+            host.fail(f"{in_node} {tcp(guest_addr, m['phoneMcpPort'])}")
+            for prefix in others + [""]:
                 guest_fail(f"{prefix} {tcp(guest_addr, m['splitterPort'])}")
-                for port in [m["phonePort"], m["phoneMcpPort"]]:
-                    guest_fail(f"{prefix} {tcp('127.0.0.1', port)}")
+                guest_fail(f"{prefix} {tcp('127.0.0.1', m['phoneMcpPort'])}")
+
+            def bind_rc(prefix, port):
+                listen = f"TCP-LISTEN:{port},bind={guest_addr},reuseaddr,reuseport"
+                return guest(f"rc=0; timeout 3 {prefix} socat -u {listen} /dev/null || rc=$?; echo $rc").strip()
+
+            def assert_held():
+                guest(f"ss -Htln | grep -qF '{guest_addr}:{m['splitterPort']} '")
+                for prefix in others + [me]:
+                    assert bind_rc(prefix, m["splitterPort"]) == "1", "a user bound the splitter port"
+                    assert bind_rc(prefix, m["splitterPort"] + 1000) == "124", "the bind probe fails on a free port too"
+
+            guest(f"systemctl stop {splitter_unit}.service")
+            guest_fail(f"systemctl is-active {splitter_unit}.service")
+            assert_held()
+            assert status("/") not in {"000", "502"}, "the next connection did not start the splitter"
+            guest(f"systemctl is-active {splitter_unit}.service")
+
+            guest(f"systemctl stop user@{uid_m}.service")
+            guest_fail(f"systemctl is-active user@{uid_m}.service")
+            guest(f"systemctl is-active {splitter_unit}.socket")
+            assert_held()
+            assert status("/dots/ws") == "502", "the splitter reached a bridge with the member's user manager down"
+            guest(f"systemctl start user@{uid_m}.service")
+            guest(f"timeout 60 sh -c 'until test -S {sock}; do sleep 1; done'")
+            upgrade()
+
+            guest(as_member(f"systemctl --user stop phone-bridge-{m['id']}.path phone-bridge-{m['id']}.service"))
+            guest(f"! test -e {run_dir}")
+            for prefix in others:
+                guest_fail(f"{prefix} mkdir {run_dir}")
+                guest(f"rc=0; timeout 3 {prefix} socat -u UNIX-LISTEN:{sock} /dev/null || rc=$?; test $rc -eq 1")
+            guest(f"! test -e {run_dir}")
+            guest(as_member(f"systemctl --user start phone-bridge-{m['id']}.path"))
+            guest(f"timeout 60 sh -c 'until test -S {sock}; do sleep 1; done'")
 
     with subtest("a member with a mailbox gets himalaya, Neverest, their config and the sync timer; one without gets none"):
         egress_ca = "${mailCa}"
