@@ -32,7 +32,7 @@
 
 (defn- fake-t3-state []
   (atom {:events [] :sequence 100 :channels {} :uploads {} :commands [] :sends [] :attachment-sends []
-         :dispatched #{} :held [] :answered #{} :answers [] :failing-answers 0 :stops 0 :rejected #{} :tokens-seen #{}
+         :dispatched #{} :queued [] :dropped-steers [] :drops-steers? false :answered #{} :answers [] :failing-answers 0 :stops 0 :rejected #{} :tokens-seen #{}
          :subscriptions [] :down? false :refuse-protocol? false :withhold-answer-replies? false
          :interrupt-answer-replies 0 :withhold-stop-replies? false}))
 
@@ -73,15 +73,25 @@
   (emit! state "message.updated" {:id (str "msg-" (random-uuid)) :role "user" :runId (str "run-" (random-uuid))
                                   :text text :streaming false :attachments []}))
 
-(declare start-turn!)
+(defn- run-event!
+  "Emit run `run-id`, which carries user message `message-id`, in `status`. Like T3, stamp
+  `startedAt` once the run has started running."
+  [state type run-id message-id status]
+  (emit! state type {:id run-id :status status :userMessageId message-id
+                     :startedAt (when-not (#{"queued" "preparing" "starting"} status) "2026-12-13T00:00:01.000Z")}))
+
+(declare queue-turn! run-turn!)
 
 (defn- run-is!
-  "Set the live run's `status`. When it ends, the messages T3 held while it ran start their turns."
+  "Set the live run's `status`. When it ends, T3 requeues the steers the agent dropped, then runs
+  the queued turns in order."
   [state status]
-  (emit! state "run.updated" {:id "run-live" :status status :userMessageId "msg-live"})
-  (when-not (= "running" status)
-    (let [[{:keys [held]}] (swap-vals! state assoc :held [])]
-      (run! #(start-turn! state %) held))))
+  (run-event! state "run.updated" "run-live" "msg-live" status)
+  (when (#{"completed" "interrupted" "failed" "cancelled"} status)
+    (let [[{:keys [dropped-steers]}] (swap-vals! state assoc :dropped-steers [])]
+      (run! #(queue-turn! state %) dropped-steers))
+    (let [[{:keys [queued]}] (swap-vals! state assoc :queued [])]
+      (run! (fn [[run-id command]] (run-turn! state run-id command)) queued))))
 
 (defn- ask! [state request-id questions]
   (emit! state "turn-item.updated" {:id (str "item-" request-id) :type "user_input_request"
@@ -93,32 +103,65 @@
   [state request-id]
   (emit! state "runtime-request.updated" {:id request-id :kind "user_input" :status "resolved"}))
 
-(defn- start-turn!
-  "Start the turn of dispatched message `command`: the message joins the thread and the agent echoes it."
-  [state {:keys [messageId text attachments]}]
-  (let [run-id (str "run-" (random-uuid))
-        files (mapv #(assoc % :bytes (get-in @state [:uploads (:id %) :bytes])) attachments)]
+(defn- provider-gets!
+  "Record that the agent got message `command`, with the bytes of its uploads."
+  [state {:keys [text attachments]}]
+  (let [files (mapv #(assoc % :bytes (get-in @state [:uploads (:id %) :bytes])) attachments)]
     (if (seq files)
       (swap! state update :attachment-sends conj {:message text :files files})
       (swap! state update :sends conj text))
-    (emit! state "run.created" {:id run-id :status "running" :userMessageId messageId})
-    (emit! state "message.updated" {:id messageId :role "user" :runId run-id :text text :streaming false
-                                    :attachments attachments})
+    files))
+
+(defn- message-joins! [state run-id {:keys [messageId text attachments]}]
+  (emit! state "message.updated" {:id messageId :role "user" :runId run-id :text text :streaming false
+                                  :attachments attachments}))
+
+(defn- run-turn!
+  "Run the created run `run-id` of message `command`: it starts and the agent echoes the message."
+  [state run-id {:keys [messageId text] :as command}]
+  (let [files (provider-gets! state command)]
+    (run-event! state "run.updated" run-id messageId "running")
     (emit! state "message.updated" {:id (str "msg-" (random-uuid)) :role "assistant" :runId run-id
                                     :text (if (seq files) (str "got " (count files) " attachment(s)") (str "echo: " text))
                                     :streaming false :attachments []})
-    (emit! state "run.updated" {:id run-id :status "completed" :userMessageId messageId})))
+    (run-event! state "run.updated" run-id messageId "completed")))
 
-(defn- dispatch-command [state {:keys [type messageId requestId commandId] :as command}]
+(defn- start-turn!
+  "Start a turn for message `command` on an idle thread."
+  [state {:keys [messageId] :as command}]
+  (let [run-id (str "run-" (random-uuid))]
+    (run-event! state "run.created" run-id messageId "starting")
+    (message-joins! state run-id command)
+    (run-turn! state run-id command)))
+
+(defn- queue-turn!
+  "Queue message `command` behind the live run. T3 creates its queued run and puts the message in
+  the thread under that run at once."
+  [state {:keys [messageId] :as command}]
+  (let [run-id (str "run-" (random-uuid))]
+    (run-event! state "run.created" run-id messageId "queued")
+    (message-joins! state run-id command)
+    (swap! state update :queued conj [run-id command])))
+
+(defn- steer!
+  "Steer the running live run with message `command`. T3 puts the message in the thread under the
+  live run at once; an agent that drops it leaves it for T3 to requeue when the run ends."
+  [state command]
+  (message-joins! state "run-live" command)
+  (if (:drops-steers? @state)
+    (swap! state update :dropped-steers conj command)
+    (provider-gets! state command)))
+
+(defn- dispatch-command [state {:keys [type messageId requestId commandId dispatchMode deliveryIntent] :as command}]
   (swap! state update :commands conj command)
   (case type
     "message.dispatch"
     (when-not (contains? (:dispatched @state) messageId)
       (swap! state update :dispatched conj messageId)
-      ;; T3 takes a message while a run is active and adds it to the thread when its turn starts.
-      (if (some #(and (= "run-live" (:id %)) (= "running" (:status %))) (:runs (projection (:events @state))))
-        (swap! state update :held conj command)
-        (start-turn! state command)))
+      (cond
+        (= "queue_after_active" (:type dispatchMode)) (queue-turn! state command)
+        (= "steer" deliveryIntent) (steer! state command)
+        :else (start-turn! state command)))
 
     "runtime-request.respond"
     (cond
@@ -718,20 +761,27 @@
 
 (def ^:private receipt? (comp #{"delivered" "read"} :type))
 
-(deftest a-message-sent-while-the-agent-works-is-delivered-then-read
+(defn- send-while-run-is!
+  "Set the live run to `status`, send `text` from `phone` and return its ack."
+  [phone status text]
+  (run-is! (:state *env*) status)
+  (await-frame phone (typed "activity"))
+  (send-frame! phone {:type "message" :client_id (str "c-" text) :text text})
+  (await-frame phone (typed "ack")))
+
+(deftest a-queued-message-is-delivered-until-its-turn-starts
   (let [state (:state *env*)
         phone (connect!)
         tablet (connect!)]
     (hello! phone 0)
     (hello! tablet 0)
-    (run-is! state "running")
-    (await-frame phone (typed "activity"))
-    (send-frame! phone {:type "message" :client_id "c1" :text "when you can"})
-    (let [{:keys [id seq]} (await-frame phone (typed "ack"))]
+    (let [{:keys [id seq]} (send-while-run-is! phone "starting" "when you can")]
       (is (= "sent" (:delivery (await-frame tablet (message-with "when you can")))) "stored, not yet with T3")
-      (is (= {:type "delivered" :id id} (await-frame phone receipt?)) "T3 took it")
-      (is (not-any? receipt? (drain phone 500)) "not read while T3 holds it")
+      (is (= {:type "delivered" :id id} (await-frame phone receipt?)) "T3 queued it")
+      (is (not-any? receipt? (drain phone 500)) "not read while it waits in the queue")
       (is (= "delivered" (delivery-after id seq)))
+      (run-is! state "running")
+      (is (not-any? receipt? (drain phone 500)) "not read while the turn ahead of it runs")
       (run-is! state "completed")
       (is (= {:type "read" :id id} (await-frame phone receipt?)) "read once its turn starts")
       (is (some? (await-frame phone (message-with "echo: when you can"))))
@@ -739,6 +789,50 @@
       (is (= "read" (delivery-after id 0))))
     (close! phone)
     (close! tablet)))
+
+(deftest a-steered-message-is-read-once-the-running-turn-takes-it
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (let [{:keys [id seq]} (send-while-run-is! phone "running" "also this")]
+      (is (= {:type "read" :id id} (await-frame phone (typed "read"))))
+      (is (= ["also this"] (:sends (t3-state))) "the agent got it in the running turn")
+      (is (not-any? receipt? (drain phone 500)) "and it stays read")
+      (is (= "read" (delivery-after id seq))))
+    (close! phone)))
+
+(deftest a-steer-the-agent-drops-is-delivered-again-until-its-own-turn-starts
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (swap! state assoc :drops-steers? true)
+    (let [{:keys [id]} (send-while-run-is! phone "running" "too late")]
+      (is (= {:type "read" :id id} (await-frame phone (typed "read"))))
+      (run-is! state "completed")
+      (is (= [{:type "delivered" :id id} {:type "read" :id id}]
+             [(await-frame phone receipt?) (await-frame phone receipt?)])
+          "T3 requeues it, then runs it as its own turn")
+      (is (some? (await-frame phone (message-with "echo: too late"))))
+      (is (= "read" (delivery-after id 0))))
+    (close! phone)))
+
+(deftest a-message-whose-turn-started-while-the-bridge-was-down-is-read-after-restart
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (let [{:keys [id]} (send-while-run-is! phone "starting" "meanwhile")]
+      (await-frame phone receipt?)
+      (close! phone)
+      (restart-bridge! #(run-is! state "completed"))
+      (is (eventually #(= "read" (delivery-after id 0)))))))
+
+(deftest a-message-sent-to-an-idle-thread-is-read
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (send-frame! phone {:type "message" :client_id "c1" :text "hi"})
+    (let [{:keys [id]} (await-frame phone (typed "ack"))]
+      (is (= {:type "read" :id id} (await-frame phone (typed "read"))))
+      (is (= "read" (delivery-after id 0))))
+    (close! phone)))
 
 (deftest a-stop-t3-never-answers-tells-the-phone
   (with-redefs [t3/request-timeout-ms 1000]

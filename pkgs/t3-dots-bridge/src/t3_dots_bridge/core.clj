@@ -150,27 +150,32 @@
 
 (defn- thread-of [config chat] (get-in config [:chats chat :thread-id]))
 
-(def ^:private delivery-rank
-  "How far a phone message got: stored (`sent`), taken by T3 (`delivered`), in the T3 thread (`read`)."
-  {"sent" 0 "delivered" 1 "read" 2})
+(defn- set-delivery!
+  "Move phone message `id` to `delivery` and send the apps its receipt, when its delivery now is one
+  of `from`. A message not from the phone has no delivery and stays as it is.
 
-(defn- advance-delivery!
-  "Move phone message `id` on to `delivery` and send the apps its receipt. A message already there or
-  further along, or not from the phone, stays as it is."
-  [{:keys [store] :as bridge} id delivery]
+  A phone message is `sent` once stored, `delivered` once T3 took it and while it waits in T3's
+  queue, and `read` once the agent has it."
+  [{:keys [store] :as bridge} id from delivery]
   (store/transaction
    store
    (fn []
-     (when-let [old (:delivery (store/event store id))]
-       (when (< (delivery-rank old) (delivery-rank delivery))
-         (store/update-event! store id assoc :delivery delivery)
-         (broadcast! bridge (dots/receipt delivery id) nil))))))
+     (when (contains? from (:delivery (store/event store id)))
+       (store/update-event! store id assoc :delivery delivery)
+       (broadcast! bridge (dots/receipt delivery id) nil)))))
+
+(defn- follow-receipt!
+  "Show T3 message `id` as T3 has it: read or waiting. T3 can requeue a steer the agent dropped, so
+  read can go back to delivered."
+  [{:keys [store] :as bridge} {:keys [id read?]}]
+  (when-let [event-id (store/kv store (str "msg:" id))]
+    (let [delivery (if read? "read" "delivered")]
+      (set-delivery! bridge event-id (disj #{"sent" "delivered" "read"} delivery) delivery))))
 
 (defn- import-message!
   "Turn a T3 thread message into a phone event, once per message id.
 
-  A message the phone sent is already recorded under its id, so it is not shown twice; it is read
-  now that it is in the thread."
+  A message the phone sent is already recorded under its id, so it is not shown twice."
   [{:keys [store] :as bridge} chat {:keys [id role text turn]}]
   (store/transaction
    store
@@ -184,8 +189,6 @@
                                          :else (:id (publish! bridge (dots/agent-message
                                                                       chat text
                                                                       (some->> turn (str "turn:") (store/kv store))))))))]
-       (when (= role :user)
-         (advance-delivery! bridge event-id "read"))
        (when (and (= role :user) turn (not= "none" event-id))
          (store/kv-put! store (str "turn:" turn) event-id))))))
 
@@ -329,6 +332,7 @@
     (doseq [{:keys [kind] :as event} events]
       (case kind
         :message (import-message! bridge chat event)
+        :receipt (follow-receipt! bridge event)
         :questions (sync-questions! bridge chat thread-id (:pending event))
         :activity (set-activity! bridge chat (if (:busy? event) "thinking" "idle"))
         :failed (notice! bridge chat (:message event))))
@@ -364,7 +368,8 @@
               #(t3/send-message! t3 (thread-of config chat)
                                  {:id id :text text
                                   :files (if (dots/blob-name event) [(attachment store event)] [])})
-              #(advance-delivery! bridge id "delivered")
+              ;; The thread can show T3 has it, even read, before T3's reply comes.
+              #(set-delivery! bridge id #{"sent"} "delivered")
               #(notice! bridge chat (str "T3 refused the message: " (ex-message %)))))
 
 (defn- answer!

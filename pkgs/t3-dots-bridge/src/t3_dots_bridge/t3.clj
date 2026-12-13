@@ -64,7 +64,9 @@
 
 (def ^:private active-run-statuses #{"preparing" "starting" "running" "waiting"})
 
-(def empty-model {:runs {} :requests {} :questions {}})
+;; `:runs` maps a run id to `{:status :started?}`; `:user-messages` maps a user message id to the
+;; run that carries it now.
+(def empty-model {:runs {} :user-messages {} :requests {} :questions {}})
 
 (defn- question [{:keys [id header question options multiSelect]}]
   {:id id
@@ -78,7 +80,15 @@
   (when (and (not streaming) (#{"user" "assistant"} role))
     {:kind :message :id id :role (if (= "user" role) :user :agent) :text (or text "") :turn runId}))
 
-(defn- apply-run [model {:keys [id status]}] (assoc-in model [:runs id] status))
+;; T3 stamps a run's `startedAt` when the run starts running, and never clears it.
+(defn- apply-run [model {:keys [id status startedAt]}]
+  (assoc-in model [:runs id] {:status status :started? (some? startedAt)}))
+
+;; T3 puts a user message in the thread under the run that carries it, as soon as it takes the
+;; message: a queued message under its queued run, a steer under the running run. A steer the
+;; agent drops T3 requeues under a new queued run, keeping the message id.
+(defn- apply-message [model {:keys [id role runId]}]
+  (if (= "user" role) (assoc-in model [:user-messages id] runId) model))
 
 (defn- apply-request [model {:keys [id kind status]}]
   (if (= "user_input" kind) (assoc-in model [:requests id] status) model))
@@ -86,18 +96,32 @@
 (defn- apply-turn-item [model {:keys [type requestId questions]}]
   (if (= "user_input_request" type) (assoc-in model [:questions requestId] questions) model))
 
-(defn- projection-model [{:keys [runs runtimeRequests turnItems]}]
+(defn- projection-model [{:keys [runs messages runtimeRequests turnItems]}]
   (as-> empty-model m
     (reduce apply-run m runs)
+    (reduce apply-message m messages)
     (reduce apply-request m runtimeRequests)
     (reduce apply-turn-item m turnItems)))
 
 (defn- apply-event [model {:keys [type payload]}]
   (case type
     ("run.created" "run.updated") (apply-run model payload)
+    "message.updated" (apply-message model payload)
     "runtime-request.updated" (apply-request model payload)
     "turn-item.updated" (apply-turn-item model payload)
     model))
+
+(defn- reads
+  "Map each user message of `model` to whether the agent has it: the run carrying it has started."
+  [{:keys [runs user-messages]}]
+  (update-vals user-messages #(boolean (get-in runs [% :started?]))))
+
+(defn- receipt-events
+  "Return a receipt event for each user message whose read state differs from `before`."
+  [before model]
+  (let [old (reads before)]
+    (for [[id read?] (reads model) :when (not= read? (get old id))]
+      {:kind :receipt :id id :read? read?})))
 
 (defn- pending-questions [{:keys [requests questions]}]
   (vec (for [[id status] requests
@@ -109,7 +133,7 @@
   [model]
   (let [asking (pending-questions model)]
     [{:kind :activity
-      :busy? (boolean (and (empty? asking) (some active-run-statuses (vals (:runs model)))))}
+      :busy? (boolean (and (empty? asking) (some (comp active-run-statuses :status) (vals (:runs model)))))}
      {:kind :questions :pending asking}]))
 
 (defn- apply-stream-item
@@ -191,12 +215,13 @@
     (when socket (try (ws/abort! socket) (catch Exception _ nil)))))
 
 (defn- deliver-chunk! [{:keys [state]} thread-id values]
-  (let [{:keys [model cursor on-events]} (get-in @state [:subs thread-id])
+  (let [{before :model :keys [cursor on-events]} (get-in @state [:subs thread-id])
+        before (or before empty-model)
         {:keys [model cursor events]} (reduce apply-stream-item
-                                              {:model (or model empty-model) :cursor cursor :events []}
+                                              {:model before :cursor cursor :events []}
                                               values)]
     (swap! state update-in [:subs thread-id] assoc :model model :cursor cursor)
-    (on-events (into events (status-events model)) cursor)))
+    (on-events (-> events (into (receipt-events before model)) (into (status-events model))) cursor)))
 
 (defn- on-message [{:keys [state log] :as c} socket raw]
   (swap! state assoc :heard (now))
@@ -248,11 +273,12 @@
 
 (defn- subscribe-thread! [{:keys [state ids] :as c} socket thread-id]
   (let [{:keys [model cursor]} (get-in @state [:subs thread-id])]
-    ;; A resume replays only events, so a new process first learns the thread's runs and questions.
+    ;; A resume replays only events, so a new process first learns the thread's runs, messages and questions.
     (when (and cursor (nil? model))
       (let [model (projection-model (rpc! c "orchestration.getThreadProjection" {:threadId thread-id}))]
         (swap! state assoc-in [:subs thread-id :model] model)
-        ((get-in @state [:subs thread-id :on-events]) (vec (status-events model)) cursor)))
+        ((get-in @state [:subs thread-id :on-events])
+         (into (vec (receipt-events empty-model model)) (status-events model)) cursor)))
     (let [id (str (swap! ids inc))]
       (swap! state assoc-in [:streams id] thread-id)
       (send-json! c socket {:_tag "Request" :id id :tag "orchestration.subscribeThread"
@@ -319,6 +345,7 @@
   | Event | Meaning |
   |-------|---------|
   | `{:kind :message :id :role :text :turn}` | A finished message; `:role` is `:user` or `:agent`; `:turn` is shared by a user message and the agent messages that answer it. The same message can come again. |
+  | `{:kind :receipt :id :read?}` | User message `:id` is in the thread; `:read?` once the agent has it, false while it waits in T3's queue. It can go back to false when T3 requeues a steer the agent dropped. Sent when it changes. |
   | `{:kind :activity :busy?}` | The agent works (or not); sent after every batch. |
   | `{:kind :questions :pending}` | Every pending question request, each `{:id :questions}`; each question has `:id`, `:question`, `:options` (`:label`, `:value`) and `:multi-select?`. Sent after every batch. A request missing from it is resolved, expired or cancelled. |
   | `{:kind :failed :message}` | The client gave up on T3 for good; `cursor` is nil. |"
@@ -355,7 +382,7 @@
   "Return how a new message joins the thread, as T3's own apps choose it:
   start a turn when idle, queue while a turn starts, else steer the running turn."
   [{:keys [runs]}]
-  (let [statuses (set (vals runs))]
+  (let [statuses (set (map :status (vals runs)))]
     (cond
       (some #{"preparing" "starting"} statuses) {:dispatchMode {:type "queue_after_active"}}
       (some active-run-statuses statuses) {:dispatchMode {:type "start_immediately"} :deliveryIntent "steer"}
