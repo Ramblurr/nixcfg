@@ -45,7 +45,13 @@ One EDN file:
  :chats {"owner" {:thread-id "mcp:..."}}}     ; the app's main chat
 ```
 
-`:listen` takes one of two forms. `{:ip "127.0.0.1" :port 8787}` listens on
+Without `:phone-token-file` the token is read from
+`$XDG_CONFIG_HOME/t3-dots-bridge/phone-token`, and without `:state-dir` the
+state is kept in `$XDG_STATE_HOME/t3-dots-bridge` (`~/.config` and
+`~/.local/state` when those are unset). A value in the config wins. Directories
+the bridge creates get mode 0700.
+
+`:listen` takes one of three forms. `{:ip "127.0.0.1" :port 8787}` listens on
 TCP; `:ip` defaults to `127.0.0.1` and `:port` to 8787, so leaving out
 `:listen` listens on 127.0.0.1:8787. `{:socket "/run/user/1000/dots/phone.sock"}`
 listens on a Unix socket instead, for a reverse proxy on the same machine, and
@@ -54,6 +60,9 @@ may not be combined with `:ip` or `:port`:
 ```clojure
 {:listen {:socket "/run/user/1000/dots/phone.sock"}}
 ```
+
+`:listen :socket` listens on `$XDG_RUNTIME_DIR/t3-dots-bridge/phone.sock` and
+creates that directory if it is missing.
 
 Use the socket when other users share the machine. A loopback port is open to
 every local user, and while the bridge is down another user can bind it and
@@ -95,7 +104,8 @@ it.
 t3-dots-bridge /path/to/config.edn
 ```
 
-The config path may also come from `T3_DOTS_BRIDGE_CONFIG`.
+The config path may also come from `T3_DOTS_BRIDGE_CONFIG`. Without either, the
+bridge reads `$XDG_CONFIG_HOME/t3-dots-bridge/config.edn`, and so does `pair`.
 
 ## Pair a phone
 

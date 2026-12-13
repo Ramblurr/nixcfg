@@ -13,12 +13,12 @@
             [cheshire.core :as json]))
 
 (defn open!
-  "Open or create the store in `state-dir`. Return a store handle.
+  "Open or create the store in `state-dir`, creating missing directories with mode 0700. Return a store handle.
 
   Every function in this namespace serializes on the handle's `:lock`, so
   callers can share one handle between threads."
   [state-dir]
-  (fs/create-dirs (fs/path state-dir "blobs"))
+  (fs/create-dirs (fs/path state-dir "blobs") {:posix-file-permissions "rwx------"})
   (let [db (sqlite/open (str (fs/path state-dir "bridge.sqlite")) {})]
     (sqlite/query db "PRAGMA journal_mode=WAL")
     (sqlite/execute! db "CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, id TEXT NOT NULL, chat TEXT NOT NULL, data TEXT NOT NULL, changed INTEGER)")

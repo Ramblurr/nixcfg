@@ -979,6 +979,53 @@
       (is (= "T3 test" (:agent (hello! phone 0))))
       (close! phone))))
 
+;; Default locations: XDG base directories
+
+(defn- mode [path] (fs/posix->str (fs/posix-file-permissions path)))
+
+(deftest with-no-config-path-the-bridge-uses-the-xdg-directories
+  (let [xdg (fs/path (:dir *env*) "xdg")
+        config-dir (fs/path xdg "config" "t3-dots-bridge")
+        state-dir (fs/path xdg "state" "t3-dots-bridge")
+        ;; A short path of its own: a socket path may be at most 90 bytes.
+        runtime-dir (fs/create-temp-dir {:prefix "r" :posix-file-permissions "rwx------"})
+        socket (fs/path runtime-dir "t3-dots-bridge" "phone.sock")
+        _ (fs/create-dirs config-dir)
+        _ (spit (str (fs/path config-dir "phone-token")) "phone-secret\n")
+        _ (spit (str (fs/path config-dir "config.edn"))
+                (pr-str (-> (bridge-config *env*)
+                            (dissoc :state-dir :phone-token-file)
+                            (assoc :listen :socket :agent-mcp {:port (free-port)}))))
+        proc (process/process [(System/getenv "T3_DOTS_BRIDGE_BIN")]
+                              {:env {"PATH" (System/getenv "PATH")
+                                     "LD_LIBRARY_PATH" (str (System/getenv "LD_LIBRARY_PATH"))
+                                     "HOME" (str (fs/path xdg "home"))
+                                     "XDG_CONFIG_HOME" (str (fs/path xdg "config"))
+                                     "XDG_STATE_HOME" (str (fs/path xdg "state"))
+                                     "XDG_RUNTIME_DIR" (str runtime-dir)}
+                               :out :inherit :err :inherit})]
+    (try
+      (is (eventually #(fs/exists? socket {:nofollow-links true})) "the phone socket is in the runtime directory")
+      (let [phone (connect-unix! socket)]
+        (is (= "T3 test" (:agent (hello! phone 0))) "the phone token comes from the config directory")
+        (send-frame! phone {:type "message" :client_id "c1" :text "xdg"})
+        (is (some? (await-frame phone (message-with "echo: xdg"))))
+        (close! phone))
+      (is (fs/exists? (fs/path state-dir "bridge.sqlite")) "the state is in the state directory")
+      (is (= ["rwx------" "rwx------" "rwx------"]
+             (map mode [(fs/parent socket) state-dir (fs/path state-dir "blobs")]))
+          "the directories the bridge creates are private")
+      (finally
+        (process/destroy-tree proc)
+        @proc
+        (fs/delete-tree runtime-dir)))))
+
+(deftest explicit-locations-win-over-the-xdg-defaults
+  (let [path (str (fs/path (:dir *env*) "explicit.edn"))
+        explicit (bridge-config *env*)]
+    (spit path (pr-str explicit))
+    (is (= (select-keys explicit [:state-dir :phone-token-file :listen])
+           (select-keys (bridge/read-config path) [:state-dir :phone-token-file :listen])))))
 
 ;; Pairing: the string and QR code `t3-dots-bridge pair` prints.
 

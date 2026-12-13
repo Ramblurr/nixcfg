@@ -38,6 +38,12 @@
     "camel-snake-kebab/camel-snake-kebab/0.4.3/camel-snake-kebab-0.4.3.pom": {
       "sha256": "2d5a7a83aca6a876b564e307603d0245a371678a2c4f4c68107edd0b9b0bbfbb"
     },
+    "com/outskirtslabs/dirs/0.1.0/dirs-0.1.0.jar": {
+      "sha256": "0ad82e487510b368c2c36c1c48b0df64d05699b5662fc5a78bd2ebea0a4e334d"
+    },
+    "com/outskirtslabs/dirs/0.1.0/dirs-0.1.0.pom": {
+      "sha256": "1e17d91b9d4a3d1c5e9f28fc22022e61e87e1ea43471aadb543c58a59aa423a4"
+    },
     "fipp/fipp/0.6.29/fipp-0.6.29.jar": {
       "sha256": "db6789a035c013ce11a991eb3818882d68d47fa6a9eee4627b2e0d9e1bef05f2"
     },

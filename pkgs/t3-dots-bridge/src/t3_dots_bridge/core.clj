@@ -15,6 +15,7 @@
             [babashka.fs :as fs]
             [clojure.edn :as edn]
             [clojure.string :as str]
+            [ol.dirs :as dirs]
             [org.httpkit.server :as http]
             [t3-dots-bridge.agent-mcp :as agent-mcp]
             [t3-dots-bridge.dots :as dots]
@@ -27,8 +28,17 @@
            [java.nio.file.attribute BasicFileAttributes]
            [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
-(def defaults
+(def ^:private app-name "t3-dots-bridge")
+
+(defn default-config-path
+  "The config file read when none is named: `config.edn` in the XDG config directory."
+  []
+  (str (fs/path (dirs/config-home app-name) "config.edn")))
+
+(defn- defaults []
   {:listen {:ip "127.0.0.1" :port 8787}
+   :phone-token-file (str (fs/path (dirs/config-home app-name) "phone-token"))
+   :state-dir (dirs/state-home app-name)
    :agent-name "T3"
    :agent-id "t3"
    :agent-mcp {:port 8788}
@@ -53,21 +63,22 @@
 
   | Key | Meaning |
   |-----|---------|
-  | `:listen` | Where the phone WebSocket server listens: `{:socket path}` for a Unix socket, or `{:ip :port}`, by default 127.0.0.1:8787. |
-  | `:phone-token-file` | File holding the bearer token the app presents. |
+  | `:listen` | Where the phone WebSocket server listens: `{:socket path}` for a Unix socket, `:socket` for `phone.sock` in `$XDG_RUNTIME_DIR/t3-dots-bridge`, or `{:ip :port}`, by default 127.0.0.1:8787. |
+  | `:phone-token-file` | File holding the bearer token the app presents, by default `phone-token` in `$XDG_CONFIG_HOME/t3-dots-bridge`. |
   | `:public-url` | Optional `wss://` URL the phone reaches the gateway at, for `pair`. |
-  | `:state-dir` | Directory for the database and files. |
+  | `:state-dir` | Directory for the database and files, by default `$XDG_STATE_HOME/t3-dots-bridge`. |
   | `:agent-name`, `:agent-id` | Name and stable id the app shows. |
   | `:agent-mcp` | `{:port}` of the loopback agent MCP server. |
   | `:t3` | `{:url :bin :token-ttl}`: T3 base URL, `t3` CLI, token lifetime. |
   | `:chats` | Map of Dots chat to `{:thread-id}`; must hold `\"owner\"`. |"
   [path]
   (let [raw (edn/read-string (slurp (str path)))
-        socket? (and (map? (:listen raw)) (contains? (:listen raw) :socket))
-        config (deep-merge (cond-> defaults socket? (dissoc :listen)) raw)]
-    (doseq [[k ok? what] [[:listen #(or (and (map? %) (= [:socket] (keys %)) (string? (:socket %)))
+        socket? (or (= :socket (:listen raw)) (and (map? (:listen raw)) (contains? (:listen raw) :socket)))
+        config (deep-merge (cond-> (defaults) socket? (dissoc :listen)) raw)]
+    (doseq [[k ok? what] [[:listen #(or (= :socket %)
+                                        (and (map? %) (= [:socket] (keys %)) (string? (:socket %)))
                                         (and (map? %) (= #{:ip :port} (set (keys %))) (string? (:ip %)) (int? (:port %))))
-                           "either {:socket \"/path\"} or {:ip \"127.0.0.1\" :port 8787}, not both"]
+                           "either {:socket \"/path\"}, :socket or {:ip \"127.0.0.1\" :port 8787}, not both"]
                           [:phone-token-file string? "a path"]
                           [:public-url #(or (nil? %) (string? %)) "a URL"]
                           [:state-dir string? "a path"]
@@ -603,6 +614,15 @@
         (fs/delete-if-exists bound)
         (fs/delete private)))))
 
+(defn- runtime-socket!
+  "Return the path of `phone.sock` in `$XDG_RUNTIME_DIR/t3-dots-bridge`, creating that directory with mode 0700.
+  Throw ex-info when there is no runtime directory."
+  []
+  (let [dir (or (dirs/runtime-dir app-name)
+                (throw (ex-info "Config :listen :socket needs XDG_RUNTIME_DIR; name a socket path instead" {})))]
+    (fs/create-dirs dir {:posix-file-permissions "rwx------"})
+    (str (fs/path dir "phone.sock"))))
+
 (defn- serve-phone!
   "Run `handler` where config `listen` says. Return its stop function."
   [handler {:keys [socket ip port]}]
@@ -622,6 +642,7 @@
   "Start the bridge from `config` (see [[read-config]]). Return a bridge map; stop it with [[stop!]]."
   [config]
   (let [token (read-token config)
+        listen (if (= :socket (:listen config)) {:socket (runtime-socket!)} (:listen config))
         store (store/open! (:state-dir config))
         bridge {:config config
                 :store store
@@ -638,7 +659,7 @@
                         (serve-phone! (dots/handler {:token token
                                                      :on-close #(swap! (:clients bridge) disj %)
                                                      :on-frame #(on-frame bridge %1 %2)})
-                                      (:listen config))
+                                      listen)
                         (catch Exception e
                           (t3/close! (:t3 bridge))
                           (store/close! store)
@@ -647,7 +668,7 @@
                                      {:send-file #(agent-send-file! bridge %)
                                       :react #(agent-react! bridge %)})
         workers (mapv (fn [chat] (future (run-worker! bridge chat))) (keys (:chats config)))]
-    (log "Dots gateway on" (phone-url (:listen config))
+    (log "Dots gateway on" (phone-url listen)
          "agent MCP on" (str "http://127.0.0.1:" (get-in config [:agent-mcp :port]) "/mcp"))
     (assoc bridge :stop-servers [stop-phone stop-agent] :workers workers)))
 
@@ -661,7 +682,7 @@
   (store/close! store))
 
 (def ^:private pair-usage
-  "Usage: t3-dots-bridge pair CONFIG.edn [--url wss://host:port/dots/ws]")
+  "Usage: t3-dots-bridge pair [CONFIG.edn] [--url wss://host:port/dots/ws]")
 
 (defn pair
   "The pairing string for the config at `path` and its QR code, as `pair` prints them.
@@ -680,8 +701,7 @@
 (defn- pair-main [args]
   (try
     (let [{:keys [args opts]} (cli/parse-args args {:spec {:url {}} :restrict [:url]})
-          path (or (first args) (System/getenv "T3_DOTS_BRIDGE_CONFIG")
-                   (throw (ex-info pair-usage {})))]
+          path (or (first args) (System/getenv "T3_DOTS_BRIDGE_CONFIG") (default-config-path))]
       (when (next args) (throw (ex-info pair-usage {})))
       (println (pair path (some-> (:url opts) str))))
     (catch clojure.lang.ExceptionInfo e
@@ -689,13 +709,13 @@
       (System/exit 2))))
 
 (defn -main
-  "Run the bridge with the config file named by the first argument or `T3_DOTS_BRIDGE_CONFIG`.
-  With `pair` first, print the phone's pairing string and QR code instead; see [[pair]]."
+  "Run the bridge with the config file named by the first argument, `T3_DOTS_BRIDGE_CONFIG`, or
+  [[default-config-path]]. With `pair` first, print the phone's pairing string and QR code instead;
+  see [[pair]]."
   [& args]
   (if (= "pair" (first args))
     (pair-main (rest args))
-    (let [path (or (first args) (System/getenv "T3_DOTS_BRIDGE_CONFIG")
-                   (throw (ex-info "Usage: t3-dots-bridge CONFIG.edn (or set T3_DOTS_BRIDGE_CONFIG)" {})))
+    (let [path (or (first args) (System/getenv "T3_DOTS_BRIDGE_CONFIG") (default-config-path))
           bridge (start! (read-config path))]
       (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable #(stop! bridge)))
       @(promise))))
