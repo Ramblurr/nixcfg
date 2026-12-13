@@ -45,7 +45,9 @@
   "Revoke every T3 session this client minted. Failures are ignored."
   [{:keys [bin state]}]
   (doseq [id (:sessions @state) :when id]
-    (process/shell {:out :string :err :string :continue true} bin "auth" "session" "revoke" id))
+    ;; No shutdown hook: this runs inside the bridge's own shutdown hook.
+    (try (process/shell {:out :string :err :string :continue true :shutdown nil} bin "auth" "session" "revoke" id)
+         (catch Exception _ nil)))
   (swap! state assoc :sessions [] :token nil :mcp-session nil))
 
 (defn- rpc-message
