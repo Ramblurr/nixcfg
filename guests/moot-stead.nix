@@ -17,6 +17,7 @@ in
     mootWright = {
       enable = true;
       members = (import ../config/moot-members.nix).${config.networking.hostName} or [ ];
+      mailboxes = config.repo.secrets.local.mailboxes or { };
       nix.remoteBuilder = lib.mkIf (builder != null) {
         hostName = "${builder}.${global.domain.tailnet}";
         publicHostKey = lib.fileContents ../config/ssh/${builder}-node-host.pub;

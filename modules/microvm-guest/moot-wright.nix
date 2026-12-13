@@ -19,12 +19,13 @@ let
   agents = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system};
   models = import ../dev/llms/models.nix;
   json = pkgs.formats.json { };
+  toml = pkgs.formats.toml { };
 
   proxyAddress = "${vm.network.hostAddress}:${toString vm.network.proxyPort}";
 
   # The egress signs decrypted flows with its own CA. Node keeps its own
   # roots, so it needs the CA named on top of the system bundle.
-  egressCa = ../../config/ts-egress-ca.pem;
+  inherit (cfg) egressCa;
   caEnv = {
     SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
     NODE_EXTRA_CA_CERTS = "${egressCa}";
@@ -186,6 +187,7 @@ let
     configService = "moot-wright-config";
     scope = "base";
     bank = null;
+    mailbox = null;
   };
   members = map (member: {
     inherit (member)
@@ -200,8 +202,55 @@ let
     homeAssistant = false;
     configService = "moot-wright-config-${member.name}";
     scope = "members";
+    mailbox = cfg.mailboxes.${member.id} or null;
   }) cfg.members;
   wrights = [ base ] ++ members;
+  mailMembers = lib.filter (user: user.mailbox != null) members;
+
+  mailStore =
+    user:
+    let
+      identity = builtins.toJSON { inherit (user.mailbox) address imap smtp; };
+    in
+    "/home/${user.name}/mail/${user.mailbox.address}-${
+      lib.substring 0 8 (builtins.hashString "sha256" identity)
+    }";
+  mailSyncUnit = user: "neverest-sync-${user.id}";
+  mailPlaceholder =
+    user: "TS_EGRESS_PLACEHOLDER_MAIL_${lib.toUpper (lib.replaceStrings [ "-" ] [ "_" ] user.id)}";
+  mailLogin = user: {
+    sasl.plain = {
+      username = user.mailbox.address;
+      password.raw = mailPlaceholder user;
+    };
+  };
+  neverestConfig =
+    user:
+    toml.generate "neverest.toml" {
+      accounts.${user.id} = {
+        store.root = mailStore user;
+        proxy.url = "http://${vm.network.hostAddress}:${toString user.proxyPort}";
+        tls.cert = "${egressCa}";
+        imap = {
+          server = "imaps://${user.mailbox.imap.host}:${toString user.mailbox.imap.port}";
+        }
+        // mailLogin user;
+        smtp = {
+          server = "smtps://${user.mailbox.smtp.host}:${toString user.mailbox.smtp.port}";
+        }
+        // mailLogin user;
+      };
+    };
+  himalayaConfig =
+    user:
+    toml.generate "himalaya.toml" {
+      accounts.${user.id} = {
+        default = true;
+        email = user.mailbox.address;
+        pimdir.root = mailStore user;
+        message.send.save-copy = true;
+      };
+    };
 
   envFile = user: "moot-wright/${user}.env";
 
@@ -419,6 +468,10 @@ let
           + lib.optionalString (user.bank != null) (
             writeConfig "${home}/.hindsight/coding-agent.json" (hindsightConfig user)
           )
+          + lib.optionalString (user.mailbox != null) (
+            writeConfig "${configHome}/neverest/config.toml" (neverestConfig user)
+            + writeConfig "${configHome}/himalaya/config.toml" (himalayaConfig user)
+          )
         }
         ${lib.optionalString user.homeAssistant ''
           install -d -m 0700 .ssh
@@ -595,6 +648,62 @@ in
       );
     };
 
+    mailboxes = lib.mkOption {
+      default = { };
+      description = ''
+        Mailboxes of member wrights, by member id. A member with one gets
+        himalaya and Neverest, their config, and a user timer that runs
+        `neverest sync` every 5 minutes once the member has run
+        `neverest init`. Neverest logs in through the member's node proxy
+        with the password TS_EGRESS_PLACEHOLDER_MAIL_<ID>, which ward's
+        egress replaces with the real one. The store lives in a directory
+        named for the address and servers: changing them starts a new store
+        that needs its own `neverest init`, and the timer leaves the old
+        one, kept for recovery, alone.
+      '';
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            address = lib.mkOption {
+              type = lib.types.str;
+              description = "Mail address, also the IMAP and SMTP login.";
+            };
+            imap = {
+              host = lib.mkOption {
+                type = lib.types.str;
+                description = "IMAP host, implicit TLS.";
+              };
+              port = lib.mkOption {
+                type = lib.types.port;
+                default = 993;
+                description = "IMAP port.";
+              };
+            };
+            smtp = {
+              host = lib.mkOption {
+                type = lib.types.str;
+                description = "SMTP submission host, implicit TLS.";
+              };
+              port = lib.mkOption {
+                type = lib.types.port;
+                default = 465;
+                description = "SMTP submission port.";
+              };
+            };
+          };
+        }
+      );
+    };
+
+    egressCa = lib.mkOption {
+      type = lib.types.path;
+      default = ../../config/ts-egress-ca.pem;
+      description = ''
+        CA certificate ward's egress signs the flows it decrypts with. Node
+        and Neverest trust it on top of the system bundle.
+      '';
+    };
+
     cliproxy.url = lib.mkOption {
       type = lib.types.str;
       apply = lib.removeSuffix "/";
@@ -743,6 +852,12 @@ in
   config = lib.mkIf cfg.enable (
     lib.mkMerge [
       {
+        assertions = [
+          {
+            assertion = lib.all (id: lib.any (member: member.id == id) members) (lib.attrNames cfg.mailboxes);
+            message = "modules.microvm-guest.mootWright.mailboxes names a member the wright does not have: ${lib.concatStringsSep ", " (lib.attrNames cfg.mailboxes)}";
+          }
+        ];
         modules.motd.units = map (user: "t3-${user.name}.service") wrights;
         users = lib.mkMerge (map (user: (wright user).users) wrights);
         systemd = lib.mkMerge (map (user: (wright user).systemd) wrights);
@@ -898,6 +1013,48 @@ in
             content = memberFirewall;
           };
         };
+      })
+
+      (lib.mkIf (mailMembers != [ ]) {
+        users.users = lib.listToAttrs (
+          map (
+            user:
+            lib.nameValuePair user.name {
+              packages = [
+                pkgs.himalaya
+                pkgs.neverest
+              ];
+            }
+          ) mailMembers
+        );
+        systemd.user.services = lib.listToAttrs (
+          map (
+            user:
+            lib.nameValuePair (mailSyncUnit user) {
+              description = "Sync ${user.mailbox.address} and send what himalaya queued";
+              unitConfig = {
+                ConditionUser = user.name;
+                ConditionPathExists = "${mailStore user}/local/neverest.json";
+              };
+              serviceConfig = {
+                Type = "oneshot";
+                ExecStart = "${lib.getExe pkgs.neverest} sync";
+                SuccessExitStatus = 3;
+              };
+            }
+          ) mailMembers
+        );
+        systemd.user.timers = lib.listToAttrs (
+          map (
+            user:
+            lib.nameValuePair (mailSyncUnit user) {
+              description = "Sync ${user.mailbox.address} every 5 minutes";
+              wantedBy = [ "timers.target" ];
+              unitConfig.ConditionUser = user.name;
+              timerConfig.OnCalendar = "*:0/5";
+            }
+          ) mailMembers
+        );
       })
     ]
   );
