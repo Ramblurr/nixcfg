@@ -42,6 +42,14 @@
     (let [data (decode-base64 (get frame field))]
       (when (and (seq data) (<= (alength ^bytes data) max-bytes)) {:bytes data}))))
 
+(defn- viewport
+  "The phone's viewport a hello frame reports, or nil when it reports none or a broken one."
+  [v]
+  (when (map? v)
+    (let [{:keys [width height density appearance]} v]
+      (when (and (every? #(and (number? %) (pos? %)) [width height density]) (#{"light" "dark"} appearance))
+        {:width width :height height :density density :appearance appearance}))))
+
 (def ^:private batch-types
   "The frames a `batch` may carry: the ones the app queues while offline."
   #{"message" "file" "voice" "clarify"})
@@ -53,7 +61,8 @@
     (if-not (map? frame)
       {:type :invalid :code "bad_json"}
       (case (:type frame)
-        "hello" {:type :hello :last-seq (if (number? (:last_seq frame)) (long (:last_seq frame)) 0)}
+        "hello" {:type :hello :last-seq (if (number? (:last_seq frame)) (long (:last_seq frame)) 0)
+                 :viewport (viewport (:viewport frame))}
         "history_page" {:type :history-page :chat (chat-of frame)
                         :before-seq (let [n (:before_seq frame)] (when (and (number? n) (pos? n)) (long n)))
                         :limit (let [n (:limit frame)] (if (number? n) (max 1 (min max-page (long n))) 80))}

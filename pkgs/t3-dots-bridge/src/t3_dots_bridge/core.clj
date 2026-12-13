@@ -502,7 +502,8 @@
       :hello
       (store/transaction
        store
-       #(do (dots/send! ch (dots/welcome {:agent-name (:agent-name config) :agent-id (:agent-id config)
+       #(do (some->> (:viewport command) (store/kv-put! store "viewport"))
+            (dots/send! ch (dots/welcome {:agent-name (:agent-name config) :agent-id (:agent-id config)
                                           :seq (store/last-seq store)
                                           :activities (merge (zipmap (keys (:chats config)) (repeat "idle")) @activities)}
                                          (:last-seq command)

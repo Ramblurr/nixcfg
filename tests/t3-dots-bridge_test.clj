@@ -1518,6 +1518,28 @@
           (is (str/includes? (second (fetch-html phone id)) "Run 3 of 3"))
           (close! phone))))))
 
+(def ^:private dark-phone {:width 383 :height 780 :density 2.75 :appearance "dark"})
+
+(deftest the-phones-viewport-reaches-the-agent
+  (testing "before a phone reports one, the agent is told to assume a width"
+    (is (str/includes? (:description (render-tool)) "has not reported its viewport")))
+  (let [phone (connect!)
+        said "383 x 780 CSS px, density 2.75, dark"]
+    (send-frame! phone {:type "hello" :last_seq 0 :viewport dark-phone})
+    (await-frame phone (typed "welcome"))
+    (is (str/includes? (:description (render-tool)) said))
+    (is (str/includes? (result-text (agent-mcp-call "render_html" {:html "<p>hi</p>" :title "Hi"})) said))
+    (testing "a hello with a broken viewport keeps the last one"
+      (send-frame! phone {:type "hello" :last_seq 0 :viewport {:width "wide"}})
+      (await-frame phone (typed "welcome"))
+      (is (str/includes? (:description (render-tool)) said)))
+    (testing "the latest hello wins and outlives a restart"
+      (send-frame! phone {:type "hello" :last_seq 0 :viewport (assoc dark-phone :width 411 :appearance "light")})
+      (await-frame phone (typed "welcome"))
+      (close! phone)
+      (restart-bridge!)
+      (is (str/includes? (:description (render-tool)) "411 x 780 CSS px, density 2.75, light")))))
+
 (deftest a-page-of-html-fits-and-an-oversized-one-is-refused
   (let [phone (connect!)
         ;; Quotes grow in JSON: a page of 250,000 bytes is a request of 290,000.
