@@ -18,6 +18,7 @@
 (def max-voice-bytes (* 6 1024 1024))
 (def max-file-bytes (* 20 1024 1024))
 (def max-text-length 100000)
+(def upload-id-pattern #"[A-Za-z0-9_-]{1,128}")
 
 (defn now-ms [] (System/currentTimeMillis))
 (defn new-id [] (str (random-uuid)))
@@ -30,6 +31,16 @@
     (if (and (string? chat) (seq chat)) chat main-chat)))
 
 (def ^:private ignored-types #{"presence" "push_token"})
+
+(defn- attached
+  "The upload a file or voice `frame` names, else its inline base64 `field`, of
+  at most `max-bytes`: `{:upload-id}`, `{:bytes}`, or nil when it carries neither."
+  [frame field max-bytes]
+  (if (contains? frame :upload_id)
+    (let [id (:upload_id frame)]
+      (when (and (string? id) (re-matches upload-id-pattern id)) {:upload-id id}))
+    (let [data (decode-base64 (get frame field))]
+      (when (and (seq data) (<= (alength ^bytes data) max-bytes)) {:bytes data}))))
 
 (defn parse
   "Parse the raw text of an app frame. Return a command map with `:type`.
@@ -50,23 +61,21 @@
                     (if (or (str/blank? text) (> (count text) max-text-length))
                       {:type :invalid :code "bad_message" :client-id client-id}
                       {:type :message :chat (chat-of frame) :client-id (or client-id (new-id)) :text text}))
-        "voice" (let [audio (decode-base64 (:audio frame))]
-                  (if (or (empty? audio) (> (alength ^bytes audio) max-voice-bytes))
-                    {:type :invalid :code "bad_voice" :client-id client-id}
-                    {:type :voice :chat (chat-of frame) :client-id (or client-id (new-id))
-                     :mime (or (:mime frame) "audio/mp4")
-                     :duration-ms (if (number? (:duration_ms frame)) (long (:duration_ms frame)) 0)
-                     :waveform (vec (take 64 (filter number? (:waveform frame))))
-                     :bytes audio}))
-        "file" (let [data (decode-base64 (:data frame))]
-                 (if (or (empty? data) (> (alength ^bytes data) max-file-bytes))
-                   {:type :invalid :code "bad_file" :client-id client-id}
-                   {:type :file :chat (chat-of frame) :client-id (or client-id (new-id))
-                    :name (let [n (last (str/split (str (:name frame)) #"[/\\]"))]
-                            (if (str/blank? n) "file" (subs n 0 (min 120 (count n)))))
-                    :mime (or (:mime frame) "application/octet-stream")
-                    :caption (str/trim (str (:caption frame)))
-                    :bytes data}))
+        "voice" (if-let [audio (attached frame :audio max-voice-bytes)]
+                  (merge {:type :voice :chat (chat-of frame) :client-id (or client-id (new-id))
+                          :mime (or (:mime frame) "audio/mp4")
+                          :duration-ms (if (number? (:duration_ms frame)) (long (:duration_ms frame)) 0)
+                          :waveform (vec (take 64 (filter number? (:waveform frame))))}
+                         audio)
+                  {:type :invalid :code "bad_voice" :client-id client-id})
+        "file" (if-let [data (attached frame :data max-file-bytes)]
+                 (merge {:type :file :chat (chat-of frame) :client-id (or client-id (new-id))
+                         :name (let [n (last (str/split (str (:name frame)) #"[/\\]"))]
+                                 (if (str/blank? n) "file" (subs n 0 (min 120 (count n)))))
+                         :mime (or (:mime frame) "application/octet-stream")
+                         :caption (str/trim (str (:caption frame)))}
+                        data)
+                 {:type :invalid :code "bad_file" :client-id client-id})
         "audio_get" {:type :blob-get :reply "audio" :id (str (:id frame))}
         "file_get" {:type :blob-get :reply "file_data" :id (str (:id frame))}
         "reaction" {:type :reaction :message-id (str (:message_id frame))
@@ -98,16 +107,18 @@
   {:type "message" :id (new-id) :chat chat :role "agent" :turn turn :text text :ts (now-ms) :final true})
 
 (defn voice-message
-  "Return a voice note event from `role`, kept as blob `blob-name`."
-  [{:keys [id chat role turn mime duration-ms waveform blob-name]}]
-  {:type "message" :id id :chat chat :role role :turn turn :kind "voice" :text "" :ts (now-ms) :final true
-   :audio blob-name :mime mime :duration_ms (or duration-ms 0) :waveform (or waveform [])})
+  "Return a voice note event from `role`, kept as blob `blob-name`, the bytes of upload `upload-id` if any."
+  [{:keys [id chat role turn mime duration-ms waveform blob-name upload-id]}]
+  (cond-> {:type "message" :id id :chat chat :role role :turn turn :kind "voice" :text "" :ts (now-ms) :final true
+           :audio blob-name :mime mime :duration_ms (or duration-ms 0) :waveform (or waveform [])}
+    upload-id (assoc :upload_id upload-id)))
 
 (defn file-message
-  "Return a file event from `role`, kept as blob `blob-name`."
-  [{:keys [id chat role turn name mime size caption blob-name]}]
-  {:type "message" :id id :chat chat :role role :turn turn :kind "file" :text (or caption "") :ts (now-ms) :final true
-   :file blob-name :name name :mime mime :size size})
+  "Return a file event from `role`, kept as blob `blob-name`, the bytes of upload `upload-id` if any."
+  [{:keys [id chat role turn name mime size caption blob-name upload-id]}]
+  (cond-> {:type "message" :id id :chat chat :role role :turn turn :kind "file" :text (or caption "") :ts (now-ms) :final true
+           :file blob-name :name name :mime mime :size size}
+    upload-id (assoc :upload_id upload-id)))
 
 (defn clarify
   "Return a question card event with `choices` (strings; empty asks for a typed answer), of which
@@ -172,25 +183,47 @@
    (cond-> {:type "error" :code code}
      client-id (assoc :client_id client-id))))
 
-(defn handler
-  "Return a Ring handler serving the app's WebSocket at `/dots/ws`.
+(defn- json-response [status body]
+  {:status status :headers {"content-type" "application/json"} :body (render body)})
 
-  Reject a request without `Authorization: Bearer <token>` with HTTP 401
-  before the upgrade. Call `on-close` with the channel, and `on-frame` with
-  the channel and the parsed command of each text frame."
-  [{:keys [token on-close on-frame]}]
+(defn- upload-response
+  "Answer a request for upload `id`: HEAD reports it, PUT stores the body with `put-upload!`."
+  [{:keys [request-method body]} id upload put-upload!]
+  (cond
+    (not (re-matches upload-id-pattern id)) (json-response 400 {:error "bad_upload_id"})
+    (= :head request-method) (if-let [{:keys [size sha256]} (upload id)]
+                               {:status 200 :headers {"x-dots-upload-size" (str size) "x-dots-upload-sha256" sha256}}
+                               {:status 404})
+    (not= :put request-method) {:status 405 :headers {"allow" "PUT, HEAD"}}
+    (nil? body) (json-response 400 {:error "empty_upload"})
+    :else (let [[outcome {:keys [size sha256]}] (put-upload! id body)]
+            (case outcome
+              :conflict (json-response 409 {:error "upload_conflict" :upload_id id})
+              (json-response (if (= :created outcome) 201 200) {:upload_id id :size size :sha256 sha256})))))
+
+(defn handler
+  "Return a Ring handler serving the app's WebSocket at `/dots/ws` and its uploads at `/dots/uploads/<id>`.
+
+  Reject a request without `Authorization: Bearer <token>` with HTTP 401.
+  Call `on-close` with the channel, and `on-frame` with the channel and the
+  parsed command of each text frame. `upload` returns an upload by id, and
+  `put-upload!` stores one from an input stream, returning
+  `[outcome upload]`, outcome `:created`, `:same` or `:conflict`."
+  [{:keys [token on-close on-frame upload put-upload!]}]
   (let [expected (str "Bearer " token)]
-    (fn [request]
-      (cond
-        (not= "/dots/ws" (:uri request)) {:status 404 :body "not found"}
-        (not (java.security.MessageDigest/isEqual
-              (.getBytes expected "UTF-8")
-              (.getBytes (str/trim (str (get-in request [:headers "authorization"]))) "UTF-8")))
-        {:status 401 :body "unauthorized"}
-        (not (:websocket? request)) {:status 426 :body "websocket upgrade required"}
-        :else (http/as-channel request
-                               {:on-close (fn [ch _] (on-close ch))
-                                :on-receive (fn [ch raw] (on-frame ch (parse raw)))})))))
+    (fn [{:keys [uri] :as request}]
+      (let [upload-id (second (re-matches #"/dots/uploads/([^/]*)" uri))]
+        (cond
+          (not (or (= "/dots/ws" uri) upload-id)) {:status 404 :body "not found"}
+          (not (java.security.MessageDigest/isEqual
+                (.getBytes expected "UTF-8")
+                (.getBytes (str/trim (str (get-in request [:headers "authorization"]))) "UTF-8")))
+          {:status 401 :body "unauthorized"}
+          upload-id (upload-response request upload-id upload put-upload!)
+          (not (:websocket? request)) {:status 426 :body "websocket upgrade required"}
+          :else (http/as-channel request
+                                 {:on-close (fn [ch _] (on-close ch))
+                                  :on-receive (fn [ch raw] (on-frame ch (parse raw)))}))))))
 
 (defn send!
   "Send `frame` to the app on channel `ch`."

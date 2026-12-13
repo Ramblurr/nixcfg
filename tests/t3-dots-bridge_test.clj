@@ -36,7 +36,7 @@
          :in-tool-call? false :answered #{} :answers [] :failing-answers 0 :stops 0 :stopping? false :rejected #{}
          :tokens-seen #{}
          :subscriptions [] :down? false :refuse-protocol? false :withhold-answer-replies? false
-         :interrupt-answer-replies 0 :withhold-stop-replies? false}))
+         :interrupt-answer-replies 0 :withhold-stop-replies? false :withhold-dispatch-replies 0}))
 
 (def ^:private fake-lock (Object.))
 
@@ -276,12 +276,20 @@
         (let [value (dispatch-command state payload)]
           (cond
             (and (= "thread.stop" (:type payload)) (:withhold-stop-replies? @state)) nil
+            (and (= "message.dispatch" (:type payload)) (pos? (:withhold-dispatch-replies @state)))
+            (swap! state update :withhold-dispatch-replies dec)
             (not= "runtime-request.respond" (:type payload)) (frame! ch (exit value))
             (:withhold-answer-replies? @state) nil
             (pos? (:interrupt-answer-replies @state))
             (do (swap! state update :interrupt-answer-replies dec)
                 (frame! ch {:_tag "Exit" :requestId id :exit {:_tag "Failure" :cause [{:_tag "Interrupt"}]}}))
             :else (frame! ch (exit value))))
+
+        "assets.createUrl"
+        (let [attachment-id (get-in payload [:resource :attachmentId])]
+          (if (get-in @state [:uploads attachment-id :bytes])
+            (frame! ch (exit {:relativeUrl (str "/api/assets/" attachment-id) :expiresAt 0}))
+            (throw (ex-info "Attachment was not found." {}))))
 
         "attachments.createUploadUrl"
         (let [upload-id (str "pending-" (random-uuid))]
@@ -412,20 +420,35 @@
       (when (neg? (.read ch buf)) (throw (java.io.EOFException.))))
     (.array buf)))
 
+(defn- request!
+  "Write the HTTP request `head` and `body` bytes on `ch`. Return the status of the reply, read without its body."
+  ([ch head] (request! ch head (byte-array 0)))
+  ([^SocketChannel ch ^String head ^bytes body]
+   (.write ch (ByteBuffer/wrap (.getBytes head "UTF-8")))
+   (.write ch (ByteBuffer/wrap body))
+   (loop [reply ""]
+     (if (str/ends-with? reply "\r\n\r\n")
+       (parse-long (second (re-find #"^HTTP/1.1 (\d+)" reply)))
+       (recur (str reply (char (aget (read-bytes! ch 1) 0))))))))
+
+(defn- bearer-header [token]
+  (when token (str "Authorization: Bearer " token "\r\n")))
+
 (defn- upgrade!
   "Ask for the WebSocket at /dots/ws on `ch`, with bearer `token` unless nil. Return the HTTP status."
-  [^SocketChannel ch token]
-  (.write ch (ByteBuffer/wrap (.getBytes (str "GET /dots/ws HTTP/1.1\r\nHost: localhost\r\n"
-                                              "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                                              "Sec-WebSocket-Key: " (b64 (.getBytes (subs (str (random-uuid)) 0 16) "UTF-8"))
-                                              "\r\nSec-WebSocket-Version: 13\r\n"
-                                              (when token (str "Authorization: Bearer " token "\r\n"))
-                                              "\r\n")
-                                         "UTF-8")))
-  (loop [head ""]
-    (if (str/ends-with? head "\r\n\r\n")
-      (parse-long (second (re-find #"^HTTP/1.1 (\d+)" head)))
-      (recur (str head (char (aget (read-bytes! ch 1) 0)))))))
+  [ch token]
+  (request! ch (str "GET /dots/ws HTTP/1.1\r\nHost: localhost\r\n"
+                    "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    "Sec-WebSocket-Key: " (b64 (.getBytes (subs (str (random-uuid)) 0 16) "UTF-8"))
+                    "\r\nSec-WebSocket-Version: 13\r\n"
+                    (bearer-header token)
+                    "\r\n")))
+
+(defn- put-head
+  "The head of a PUT of `n` bytes to upload `id`, with bearer `token` unless nil."
+  [id n token]
+  (str "PUT /dots/uploads/" id " HTTP/1.1\r\nHost: localhost\r\nContent-Length: " n "\r\n"
+       (bearer-header token) "\r\n"))
 
 (defn- read-frame!
   "Read one unmasked server frame from `ch`. Return `[opcode fin? payload]`."
@@ -628,6 +651,108 @@
                ((juxt :name :text :mime) (await-frame phone #(= "file" (:kind %))))))
         (is (:isError (agent-mcp-call "send_file" {:path "/nonexistent/file"})))))
     (close! phone)))
+
+;; Files over HTTP: PUT and HEAD /dots/uploads/<id>, then a frame that names the upload.
+
+(defn- upload-url [id]
+  (str "http://127.0.0.1:" (:phone-port *env*) "/dots/uploads/" id))
+
+(defn- auth [token]
+  (if token {"authorization" (str "Bearer " token)} {}))
+
+(defn- put-upload!
+  "PUT `bytes` as upload `id`. Return `[status body]`, the body parsed when it is JSON."
+  ([id bytes] (put-upload! id bytes "phone-secret"))
+  ([id bytes token]
+   (let [{:keys [status body]} (http-client/put (upload-url id) {:headers (auth token) :body bytes :throw false})]
+     [status (try (json/parse-string body true) (catch Exception _ body))])))
+
+(defn- head-upload
+  "HEAD upload `id`. Return `[status size sha256]`."
+  ([id] (head-upload id "phone-secret"))
+  ([id token]
+   (let [{:keys [status headers]} (http-client/head (upload-url id) {:headers (auth token) :throw false})]
+     [status (some-> (get headers "x-dots-upload-size") parse-long) (get headers "x-dots-upload-sha256")])))
+
+(defn- sha256 [^bytes bs]
+  (apply str (map #(format "%02x" %) (.digest (java.security.MessageDigest/getInstance "SHA-256") bs))))
+
+(defn- attachments-sent
+  "Each file the agent got, as `[name mime bytes]`."
+  []
+  (map (juxt :name :mimeType (comp seq :bytes)) (mapcat :files (:attachment-sends (t3-state)))))
+
+(deftest a-file-uploaded-over-http-is-sent-by-its-upload-id
+  (let [phone (connect!)
+        pdf (.getBytes "%PDF-1.4 uploaded" "UTF-8")
+        audio (byte-array (range 100))]
+    (hello! phone 0)
+    (is (= [201 {:upload_id "u1" :size (alength pdf) :sha256 (sha256 pdf)}] (put-upload! "u1" pdf)))
+    (send-frame! phone {:type "file" :client_id "f1" :upload_id "u1" :name "notes.pdf" :mime "application/pdf"
+                        :caption "read this"})
+    (let [{:keys [id]} (await-frame phone (typed "ack"))]
+      (is (eventually #(= [["notes.pdf" "application/pdf" (seq pdf)]] (attachments-sent))))
+      (is (= "read this" (:message (first (:attachment-sends (t3-state))))))
+      (send-frame! phone {:type "file_get" :id id})
+      (is (= (seq pdf) (seq (unb64 (:data (await-frame phone (typed "file_data"))))))))
+    (testing "a voice note goes the same way"
+      (put-upload! "v1" audio)
+      (send-frame! phone {:type "voice" :client_id "v1" :upload_id "v1" :mime "audio/mp4" :duration_ms 900})
+      (await-frame phone (typed "ack"))
+      (is (eventually #(= 2 (count (attachments-sent)))))
+      (let [[name mime bytes] (last (attachments-sent))]
+        (is (str/ends-with? name ".m4a"))
+        (is (= ["audio/mp4" (seq audio)] [mime bytes]))))
+    (testing "a frame naming an upload the bridge does not have is refused, and nothing is stored"
+      (send-frame! phone {:type "file" :client_id "f2" :upload_id "nope" :name "x.pdf" :mime "application/pdf"})
+      (is (= {:type "error" :code "upload_missing" :client_id "f2"} (await-frame phone (typed "error"))))
+      (put-upload! "nope" pdf)
+      (send-frame! phone {:type "file" :client_id "f2" :upload_id "nope" :name "x.pdf" :mime "application/pdf"})
+      (is (= "f2" (:client_id (await-frame phone (typed "ack")))) "once uploaded, the same client id is accepted"))
+    (close! phone)))
+
+(deftest an-upload-takes-the-same-bytes-again-and-refuses-others
+  (let [one (.getBytes "one" "UTF-8")]
+    (is (= 201 (first (put-upload! "u1" one))))
+    (is (= [200 {:upload_id "u1" :size 3 :sha256 (sha256 one)}] (put-upload! "u1" one)))
+    (is (= 409 (first (put-upload! "u1" (.getBytes "two" "UTF-8")))))
+    (is (= [200 3 (sha256 one)] (head-upload "u1")) "the first bytes stay")))
+
+(deftest an-oversized-upload-is-refused-before-its-body-is-read
+  (with-open [ch (SocketChannel/open (java.net.InetSocketAddress. "127.0.0.1" (int (:phone-port *env*))))]
+    ;; Only the head is sent: a server that waited for the body would never answer.
+    (is (= 413 (deref (future (request! ch (put-head "big" (inc t3/max-file-bytes) "phone-secret"))) 5000 :no-answer))))
+  (is (= 404 (first (head-upload "big")))))
+
+(deftest head-reports-a-finished-upload
+  (is (= [404 nil nil] (head-upload "u1")))
+  (let [bytes (byte-array (range 50))]
+    (put-upload! "u1" bytes)
+    (is (= [200 50 (sha256 bytes)] (head-upload "u1")))))
+
+(deftest the-upload-path-needs-the-token
+  (doseq [token [nil "wrong"]]
+    (is (= 401 (first (put-upload! "u1" (.getBytes "x" "UTF-8") token))))
+    (is (= 401 (first (head-upload "u1" token)))))
+  (is (= 404 (first (head-upload "u1"))) "nothing was stored"))
+
+(deftest a-file-uploaded-before-a-restart-is-sent-once
+  (let [pdf (.getBytes "%PDF-1.4 before restart" "UTF-8")]
+    (put-upload! "u1" pdf)
+    (restart-bridge!)
+    (is (= 200 (first (head-upload "u1"))))
+    (let [phone (connect!)
+          frame {:type "file" :client_id "f1" :upload_id "u1" :name "notes.pdf" :mime "application/pdf"}]
+      (hello! phone 0)
+      (send-frame! phone frame)
+      (await-frame phone (typed "ack"))
+      (is (eventually #(= [["notes.pdf" "application/pdf" (seq pdf)]] (attachments-sent))))
+      (testing "the frame again, after a lost ack, sends nothing more"
+        (send-frame! phone frame)
+        (is (= "f1" (:client_id (await-frame phone (typed "ack")))))
+        (Thread/sleep 500)
+        (is (= 1 (count (message-dispatches)))))
+      (close! phone))))
 
 (def ^:private color-and-size
   [{:id "color" :header "Color" :question "Which color?"
@@ -1245,6 +1370,11 @@
   (is (not-any? #(str/starts-with? (fs/file-name %) ".sock-") (fs/list-dir (:dir *env*)))
       "the private directory the socket was bound in is gone")
   (is (= [401 401] [(unix-status (socket-path) nil) (unix-status (socket-path) "wrong")]))
+  (testing "a file uploads over the socket too"
+    (with-open [ch (SocketChannel/open (UnixDomainSocketAddress/of (socket-path)))]
+      (is (= 401 (request! ch (put-head "u1" 3 nil) (.getBytes "abc" "UTF-8")))))
+    (with-open [ch (SocketChannel/open (UnixDomainSocketAddress/of (socket-path)))]
+      (is (= 201 (request! ch (put-head "u1" 3 "phone-secret") (.getBytes "abc" "UTF-8"))))))
   (let [phone (connect-unix! (socket-path))
         long-text (str/join " " (repeat 200 "long"))]
     (is (= "T3 test" (:agent (hello! phone 0))))

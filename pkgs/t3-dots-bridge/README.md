@@ -18,8 +18,8 @@ What crosses the bridge:
   running turn, the agent has taken it, which can wait until a long tool call
   ends. A steer the agent drops stays delivered until T3 runs it as a turn of
   its own. A reconnecting phone gets each message's current state.
-- Files and voice notes, both ways. A voice note reaches the thread as an audio
-  file, without transcription.
+- Files and voice notes, both ways, up to 50 MiB from the phone. A voice note
+  reaches the thread as an audio file, without transcription.
 - T3 questions to the user. A request whose every question has choices
   becomes one card per question; the phone answers by tapping a choice on
   each, or several on a multi-select question, and the bridge sends T3 the
@@ -43,7 +43,7 @@ pairing are not supported. The app gets an `error` frame for those.
 One EDN file:
 
 ```clojure
-{:listen {:ip "127.0.0.1" :port 8787}          ; phone WebSocket, at /dots/ws
+{:listen {:ip "127.0.0.1" :port 8787}          ; phone WebSocket and uploads
  :phone-token-file "/run/secrets/dots-token"  ; bearer the app presents
  :public-url "wss://host:port/dots/ws"        ; optional, where the phone connects, for pair
  :state-dir "/var/lib/t3-dots-bridge"         ; SQLite history and files
@@ -127,8 +127,9 @@ mycroft://pair?v=1&url=<URL-encoded gateway URL>&token=<URL-encoded token>
 
 1. Find the URL the phone reaches the gateway at: `wss://<host>:<port>/dots/ws`
    behind a TLS proxy, or `ws://<host>:<port>/dots/ws` without one. Behind a
-   proxy on a Unix socket, use the proxy's URL; the proxy forwards `/dots/ws`
-   and the `Authorization` header to the socket.
+   proxy on a Unix socket, use the proxy's URL; the proxy forwards `/dots/ws`,
+   `/dots/uploads/` and the `Authorization` header to the socket, and lets
+   request bodies of 50 MiB through.
 2. Print the pairing string and its QR code, on the machine that holds the
    token file, as a user who can read it:
 
@@ -150,6 +151,55 @@ From a checkout, without the package:
 nix build .#t3-dots-bridge
 ./result/bin/t3-dots-bridge config.edn
 ```
+
+## Files from the phone
+
+The phone uploads a file or voice note over plain HTTP, on the same listener
+and with the same bearer as the WebSocket, then sends a small frame that names
+the upload. The upload works while the WebSocket is down, and the bytes never
+travel inside a WebSocket frame. The phone chooses the upload id, which should
+be the message's `client_id`: 1 to 128 letters, digits, `-` or `_`.
+
+```text
+PUT /dots/uploads/<upload id>
+Authorization: Bearer <token>
+Content-Length: <n>
+<the file's bytes>
+
+201 {"upload_id", "size", "sha256"}   stored
+200 {"upload_id", "size", "sha256"}   these bytes are already stored under this id
+409 {"error": "upload_conflict"}      other bytes are stored under this id; they stay
+413                                   larger than T3 takes, refused from Content-Length before the body is read
+400 {"error": ...}                    empty body, or an id outside the allowed characters
+401                                   no or wrong bearer
+
+HEAD /dots/uploads/<upload id>
+200 with X-Dots-Upload-Size and X-Dots-Upload-Sha256   the upload is stored
+404                                                    it is not
+```
+
+A PUT is safe to repeat, so after a restart the phone can PUT again, or ask
+with HEAD first. The bridge keeps an upload for good: it is the stored copy of
+the message's file.
+
+The limit is T3's: 50 MiB for any file (`PROVIDER_SEND_TURN_MAX_FILE_BYTES`).
+T3 takes a GIF, JPEG, PNG or WebP image of up to 10 MiB as an image the agent
+sees; the bridge sends a larger image, or any other file, as a file. The HTTP
+server holds a request's body in memory while it reads it, at most 50 MiB, and
+then streams it to the state directory.
+
+The frames that send an upload:
+
+```json
+{"type": "file", "client_id": "...", "upload_id": "...", "name": "notes.pdf", "mime": "application/pdf", "caption": "..."}
+{"type": "voice", "client_id": "...", "upload_id": "...", "mime": "audio/mp4", "duration_ms": 1200, "waveform": [0.1, 0.5]}
+```
+
+The bridge acks them like any message. A frame naming an upload it does not
+have gets `{"type": "error", "code": "upload_missing", "client_id": "..."}` and
+nothing is stored; upload the file, then send the frame again. The upstream
+frames with the file inline as base64 (`data` for a file, `audio` for a voice
+note) still work, up to 20 MiB for a file and 6 MiB for a voice note.
 
 ## Agent tools
 

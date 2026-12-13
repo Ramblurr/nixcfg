@@ -6,11 +6,14 @@
   same counter. It is the only source for `welcome`, `history_page` and replay. `kv` holds
   bridge state, such as the T3 read cursor and the T3 item to event id map.
   `outbox` holds the work the phone handed over and T3 has not taken yet, per
-  chat and in order. Files and voice notes live beside the database, named by
-  event id."
+  chat and in order. `uploads` holds the files the phone uploaded. Files and
+  voice notes live beside the database: the agent's named by event id, the
+  phone's by upload id."
   (:require [babashka.fs :as fs]
             [babashka.sqlite :as sqlite]
-            [cheshire.core :as json]))
+            [cheshire.core :as json])
+  (:import [java.io InputStream]
+           [java.security MessageDigest]))
 
 (defn open!
   "Open or create the store in `state-dir`, creating missing directories with mode 0700. Return a store handle.
@@ -29,6 +32,7 @@
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS events_chat ON events(chat, seq)")
     (sqlite/execute! db "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
     (sqlite/execute! db "CREATE TABLE IF NOT EXISTS outbox (n INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL, work TEXT NOT NULL)")
+    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, size INTEGER NOT NULL, sha256 TEXT NOT NULL, t3 TEXT)")
     {:db db :lock (Object.) :after-commit (atom nil) :blob-dir (fs/path state-dir "blobs")}))
 
 (defn close!
@@ -166,10 +170,56 @@
     (fs/write-bytes (fs/path blob-dir blob-name) bytes)
     blob-name))
 
-(defn read-blob
-  "Return the bytes of blob `blob-name`, or nil when it is missing."
+(defn blob-path
+  "Return the path of blob `blob-name`, or nil when it is missing."
   [{:keys [blob-dir]} blob-name]
   (when blob-name
     (let [path (fs/path blob-dir (fs/file-name blob-name))]
-      (when (fs/regular-file? path)
-        (fs/read-all-bytes path)))))
+      (when (fs/regular-file? path) path))))
+
+(defn read-blob
+  "Return the bytes of blob `blob-name`, or nil when it is missing."
+  [store blob-name]
+  (some-> (blob-path store blob-name) fs/read-all-bytes))
+
+;; An upload is a file the phone sent before the message that carries it:
+;; `{:id :size :sha256 :blob :t3}`. `:id` is the phone's, `:blob` the blob
+;; holding the bytes, `:t3` T3's attachment for them once T3 has them, else nil.
+
+(defn upload
+  "Return upload `id`, or nil."
+  [{:keys [db lock]} id]
+  (locking lock
+    (when-let [{:keys [size sha256 t3]} (first (sqlite/query db ["SELECT size, sha256, t3 FROM uploads WHERE id = ?" id]))]
+      {:id id :size size :sha256 sha256 :blob (str "up-" id) :t3 (some-> t3 (json/parse-string true))})))
+
+(defn- hex [^bytes bs]
+  (apply str (map #(format "%02x" %) bs)))
+
+(defn put-upload!
+  "Store the bytes `in` yields as upload `id`, streaming them to disk. Return
+  `[outcome upload]`: `:created`, `:same` when upload `id` already holds these
+  bytes, or `:conflict` when it holds others, which it keeps."
+  [{:keys [db blob-dir] :as store} id ^InputStream in]
+  (let [part (fs/path blob-dir (str ".part-" (random-uuid)))
+        digest (MessageDigest/getInstance "SHA-256")
+        buf (byte-array 65536)]
+    (try
+      (with-open [out (java.io.FileOutputStream. (str part))]
+        (loop []
+          (let [n (.read in buf)]
+            (when (pos? n)
+              (.update digest buf 0 n)
+              (.write out buf 0 n)
+              (recur)))))
+      (let [size (fs/size part)
+            sha256 (hex (.digest digest))]
+        (transaction store
+                     (fn []
+                       (if-let [old (upload store id)]
+                         [(if (= [size sha256] [(:size old) (:sha256 old)]) :same :conflict) old]
+                         (do (fs/move part (fs/path blob-dir (str "up-" id)) {:replace-existing true :atomic-move true})
+                             (sqlite/execute! db ["INSERT INTO uploads (id, size, sha256) VALUES (?, ?, ?)" id size sha256])
+                             [:created (upload store id)])))))
+      (finally (fs/delete-if-exists part)))))
+

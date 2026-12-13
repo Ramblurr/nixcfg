@@ -344,10 +344,10 @@
 
 (def ^:private retry-ms 5000)
 
-(defn- attachment [store {:keys [id kind name mime audio] :as event}]
-  {:name (if (= "voice" kind) (str "voice-note-" (subs id 0 8) (suffix-of audio)) name)
+(defn- attachment [store {:keys [id kind name mime] :as event}]
+  {:name (if (= "voice" kind) (str "voice-note-" (subs id 0 8) (get audio-suffixes mime ".audio")) name)
    :mime mime
-   :bytes (store/read-blob store (dots/blob-name event))})
+   :path (store/blob-path store (dots/blob-name event))})
 
 (defn- hand-over!
   "Make the T3 call `f` for outbox entry `n`. When T3 takes it, remove the
@@ -438,23 +438,40 @@
 
 (defn- accept!
   "Store the phone message `make-event` builds and acknowledge it, in one
-  transaction with `queue!`, which puts its outbox work in the store.
+  transaction with `queue!`, which puts its outbox work in the store. When
+  `make-event` throws ex-info with a `:code`, store nothing and send the app
+  that error.
 
   The app resends what it typed while offline, so a `client-id` acknowledged
   before gets its old ack again and nothing else happens."
   [{:keys [store] :as bridge} ch {:keys [chat client-id]} make-event queue!]
-  (store/transaction
-   store
-   (fn []
-     (if-let [old-ack (store/kv store (str "ack:" client-id))]
-       (store/after-commit! store #(dots/send! ch old-ack))
-       (let [event (publish! bridge (assoc (make-event) :client_id client-id :delivery "sent") ch)
-             ack (dots/ack client-id event)]
-         (store/kv-put! store (str "ack:" client-id) ack)
-         (store/kv-put! store (str "msg:" (:id event)) (:id event))
-         (queue! event)
-         (store/after-commit! store #(dots/send! ch ack))))))
-  (enqueue! bridge chat [:drain]))
+  (try
+    (store/transaction
+     store
+     (fn []
+       (if-let [old-ack (store/kv store (str "ack:" client-id))]
+         (store/after-commit! store #(dots/send! ch old-ack))
+         (let [event (publish! bridge (assoc (make-event) :client_id client-id :delivery "sent") ch)
+               ack (dots/ack client-id event)]
+           (store/kv-put! store (str "ack:" client-id) ack)
+           (store/kv-put! store (str "msg:" (:id event)) (:id event))
+           (queue! event)
+           (store/after-commit! store #(dots/send! ch ack))))))
+    (enqueue! bridge chat [:drain])
+    (catch clojure.lang.ExceptionInfo e
+      (if-let [code (:code (ex-data e))]
+        (dots/send! ch (dots/error code client-id))
+        (throw e)))))
+
+(defn- phone-upload
+  "Return the upload a file or voice `command` names, or its inline bytes
+  stored as upload `id`. Throw ex-info with `:code` when the bridge does not
+  have the upload it names."
+  [store id {:keys [upload-id bytes]}]
+  (if upload-id
+    (or (store/upload store upload-id)
+        (throw (ex-info (str "No upload " upload-id) {:code "upload_missing"})))
+    (second (store/put-upload! store id (java.io.ByteArrayInputStream. bytes)))))
 
 (defn- queue-send! [{:keys [store]} {:keys [chat id]}]
   (store/outbox-put! store chat {:op "send" :event-id id}))
@@ -483,22 +500,20 @@
 
       :voice
       (accept! bridge ch command
-               #(let [id (dots/new-id)]
+               #(let [id (dots/new-id)
+                      upload (phone-upload store id command)]
                   (dots/voice-message
                    (assoc (select-keys command [:chat :mime :duration-ms :waveform])
-                          :id id :role "user"
-                          :blob-name (store/write-blob! store id (get audio-suffixes (:mime command) ".audio")
-                                                        (:bytes command)))))
+                          :id id :role "user" :blob-name (:blob upload) :upload-id (:id upload))))
                #(queue-send! bridge %))
 
       :file
       (accept! bridge ch command
-               #(let [id (dots/new-id)]
+               #(let [id (dots/new-id)
+                      upload (phone-upload store id command)]
                   (dots/file-message
                    (assoc (select-keys command [:chat :name :mime :caption])
-                          :id id :role "user" :size (alength ^bytes (:bytes command))
-                          :blob-name (store/write-blob! store id (suffix-of (:name command))
-                                                        (:bytes command)))))
+                          :id id :role "user" :size (:size upload) :blob-name (:blob upload) :upload-id (:id upload))))
                #(queue-send! bridge %))
 
       :blob-get
@@ -660,9 +675,12 @@
     (str (fs/path dir "phone.sock"))))
 
 (defn- serve-phone!
-  "Run `handler` where config `listen` says. Return its stop function."
+  "Run `handler` where config `listen` says. Return its stop function.
+
+  http-kit answers 413 to a request whose body is larger than T3 takes, from
+  its Content-Length, before reading the body."
   [handler {:keys [socket ip port]}]
-  (let [opts {:max-ws (* 32 1024 1024)}]
+  (let [opts {:max-ws (* 32 1024 1024) :max-body t3/max-file-bytes}]
     (if socket
       (serve-unix! handler socket opts)
       (http/run-server handler (assoc opts :ip ip :port port)))))
@@ -694,7 +712,9 @@
         stop-phone (try (t3/start! (:t3 bridge))
                         (serve-phone! (dots/handler {:token token
                                                      :on-close #(swap! (:clients bridge) disj %)
-                                                     :on-frame #(on-frame bridge %1 %2)})
+                                                     :on-frame #(on-frame bridge %1 %2)
+                                                     :upload #(store/upload store %)
+                                                     :put-upload! #(store/put-upload! store %1 %2)})
                                       listen)
                         (catch Exception e
                           (t3/close! (:t3 bridge))

@@ -410,15 +410,16 @@
 (defn- dispatch! [c command]
   (rpc! c "orchestration.dispatchCommand" command))
 
-(defn- upload! [{:keys [url] :as c} {:keys [name mime bytes]}]
-  (let [size (alength ^bytes bytes)
+(defn- upload! [{:keys [url] :as c} {:keys [name mime path]}]
+  (let [file (java.io.File. (str path))
+        size (.length file)
         kind (if (and (image-mime-types mime) (<= size max-image-bytes)) "image" "file")
         _ (when (> size max-file-bytes)
             (throw (ex-info (str name " is larger than T3 accepts") {:refused true})))
         {:keys [attachmentId relativeUrl]}
         (rpc! c "attachments.createUploadUrl" {:type kind :name name :mimeType mime :sizeBytes size})
         response (http/post (str url relativeUrl)
-                            {:headers {"content-type" mime} :body bytes :timeout 60000 :throw false})]
+                            {:headers {"content-type" mime} :body file :timeout 60000 :throw false})]
     (when-not (<= 200 (:status response) 299)
       (throw (ex-info (str "Upload of " name " failed with HTTP " (:status response))
                       {:refused (< (:status response) 500)})))
@@ -435,7 +436,7 @@
 
 (defn send-message!
   "Send a user message to thread `thread-id`: `text` and `files` (maps of
-  `:name`, `:mime` and `:bytes`). `id` becomes the message's id in T3, so the
+  `:name`, `:mime` and the `:path` of the bytes). `id` becomes the message's id in T3, so the
   message comes back from [[subscribe!]] under it; a repeated `id` sends once.
   An archived thread is unarchived first, as T3's own apps only send to live
   threads; the bridge decides once T3 has caught the thread up, so an archive
