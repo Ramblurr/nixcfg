@@ -161,6 +161,11 @@
              :when (and (= "pending" status) (seq (get questions id)))]
          {:id id :questions (mapv question (get questions id))})))
 
+(defn- active-runs
+  "Return the runs of `runs` that are under way, as a map of run id to run."
+  [runs]
+  (into {} (filter (comp active-run-statuses :status val)) runs))
+
 (defn- latest-executed-run
   "Return the run of `runs` that ran last, as T3 picks it (`latestExecutedRun`): a run that never
   started is skipped, and a run still going counts as later than any run that ended."
@@ -177,7 +182,7 @@
   tool call of a running run, `:thinking` otherwise in a running run, `:failed` when the run that ran
   last failed, else `:idle`. A pending question leaves the turn to the user, so it reads `:idle`."
   [{:keys [runs running-tools]} asking]
-  (let [running (set (for [[id {:keys [status]}] runs :when (active-run-statuses status)] id))]
+  (let [running (set (keys (active-runs runs)))]
     (cond
       (seq asking) :idle
       (some running (vals running-tools)) :working
@@ -517,8 +522,20 @@
   (dispatch! c {:type "runtime-request.respond" :commandId (str "dots-answer:" id) :threadId thread-id
                 :requestId request-id :answers answers}))
 
+(defn active-run
+  "Return the id of the run thread `thread-id` runs now, as far as the client has followed the
+  thread, or nil. Of several, the latest, as T3's own Stop picks."
+  [{:keys [state]} thread-id]
+  (some->> (active-runs (get-in @state [:subs thread-id :model :runs]))
+           seq
+           (apply max-key (comp #(or % 0) :ordinal val))
+           key))
+
 (defn stop!
-  "Stop the running turn of thread `thread-id`, if any."
-  [c thread-id]
-  (dispatch! c {:type "thread.stop" :commandId (str (random-uuid)) :threadId thread-id
-                :reason "Stopped from the phone"}))
+  "Stop run `run-id` of thread `thread-id` as T3's Stop does, and no other run:
+  T3 refuses once that run has ended."
+  [c thread-id {:keys [run-id]}]
+  ;; `thread.stop` takes no run and stops whatever runs when T3 gets it. It interrupts that run with
+  ;; this command and `holdQueue`, which holds the runs queued before the stop.
+  (dispatch! c {:type "run.interrupt" :commandId (str (random-uuid)) :threadId thread-id :runId run-id
+                :holdQueue true :reason "Stopped from the phone"}))

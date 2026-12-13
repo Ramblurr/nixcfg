@@ -264,12 +264,12 @@
         :else
         (throw (ex-info (str "Runtime request " requestId " was not found.") {})))
 
-      ;; T3 stops the latest run that is preparing, starting or running when the stop arrives
-      ;; (Orchestrator.ts:15726).
+      ;; T3 stops the run with the highest ordinal of those preparing, starting or running when
+      ;; the stop arrives (Orchestrator.ts:15726).
       "thread.stop"
       (some->> (:runs (projection (:events @state)))
                (filter (comp #{"preparing" "starting" "running"} :status))
-               last :id (interrupt! state))
+               seq (apply max-key :ordinal) :id (interrupt! state))
 
       ;; T3 interrupts the run named, and refuses one that has ended (Orchestrator.ts:15375).
       "run.interrupt"
@@ -424,6 +424,9 @@
 
 (defn- message-dispatches []
   (filterv #(= "message.dispatch" (:type %)) (:commands (t3-state))))
+
+(defn- stop-commands []
+  (filterv #(#{"thread.stop" "run.interrupt"} (:type %)) (:commands (t3-state))))
 
 (defn- eventually
   "Return true once `pred` holds, or false after 15 s."
@@ -1177,6 +1180,34 @@
       (is (= {:type "read" :id id} (await-frame phone #(and (= "read" (:type %)) (= id (:id %)))))
           "its own turn starts once the run stops")
       (is (some? (await-frame phone (message-with "echo: no, do this instead")))))
+    (close! phone)))
+
+(deftest a-stop-with-no-running-turn-stops-nothing
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (send-frame! phone {:type "stop" :chat "owner"})
+    (is (some? (await-frame phone (message-with "[bridge] Nothing to stop: no turn is running."))))
+    (is (empty? (stop-commands)))
+    (close! phone)))
+
+(deftest a-stop-delayed-past-its-run-does-not-stop-the-next
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (run-is! state "running")
+    (await-frame phone (typed "activity"))
+    (swap! state assoc :down? true)
+    (drop-sockets! state)
+    (is (eventually #(empty? (:channels (t3-state)))))
+    (send-frame! phone {:type "stop" :chat "owner"})
+    (hello! phone 0)
+    ;; While the bridge waits for T3, the run ends and the user starts the next at the desk.
+    (run-is! state "completed")
+    (run-event! state "run.created" "run-next" "msg-next" "running")
+    (swap! state assoc :down? false)
+    (is (eventually #(seq (stop-commands))))
+    (is (some? (await-frame phone #(str/includes? (str (:text %)) "T3 refused stop"))))
+    (is (= [] (:interrupted (t3-state))))
     (close! phone)))
 
 (deftest a-queued-message-is-delivered-until-its-turn-starts

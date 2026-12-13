@@ -29,7 +29,9 @@ What crosses the bridge:
   phone: it arrives as an agent message that asks you to answer it in T3, and
   what you type on the phone is chat. A question resolved in T3 closes its
   cards.
-- Stop, which interrupts the running turn.
+- Stop, which interrupts the turn that runs when you tap it, and no later
+  turn, also when T3 gets the stop late. With no turn running, the bridge says
+  there is nothing to stop.
 - The agent's activity, as `activity` frames: `thinking` while a run is
   under way, `working` while it runs a tool call, `failed` once a run has
   failed, and `idle` otherwise. See [Activity](#activity).

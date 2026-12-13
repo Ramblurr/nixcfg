@@ -402,11 +402,12 @@
                     (change-request! bridge request-id #(-> % (assoc :state "closed") (with-cards "closed"))))))))
 
 (defn- stop-turn!
-  "Stop the running turn of `chat`, outbox entry `n`. A stop is tried once:
-  when it fails, the entry goes and the phone is told, unless the bridge is
-  stopping, when it waits for the next start."
-  [{:keys [store t3 config running] :as bridge} chat n]
-  (let [e (try (t3/stop! t3 (thread-of config chat)) nil (catch clojure.lang.ExceptionInfo e e))]
+  "Stop the run `work` names in `chat`, outbox entry `n`: the run that ran
+  when the phone asked. A stop is tried once: when it fails, the entry goes
+  and the phone is told, unless the bridge is stopping, when it waits for the
+  next start."
+  [{:keys [store t3 config running] :as bridge} chat n work]
+  (let [e (try (t3/stop! t3 (thread-of config chat) work) nil (catch clojure.lang.ExceptionInfo e e))]
     (if (and e (not @running))
       (do (log chat "Stopped before stop finished:" (ex-message e)) false)
       (do (store/transaction store #(do (store/outbox-done! store n)
@@ -423,7 +424,7 @@
       (if (case (:op work)
             "send" (send-event! bridge chat n (store/event store (:event-id work)))
             "answer" (answer! bridge chat n work)
-            "stop" (stop-turn! bridge chat n))
+            "stop" (stop-turn! bridge chat n work))
         (recur)
         true))))
 
@@ -507,7 +508,7 @@
 (defn- queue-send! [{:keys [store]} {:keys [chat id]}]
   (store/outbox-put! store chat {:op "send" :event-id id}))
 
-(defn- on-frame [{:keys [store config activities clients] :as bridge} ch {:keys [type chat] :as command}]
+(defn- on-frame [{:keys [store t3 config activities clients] :as bridge} ch {:keys [type chat] :as command}]
   (if (and chat (not (contains? (:chats config) chat)))
     (dots/send! ch (dots/error "unknown_chat" (:client-id command)))
     (case type
@@ -571,8 +572,10 @@
         (on-frame bridge ch item))
 
       :stop
-      (do (store/outbox-put! store chat {:op "stop"})
-          (enqueue! bridge chat [:drain]))
+      (if-let [run-id (t3/active-run t3 (thread-of config chat))]
+        (do (store/outbox-put! store chat {:op "stop" :run-id run-id})
+            (enqueue! bridge chat [:drain]))
+        (notice! bridge chat "Nothing to stop: no turn is running."))
 
       :ignored nil
 
