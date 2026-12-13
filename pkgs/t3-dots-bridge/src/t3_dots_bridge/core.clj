@@ -19,11 +19,13 @@
             [t3-dots-bridge.dots :as dots]
             [t3-dots-bridge.store :as store]
             [t3-dots-bridge.t3 :as t3])
-  (:import [java.util.concurrent LinkedBlockingQueue TimeUnit]))
+  (:import [java.net UnixDomainSocketAddress StandardProtocolFamily]
+           [java.nio.channels ServerSocketChannel]
+           [java.nio.file Files LinkOption]
+           [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
 (def defaults
-  {:listen {:ip "127.0.0.1" :port 8787}
-   :agent-name "T3"
+  {:agent-name "T3"
    :agent-id "t3"
    :agent-mcp {:port 8788}
    :t3 {:url "http://127.0.0.1:3773" :bin "t3" :token-ttl "24h"}})
@@ -36,7 +38,7 @@
 
   | Key | Meaning |
   |-----|---------|
-  | `:listen` | `{:ip :port}` of the phone WebSocket server. |
+  | `:listen` | Where the phone WebSocket server listens: `{:socket path}` for a Unix socket, or `{:ip :port}`. |
   | `:phone-token-file` | File holding the bearer token the app presents. |
   | `:state-dir` | Directory for the database and files. |
   | `:agent-name`, `:agent-id` | Name and stable id the app shows. |
@@ -45,7 +47,10 @@
   | `:chats` | Map of Dots chat to `{:thread-id}`; must hold `\"owner\"`. |"
   [path]
   (let [config (deep-merge defaults (edn/read-string (slurp (str path))))]
-    (doseq [[k ok? what] [[:phone-token-file string? "a path"]
+    (doseq [[k ok? what] [[:listen #(or (and (map? %) (= [:socket] (keys %)) (string? (:socket %)))
+                                        (and (map? %) (= #{:ip :port} (set (keys %))) (string? (:ip %)) (int? (:port %))))
+                           "either {:socket \"/path\"} or {:ip \"127.0.0.1\" :port 8787}, not both"]
+                          [:phone-token-file string? "a path"]
                           [:state-dir string? "a path"]
                           [:chats #(and (map? %) (every? (comp string? :thread-id) (vals %))
                                         (contains? % dots/main-chat))
@@ -471,6 +476,57 @@
     (broadcast! bridge (dots/reaction (:id message) emoji) nil)
     (str "Reacted " emoji " to: " (let [text (str (:text message))] (subs text 0 (min 80 (count text)))))))
 
+;; Phone listener
+
+(defn- socket?
+  "Return true when `path` is a Unix socket, not following a symlink."
+  [path]
+  (= 0140000 (bit-and 0170000 (Files/getAttribute (fs/path path) "unix:mode"
+                                                  (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])))))
+
+(defn- serve-unix!
+  "Run `handler` on a Unix socket at `path`, mode 0600, replacing a stale socket
+  there. Return a stop function that also removes the socket file.
+
+  The socket is bound in a new directory only this user can enter, set to
+  0600, then renamed into place, so no other user can connect to it at any
+  moment whatever the umask."
+  [handler path opts]
+  (when (and (fs/exists? path {:nofollow-links true}) (not (socket? path)))
+    (throw (ex-info (str "Config :listen :socket " path " exists and is not a socket") {})))
+  (let [private (fs/create-temp-dir {:dir (fs/parent (fs/absolutize path)) :prefix ".sock-"
+                                     :posix-file-permissions "rwx------"})
+        bound (fs/path private "s")]
+    (try
+      (let [stop (http/run-server handler (assoc opts
+                                                 :address-finder #(UnixDomainSocketAddress/of (str bound))
+                                                 :channel-factory (fn [_] (ServerSocketChannel/open StandardProtocolFamily/UNIX))))]
+        (try
+          (fs/set-posix-file-permissions bound "rw-------")
+          (fs/move bound path {:atomic-move true})
+          (catch Exception e
+            (stop)
+            (throw e)))
+        (fn [& args]
+          (apply stop args)
+          (fs/delete-if-exists path)))
+      (finally
+        (fs/delete-if-exists bound)
+        (fs/delete private)))))
+
+(defn- serve-phone!
+  "Run `handler` where config `listen` says. Return its stop function."
+  [handler {:keys [socket ip port]}]
+  (let [opts {:max-ws (* 32 1024 1024)}]
+    (if socket
+      (serve-unix! handler socket opts)
+      (http/run-server handler (assoc opts :ip ip :port port)))))
+
+(defn- phone-url [{:keys [socket ip port]}]
+  (if socket
+    (str "unix:" socket " at /dots/ws")
+    (str "ws://" ip ":" port "/dots/ws")))
+
 ;; Lifecycle
 
 (defn start!
@@ -490,21 +546,20 @@
         _ (doseq [[chat {:keys [thread-id]}] (:chats config)]
             (t3/subscribe! (:t3 bridge) thread-id (store/kv store (str "cursor:" thread-id))
                            #(enqueue! bridge chat [:t3-events %1 %2])))
-        _ (try (t3/start! (:t3 bridge))
-               (catch Exception e
-                 (t3/close! (:t3 bridge))
-                 (store/close! store)
-                 (throw e)))
-        stop-phone (http/run-server (dots/handler {:token token
-                                                   :on-close #(swap! (:clients bridge) disj %)
-                                                   :on-frame #(on-frame bridge %1 %2)})
-                                    {:ip (get-in config [:listen :ip]) :port (get-in config [:listen :port])
-                                     :max-ws (* 32 1024 1024)})
+        stop-phone (try (t3/start! (:t3 bridge))
+                        (serve-phone! (dots/handler {:token token
+                                                     :on-close #(swap! (:clients bridge) disj %)
+                                                     :on-frame #(on-frame bridge %1 %2)})
+                                      (:listen config))
+                        (catch Exception e
+                          (t3/close! (:t3 bridge))
+                          (store/close! store)
+                          (throw e)))
         stop-agent (agent-mcp/start! (get-in config [:agent-mcp :port])
                                      {:send-file #(agent-send-file! bridge %)
                                       :react #(agent-react! bridge %)})
         workers (mapv (fn [chat] (future (run-worker! bridge chat))) (keys (:chats config)))]
-    (log "Dots gateway on" (str "ws://" (get-in config [:listen :ip]) ":" (get-in config [:listen :port]) "/dots/ws")
+    (log "Dots gateway on" (phone-url (:listen config))
          "agent MCP on" (str "http://127.0.0.1:" (get-in config [:agent-mcp :port]) "/mcp"))
     (assoc bridge :stop-servers [stop-phone stop-agent] :workers workers)))
 

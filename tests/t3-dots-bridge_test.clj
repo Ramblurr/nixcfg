@@ -1,7 +1,8 @@
 #_{:clj-kondo/ignore [:namespace-name-mismatch]}
 (ns t3-dots-bridge.bridge-test
   "The bridge as the phone and a T3 agent see it: a real WebSocket client on
-  one side, a fake T3 WebSocket RPC server and a fake `t3` CLI on the other."
+  one side, over TCP or a Unix socket, a fake T3 WebSocket RPC server and a
+  fake `t3` CLI on the other."
   (:require [babashka.fs :as fs]
             [babashka.http-client :as http-client]
             [babashka.http-client.websocket :as ws]
@@ -12,7 +13,9 @@
             [org.httpkit.server :as http]
             [t3-dots-bridge.core :as bridge]
             [t3-dots-bridge.t3 :as t3])
-  (:import [java.net ServerSocket]
+  (:import [java.net ServerSocket StandardProtocolFamily UnixDomainSocketAddress]
+           [java.nio ByteBuffer]
+           [java.nio.channels ServerSocketChannel SocketChannel]
            [java.util Base64]
            [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
@@ -253,7 +256,8 @@
             (> (System/currentTimeMillis) deadline) false
             :else (do (Thread/sleep 100) (recur))))))
 
-;; Phone client
+;; Phone client: `{:frames :send! :close!}`, the JSON frames it received and
+;; functions that send a text frame and close the connection.
 
 (defn- connect!
   ([] (connect! "phone-secret"))
@@ -267,13 +271,89 @@
                                               (when last?
                                                 (.put frames (json/parse-string (str buffer) true))
                                                 (.setLength buffer 0)))})]
-     {:socket socket :frames frames})))
+     {:frames frames
+      :send! #(deref (ws/send! socket %))
+      :close! #(deref (ws/close! socket))})))
 
-(defn- send-frame! [{:keys [socket]} frame]
-  @(ws/send! socket (json/generate-string frame)))
+;; java.net.http has no Unix sockets, so over one the test speaks RFC 6455 itself.
 
-(defn- close! [{:keys [socket]}]
-  @(ws/close! socket))
+(defn- read-bytes! ^bytes [^SocketChannel ch n]
+  (let [buf (ByteBuffer/allocate n)]
+    (while (.hasRemaining buf)
+      (when (neg? (.read ch buf)) (throw (java.io.EOFException.))))
+    (.array buf)))
+
+(defn- upgrade!
+  "Ask for the WebSocket at /dots/ws on `ch`, with bearer `token` unless nil. Return the HTTP status."
+  [^SocketChannel ch token]
+  (.write ch (ByteBuffer/wrap (.getBytes (str "GET /dots/ws HTTP/1.1\r\nHost: localhost\r\n"
+                                              "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                                              "Sec-WebSocket-Key: " (b64 (.getBytes (subs (str (random-uuid)) 0 16) "UTF-8"))
+                                              "\r\nSec-WebSocket-Version: 13\r\n"
+                                              (when token (str "Authorization: Bearer " token "\r\n"))
+                                              "\r\n")
+                                         "UTF-8")))
+  (loop [head ""]
+    (if (str/ends-with? head "\r\n\r\n")
+      (parse-long (second (re-find #"^HTTP/1.1 (\d+)" head)))
+      (recur (str head (char (aget (read-bytes! ch 1) 0)))))))
+
+(defn- read-frame!
+  "Read one unmasked server frame from `ch`. Return `[opcode fin? payload]`."
+  [ch]
+  (let [[b0 b1] (map #(bit-and % 0xff) (read-bytes! ch 2))
+        n (case (bit-and b1 0x7f)
+            126 (bit-and 0xffff (.getShort (ByteBuffer/wrap (read-bytes! ch 2))))
+            127 (.getLong (ByteBuffer/wrap (read-bytes! ch 8)))
+            (bit-and b1 0x7f))]
+    [(bit-and b0 0x0f) (bit-test b0 7) (read-bytes! ch n)]))
+
+(defn- write-text-frame!
+  "Write `text` to `ch` as one masked text frame, as a client must."
+  [^SocketChannel ch ^String text]
+  (let [payload (.getBytes text "UTF-8")
+        n (alength payload)
+        mask (.getBytes (subs (str (random-uuid)) 0 4) "UTF-8")
+        buf (ByteBuffer/allocate (+ 14 n))]
+    (.put buf (unchecked-byte 0x81))
+    (cond (< n 126) (.put buf (unchecked-byte (bit-or 0x80 n)))
+          (< n 65536) (-> buf (.put (unchecked-byte 0xfe)) (.putShort (unchecked-short n)))
+          :else (-> buf (.put (unchecked-byte 0xff)) (.putLong n)))
+    (.put buf mask)
+    (dotimes [i n] (.put buf (unchecked-byte (bit-xor (aget payload i) (aget mask (mod i 4))))))
+    (.flip buf)
+    (while (.hasRemaining buf) (.write ch buf))))
+
+(defn- connect-unix!
+  "Connect a phone to the bridge's Unix socket at `path`."
+  [path]
+  (let [ch (SocketChannel/open (UnixDomainSocketAddress/of (str path)))
+        frames (LinkedBlockingQueue.)]
+    (is (= 101 (upgrade! ch "phone-secret")))
+    (future
+      (try
+        (loop [text (java.io.ByteArrayOutputStream.)]
+          (let [[opcode fin? payload] (read-frame! ch)]
+            (when (#{0 1} opcode)
+              (.write text ^bytes payload)
+              (when fin? (.put frames (json/parse-string (.toString text "UTF-8") true)))
+              (recur (if fin? (java.io.ByteArrayOutputStream.) text)))))
+        (catch java.io.IOException _)))
+    {:frames frames
+     :send! #(write-text-frame! ch %)
+     :close! #(.close ch)}))
+
+(defn- unix-status
+  "Return the HTTP status of a WebSocket upgrade on the Unix socket at `path` with bearer `token`."
+  [path token]
+  (with-open [ch (SocketChannel/open (UnixDomainSocketAddress/of (str path)))]
+    (upgrade! ch token)))
+
+(defn- send-frame! [{:keys [send!]} frame]
+  (send! (json/generate-string frame)))
+
+(defn- close! [{:keys [close!]}]
+  (close!))
 
 (defn- await-frame
   "Return the first frame matching `pred`, dropping the frames before it, or nil after 5 s."
@@ -760,6 +840,66 @@
                       :listen {:ip "127.0.0.1" :port (free-port)} :agent-mcp {:port (free-port)})
         error (try (bridge/start! config) nil (catch clojure.lang.ExceptionInfo e e))]
     (is (re-find #"HTTP 426.*version" (str (ex-message error))))))
+
+;; Phone over a Unix socket
+
+(defn- socket-path [] (str (fs/path (:dir *env*) "phone.sock")))
+
+(defn- start-on-socket!
+  "Stop the bridge and start it again on the same state, listening on the Unix socket at [[socket-path]]."
+  []
+  (let [running (:bridge *env*)]
+    (bridge/stop! @running)
+    (reset! running (bridge/start! (assoc (bridge-config *env*) :listen {:socket (socket-path)})))))
+
+(deftest the-phone-talks-over-a-unix-socket
+  (start-on-socket!)
+  (is (= "rw-------" (fs/posix->str (fs/posix-file-permissions (socket-path)))))
+  (is (not-any? #(str/starts-with? (fs/file-name %) ".sock-") (fs/list-dir (:dir *env*)))
+      "the private directory the socket was bound in is gone")
+  (is (= [401 401] [(unix-status (socket-path) nil) (unix-status (socket-path) "wrong")]))
+  (let [phone (connect-unix! (socket-path))
+        long-text (str/join " " (repeat 200 "long"))]
+    (is (= "T3 test" (:agent (hello! phone 0))))
+    (send-frame! phone {:type "message" :client_id "c1" :text long-text})
+    (is (= "c1" (:client_id (await-frame phone (typed "ack")))))
+    (is (some? (await-frame phone (message-with (str "echo: " long-text)))))
+    (close! phone))
+  (bridge/stop! @(:bridge *env*))
+  (is (not (fs/exists? (socket-path) {:nofollow-links true})) "a clean stop removes the socket")
+  (reset! (:bridge *env*) (bridge/start! (bridge-config *env*))))
+
+(deftest a-stale-socket-is-replaced
+  (doto (ServerSocketChannel/open StandardProtocolFamily/UNIX)
+    (.bind (UnixDomainSocketAddress/of (socket-path)))
+    (.close))
+  (is (fs/exists? (socket-path)) "a closed server leaves its socket file behind")
+  (start-on-socket!)
+  (is (= "rw-------" (fs/posix->str (fs/posix-file-permissions (socket-path)))))
+  (let [phone (connect-unix! (socket-path))]
+    (is (some? (hello! phone 0)))
+    (close! phone)))
+
+(deftest a-file-at-the-socket-path-stops-the-start
+  (doseq [make! [#(spit (socket-path) "keep me") #(fs/create-dir (socket-path))]]
+    (make!)
+    (let [config (assoc (bridge-config *env*) :state-dir (str (fs/path (:dir *env*) "other-state"))
+                        :listen {:socket (socket-path)} :agent-mcp {:port (free-port)})
+          error (try (bridge/start! config) nil (catch clojure.lang.ExceptionInfo e e))]
+      (is (re-find #"exists and is not a socket" (str (ex-message error))))
+      (is (or (fs/directory? (socket-path)) (= "keep me" (slurp (socket-path)))) "the file is left alone"))
+    (fs/delete-tree (socket-path))))
+
+(deftest config-listens-on-exactly-one-of-a-socket-or-a-port
+  (let [read (fn [listen]
+               (let [path (str (fs/path (:dir *env*) "config.edn"))]
+                 (spit path (pr-str (assoc (bridge-config *env*) :listen listen)))
+                 (try (:listen (bridge/read-config path)) (catch clojure.lang.ExceptionInfo e (ex-message e)))))]
+    (is (= {:socket "/run/dots/phone.sock"} (read {:socket "/run/dots/phone.sock"})))
+    (is (= {:ip "127.0.0.1" :port 8787} (read {:ip "127.0.0.1" :port 8787})))
+    (doseq [listen [{:socket "/run/dots/phone.sock" :ip "127.0.0.1" :port 8787} {:socket "/run/dots/phone.sock" :port 8787}
+                    {} {:ip "127.0.0.1"} nil]]
+      (is (re-find #"^Config :listen must be either" (str (read listen))) (pr-str listen)))))
 
 (when (= *file* (System/getProperty "babashka.file"))
   (let [{:keys [fail error]} (run-tests 't3-dots-bridge.bridge-test)]
