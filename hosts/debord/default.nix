@@ -16,6 +16,7 @@ in
     ./label-printer.nix
     ./microvm-host.nix
     ./moot-ha.nix
+    ./household-swamp.nix
     ./prometheus.nix
     #./grafana
     ../../config
