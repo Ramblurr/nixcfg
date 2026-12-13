@@ -19,6 +19,7 @@ let
   agents = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system};
   models = import ../dev/llms/models.nix;
   json = pkgs.formats.json { };
+  toml = pkgs.formats.toml { };
 
   proxyAddress = "${vm.network.hostAddress}:${toString vm.network.proxyPort}";
 
@@ -91,6 +92,72 @@ let
     ] + $managed[0].providerInstances.pi.environment
   '';
 
+  hindsight = "${pkgs.hindsight-coding-agents}/share/hindsight-coding-agents";
+  hindsightHooks =
+    harness:
+    lib.mapAttrs
+      (_: hook: [
+        {
+          hooks = [
+            {
+              type = "command";
+              command = "${pkgs.writeShellScript "hindsight-${harness}-${hook.script}" ''
+                case "$(${lib.getExe' pkgs.coreutils "id"} -un)" in
+                  ${lib.concatMapStringsSep "|" (user: user.name) members}) ;;
+                  *) exit 0 ;;
+                esac
+                case "''${T3CODE_THREAD_ID:-}" in
+                  thread:delegated-task:*) exit 0 ;;
+                esac
+                exec ${lib.getExe pkgs.nodejs} ${hindsight}/dist/${harness}-${hook.script}.js
+              ''}";
+              inherit (hook) timeout;
+            }
+          ];
+        }
+      ])
+      {
+        SessionStart = {
+          script = "sessionstart-hook";
+          timeout = 30;
+        };
+        UserPromptSubmit = {
+          script = "hook";
+          timeout = 30;
+        };
+        Stop = {
+          script = "stop-hook";
+          timeout = 60;
+        };
+      };
+  hindsightConfig =
+    user:
+    json.generate "coding-agent.json" {
+      apiUrl = fronts.hindsight;
+      apiToken = "tailnet";
+      bankId = user.bank;
+      dynamicBankId = false;
+      retainSessions = true;
+      retainTags = [ "member:${user.id}" ];
+      retainContext = "conversation between family member ${user.id} and Mycroft, their personal assistant: user turns are the member's own words and decisions, assistant turns are Mycroft's";
+      autoInject = "recall";
+      autoInjectEveryTurns = 1;
+      recallOptions = {
+        types = [
+          "world"
+          "experience"
+        ];
+        budget = "low";
+        max_tokens = 800;
+      };
+      writeTools = false;
+      manageBankConfig = false;
+      autoSeed = false;
+      gitIngest = "none";
+      codebaseSurvey = false;
+      autoUpdate = false;
+    };
+
   json5 = pkgs.python3Packages.toPythonApplication pkgs.python3Packages.json5;
   jq = lib.getExe pkgs.jq;
   remarshal = lib.getExe' pkgs.remarshal "remarshal";
@@ -107,13 +174,16 @@ let
     homeAssistant = cfg.homeAssistant.enable;
     configService = "moot-wright-config";
     scope = "base";
+    bank = null;
   };
   members = map (member: {
     inherit (member)
+      id
       name
       uid
       proxyPort
       t3Port
+      bank
       ;
     matrixId = "@${member.name}:moot.land";
     homeAssistant = false;
@@ -285,7 +355,8 @@ let
         umask 077
         cd ${home}
         ${mergeJson "${dirs.claude}/settings.json" {
-          managed = claudeSettings;
+          managed =
+            claudeSettings // lib.optionalAttrs (user.bank != null) { hooks = hindsightHooks "claude"; };
           filter = "del(.env.ANTHROPIC_AUTH_TOKEN, .env.ANTHROPIC_API_KEY)";
         }}
         ${mergeJson "${dirs.claude}/.claude.json" { managed = claudeState; }}
@@ -319,7 +390,12 @@ let
             }
           ]
         }
-        ${writeConfig "${configHome}/ol-plugins-sync/config.edn" pluginsSyncConfig}
+        ${
+          writeConfig "${configHome}/ol-plugins-sync/config.edn" pluginsSyncConfig
+          + lib.optionalString (user.bank != null) (
+            writeConfig "${home}/.hindsight/coding-agent.json" (hindsightConfig user)
+          )
+        }
         ${lib.optionalString user.homeAssistant ''
           install -d -m 0700 .ssh
           if [ ! -s .ssh/id_ed25519 ]; then
@@ -478,6 +554,13 @@ in
             t3Port = lib.mkOption {
               type = lib.types.port;
               description = "Port the member's T3 listens on at the guest address.";
+            };
+            bank = lib.mkOption {
+              type = lib.types.strMatching "[a-z][a-z0-9-]*";
+              description = ''
+                Hindsight bank the member's Claude Code and Codex retain into and
+                recall from on every turn, through the moot-hindsight front.
+              '';
             };
           };
         }
@@ -774,6 +857,9 @@ in
             OnCalendar = "*-*-* 02:30:00";
             Persistent = true;
           };
+        };
+        environment.etc."codex/config.toml".source = toml.generate "codex-system-config.toml" {
+          hooks = hindsightHooks "codex";
         };
         nix.settings.allowed-users = [
           "root"
