@@ -13,6 +13,7 @@
             [clojure.test :refer [deftest is run-tests testing use-fixtures]]
             [org.httpkit.server :as http]
             [t3-dots-bridge.core :as bridge]
+            [t3-dots-bridge.html :as html]
             [t3-dots-bridge.store :as store]
             [t3-dots-bridge.t3 :as t3])
   (:import [java.net ServerSocket StandardProtocolFamily URI URLDecoder UnixDomainSocketAddress]
@@ -1544,6 +1545,22 @@
         (send-frame! phone {:type "file_get" :id id})
         (is (= [2 "Run 2 of 3"] (file-data))))
       (close! phone))))
+
+(deftest the-kit-goes-into-the-real-head
+  (testing "a head tag in a script's string is text: the kit goes before the script, which is unchanged"
+    (let [script "<script>const sample = \"<head>\";</script>"
+          out (html/page (str script "<p>hi</p>"))]
+      (is (str/starts-with? out "<!doctype html><meta charset=\"utf-8\">"))
+      (is (str/ends-with? out (str "</style>" script "<p>hi</p>")))))
+  (testing "a comment that mentions a head tag stays a comment, and the kit opens the real head"
+    (let [comment "<!-- the <head> goes here -->"
+          out (html/page (str comment "<html lang=\"en\"><head><title>T</title></head><body>x</body></html>"))]
+      (is (str/starts-with? out (str "<!doctype html>" comment "<html lang=\"en\"><head><meta charset=")))
+      (is (str/ends-with? out "</style><title>T</title></head><body>x</body></html>"))))
+  (testing "a leading byte order mark is dropped, and the page keeps its one doctype"
+    (let [out (html/page "\uFEFF<!DOCTYPE html><html><head></head><body>x</body></html>")]
+      (is (str/starts-with? out "<!DOCTYPE html><html><head><meta charset="))
+      (is (= [1 false] [(count (re-seq #"(?i)<!doctype" out)) (str/includes? out "\uFEFF")])))))
 
 (def ^:private dark-phone {:width 383 :height 780 :density 2.75 :appearance "dark"})
 
