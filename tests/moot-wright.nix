@@ -667,6 +667,8 @@ pkgs.testers.runNixOSTest {
     with subtest("all four providers, T3 and harness-plugins-sync are configured"):
         for tool in ["claude", "codex", "pi", "agy", "t3", "harness-plugins-sync"]:
             wright(f"command -v {tool}")
+        wright("! command -v bb")
+        wright("! systemctl --user is-active mycroft-sync.timer")
         for tool in ["claude", "codex", "pi"]:
             wright(f"timeout 120 {tool} --version")
         settings = json.loads(guest(f"cat {home}/.t3/userdata/settings.json"))
@@ -823,7 +825,10 @@ pkgs.testers.runNixOSTest {
             guest(f"! test -e {home_m}/.ssh/id_ed25519")
             claude_mcp = json.loads(guest(f"cat {home_m}/.config/claude/.claude.json"))["mcpServers"]
             assert "code-search" in claude_mcp and "home-assistant" not in claude_mcp, claude_mcp
-            guest(f"runuser -l {user} -c 'systemctl --user is-active harness-plugins-sync.timer'")
+            guest(f"runuser -l {user} -c 'systemctl --user is-active harness-plugins-sync.timer mycroft-sync.timer'")
+            guest(as_login(user, "command -v bb"))
+            timer = guest(as_login(user, "systemctl --user show -p Persistent -p TimersCalendar mycroft-sync.timer"))
+            assert "Persistent=yes" in timer and "OnCalendar=*-*-* 02:30:00" in timer, timer
             env = guest(f"runuser -l {user} -c 'echo $HTTPS_PROXY $MOOT_MATRIX_ID'").split()
             assert env == [f"http://{tap_host}:{m['proxyPort']}", f"@{user}:moot.land"], env
 
@@ -889,6 +894,37 @@ pkgs.testers.runNixOSTest {
             host.wait_until_succeeds(f"test -s /run/proxy-hits-{m['id']}", timeout=30)
             hits = host.succeed("cd /run && ls proxy-hits-*").split()
             assert hits == [f"proxy-hits-{m['id']}"], f"{user}'s plugin sync left through {hits}"
+        # The stub stands in for the real sync: it records who ran it, then
+        # reaches the forge over HTTPS as the real one clones.
+        stub = base64.b64encode(b"""#!/usr/bin/env bb
+    (require '[babashka.process :as p])
+    (spit (str (System/getenv "HOME") "/mycroft/ran")
+          (str (System/getProperty "user.name") " " (System/getenv "MYCROFT_HOME_DOMAIN")))
+    (p/shell {:continue true} "git" "ls-remote" "https://git.example.test/sc/mycroft.git")
+    """).decode()
+        for m in members:
+            user = m["name"]
+            sync = "systemctl --user show -p ConditionResult -p Result mycroft-sync.service"
+            guest(as_login(user, "systemctl --user start mycroft-sync.service"))
+            assert "ConditionResult=no" in guest(as_login(user, sync)), "the sync ran before the first clone"
+            guest(as_login(user, " && ".join([
+                "git init -q --bare ~/mycroft/origin.git",
+                "git clone -q ~/mycroft/origin.git ~/mycroft/src 2>/dev/null",
+                "mkdir ~/mycroft/src/bin",
+                f"echo {stub} | base64 -d > ~/mycroft/src/bin/mycroft-sync",
+                "chmod +x ~/mycroft/src/bin/mycroft-sync",
+                "git -C ~/mycroft/src add -A",
+                "git -C ~/mycroft/src commit -qm stub",
+                "git -C ~/mycroft/src push -qu origin main",
+            ])))
+            host.succeed("rm -f /run/proxy-hits-*")
+            guest(as_login(user, "timeout 120 systemctl --user start mycroft-sync.service"))
+            show = guest(as_login(user, sync))
+            assert "ConditionResult=yes" in show and "Result=success" in show, show
+            assert guest(f"cat /home/{user}/mycroft/ran").strip() == f"{user} example.test"
+            host.wait_until_succeeds(f"test -s /run/proxy-hits-{m['id']}", timeout=30)
+            hits = host.succeed("cd /run && ls proxy-hits-*").split()
+            assert hits == [f"proxy-hits-{m['id']}"], f"{user}'s Mycroft sync left through {hits}"
         guest(udp("root-udp", "198.51.100.10", 9999))
         host.wait_until_succeeds("grep -aq root-udp /run/member-captured-udp")
         host.succeed("sleep 2; ! grep -aq member /run/member-captured-udp")
