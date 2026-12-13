@@ -5,6 +5,7 @@
   fake `t3` CLI on the other."
   (:require [babashka.fs :as fs]
             [babashka.http-client :as http-client]
+            [babashka.process :as process]
             [babashka.http-client.websocket :as ws]
             [babashka.sqlite :as sqlite]
             [cheshire.core :as json]
@@ -13,7 +14,7 @@
             [org.httpkit.server :as http]
             [t3-dots-bridge.core :as bridge]
             [t3-dots-bridge.t3 :as t3])
-  (:import [java.net ServerSocket StandardProtocolFamily UnixDomainSocketAddress]
+  (:import [java.net ServerSocket StandardProtocolFamily URI URLDecoder UnixDomainSocketAddress]
            [java.nio ByteBuffer]
            [java.nio.channels ServerSocketChannel SocketChannel]
            [java.util Base64]
@@ -977,6 +978,75 @@
     (let [phone (connect!)]
       (is (= "T3 test" (:agent (hello! phone 0))))
       (close! phone))))
+
+
+;; Pairing: the string and QR code `t3-dots-bridge pair` prints.
+
+(defn- pairing-fields
+  "The query fields of pairing string `s`, decoded as the app decodes them."
+  [s]
+  (let [uri (URI. s)]
+    (assoc (into {} (map (fn [field]
+                           (let [[k v] (str/split field #"=" 2)]
+                             [(keyword k) (URLDecoder/decode v "UTF-8")])))
+                 (str/split (.getRawQuery uri) #"&"))
+           :scheme (.getScheme uri) :host (.getHost uri))))
+
+(defn- pair-with!
+  "What [[bridge/pair]] prints for the test config plus `config` and the token `token`, or its error message."
+  [config token url]
+  (let [path (str (fs/path (:dir *env*) "pair.edn"))]
+    (spit (str (fs/path (:dir *env*) "phone-token")) (str token "\n"))
+    (spit path (pr-str (merge (bridge-config *env*) config)))
+    (try (bridge/pair path url) (catch clojure.lang.ExceptionInfo e (ex-message e)))))
+
+(defn- scan
+  "The text `zbarimg` reads from the QR code in `printed`, drawn as a black-on-white image."
+  [printed]
+  (let [lines (->> (str/split-lines printed)
+                   (filter #(str/includes? % "\033[30;107m"))
+                   (map #(str/replace % #"\033\[[0-9;]*m" "")))
+        rows (mapcat (fn [line] [(map #(if (#{\█ \▀} %) 1 0) line) (map #(if (#{\█ \▄} %) 1 0) line)]) lines)
+        scale 4
+        image (str (fs/path (:dir *env*) "qr.pbm"))]
+    (spit image (str "P1\n" (* scale (count (first rows))) " " (* scale (count rows)) "\n"
+                     (str/join "\n" (for [row rows _ (range scale)] (str/join " " (mapcat #(repeat scale %) row))))
+                     "\n"))
+    (str/trim-newline (:out (process/sh "zbarimg" "--raw" "-q" image)))))
+
+(deftest the-pairing-string-carries-url-and-token-intact
+  (doseq [[url token] [["wss://quine.example:18900/dots/ws" "abc123"]
+                       ["wss://h.example/dots/ws?a=1&b=2+3" "t&o=k+e/n with spaces"]
+                       ["wss://h.example/p%20q/dots/ws" "%2F already-encoded ~*"]
+                       ["ws://[::1]:8787/dots/ws" "ünïcödé 鍵 𝄞"]]]
+    (let [s (first (str/split-lines (pair-with! {} token url)))]
+      (is (str/starts-with? s "mycroft://pair?v=1&url="))
+      (is (not (re-find #"[ +]" s)) s)
+      (is (= {:scheme "mycroft" :host "pair" :v "1" :url url :token token} (pairing-fields s))))))
+
+(deftest pairing-takes-the-url-from-the-config-and-the-flag-wins
+  (let [from-config #(:url (pairing-fields (first (str/split-lines %))))]
+    (is (= "wss://config.example/dots/ws"
+           (from-config (pair-with! {:public-url "wss://config.example/dots/ws"} "tok" nil))))
+    (is (= "wss://flag.example/dots/ws"
+           (from-config (pair-with! {:public-url "wss://config.example/dots/ws"} "tok" "wss://flag.example/dots/ws"))))))
+
+(deftest pairing-without-a-gateway-url-is-refused
+  (is (re-find #"^No gateway URL: pass --url" (str (pair-with! {} "tok" nil))))
+  (is (re-find #"must start with wss:// or ws://" (str (pair-with! {} "tok" "https://h.example/dots/ws")))))
+
+(deftest the-qr-code-scans-back-to-the-pairing-string
+  (doseq [token ["short" "t&o=k+e/n ünï 𝄞" (apply str (repeat 300 "x"))]]
+    (let [printed (pair-with! {} token "wss://quine.example:18900/dots/ws")]
+      (is (= (first (str/split-lines printed)) (scan printed))))))
+
+(deftest the-pair-command-explains-a-missing-url
+  (let [path (str (fs/path (:dir *env*) "pair.edn"))
+        _ (spit path (pr-str (bridge-config *env*)))
+        {:keys [exit out err]} (process/sh (System/getenv "T3_DOTS_BRIDGE_BIN") "pair" path)]
+    (is (= 2 exit))
+    (is (= "" out))
+    (is (re-find #"No gateway URL: pass --url .*\nUsage: t3-dots-bridge pair" err))))
 
 (when (= *file* (System/getProperty "babashka.file"))
   (let [{:keys [fail error]} (run-tests 't3-dots-bridge.bridge-test)]

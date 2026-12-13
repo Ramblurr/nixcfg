@@ -11,12 +11,14 @@
   Frames reach the apps only after the store transaction that wrote them
   commits, under the store lock, so every app sees events and their changes
   in the order the store numbered them."
-  (:require [babashka.fs :as fs]
+  (:require [babashka.cli :as cli]
+            [babashka.fs :as fs]
             [clojure.edn :as edn]
             [clojure.string :as str]
             [org.httpkit.server :as http]
             [t3-dots-bridge.agent-mcp :as agent-mcp]
             [t3-dots-bridge.dots :as dots]
+            [t3-dots-bridge.qr :as qr]
             [t3-dots-bridge.store :as store]
             [t3-dots-bridge.t3 :as t3])
   (:import [java.net UnixDomainSocketAddress StandardProtocolFamily]
@@ -32,6 +34,9 @@
    :agent-mcp {:port 8788}
    :t3 {:url "http://127.0.0.1:3773" :bin "t3" :token-ttl "24h"}})
 
+(defn- gateway-url? [s]
+  (and (string? s) (boolean (re-find #"^wss?://" s))))
+
 (defn- deep-merge [a b]
   (if (and (map? a) (map? b)) (merge-with deep-merge a b) b))
 
@@ -42,6 +47,7 @@
   |-----|---------|
   | `:listen` | Where the phone WebSocket server listens: `{:socket path}` for a Unix socket, or `{:ip :port}`, by default 127.0.0.1:8787. |
   | `:phone-token-file` | File holding the bearer token the app presents. |
+  | `:public-url` | Optional `wss://` URL the phone reaches the gateway at, for `pair`. |
   | `:state-dir` | Directory for the database and files. |
   | `:agent-name`, `:agent-id` | Name and stable id the app shows. |
   | `:agent-mcp` | `{:port}` of the loopback agent MCP server. |
@@ -55,6 +61,7 @@
                                         (and (map? %) (= #{:ip :port} (set (keys %))) (string? (:ip %)) (int? (:port %))))
                            "either {:socket \"/path\"} or {:ip \"127.0.0.1\" :port 8787}, not both"]
                           [:phone-token-file string? "a path"]
+                          [:public-url #(or (nil? %) (gateway-url? %)) "a ws:// or wss:// URL"]
                           [:state-dir string? "a path"]
                           [:chats #(and (map? %) (every? (comp string? :thread-id) (vals %))
                                         (contains? % dots/main-chat))
@@ -62,6 +69,26 @@
       (when-not (ok? (get config k))
         (throw (ex-info (str "Config " k " must be " what) {}))))
     config))
+
+(defn- read-token
+  "The phone token from the config's token file. Throw ex-info when it is empty."
+  [config]
+  (let [token (str/trim (slurp (:phone-token-file config)))]
+    (when (str/blank? token) (throw (ex-info "The phone token file is empty" {})))
+    token))
+
+(defn- percent-encode
+  "`s` with every byte outside the RFC 3986 unreserved set percent-encoded, a space as %20."
+  [^String s]
+  (-> (java.net.URLEncoder/encode s "UTF-8")
+      (str/replace "+" "%20")
+      (str/replace "*" "%2A")
+      (str/replace "%7E" "~")))
+
+(defn pairing-string
+  "The string the app pairs with: the gateway `url` and the phone `token`."
+  [url token]
+  (str "mycroft://pair?v=1&url=" (percent-encode url) "&token=" (percent-encode token)))
 
 (defn- log [& xs]
   (binding [*out* *err*] (apply println (str (java.time.Instant/now)) xs)))
@@ -586,8 +613,7 @@
 (defn start!
   "Start the bridge from `config` (see [[read-config]]). Return a bridge map; stop it with [[stop!]]."
   [config]
-  (let [token (str/trim (slurp (:phone-token-file config)))
-        _ (when (str/blank? token) (throw (ex-info "The phone token file is empty" {})))
+  (let [token (read-token config)
         store (store/open! (:state-dir config))
         bridge {:config config
                 :store store
@@ -626,11 +652,42 @@
   (doseq [worker workers] (deref worker 10000 nil))
   (store/close! store))
 
+(def ^:private pair-usage
+  "Usage: t3-dots-bridge pair CONFIG.edn [--url wss://host:port/dots/ws]")
+
+(defn pair
+  "The pairing string for the config at `path` and its QR code, as `pair` prints them.
+  The gateway URL is `url`, else the config's `:public-url`. Throw ex-info when neither is set."
+  [path url]
+  (let [config (read-config path)
+        url (or url (:public-url config)
+                (throw (ex-info (str "No gateway URL: pass --url wss://host:port/dots/ws or set :public-url in "
+                                     path "\n" pair-usage)
+                                {})))
+        _ (when-not (gateway-url? url)
+            (throw (ex-info (str "The gateway URL must start with wss:// or ws://, not: " url) {})))
+        text (pairing-string url (read-token config))]
+    (str text "\n\n" (qr/render (qr/encode text)))))
+
+(defn- pair-main [args]
+  (try
+    (let [{:keys [args opts]} (cli/parse-args args {:spec {:url {}} :restrict [:url]})
+          path (or (first args) (System/getenv "T3_DOTS_BRIDGE_CONFIG")
+                   (throw (ex-info pair-usage {})))]
+      (when (next args) (throw (ex-info pair-usage {})))
+      (println (pair path (some-> (:url opts) str))))
+    (catch clojure.lang.ExceptionInfo e
+      (binding [*out* *err*] (println (str "t3-dots-bridge pair: " (ex-message e))))
+      (System/exit 2))))
+
 (defn -main
-  "Run the bridge with the config file named by the first argument or `T3_DOTS_BRIDGE_CONFIG`."
+  "Run the bridge with the config file named by the first argument or `T3_DOTS_BRIDGE_CONFIG`.
+  With `pair` first, print the phone's pairing string and QR code instead; see [[pair]]."
   [& args]
-  (let [path (or (first args) (System/getenv "T3_DOTS_BRIDGE_CONFIG")
-                 (throw (ex-info "Usage: t3-dots-bridge CONFIG.edn (or set T3_DOTS_BRIDGE_CONFIG)" {})))
-        bridge (start! (read-config path))]
-    (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable #(stop! bridge)))
-    @(promise)))
+  (if (= "pair" (first args))
+    (pair-main (rest args))
+    (let [path (or (first args) (System/getenv "T3_DOTS_BRIDGE_CONFIG")
+                   (throw (ex-info "Usage: t3-dots-bridge CONFIG.edn (or set T3_DOTS_BRIDGE_CONFIG)" {})))
+          bridge (start! (read-config path))]
+      (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable #(stop! bridge)))
+      @(promise))))

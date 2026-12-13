@@ -5,6 +5,7 @@
   clojure,
   sqlite,
   makeWrapper,
+  zbar,
   clojureNixLocker,
   pkgs,
 }:
@@ -31,7 +32,10 @@ stdenvNoCC.mkDerivation {
     clojure
     makeWrapper
   ];
-  nativeInstallCheckInputs = [ babashka ];
+  nativeInstallCheckInputs = [
+    babashka
+    zbar
+  ];
   dontConfigure = true;
 
   buildPhase = ''
@@ -71,6 +75,7 @@ stdenvNoCC.mkDerivation {
     export HOME="$TMPDIR/test-home"
     mkdir -p "$HOME"
     export LD_LIBRARY_PATH=${lib.makeLibraryPath [ sqlite ]}
+    export T3_DOTS_BRIDGE_BIN="$out/bin/t3-dots-bridge"
     ${babashka}/bin/bb --config "$out/share/t3-dots-bridge/bb.edn" \
       --classpath "$(< "$out/share/t3-dots-bridge/classpath")" \
       ${../../tests/t3-dots-bridge_test.clj}
