@@ -66,7 +66,8 @@ there could take the path while the bridge is down. Mode 0700 suits it; give
 the proxy access through that directory, for example by running the proxy as
 the same user. The bridge
 binds the socket in a private directory beside the path, then renames it into
-place, so the parent directory must be writable by the bridge's user.
+place, so the parent directory must be writable by the bridge's user. To leave
+room for that directory, the socket path may be at most 90 bytes long.
 
 The bridge mints its own T3 bearer with `t3 auth session issue --scope
 orchestration:read --scope orchestration:operate`, again whenever T3 refuses

@@ -515,6 +515,11 @@
     (when problem
       (throw (ex-info (str "Config :listen :socket " path ": directory " dir " " problem) {})))))
 
+(def ^:private max-socket-path
+  "The longest socket path, in bytes, the bridge accepts. It leaves room for the private directory the
+  socket is bound in first."
+  90)
+
 (defn- serve-unix!
   "Run `handler` on a Unix socket at `path`, mode 0600, replacing a stale socket
   there but not one a live process listens on. Return a stop function that also
@@ -522,8 +527,14 @@
 
   The socket is bound in a new directory only this user can enter, set to
   0600, then renamed into place, so no other user can connect to it at any
-  moment whatever the umask."
+  moment whatever the umask. That directory's name is `.sock-` and 8 hex digits,
+  so the path bound there is at most 15 bytes longer than a [[max-socket-path]]
+  path, within the 106 bytes a socket path may have."
   [handler path opts]
+  (let [n (count (.getBytes (str (fs/absolutize path)) "UTF-8"))]
+    (when (> n max-socket-path)
+      (throw (ex-info (str "Config :listen :socket " path " is " n " bytes long; a socket path may be at most "
+                           max-socket-path " bytes") {}))))
   (check-socket-dir! path)
   (when (fs/exists? path {:nofollow-links true})
     (when-not (socket? path)
@@ -531,25 +542,28 @@
     (when (try (.close (SocketChannel/open (UnixDomainSocketAddress/of (str path)))) true
                (catch java.io.IOException _ false))
       (throw (ex-info (str "Config :listen :socket: another process is listening on " path) {}))))
-  (let [private (fs/create-temp-dir {:dir (fs/parent (fs/absolutize path)) :prefix ".sock-"
-                                     :posix-file-permissions "rwx------"})
+  (let [private (loop []
+                  (or (try (fs/create-dir (fs/path (fs/parent (fs/absolutize path)) (str ".sock-" (subs (str (random-uuid)) 0 8)))
+                                          {:posix-file-permissions "rwx------"})
+                           (catch java.nio.file.FileAlreadyExistsException _ nil))
+                      (recur)))
         bound (fs/path private "s")]
     (try
       (let [stop (http/run-server handler (assoc opts
                                                  :address-finder #(UnixDomainSocketAddress/of (str bound))
-                                                 :channel-factory (fn [_] (ServerSocketChannel/open StandardProtocolFamily/UNIX))))]
-        (let [key (try
-                    (fs/set-posix-file-permissions bound "rw-------")
-                    (let [key (file-key bound)]
-                      (fs/move bound path {:atomic-move true})
-                      key)
-                    (catch Exception e
-                      (stop)
-                      (throw e)))]
-          (fn [& args]
-            (apply stop args)
-            (when (= key (file-key path))
-              (fs/delete-if-exists path)))))
+                                                 :channel-factory (fn [_] (ServerSocketChannel/open StandardProtocolFamily/UNIX))))
+            key (try
+                  (fs/set-posix-file-permissions bound "rw-------")
+                  (let [key (file-key bound)]
+                    (fs/move bound path {:atomic-move true})
+                    key)
+                  (catch Exception e
+                    (stop)
+                    (throw e)))]
+        (fn [& args]
+          (apply stop args)
+          (when (= key (file-key path))
+            (fs/delete-if-exists path))))
       (finally
         (fs/delete-if-exists bound)
         (fs/delete private)))))

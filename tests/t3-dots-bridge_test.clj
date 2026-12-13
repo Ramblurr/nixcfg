@@ -909,6 +909,27 @@
       (is (fs/exists? (socket-path) {:nofollow-links true})))
     (reset! (:bridge *env*) (bridge/start! (bridge-config *env*)))))
 
+(defn- path-of-length
+  "Return a socket path of `n` bytes named `name` in a new directory under the test directory."
+  [n name]
+  (let [dir (fs/path (:dir *env*) "d")
+        dir (str dir (apply str (repeat (- n (count (str dir)) 1 (count name)) "d")))]
+    (fs/create-dir dir {:posix-file-permissions "rwx------"})
+    (str (fs/path dir name))))
+
+(deftest a-socket-path-of-90-bytes-binds-and-a-longer-one-is-refused
+  (let [path (path-of-length 90 "s")
+        running (:bridge *env*)]
+    (is (= 90 (count path)))
+    (bridge/stop! @running)
+    (reset! running (bridge/start! (assoc (bridge-config *env*) :listen {:socket path})))
+    (let [phone (connect-unix! path)]
+      (is (= "T3 test" (:agent (hello! phone 0))))
+      (close! phone)))
+  (let [path (path-of-length 91 "phone.sock")]
+    (is (re-find #"is 91 bytes long; a socket path may be at most 90" (str (start-error path))))
+    (is (empty? (fs/list-dir (fs/parent path))) "nothing is left in its directory")))
+
 (deftest a-socket-directory-others-can-write-stops-the-start
   (let [shared (fs/path (:dir *env*) "shared")
         link (fs/path (:dir *env*) "link")]
