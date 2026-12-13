@@ -825,7 +825,8 @@ pkgs.testers.runNixOSTest {
             guest(f"! test -e {home_m}/.ssh/id_ed25519")
             claude_mcp = json.loads(guest(f"cat {home_m}/.config/claude/.claude.json"))["mcpServers"]
             assert "code-search" in claude_mcp and "home-assistant" not in claude_mcp, claude_mcp
-            guest(f"runuser -l {user} -c 'systemctl --user is-active harness-plugins-sync.timer mycroft-sync.timer'")
+            for unit in ["harness-plugins-sync.timer", "mycroft-sync.timer"]:
+                guest(as_login(user, f"systemctl --user is-active {unit}"))
             guest(as_login(user, "command -v bb"))
             timer = guest(as_login(user, "systemctl --user show -p Persistent -p TimersCalendar mycroft-sync.timer"))
             assert "Persistent=yes" in timer and "OnCalendar=*-*-* 02:30:00" in timer, timer
@@ -925,6 +926,10 @@ pkgs.testers.runNixOSTest {
             host.wait_until_succeeds(f"test -s /run/proxy-hits-{m['id']}", timeout=30)
             hits = host.succeed("cd /run && ls proxy-hits-*").split()
             assert hits == [f"proxy-hits-{m['id']}"], f"{user}'s Mycroft sync left through {hits}"
+        guest(f"install -D -m 755 -o {name} /home/{members[0]['name']}/mycroft/src/bin/mycroft-sync {home}/mycroft/src/bin/mycroft-sync")
+        wright("systemctl --user start mycroft-sync.service")
+        assert "ConditionResult=no" in wright("systemctl --user show -p ConditionResult mycroft-sync.service"), "the base wright ran the Mycroft sync"
+        wright(f"! test -e {home}/mycroft/ran")
         guest(udp("root-udp", "198.51.100.10", 9999))
         host.wait_until_succeeds("grep -aq root-udp /run/member-captured-udp")
         host.succeed("sleep 2; ! grep -aq member /run/member-captured-udp")

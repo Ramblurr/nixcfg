@@ -725,7 +725,10 @@ in
         );
         systemd.user.services.mycroft-sync = {
           description = "Pull the Mycroft source and sync its kernel into the member's repo";
-          unitConfig.ConditionPathExists = "%h/mycroft/src/bin/mycroft-sync";
+          unitConfig = {
+            ConditionUser = map (user: "|${user.name}") members;
+            ConditionPathExists = "%h/mycroft/src/bin/mycroft-sync";
+          };
           path = [
             pkgs.babashka
             pkgs.git
@@ -735,10 +738,7 @@ in
           serviceConfig = {
             Type = "oneshot";
             EnvironmentFile = "/etc/${envFile "%u"}";
-            ExecStart = [
-              "${lib.getExe pkgs.git} -C %h/mycroft/src pull -q --ff-only"
-              "%h/mycroft/src/bin/mycroft-sync"
-            ];
+            ExecStart = "%h/mycroft/src/bin/mycroft-sync";
           };
         };
         systemd.user.timers.mycroft-sync = {
