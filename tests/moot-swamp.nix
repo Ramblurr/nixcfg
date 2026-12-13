@@ -391,6 +391,7 @@ pkgs.testers.runNixOSTest {
         debord.fail(f"runuser -u household-swamp-sync -- touch {release}/household/README.md")
         debord.fail(f"runuser -u household-swamp -- touch {release}/household/README.md")
         debord.fail(f"runuser -u nobody -- cat {release}/household/README.md")
+        assert debord.succeed("find /run/household-swamp-install-input -type f -size +0 2>/dev/null | wc -l").strip() == "0"
 
     with subtest("what the sync user does to its clones after a sync cannot change what activation builds"):
         rev = commit("household", "second household commit")
@@ -432,5 +433,23 @@ pkgs.testers.runNixOSTest {
         sync()
         assert activate(second_pair)
         assert current() == second
+
+    def install_runs():
+        return debord.succeed("systemctl show -P InvocationID household-swamp-install").strip()
+
+    with subtest("activation refuses a symlinked installer input before anything reads it"):
+        git("household", "rm -q shadow .swamp.yaml")
+        debord.succeed("ln -s /persist/etc/household-swamp/token-casey /srv/work/household/.swamp.yaml")
+        git("household", "add .swamp.yaml")
+        commit("household", "link the marker to a secret")
+        out, input_pair = sync()
+        before = install_runs()
+        assert not activate(input_pair)
+        refused = debord.succeed(f"journalctl -u household-swamp-activate@{input_pair} --no-pager -o cat")
+        assert "symlink" in refused and "household/.swamp.yaml" in refused, refused
+        assert install_runs() == before, "the installer ran"
+        assert current() == second
+        leaked = debord.succeed(f"grep -rlF --exclude-dir=credentials -e {tokens['wright-casey']} /run /var/lib || true")
+        assert leaked == "", leaked
   '';
 }

@@ -17,12 +17,17 @@ let
   installUnit = "${unit}-install";
   installDir = "/var/lib/${installUnit}";
   installInput = "/run/${installUnit}-input";
+  installInputs = {
+    ".swamp.yaml" = ".swamp.yaml";
+    "upstream_extensions.json" = "extensions/models/upstream_extensions.json";
+  };
   secretsDir = "/persist/etc/${unit}";
   proxyUnit = config.modules.services.mootLanFronts.swamp.proxy.unit;
   stateDir = "/var/lib/${unit}";
   syncDir = "/var/lib/${syncUnit}";
   releasesDir = "/var/lib/${unit}-releases";
   current = "${releasesDir}/current";
+  staging = "${releasesDir}/.new";
   repoState = "${stateDir}/repo-swamp";
   forge = "https://git.${config.repo.secrets.global.domain.home}/sc";
   repos = [
@@ -106,7 +111,7 @@ let
     fi
     household=''${BASH_REMATCH[1]} extensions=''${BASH_REMATCH[2]}
     release=${releasesDir}/''${household:0:12}-''${extensions:0:12}
-    new=${releasesDir}/.new
+    new=${staging}
 
     snapshot() {
       local repo=$1 rev=$2 git=$new/git/$1.git
@@ -122,21 +127,30 @@ let
       echo "$repo $rev" >> "$new/revisions"
     }
 
-    if [ ! -e "$release" ]; then
-      rm -rf "$new"
-      mkdir -m 0700 "$new"
-      snapshot household "$household"
-      snapshot swamp-extensions "$extensions"
-      rm -rf "$new/git" ${installInput}
-      install -d -m 0755 ${installInput}
-      install -m 0644 "$new/household/.swamp.yaml" "$new/household/extensions/models/upstream_extensions.json" ${installInput}
-      systemctl start ${installUnit}.service
-      cp -R ${installDir}/repo/.swamp/pulled-extensions "$new/pulled-extensions"
+    refuse_symlinks() {
       if [ -n "$(find "$new" -type l -print -quit)" ]; then
         echo "The pair holds a symlink; refusing it:" >&2
         find "$new" -type l >&2
         exit 1
       fi
+    }
+
+    if [ ! -e "$release" ]; then
+      rm -rf "$new"
+      mkdir -m 0700 "$new"
+      snapshot household "$household"
+      snapshot swamp-extensions "$extensions"
+      rm -rf "$new/git"
+      refuse_symlinks
+      for input in ${lib.escapeShellArgs (lib.attrValues installInputs)}; do
+        if [ ! -f "$new/household/$input" ]; then
+          echo "household/$input is not a regular file; refusing the pair." >&2
+          exit 1
+        fi
+      done
+      systemctl start ${installUnit}.service
+      cp -R ${installDir}/repo/.swamp/pulled-extensions "$new/pulled-extensions"
+      refuse_symlinks
       mkdir "$new/household/.swamp"
       chown -R root:${unit} "$new"
       chmod -R u=rwX,g=rX,o= "$new"
@@ -348,6 +362,10 @@ in
       DynamicUser = true;
       StateDirectory = installUnit;
       StateDirectoryMode = "0700";
+      TemporaryFileSystem = "${installInput}:ro";
+      BindReadOnlyPaths = lib.mapAttrsToList (
+        name: path: "${staging}/household/${path}:${installInput}/${name}"
+      ) installInputs;
     }
     // hardening;
   };
