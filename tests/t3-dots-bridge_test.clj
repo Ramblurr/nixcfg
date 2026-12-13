@@ -577,6 +577,28 @@
     (is (empty? (:sends (t3-state))) "neither answer goes out as a chat message")
     (close! phone)))
 
+(defn- answer-commands []
+  (filterv #(= "runtime-request.respond" (:type %)) (:commands (t3-state))))
+
+(deftest a-reconnecting-phone-sees-a-card-change-it-missed
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (swap! state assoc :failing-answers 1)
+    (ask! state "req-1" [{:id "color" :header "" :question "Which color?"
+                          :options [{:label "Red" :description ""} {:label "Blue" :description ""}]}])
+    (let [card (await-frame phone (typed "clarify"))]
+      ;; The app disables the card on the tap, then loses its connection.
+      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Red"})
+      (close! phone)
+      (is (eventually #(= 1 (count (answer-commands)))))
+      (Thread/sleep 300)
+      (let [phone (connect!)
+            welcome (hello! phone (:seq card))]
+        (is (= ["clarify"] (map :type (filter #(= (:id card) (:id %)) (:history welcome))))
+            "the card comes back open")
+        (close! phone)))))
+
 (deftest an-accepted-typed-answer-never-goes-out-again-as-chat
   (let [state (:state *env*)
         db (str (fs/path (:dir *env*) "state" "bridge.sqlite"))

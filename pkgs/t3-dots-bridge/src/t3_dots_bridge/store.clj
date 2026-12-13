@@ -83,6 +83,16 @@
         (sqlite/execute! db ["UPDATE events SET data = ? WHERE seq = ?" (json/generate-string new) (:seq old)])
         new))))
 
+(defn reissue!
+  "Replace the stored event with the id of `event` by `event` under a new
+  `seq`, so an app that saw the old one gets it again. Return it with its new `:seq`."
+  [{:keys [db] :as store} event]
+  (transaction store
+               (fn []
+                 (let [new (append! store (dissoc event :seq))]
+                   (sqlite/execute! db ["DELETE FROM events WHERE id = ? AND seq < ?" (:id event) (:seq new)])
+                   new))))
+
 (defn last-seq
   "Return the highest `seq`, or 0 for an empty store."
   [{:keys [db lock]}]

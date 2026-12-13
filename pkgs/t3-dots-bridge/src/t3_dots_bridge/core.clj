@@ -121,10 +121,10 @@
 (defn- open-key [chat] (str "open-questions:" chat))
 
 (defn- reshow-card!
-  "Send question card `clarify-id` to the apps again."
+  "Send question card `clarify-id` to the apps again, under a new seq."
   [{:keys [store] :as bridge} clarify-id]
   (when-let [event (store/event store clarify-id)]
-    (broadcast! bridge event nil)))
+    (broadcast! bridge (store/reissue! store event) nil)))
 
 (defn- change-request!
   "Replace question request `request-id` by `(f request)`, in one transaction.
