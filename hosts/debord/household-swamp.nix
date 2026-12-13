@@ -25,6 +25,7 @@ let
     "swamp-extensions"
   ];
   port = 3414;
+  serveUrl = "ws://127.0.0.1:${toString port}";
 
   connect = {
     tokenFile = "/persist/etc/op-connect-token-household-swamp";
@@ -123,6 +124,7 @@ let
         "--approve-requires-explicit-grant"
         "--tag-requires-explicit-grant"
         "--steps-require-explicit-grant"
+        "--auto-resume"
         "--shutdown-drain-timeout"
         "5m"
       ]
@@ -135,6 +137,16 @@ let
     if [ "$(id -u)" != 0 ] || [ "$pid" = 0 ]; then
       echo "Run as root while ${unit}.service is running: sudo ${unit} <swamp arguments>" >&2
       exit 1
+    fi
+    if token=$(OP_CONNECT_TOKEN_FILE=${connect.tokenFile} ${lib.getExe op} read op://home-ops-prod/${unit}/admin-token); then
+      export SWAMP_SERVE_URL=${serveUrl} SWAMP_SERVER_TOKEN="$token"
+    else
+      case "''${1:-}" in
+        workflow | behavior | model)
+          echo "No admin token, so this would run outside the server; see First setup in the household-swamp doc." >&2
+          exit 1
+          ;;
+      esac
     fi
     export SWAMP_API_KEY_FILE=/run/credentials/${unit}.service/swamp-api-key ${
       lib.concatStringsSep " " (lib.mapAttrsToList (k: v: "${k}=${v}") environment)

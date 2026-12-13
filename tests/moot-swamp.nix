@@ -271,7 +271,7 @@ pkgs.testers.runNixOSTest {
         script = debord.succeed(f"cat {start}")
         for want in [
             " serve --host 127.0.0.1 --port 3414 --auth-mode token --admins user:casey ",
-            " --approve-requires-explicit-grant --tag-requires-explicit-grant --steps-require-explicit-grant --shutdown-drain-timeout 5m ",
+            " --approve-requires-explicit-grant --tag-requires-explicit-grant --steps-require-explicit-grant --auto-resume ",
             '--repo-dir "$repo"',
         ]:
             assert want in script, script
