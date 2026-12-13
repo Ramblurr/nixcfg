@@ -45,6 +45,7 @@ type wireGrant struct {
 	Deny    *wireDeny    `json:"deny"`
 	Private *wirePrivate `json:"private"`
 	HTTP    []wireHTTP   `json:"http"`
+	Mail    []wireMail   `json:"mail"`
 	TLS     []wireHost   `json:"tls"`
 	TCP     []wireL4     `json:"tcp"`
 	UDP     []wireL4     `json:"udp"`
@@ -138,6 +139,18 @@ type wireInject struct {
 	Format string `json:"format"`
 }
 
+type wireMail struct {
+	Hosts       []string             `json:"hosts"`
+	Ports       []uint16             `json:"ports"`
+	Protocol    string               `json:"protocol"`
+	Credentials []wireMailCredential `json:"credentials"`
+}
+
+type wireMailCredential struct {
+	Name   string `json:"name"`
+	Secret string `json:"secret"`
+}
+
 type wireHost struct {
 	Hosts []string `json:"hosts"`
 	Ports []uint16 `json:"ports"`
@@ -192,6 +205,14 @@ func (p *Policy) merge(gi int, g wireGrant) error {
 		}
 		r.ID = fmt.Sprintf("g%d.http%d", gi, i)
 		p.HTTP = append(p.HTTP, r)
+	}
+	for i, w := range g.Mail {
+		r, err := parseMail(w)
+		if err != nil {
+			return fmt.Errorf("mail[%d]: %w", i, err)
+		}
+		r.ID = fmt.Sprintf("g%d.mail%d", gi, i)
+		p.Mail = append(p.Mail, r)
 	}
 	for i, w := range g.TLS {
 		hosts, err := parseHosts(w.Hosts, true)
@@ -295,6 +316,36 @@ func parseHTTP(w wireHTTP) (HTTPRule, error) {
 		creds = append(creds, cred)
 	}
 	return HTTPRule{Hosts: hosts, Ports: ports, Methods: w.Methods, Paths: w.Paths, Credentials: creds}, nil
+}
+
+func parseMail(w wireMail) (MailRule, error) {
+	hosts, err := parseHosts(w.Hosts, true)
+	if err != nil {
+		return MailRule{}, err
+	}
+	ports, err := parsePorts(w.Ports)
+	if err != nil {
+		return MailRule{}, err
+	}
+	proto := MailProtocol(w.Protocol)
+	if proto != MailIMAP && proto != MailSMTP {
+		return MailRule{}, fmt.Errorf("protocol must be %q or %q, got %q", MailIMAP, MailSMTP, w.Protocol)
+	}
+	if len(w.Credentials) == 0 {
+		return MailRule{}, errors.New("credentials must not be empty")
+	}
+	creds := make([]MailCredential, 0, len(w.Credentials))
+	for i, c := range w.Credentials {
+		if !credRE.MatchString(c.Name) {
+			return MailRule{}, fmt.Errorf("credentials[%d]: invalid name %q", i, c.Name)
+		}
+		secret, err := parseSecretRef(c.Secret)
+		if err != nil {
+			return MailRule{}, fmt.Errorf("credentials[%d]: %w", i, err)
+		}
+		creds = append(creds, MailCredential{Name: c.Name, Secret: secret})
+	}
+	return MailRule{Hosts: hosts, Ports: ports, Protocol: proto, Credentials: creds}, nil
 }
 
 func parseCredential(c wireCredential) (Credential, error) {

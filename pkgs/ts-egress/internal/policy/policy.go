@@ -17,6 +17,7 @@ type Policy struct {
 	Deny    DenyList
 	Private Private
 	HTTP    []HTTPRule
+	Mail    []MailRule
 	TLS     []HostRule
 	TCP     []L4Rule
 	UDP     []L4Rule
@@ -63,6 +64,33 @@ type HTTPRule struct {
 	Paths       []string
 	Credentials []Credential
 }
+
+// MailRule admits implicit-TLS IMAP or SMTP by SNI. The egress terminates
+// TLS and, until a login succeeds, swaps a listed placeholder password for
+// its secret; after that the connection passes untouched.
+type MailRule struct {
+	ID          string
+	Hosts       []HostPattern
+	Ports       []uint16
+	Protocol    MailProtocol
+	Credentials []MailCredential
+}
+
+type MailProtocol string
+
+const (
+	MailIMAP MailProtocol = "imap"
+	MailSMTP MailProtocol = "smtp"
+)
+
+// MailCredential is a password a mail login may carry as its placeholder.
+type MailCredential struct {
+	Name   string
+	Secret SecretRef
+}
+
+// Placeholder is the password a tenant sends in place of the secret.
+func (c MailCredential) Placeholder() string { return PlaceholderPrefix + c.Name }
 
 // HostRule admits TLS by SNI and passes it through undecrypted.
 type HostRule struct {
@@ -147,6 +175,11 @@ func (p *Policy) Covers(host string) bool {
 			return true
 		}
 	}
+	for _, r := range p.Mail {
+		if matchAny(r.Hosts, host) {
+			return true
+		}
+	}
 	for _, r := range p.TLS {
 		if matchAny(r.Hosts, host) {
 			return true
@@ -167,6 +200,18 @@ func (p *Policy) httpRules(host string, port uint16) []*HTTPRule {
 	var out []*HTTPRule
 	for i := range p.HTTP {
 		r := &p.HTTP[i]
+		if slices.Contains(r.Ports, port) && matchAny(r.Hosts, host) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// mailRules returns every mail rule for host on port, in grant order.
+func (p *Policy) mailRules(host string, port uint16) []*MailRule {
+	var out []*MailRule
+	for i := range p.Mail {
+		r := &p.Mail[i]
 		if slices.Contains(r.Ports, port) && matchAny(r.Hosts, host) {
 			out = append(out, r)
 		}

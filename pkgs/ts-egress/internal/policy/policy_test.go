@@ -111,12 +111,43 @@ func TestParseRejects(t *testing.T) {
 		"broker empty group":    `{"broker":{"groups":[""],"modes":["inject"]}}`,
 		"broker prefixed group": `{"broker":{"groups":["group:agents"],"modes":["inject"]}}`,
 		"broker unknown key":    `{"broker":{"groups":["agents"],"modes":["inject"],"reveal":true}}`,
+		"mail no protocol":      `{"mail":[{"hosts":["imap.a.com"],"ports":[993],"credentials":[{"name":"M","secret":"literal:x"}]}]}`,
+		"mail pop3":             `{"mail":[{"hosts":["imap.a.com"],"ports":[995],"protocol":"pop3","credentials":[{"name":"M","secret":"literal:x"}]}]}`,
+		"mail upper protocol":   `{"mail":[{"hosts":["imap.a.com"],"ports":[993],"protocol":"IMAP","credentials":[{"name":"M","secret":"literal:x"}]}]}`,
+		"mail no credentials":   `{"mail":[{"hosts":["imap.a.com"],"ports":[993],"protocol":"imap"}]}`,
+		"mail no hosts":         `{"mail":[{"ports":[993],"protocol":"imap","credentials":[{"name":"M","secret":"literal:x"}]}]}`,
+		"mail no ports":         `{"mail":[{"hosts":["imap.a.com"],"protocol":"imap","credentials":[{"name":"M","secret":"literal:x"}]}]}`,
+		"mail bad name":         `{"mail":[{"hosts":["imap.a.com"],"ports":[993],"protocol":"imap","credentials":[{"name":"m-1","secret":"literal:x"}]}]}`,
+		"mail plain secret":     `{"mail":[{"hosts":["imap.a.com"],"ports":[993],"protocol":"imap","credentials":[{"name":"M","secret":"hunter2"}]}]}`,
+		"mail inject":           `{"mail":[{"hosts":["imap.a.com"],"ports":[993],"protocol":"imap","credentials":[{"name":"M","secret":"literal:x","inject":{"header":"A","format":"{secret}"}}]}]}`,
+		"mail unknown key":      `{"mail":[{"hosts":["imap.a.com"],"ports":[993],"protocol":"imap","starttls":true,"credentials":[{"name":"M","secret":"literal:x"}]}]}`,
+		"mail duplicate key":    `{"mail":[{"hosts":["imap.a.com"],"ports":[993],"protocol":"imap","protocol":"smtp","credentials":[{"name":"M","secret":"literal:x"}]}]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Parse(caps(t, grant)); err == nil {
 				t.Fatal("Parse accepted a malformed grant")
 			}
 		})
+	}
+}
+
+func TestParseMail(t *testing.T) {
+	p := mustParse(t,
+		`{"mail":[{"hosts":["imap.migadu.com"],"ports":[993],"protocol":"imap","credentials":[{"name":"MAIL_CASEY","secret":"op://moot/mail-casey/password"}]}]}`,
+		`{"mail":[{"hosts":["smtp.migadu.com"],"ports":[465],"protocol":"smtp","credentials":[{"name":"MAIL_CASEY","secret":"literal:pw"}]}]}`,
+	)
+	want := []MailRule{{
+		ID: "g0.mail0", Hosts: p.Mail[0].Hosts, Ports: []uint16{993}, Protocol: MailIMAP,
+		Credentials: []MailCredential{{Name: "MAIL_CASEY", Secret: SecretRef{Scheme: SecretOnePassword, Ref: "op://moot/mail-casey/password", OP: OPRef{Vault: "moot", Item: "mail-casey", Field: "password"}}}},
+	}, {
+		ID: "g1.mail0", Hosts: p.Mail[1].Hosts, Ports: []uint16{465}, Protocol: MailSMTP,
+		Credentials: []MailCredential{{Name: "MAIL_CASEY", Secret: SecretRef{Scheme: SecretLiteral, Ref: "pw"}}},
+	}}
+	if !reflect.DeepEqual(p.Mail, want) {
+		t.Fatalf("mail = %+v, want %+v", p.Mail, want)
+	}
+	if got := p.Mail[0].Credentials[0].Placeholder(); got != "TS_EGRESS_PLACEHOLDER_MAIL_CASEY" {
+		t.Fatalf("placeholder = %q", got)
 	}
 }
 
@@ -199,6 +230,12 @@ func TestDecide(t *testing.T) {
 	opened := mustParse(t, `{"private":{"block":false},"tcp":[{"cidrs":["10.0.0.0/8"],"ports":[22]}]}`)
 	globDeny := mustParse(t, `{"tcp":[{"cidrs":["0.0.0.0/0"],"ports":[80,443]}],"deny":{"hosts":["api-*.example.com"]}}`)
 	public := "140.82.112.3"
+	mail := mustParse(t,
+		`{"mail":[{"hosts":["imap.mail.test"],"ports":[993],"protocol":"imap","credentials":[{"name":"M","secret":"literal:x"}]},{"hosts":["smtp.mail.test"],"ports":[465],"protocol":"smtp","credentials":[{"name":"M","secret":"literal:x"}]}],"tls":[{"hosts":["*.mail.test"],"ports":[993]}],"dns":{"allow":"rules"}}`,
+		`{"mail":[{"hosts":["*.mail.test"],"ports":[993],"protocol":"imap","credentials":[{"name":"N","secret":"literal:y"}]}],"deny":{"hosts":["bad.mail.test"]}}`,
+	)
+	mailVsHTTP := mustParse(t, `{"mail":[{"hosts":["mx.test"],"ports":[993],"protocol":"imap","credentials":[{"name":"M","secret":"literal:x"}]}]}`, `{"http":[{"hosts":["*.test"],"ports":[993]}]}`)
+	mailVsMail := mustParse(t, `{"mail":[{"hosts":["mx.test"],"ports":[993],"protocol":"imap","credentials":[{"name":"M","secret":"literal:x"}]},{"hosts":["mx.test"],"ports":[993,465],"protocol":"smtp","credentials":[{"name":"M","secret":"literal:x"}]}]}`)
 
 	tests := []struct {
 		name string
@@ -228,6 +265,19 @@ func TestDecide(t *testing.T) {
 		{"udp rule is not tcp", alicePolicy, Flow{Proto: TCP, Dst: ap("162.159.200.1:123")}, Deny{ReasonNoRule}},
 		{"udp 443 to http host dropped", mustParse(t, file(t, "alice.json"), `{"udp":[{"cidrs":["0.0.0.0/0"],"ports":[443]}]}`), Flow{Proto: UDP, Dst: ap(public + ":443"), DstNames: []string{"api.github.com"}}, Deny{ReasonQUIC}},
 		{"udp 443 to tls host follows udp rules", mustParse(t, file(t, "alice.json"), `{"udp":[{"cidrs":["0.0.0.0/0"],"ports":[443]}]}`), Flow{Proto: UDP, Dst: ap(public + ":443"), DstNames: []string{"github.com"}}, Relay{Rule: "g1.udp0"}},
+
+		// Mail.
+		{"mail rule by sni", mail, Flow{Proto: TCP, Dst: ap(public + ":465"), SNI: "smtp.mail.test"}, Mail{Rules: []*MailRule{&mail.Mail[1]}, Name: "smtp.mail.test", Protocol: MailSMTP}},
+		{"mail carries every rule for host and port and beats tls", mail, Flow{Proto: TCP, Dst: ap(public + ":993"), SNI: "imap.mail.test"}, Mail{Rules: []*MailRule{&mail.Mail[0], &mail.Mail[2]}, Name: "imap.mail.test", Protocol: MailIMAP}},
+		{"mail port mismatch", mail, Flow{Proto: TCP, Dst: ap(public + ":587"), SNI: "smtp.mail.test"}, Deny{ReasonNoRule}},
+		{"mail needs sni, not a host header", mail, Flow{Proto: TCP, Dst: ap(public + ":465"), HTTPHost: "smtp.mail.test"}, Deny{ReasonNoRule}},
+		{"mail without sni", mail, Flow{Proto: TCP, Dst: ap(public + ":993"), DstNames: []string{"imap.mail.test"}}, Deny{ReasonNoRule}},
+		{"deny host beats mail", mail, Flow{Proto: TCP, Dst: ap(public + ":993"), SNI: "bad.mail.test"}, Deny{ReasonDenyHost}},
+		{"floor beats mail", mail, Flow{Proto: TCP, Dst: ap("127.0.0.1:993"), SNI: "imap.mail.test"}, Deny{ReasonFloor}},
+		{"mail and http on one host and port conflict", mailVsHTTP, Flow{Proto: TCP, Dst: ap(public + ":993"), SNI: "mx.test"}, Deny{ReasonRuleConflict}},
+		{"mail of two protocols on one host and port conflict", mailVsMail, Flow{Proto: TCP, Dst: ap(public + ":993"), SNI: "mx.test"}, Deny{ReasonRuleConflict}},
+		{"mail of one protocol elsewhere is no conflict", mailVsMail, Flow{Proto: TCP, Dst: ap(public + ":465"), SNI: "mx.test"}, Mail{Rules: []*MailRule{&mailVsMail.Mail[1]}, Name: "mx.test", Protocol: MailSMTP}},
+		{"dns covered by mail rule", mail, Flow{Proto: UDP, Dst: ap("10.0.0.1:53"), DNSQuestion: "smtp.mail.test"}, Relay{Rule: "dns"}},
 
 		// Union across grants.
 		{"union first grant", merged, Flow{Proto: TCP, Dst: ap(public + ":443"), SNI: "www.example.com"}, PassThrough{Rule: "g0.tls0", Name: "www.example.com"}},

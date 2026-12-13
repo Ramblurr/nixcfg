@@ -1,6 +1,9 @@
 package policy
 
-import "net/netip"
+import (
+	"net/netip"
+	"slices"
+)
 
 type Proto string
 
@@ -25,7 +28,7 @@ type Flow struct {
 	DstNames []string
 }
 
-// Verdict is one of Deny, PassThrough, Relay or Decrypt.
+// Verdict is one of Deny, PassThrough, Relay, Decrypt or Mail.
 type Verdict interface{ verdict() }
 
 // Deny drops the flow.
@@ -52,7 +55,17 @@ type Decrypt struct {
 	TLS   bool
 }
 
+// Mail hands an implicit-TLS flow to the mail login rewriter for Name.
+// Rules holds every mail rule for Name on the flow's port; they all speak
+// Protocol. The runtime denies it when it has no mail handler.
+type Mail struct {
+	Rules    []*MailRule
+	Name     string
+	Protocol MailProtocol
+}
+
 func (Deny) verdict()        {}
+func (Mail) verdict()        {}
 func (PassThrough) verdict() {}
 func (Relay) verdict()       {}
 func (Decrypt) verdict()     {}
@@ -70,6 +83,9 @@ const (
 	ReasonQUIC         Reason = "udp443-to-http-host"
 	ReasonDNSDisabled  Reason = "dns-disabled"
 	ReasonDNSUncovered Reason = "dns-not-covered"
+	// ReasonRuleConflict: an SNI and port match a mail rule and also an
+	// http rule or a mail rule of the other protocol.
+	ReasonRuleConflict Reason = "conflicting-rules"
 	// Runtime reasons, set outside Decide.
 	ReasonNoIdentity  Reason = "no-identity"
 	ReasonNoCaps      Reason = "no-caps"
@@ -140,6 +156,14 @@ func (f Floor) Decide(p *Policy, fl Flow) Verdict {
 	port := fl.Dst.Port()
 	switch fl.Proto {
 	case TCP:
+		if sni != "" {
+			if rs := p.mailRules(sni, port); len(rs) > 0 {
+				if len(p.httpRules(sni, port)) > 0 || slices.ContainsFunc(rs, func(r *MailRule) bool { return r.Protocol != rs[0].Protocol }) {
+					return Deny{ReasonRuleConflict}
+				}
+				return Mail{Rules: rs, Name: sni, Protocol: rs[0].Protocol}
+			}
+		}
 		if name := firstNonEmpty(sni, host); name != "" {
 			if rs := p.httpRules(name, port); len(rs) > 0 {
 				return Decrypt{Rules: rs, Name: name, TLS: name == sni}
