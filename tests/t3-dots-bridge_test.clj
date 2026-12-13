@@ -880,15 +880,39 @@
     (is (some? (hello! phone 0)))
     (close! phone)))
 
+(defn- start-error
+  "Start a second bridge on its own state, listening on the Unix socket at `path`. Return the message it
+  fails with, or stop it and return nil."
+  [path]
+  (let [config (assoc (bridge-config *env*) :state-dir (str (fs/path (:dir *env*) "other-state"))
+                      :listen {:socket (str path)} :agent-mcp {:port (free-port)})]
+    (try (bridge/stop! (bridge/start! config)) nil (catch Exception e (ex-message e)))))
+
 (deftest a-file-at-the-socket-path-stops-the-start
   (doseq [make! [#(spit (socket-path) "keep me") #(fs/create-dir (socket-path))]]
     (make!)
-    (let [config (assoc (bridge-config *env*) :state-dir (str (fs/path (:dir *env*) "other-state"))
-                        :listen {:socket (socket-path)} :agent-mcp {:port (free-port)})
-          error (try (bridge/start! config) nil (catch clojure.lang.ExceptionInfo e e))]
-      (is (re-find #"exists and is not a socket" (str (ex-message error))))
-      (is (or (fs/directory? (socket-path)) (= "keep me" (slurp (socket-path)))) "the file is left alone"))
+    (is (re-find #"exists and is not a socket" (str (start-error (socket-path)))))
+    (is (or (fs/directory? (socket-path)) (= "keep me" (slurp (socket-path)))) "the file is left alone")
     (fs/delete-tree (socket-path))))
+
+(deftest a-socket-directory-others-can-write-stops-the-start
+  (let [shared (fs/path (:dir *env*) "shared")
+        link (fs/path (:dir *env*) "link")]
+    (fs/create-dir shared {:posix-file-permissions "rwxrwx---"})
+    (fs/set-posix-file-permissions shared "rwxrwx---")
+    (fs/create-sym-link link (:dir *env*))
+    (doseq [[dir problem] [[shared #"writable by group or others.*chmod go-w"]
+                           [link #"is a symlink"]
+                           [(fs/path (:dir *env*) "missing") #"does not exist"]]]
+      (is (re-find problem (str (start-error (fs/path dir "phone.sock")))) (str dir))
+      (is (not (fs/exists? (fs/path dir "phone.sock") {:nofollow-links true}))))))
+
+(deftest a-socket-directory-another-user-owns-stops-the-start
+  ;; "/" stands in for a directory another user owns; when it is ours, as when the tests run as root,
+  ;; there is nothing to check.
+  (if (= (str (fs/owner "/")) (System/getProperty "user.name"))
+    (println "skipped: / is owned by the test user")
+    (is (re-find #"is owned by uid \d+, not this user" (str (start-error "/t3-dots-bridge-test.sock"))))))
 
 (defn- read-listen
   "Write the test config with `:listen` set to `listen`, or without it for `::omitted`, and return the

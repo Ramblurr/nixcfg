@@ -58,9 +58,12 @@ Use the socket when other users share the machine. A loopback port is open to
 every local user, and while the bridge is down another user can bind it and
 receive the phone's bearer. The socket file is created with mode 0600 and
 removed when the bridge stops; a stale socket left at the path is replaced,
-and any other file there stops the start. Put it in a directory owned by the
-bridge's user with mode 0700, and give the proxy access through that
-directory, for example by running the proxy as the same user. The bridge
+and any other file there stops the start. The socket's directory must be a
+real directory, not a symlink, owned by the bridge's user and not writable by
+group or others, or the bridge refuses to start: another user who can write
+there could take the path while the bridge is down. Mode 0700 suits it; give
+the proxy access through that directory, for example by running the proxy as
+the same user. The bridge
 binds the socket in a private directory beside the path, then renames it into
 place, so the parent directory must be writable by the bridge's user.
 

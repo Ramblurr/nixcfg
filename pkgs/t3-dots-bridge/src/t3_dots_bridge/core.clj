@@ -487,6 +487,25 @@
   (= 0140000 (bit-and 0170000 (Files/getAttribute (fs/path path) "unix:mode"
                                                   (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])))))
 
+(defn- check-socket-dir!
+  "Throw unless the directory holding the socket at `path` is a real directory this process's user owns
+  and no other user can write, so no one else can take the socket's name while the bridge is down."
+  [path]
+  (let [dir (fs/parent (fs/absolutize path))
+        attrs (try (Files/readAttributes dir "unix:mode,uid,isDirectory,isSymbolicLink"
+                                         (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+                   (catch java.nio.file.NoSuchFileException _ nil))
+        uid (Files/getAttribute (fs/path "/proc/self") "unix:uid" (into-array LinkOption []))
+        problem (cond
+                  (nil? attrs) "does not exist; create it, owned by this user with mode 0700"
+                  (get attrs "isSymbolicLink") "is a symlink; name the real directory"
+                  (not (get attrs "isDirectory")) "is not a directory"
+                  (not= uid (get attrs "uid")) (str "is owned by uid " (get attrs "uid") ", not this user (uid " uid
+                                                    "); use a directory this user owns")
+                  (pos? (bit-and 8r022 (get attrs "mode"))) (str "is writable by group or others; run chmod go-w " dir))]
+    (when problem
+      (throw (ex-info (str "Config :listen :socket " path ": directory " dir " " problem) {})))))
+
 (defn- serve-unix!
   "Run `handler` on a Unix socket at `path`, mode 0600, replacing a stale socket
   there. Return a stop function that also removes the socket file.
@@ -495,6 +514,7 @@
   0600, then renamed into place, so no other user can connect to it at any
   moment whatever the umask."
   [handler path opts]
+  (check-socket-dir! path)
   (when (and (fs/exists? path {:nofollow-links true}) (not (socket? path)))
     (throw (ex-info (str "Config :listen :socket " path " exists and is not a socket") {})))
   (let [private (fs/create-temp-dir {:dir (fs/parent (fs/absolutize path)) :prefix ".sock-"
