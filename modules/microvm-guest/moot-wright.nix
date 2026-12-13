@@ -106,6 +106,7 @@ let
     inherit (cfg.identity) matrixId;
     homeAssistant = cfg.homeAssistant.enable;
     configService = "moot-wright-config";
+    householdSwamp = false;
   };
   members = map (member: {
     inherit (member)
@@ -117,6 +118,7 @@ let
     matrixId = "@${member.name}:moot.land";
     homeAssistant = false;
     configService = "moot-wright-config-${member.name}";
+    householdSwamp = true;
   }) cfg.members;
   wrights = [ base ] ++ members;
 
@@ -145,6 +147,7 @@ let
         // caEnv
         // lib.genAttrs cfg.credentials (n: "TS_EGRESS_PLACEHOLDER_${n}")
         // lib.optionalAttrs user.homeAssistant { HASS_SERVER = fronts.ha; }
+        // lib.optionalAttrs user.householdSwamp { SWAMP_SERVE_URL = fronts.swamp; }
         // {
           NODE_USE_ENV_PROXY = "1";
           XDG_RUNTIME_DIR = "/run/user/${toString uid}";
@@ -338,6 +341,7 @@ let
           group = name;
           createHome = true;
           linger = true;
+          packages = lib.optional user.householdSwamp agents.swamp;
         };
       };
       systemd.tmpfiles.rules = [ "d ${home} 0700 ${name} ${name} -" ];
@@ -374,11 +378,14 @@ let
             "network-online.target"
             "user@${toString uid}.service"
           ];
-          path = providers ++ [
-            t3
-            pkgs.git
-            pkgs.bash
-          ];
+          path =
+            providers
+            ++ [
+              t3
+              pkgs.git
+              pkgs.bash
+            ]
+            ++ lib.optional user.householdSwamp agents.swamp;
           environment = env // {
             HOME = home;
           };
