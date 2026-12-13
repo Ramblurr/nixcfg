@@ -105,6 +105,7 @@ let
   activate = pkgs.writeShellScript "${unit}-activate" ''
     set -euo pipefail
     ${holdLock}
+    install -d -m 0750 -o root -g ${unit} ${releasesDir}
     if [[ ! $1 =~ ^([0-9a-f]{40})-([0-9a-f]{40})$ ]]; then
       echo "Start ${unit}-activate@<household commit>-<swamp-extensions commit>, both full IDs." >&2
       exit 1
@@ -298,14 +299,11 @@ in
     syncDir
     {
       directory = releasesDir;
-      user = "root";
-      group = unit;
       mode = "0750";
     }
   ];
   systemd.tmpfiles.rules = [
     "d ${secretsDir} 0700 root root -"
-    "d ${releasesDir} 0750 root ${unit} -"
     "f ${lock} 0644 root root -"
   ];
 
