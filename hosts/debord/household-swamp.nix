@@ -128,7 +128,9 @@ let
     }
 
     refuse_symlinks() {
-      if [ -n "$(find "$new" -type l -print -quit)" ]; then
+      local links
+      links=$(find "$new" -type l -print -quit)
+      if [ -n "$links" ]; then
         echo "The pair holds a symlink; refusing it:" >&2
         find "$new" -type l >&2
         exit 1
