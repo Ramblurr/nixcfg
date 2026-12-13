@@ -201,8 +201,12 @@ in
         );
         site = ''
           @encoded expression `{http.request.uri}.matches('(?i)%2e|%2f|%5c|\\.\\.')`
+          @origin header Origin *
 
           handle @encoded {
+            respond 403
+          }
+          handle @origin {
             respond 403
           }
           ${lib.concatMapStrings (member: ''
@@ -215,7 +219,6 @@ in
                 header_up Host {upstream_hostport}
                 header_up Authorization "Bearer {file.${creds."token-${member.id}"}}"
                 header_up -Cookie
-                header_up -Origin
                 header_up -X-Forwarded-For
                 header_up -X-Forwarded-Proto
                 header_up -X-Forwarded-Host

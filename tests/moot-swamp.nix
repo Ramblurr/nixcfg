@@ -133,9 +133,10 @@ pkgs.testers.runNixOSTest {
     as_front = "runuser -u moot-lan --"
     responses = []
 
-    def call(want, node_user, args):
+    def call(want, node_user, args, origin=None):
         user = f"-H 'Tailscale-Node-User: {node_user}'" if node_user is not None else ""
-        out = debord.succeed(f"{as_front} curl -s -D - -o /tmp/body --unix-socket {sock} -w '\\n%{{http_code}}' -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' -H 'Origin: https://evil.example' {user} {args}")
+        extra = f"-H 'Origin: {origin}'" if origin is not None else ""
+        out = debord.succeed(f"{as_front} curl -s -D - -o /tmp/body --unix-socket {sock} -w '\\n%{{http_code}}' -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' {user} {extra} {args}")
         headers, code = out.rsplit("\n", 1)
         body = debord.succeed("cat /tmp/body")
         responses.append(headers + body)
@@ -198,6 +199,13 @@ pkgs.testers.runNixOSTest {
         ]:
             call(403, "wright-casey", args)
         debord.fail(f"echo ping | {as_front} websocat -1 --ws-c-uri=ws://moot-swamp/ - ws-c:unix:{sock}")
+        assert len(recorded()) == before, recorded()[before:]
+
+    with subtest("a request that carries an Origin is a browser's and is refused"):
+        before = len(recorded())
+        for origin in ["https://evil.example", "http://127.0.0.1:3414", "null"]:
+            call(403, "wright-casey", f"'{front}/api/v1/health'", origin=origin)
+        debord.fail(f"echo ping | {as_front} websocat -1 --ws-c-uri=ws://moot-swamp/ -H='Tailscale-Node-User: wright-casey' -H='Origin: https://evil.example' - ws-c:unix:{sock}")
         assert len(recorded()) == before, recorded()[before:]
 
     with subtest("the tokens appear in no response, log or store path"):
