@@ -171,7 +171,17 @@ in
       HINDSIGHT_API_WORKER_MAX_SLOTS = "4";
       HINDSIGHT_API_ENABLE_KB = "false";
     };
-    banks.main.config = import ./hindsight-main-bank.nix { inherit lib; };
+    banks = {
+      main.config = import ./hindsight-main-bank.nix { inherit lib; };
+    }
+    // lib.listToAttrs (
+      map (
+        member:
+        lib.nameValuePair "mycroft-${member.id}" {
+          config = import ./hindsight-mycroft-bank.nix { inherit lib member; };
+        }
+      ) (import ../../config/moot-members.nix).homestead
+    );
   };
   home.nix-lan-cache.enable = true;
   myhm = _: {
