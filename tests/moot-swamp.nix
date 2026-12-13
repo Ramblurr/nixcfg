@@ -54,6 +54,14 @@ let
 
     ThreadingHTTPServer(("127.0.0.1", 3414), Recorder).serve_forever()
   '';
+  probe = pkgs.writeShellScript "household-swamp-probe" ''
+    set -eu
+    repo=$(readlink -f /var/lib/household-swamp-releases/current)/household
+    touch "$repo/.swamp/probe"
+    if touch "$repo/README.md" 2>/dev/null; then exit 1; fi
+    test -f "$repo/../swamp-extensions/README.md"
+    echo "$repo" > /var/lib/household-swamp/probe-repo
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "moot-swamp";
@@ -74,9 +82,14 @@ pkgs.testers.runNixOSTest {
       config = {
         environment.systemPackages = [
           pkgs.curl
+          pkgs.git
           pkgs.python3
           pkgs.websocat
         ];
+        programs.git = {
+          enable = true;
+          config.url."file:///srv/git/".insteadOf = "https://git.example.test/sc/";
+        };
         modules.services.onepassword-systemd-credentials = {
           enable = true;
           connectHosts = [ "https://127.0.0.1:9443" ];
@@ -84,7 +97,6 @@ pkgs.testers.runNixOSTest {
         repo.secrets.global.domain.home = "example.test";
         site.net.mgmt.hosts4.onepassword-connect = [ "127.0.0.1" ];
         systemd.services = {
-          household-swamp.wantedBy = lib.mkForce [ ];
           moot-lan-swamp.wantedBy = lib.mkForce [ ];
           moot-swamp-proxy = {
             wantedBy = lib.mkForce [ ];
@@ -92,6 +104,17 @@ pkgs.testers.runNixOSTest {
               map (member: "token-${member.id}:${secrets}/token-${member.id}") members
             );
           };
+          household-swamp.serviceConfig = {
+            ExecStartPre = probe;
+            Restart = lib.mkForce "no";
+            LoadCredential = lib.mkForce [
+              "op-connect-token:${secrets}/op-connect-token"
+              "swamp-api-key:${secrets}/swamp-api-key"
+            ];
+          };
+          household-swamp-sync.serviceConfig.LoadCredential = lib.mkForce [
+            "forgejo-token:${secrets}/forgejo-token"
+          ];
         };
         assertions =
           let
@@ -120,6 +143,13 @@ pkgs.testers.runNixOSTest {
                 };
               message = "the server holds no member token and no Forgejo token";
             }
+            {
+              assertion =
+                consumers.household-swamp-sync == {
+                  forgejo-token = "op://home-ops-prod/household-swamp/forgejo-token";
+                };
+              message = "only the sync unit holds the Forgejo token";
+            }
           ];
       };
     };
@@ -137,7 +167,7 @@ pkgs.testers.runNixOSTest {
     def call(want, node_user, args, origin=None):
         user = f"-H 'Tailscale-Node-User: {node_user}'" if node_user is not None else ""
         extra = f"-H 'Origin: {origin}'" if origin is not None else ""
-        out = debord.succeed(f"{as_front} curl -s -D - -o /tmp/body --unix-socket {sock} -w '\\n%{{http_code}}' -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' {user} {extra} {args}")
+        out = debord.succeed(f"{as_front} curl -s -D - -o /tmp/body -w '\\n%{{http_code}}' --unix-socket {sock} -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' {user} {extra} {args}")
         headers, code = out.rsplit("\n", 1)
         body = debord.succeed("cat /tmp/body")
         responses.append(headers + body)
@@ -209,6 +239,12 @@ pkgs.testers.runNixOSTest {
         debord.fail(f"echo ping | {as_front} websocat -1 --ws-c-uri=ws://moot-swamp/ -H='Tailscale-Node-User: wright-casey' -H='Origin: https://evil.example' - ws-c:unix:{sock}")
         assert len(recorded()) == before, recorded()[before:]
 
+    with subtest("no local process but the fronts' ts-plug can reach the proxy, so none can forge a node user"):
+        for user in ["nobody", "household-swamp", "household-swamp-sync"]:
+            debord.fail(f"runuser -u {user} -- curl -s --unix-socket {sock} -H 'Tailscale-Node-User: wright-casey' {front}/api/v1/health")
+        listening = debord.succeed("ss -Hltn | awk '{print $4}'").split()
+        assert not any(a.endswith(":3415") for a in listening), listening
+
     with subtest("the tokens appear in no response, log or store path"):
         for r in responses:
             for token in tokens.values():
@@ -219,7 +255,7 @@ pkgs.testers.runNixOSTest {
         for token in tokens.values():
             assert token not in journal, journal
 
-    with subtest("the front is the moot-swamp node and names only the member nodes"):
+    with subtest("the front is the moot-swamp node, reaches the proxy's socket and names only the member nodes"):
         start = debord.succeed("systemctl show -P ExecStart moot-lan-swamp").split("path=")[1].split(" ")[0]
         script = debord.succeed(f"cat {start}")
         for want in [
@@ -230,17 +266,72 @@ pkgs.testers.runNixOSTest {
         ]:
             assert want in script, script
 
-    with subtest("the server runs token auth with the strict grant flags on loopback, and needs its checkouts first"):
-        start = debord.succeed("systemctl show -P ExecStart household-swamp")
+    with subtest("the server runs token auth with the strict grant flags on loopback, and waits for a pair"):
+        start = debord.succeed("systemctl show -P ExecStart household-swamp").split("path=")[1].split(" ")[0]
+        script = debord.succeed(f"cat {start}")
         for want in [
-            " serve --repo-dir /var/lib/household-swamp/household ",
-            " --host 127.0.0.1 --port 3414 --auth-mode token ",
-            " --approve-requires-explicit-grant --tag-requires-explicit-grant --steps-require-explicit-grant ",
+            " serve --host 127.0.0.1 --port 3414 --auth-mode token --admins user:casey ",
+            " --approve-requires-explicit-grant --tag-requires-explicit-grant --steps-require-explicit-grant --shutdown-drain-timeout 5m ",
+            '--repo-dir "$repo"',
         ]:
-            assert want in start, start
-        assert debord.succeed("systemctl show -P WantedBy household-swamp-sync").strip() == "", "sync must not start by itself"
+            assert want in script, script
+        for unit in ["household-swamp-sync", "household-swamp-activate"]:
+            assert debord.succeed(f"systemctl show -P WantedBy {unit}").strip() == "", f"{unit} must not start by itself"
         debord.fail("systemctl list-unit-files | grep household-swamp-sync.timer")
         debord.succeed("systemctl start household-swamp")
         debord.fail("systemctl is-active household-swamp")
+        debord.fail("test -e /var/lib/household-swamp/probe-repo")
+
+    def commit(repo, message):
+        debord.succeed(f"git -C /srv/work/{repo} commit -q --allow-empty -m '{message}' && git -C /srv/work/{repo} push -q origin main")
+        return debord.succeed(f"git -C /srv/work/{repo} rev-parse HEAD").strip()
+
+    with subtest("sync stages main of both repos as one pair, as its own user"):
+        debord.succeed("printf %s forgejo-secret > ${secrets}/forgejo-token")
+        for f in ["op-connect-token", "swamp-api-key"]:
+            debord.succeed(f"printf %s x > ${secrets}/{f}")
+        for repo in ["household", "swamp-extensions"]:
+            debord.succeed(
+                f"git init -q --bare -b main /srv/git/{repo}.git",
+                f"git init -q -b main /srv/work/{repo}",
+                f"git -C /srv/work/{repo} remote add origin /srv/git/{repo}.git",
+                f"echo {repo} > /srv/work/{repo}/README.md",
+                f"git -C /srv/work/{repo} add README.md",
+                f"git -C /srv/work/{repo} -c user.name=t -c user.email=t@t commit -q -m 'first {repo}'",
+                f"git -C /srv/work/{repo} push -q origin main",
+            )
+        debord.succeed("git config --global user.name t && git config --global user.email t@t && git config --global --add safe.directory '*'")
+        debord.succeed("chown -R household-swamp-sync /srv/git")
+        debord.succeed("systemctl start household-swamp-sync")
+        out = debord.succeed("journalctl -u household-swamp-sync --no-pager -o cat")
+        assert "household: none -> " in out and "swamp-extensions: none -> " in out, out
+        assert "forgejo-secret" not in out, out
+        assert debord.succeed("stat -c %U /var/lib/household-swamp-sync/staged/household/README.md").strip() == "household-swamp-sync"
+        debord.fail("test -e /var/lib/household-swamp-releases/current")
+
+    with subtest("activation moves the staged pair out of the sync user's reach and starts the server on it"):
+        debord.succeed("systemctl start household-swamp-activate")
+        debord.fail("test -e /var/lib/household-swamp-sync/staged")
+        release = debord.succeed("readlink -f /var/lib/household-swamp-releases/current").strip()
+        assert debord.succeed("cat /var/lib/household-swamp/probe-repo").strip() == f"{release}/household"
+        debord.succeed("test -f /var/lib/household-swamp/repo-swamp/probe")
+        debord.fail(f"test -e {release}/household/.swamp/probe")
+        assert debord.succeed(f"stat -c '%U:%G %a' {release}/household/README.md").strip() == "root:household-swamp 640"
+        debord.fail(f"runuser -u household-swamp-sync -- touch {release}/household/README.md")
+        debord.fail(f"runuser -u household-swamp -- touch {release}/household/README.md")
+        debord.fail(f"runuser -u nobody -- cat {release}/household/README.md")
+        first = release
+
+    with subtest("a later sync prints the commits it brings in and leaves the running pair alone"):
+        rev = commit("household", "second household commit")
+        debord.succeed("systemctl start household-swamp-sync")
+        out = debord.succeed("journalctl -u household-swamp-sync --no-pager -o cat")
+        assert "second household commit" in out, out
+        assert debord.succeed("readlink -f /var/lib/household-swamp-releases/current").strip() == first
+        debord.succeed("systemctl start household-swamp-activate")
+        release = debord.succeed("readlink -f /var/lib/household-swamp-releases/current").strip()
+        assert release != first and release.split("/")[-1].startswith(rev[:12]), release
+        assert f"household {rev}" in debord.succeed(f"cat {release}/revisions")
+        assert debord.succeed("cat /var/lib/household-swamp/probe-repo").strip() == f"{release}/household"
   '';
 }
