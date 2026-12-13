@@ -51,57 +51,85 @@ let
     SWAMP_NO_UPDATE_CHECK = "1";
   };
 
+  lock = "/run/${unit}-pair.lock";
+  holdLock = ''
+    exec 9<${lock}
+    if ! flock --nonblock 9; then
+      echo "A household swamp sync or activation is running; start this again when it ends." >&2
+      exit 1
+    fi
+  '';
+
   sync = pkgs.writeShellScript syncUnit ''
     set -euo pipefail
+    ${holdLock}
     GIT_CONFIG_VALUE_0="Authorization: token $(< "$CREDENTIALS_DIRECTORY/forgejo-token")"
     export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0
     cd ${syncDir}
-    revs=""
+    pair=""
     for repo in ${lib.escapeShellArgs repos}; do
       [ -d "clones/$repo.git" ] || git clone --quiet --bare ${forge}/"$repo".git "clones/$repo.git"
       git -C "clones/$repo.git" fetch --quiet origin +main:main
-      revs="$revs $repo:$(git -C "clones/$repo.git" rev-parse main)"
-    done
-    rm -rf staged.new
-    mkdir staged.new
-    for pair in $revs; do
-      repo=''${pair%%:*} rev=''${pair#*:}
-      mkdir "staged.new/$repo"
-      git -C "clones/$repo.git" archive "$rev" | tar -x -C "staged.new/$repo"
-      echo "$repo $rev" >> staged.new/revisions
+      rev=$(git -C "clones/$repo.git" rev-parse main)
+      pair=''${pair:+$pair-}$rev
       active=$(awk -v r="$repo" '$1 == r { print $2 }' ${current}/revisions 2>/dev/null || true)
       echo "$repo: ''${active:-none} -> $rev"
       if [ -n "$active" ]; then
         git -C "clones/$repo.git" log --oneline "$active..$rev"
       fi
     done
-    mkdir staged.new/household/.swamp
-    rm -rf staged
-    mv staged.new staged
-    echo "Staged. Review the commits above, then: systemctl start ${unit}-activate"
+    echo "Review the commits above, then: systemctl start ${unit}-activate@$pair"
   '';
 
+  uploadPack = lib.escapeShellArg "${lib.getExe' pkgs.util-linux "setpriv"} --reuid=${syncUnit} --regid=${syncUnit} --clear-groups ${lib.getExe' pkgs.git "git-upload-pack"}";
+
   activate = pkgs.writeShellScript "${unit}-activate" ''
-    set -eu
-    staged=${syncDir}/staged
-    if [ ! -f "$staged/revisions" ]; then
-      echo "Nothing staged: run systemctl start ${syncUnit} first." >&2
+    set -euo pipefail
+    ${holdLock}
+    if [[ ! $1 =~ ^([0-9a-f]{40})-([0-9a-f]{40})$ ]]; then
+      echo "Start ${unit}-activate@<household commit>-<swamp-extensions commit>, both full IDs." >&2
       exit 1
     fi
-    id=$(awk '{ printf "%s%s", sep, substr($2, 1, 12); sep = "-" }' "$staged/revisions")
-    case "$id" in
-      *[!0-9a-f-]* | "") echo "Bad revisions in $staged/revisions" >&2; exit 1 ;;
-    esac
-    if [ ! -e "${releasesDir}/$id" ]; then
-      rm -rf ${releasesDir}/.new
-      cp -R "$staged" ${releasesDir}/.new
-      chown -R root:${unit} ${releasesDir}/.new
-      chmod -R u=rwX,g=rX,o= ${releasesDir}/.new
-      mv -T ${releasesDir}/.new "${releasesDir}/$id"
+    household=''${BASH_REMATCH[1]} extensions=''${BASH_REMATCH[2]}
+    release=${releasesDir}/''${household:0:12}-''${extensions:0:12}
+    new=${releasesDir}/.new
+
+    snapshot() {
+      local repo=$1 rev=$2 git=$new/git/$1.git
+      git init --quiet --bare "$git"
+      git -C "$git" -c transfer.fsckObjects=true fetch --quiet --no-tags \
+        --upload-pack=${uploadPack} ${syncDir}/clones/"$repo".git +main:main
+      if ! git -C "$git" merge-base --is-ancestor "$rev" main 2>/dev/null; then
+        echo "$repo $rev is not on the main the last sync fetched." >&2
+        exit 1
+      fi
+      mkdir "$new/$repo"
+      git -C "$git" archive "$rev" | tar -x -C "$new/$repo"
+      echo "$repo $rev" >> "$new/revisions"
+    }
+
+    if [ ! -e "$release" ]; then
+      rm -rf "$new"
+      mkdir -m 0700 "$new"
+      snapshot household "$household"
+      snapshot swamp-extensions "$extensions"
+      rm -rf "$new/git"
+      if [ -n "$(find "$new" -type l -print -quit)" ]; then
+        echo "The pair holds a symlink; refusing it:" >&2
+        find "$new" -type l >&2
+        exit 1
+      fi
+      mkdir "$new/household/.swamp"
+      chown -R root:${unit} "$new"
+      chmod -R u=rwX,g=rX,o= "$new"
+      mv -T "$new" "$release"
     fi
-    rm -rf "$staged"
+    if [ "$(< "$release/revisions")" != "$(printf 'household %s\nswamp-extensions %s' "$household" "$extensions")" ]; then
+      echo "$release holds other commits than the ones asked for." >&2
+      exit 1
+    fi
     systemctl stop ${unit}.service
-    ln -sfn "$id" ${current}.new
+    ln -sfn "''${release##*/}" ${current}.new
     mv -T ${current}.new ${current}
     systemctl start ${unit}.service
     cat ${current}/revisions
@@ -206,7 +234,10 @@ in
       mode = "0750";
     }
   ];
-  systemd.tmpfiles.rules = [ "d ${releasesDir} 0750 root ${unit} -" ];
+  systemd.tmpfiles.rules = [
+    "d ${releasesDir} 0750 root ${unit} -"
+    "f ${lock} 0644 root root -"
+  ];
 
   modules.services.onepassword-systemd-credentials.consumers = {
     ${unit}.swamp-api-key = "op://home-ops-prod/${unit}/swamp-api-key";
@@ -252,10 +283,9 @@ in
     description = "Stage main of both household swamp repos as one pair";
     path = [
       pkgs.git
-      pkgs.gnutar
       pkgs.gawk
+      pkgs.util-linux
     ];
-    conflicts = [ "${unit}-activate.service" ];
     serviceConfig = {
       Type = "oneshot";
       ExecStart = sync;
@@ -267,15 +297,18 @@ in
     // hardening;
   };
 
-  systemd.services."${unit}-activate" = {
-    description = "Switch the household swamp server to the staged pair";
+  systemd.services."${unit}-activate@" = {
+    description = "Switch the household swamp server to the pair %i";
     path = [
-      pkgs.gawk
+      pkgs.git
+      pkgs.gnutar
+      pkgs.util-linux
       config.systemd.package
     ];
+    environment.HOME = "/var/empty";
     serviceConfig = {
       Type = "oneshot";
-      ExecStart = activate;
+      ExecStart = "${activate} %i";
     };
   };
 
