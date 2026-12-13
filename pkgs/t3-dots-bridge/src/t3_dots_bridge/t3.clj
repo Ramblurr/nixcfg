@@ -434,17 +434,36 @@
        (catch clojure.lang.ExceptionInfo e
          (when-not (:refused (ex-data e)) (throw e)))))
 
+(defn- has-attachment?
+  "Whether T3 still has attachment `id`, asked as T3's mobile app asks before it
+  reuses an upload. T3 refusing the question counts as no."
+  [c id]
+  (try (rpc! c "assets.createUrl" {:resource {:_tag "attachment" :attachmentId id}})
+       true
+       (catch clojure.lang.ExceptionInfo e
+         (if (:refused (ex-data e)) false (throw e)))))
+
+(defn attach!
+  "Return T3's attachment for `file`, a map of `:name`, `:mime` and the `:path`
+  of the bytes: `known`, an attachment this returned for the same file before,
+  while T3 still has it, else a new upload of the file. T3 drops an upload
+  unclaimed for a day, and moves it into the thread when a message claims it.
+  Throw ex-info, with `:refused true` when T3 refused the file."
+  [c file known]
+  (if (and known (has-attachment? c (:id known)))
+    known
+    (upload! c file)))
+
 (defn send-message!
-  "Send a user message to thread `thread-id`: `text` and `files` (maps of
-  `:name`, `:mime` and the `:path` of the bytes). `id` becomes the message's id in T3, so the
-  message comes back from [[subscribe!]] under it; a repeated `id` sends once.
-  An archived thread is unarchived first, as T3's own apps only send to live
-  threads; the bridge decides once T3 has caught the thread up, so an archive
-  made while T3 was away counts. Throw ex-info, with `:refused true` when T3
-  refused the message rather than could not be reached."
-  [c thread-id {:keys [id text files]}]
-  (let [attachments (mapv #(upload! c %) files)
-        {:keys [subs]} (await! c "message.dispatch" (+ (now) request-timeout-ms)
+  "Send a user message to thread `thread-id`: `text` and `attachments`, values
+  of [[attach!]]. `id` becomes the message's id in T3, so the message comes
+  back from [[subscribe!]] under it; a repeated `id` sends once. An archived
+  thread is unarchived first, as T3's own apps only send to live threads; the
+  bridge decides once T3 has caught the thread up, so an archive made while T3
+  was away counts. Throw ex-info, with `:refused true` when T3 refused the
+  message rather than could not be reached."
+  [c thread-id {:keys [id text attachments]}]
+  (let [{:keys [subs]} (await! c "message.dispatch" (+ (now) request-timeout-ms)
                                #(and (:socket %) (contains? (:synced %) thread-id)))]
     (when (get-in subs [thread-id :model :archived?])
       (unarchive! c thread-id id))

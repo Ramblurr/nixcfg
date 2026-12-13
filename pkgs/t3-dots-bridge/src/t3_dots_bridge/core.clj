@@ -362,13 +362,23 @@
       (do (store/transaction store #(do (store/outbox-done! store n) (if e (refused e) (taken))))
           true))))
 
+(defn- attach!
+  "Return T3's attachment for the file of phone event `event`. Keep it with the
+  event's upload, so that sending the event again does not upload it again."
+  [{:keys [store t3]} {:keys [upload_id] :as event}]
+  (let [upload (some->> upload_id (store/upload store))
+        attachment (t3/attach! t3 (attachment store event) (:t3 upload))]
+    (when (and upload (not= attachment (:t3 upload)))
+      (store/upload-t3! store upload_id attachment))
+    attachment))
+
 (defn- send-event!
   "Send phone event `event`, outbox entry `n`, to T3 as a message under the event's id."
-  [{:keys [store t3 config] :as bridge} chat n {:keys [id text] :as event}]
+  [{:keys [t3 config] :as bridge} chat n {:keys [id text] :as event}]
   (hand-over! bridge chat n
               #(t3/send-message! t3 (thread-of config chat)
                                  {:id id :text text
-                                  :files (if (dots/blob-name event) [(attachment store event)] [])})
+                                  :attachments (if (dots/blob-name event) [(attach! bridge event)] [])})
               ;; The thread can show T3 has it, even read, before T3's reply comes.
               #(set-delivery! bridge id #{"sent"} "delivered")
               #(notice! bridge chat (str "T3 refused the message: " (ex-message %)))))

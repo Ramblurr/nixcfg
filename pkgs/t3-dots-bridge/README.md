@@ -182,6 +182,11 @@ A PUT is safe to repeat, so after a restart the phone can PUT again, or ask
 with HEAD first. The bridge keeps an upload for good: it is the stored copy of
 the message's file.
 
+The bridge uploads the file to T3 when it sends the message, and keeps T3's
+attachment id with the upload. When it has to send the message again, because
+T3 did not answer, it reuses that attachment while T3 still has it, and
+uploads the file again only when T3 no longer does.
+
 The limit is T3's: 50 MiB for any file (`PROVIDER_SEND_TURN_MAX_FILE_BYTES`).
 T3 takes a GIF, JPEG, PNG or WebP image of up to 10 MiB as an image the agent
 sees; the bridge sends a larger image, or any other file, as a file. The HTTP

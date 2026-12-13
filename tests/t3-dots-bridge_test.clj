@@ -754,6 +754,31 @@
         (is (= 1 (count (message-dispatches)))))
       (close! phone))))
 
+(deftest a-retried-dispatch-reuses-the-file-t3-already-has
+  (with-redefs [t3/request-timeout-ms 1000]
+    (let [state (:state *env*)
+          phone (connect!)]
+      (hello! phone 0)
+      (put-upload! "u1" (.getBytes "kept" "UTF-8"))
+      (swap! state assoc :withhold-dispatch-replies 1)
+      (send-frame! phone {:type "file" :client_id "f1" :upload_id "u1" :name "a.txt" :mime "text/plain"})
+      (await-frame phone (typed "ack"))
+      (is (eventually #(= 2 (count (message-dispatches)))) "the bridge sends again when T3 does not answer")
+      (is (= 1 (count (:uploads (t3-state)))) "T3 got the file once")
+      (is (apply = (map #(mapv :id (:attachments %)) (message-dispatches))))
+      (testing "a file T3 no longer has is uploaded again"
+        (put-upload! "u2" (.getBytes "swept" "UTF-8"))
+        (swap! state assoc :withhold-dispatch-replies 1)
+        (send-frame! phone {:type "file" :client_id "f2" :upload_id "u2" :name "b.txt" :mime "text/plain"})
+        (await-frame phone (typed "ack"))
+        (is (eventually #(= 3 (count (message-dispatches)))))
+        (swap! state assoc :uploads {})
+        (is (eventually #(= 4 (count (message-dispatches)))))
+        (is (= 1 (count (:uploads (t3-state)))))
+        (is (= (:id (first (:attachments (last (message-dispatches)))))
+               (key (first (:uploads (t3-state)))))))
+      (close! phone))))
+
 (def ^:private color-and-size
   [{:id "color" :header "Color" :question "Which color?"
     :options [{:label "Red" :description "" :value "red"} {:label "Blue" :description ""}]}

@@ -223,3 +223,8 @@
                              [:created (upload store id)])))))
       (finally (fs/delete-if-exists part)))))
 
+(defn upload-t3!
+  "Keep `attachment`, T3's attachment for the bytes of upload `id`."
+  [{:keys [db lock]} id attachment]
+  (locking lock
+    (sqlite/execute! db ["UPDATE uploads SET t3 = ? WHERE id = ?" (json/generate-string attachment) id])))
