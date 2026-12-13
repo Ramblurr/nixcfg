@@ -114,6 +114,7 @@ let
       exec <<< "$input"
     '';
   };
+  hindsightHookName = harness: script: "hindsight-${harness}-${script}";
   hindsightHooks =
     harness:
     lib.mapAttrs
@@ -122,7 +123,7 @@ let
           hooks = [
             {
               type = "command";
-              command = "${pkgs.writeShellScript "hindsight-${harness}-${hook.script}" ''
+              command = "${pkgs.writeShellScript (hindsightHookName harness hook.script) ''
                 case "$(${lib.getExe' pkgs.coreutils "id"} -un)" in
                   ${lib.concatMapStringsSep "|" (user: user.name) members}) ;;
                   *) exit 0 ;;
@@ -376,7 +377,18 @@ let
         ${mergeJson "${dirs.claude}/settings.json" {
           managed =
             claudeSettings // lib.optionalAttrs (user.bank != null) { hooks = hindsightHooks "claude"; };
-          filter = "del(.env.ANTHROPIC_AUTH_TOKEN, .env.ANTHROPIC_API_KEY)";
+          filter =
+            "del(.env.ANTHROPIC_AUTH_TOKEN, .env.ANTHROPIC_API_KEY)"
+            + lib.optionalString (user.bank != null) ''
+              | .hooks = reduce ($managed[0].hooks | to_entries[]) as $event (
+                  ($user.hooks // {})
+                  | map_values(map(select(
+                      any(.hooks[]?; (.command // "") | test("^${builtins.storeDir}/[^/]+-${hindsightHookName "claude" "[a-z-]+"}$"))
+                      | not
+                    )));
+                  .[$event.key] += $event.value
+                )
+            '';
         }}
         ${mergeJson "${dirs.claude}/.claude.json" { managed = claudeState; }}
         ${mergeToml "${dirs.codex}/config.toml" codexSettings}
