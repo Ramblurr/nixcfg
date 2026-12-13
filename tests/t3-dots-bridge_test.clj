@@ -1097,18 +1097,18 @@
     (close! phone)
     (close! tablet)))
 
+(defn- activity-is [state] #(= {:type "activity" :chat "owner" :state state} %))
+
 (deftest stop-interrupts-and-activity-follows-the-run
   (let [phone (connect!)]
     (hello! phone 0)
     (run-is! (:state *env*) "running")
-    (is (= "thinking" (:state (await-frame phone (typed "activity")))))
+    (is (some? (await-frame phone (activity-is "thinking"))))
     (send-frame! phone {:type "stop" :chat "owner"})
     (is (eventually #(= ["run-live"] (:interrupted (t3-state)))))
     (run-is! (:state *env*) "completed")
-    (is (= "idle" (:state (await-frame phone (typed "activity")))))
+    (is (some? (await-frame phone (activity-is "idle"))))
     (close! phone)))
-
-(defn- activity-is [state] #(= {:type "activity" :chat "owner" :state state} %))
 
 (deftest a-tool-call-shows-working-until-the-agent-goes-back-to-thinking
   (let [state (:state *env*)
@@ -1154,10 +1154,11 @@
 (def ^:private receipt? (comp #{"delivered" "read"} :type))
 
 (defn- send-while-run-is!
-  "Set the live run to `status`, send `text` from `phone` and return its ack."
+  "Set the live run to `status`, a status of a run under way, wait until `phone` sees
+  the agent thinking, then send `text` from `phone` and return its ack."
   [phone status text]
   (run-is! (:state *env*) status)
-  (await-frame phone (typed "activity"))
+  (await-frame phone (activity-is "thinking"))
   (send-frame! phone {:type "message" :client_id (str "c-" text) :text text})
   (await-frame phone (typed "ack")))
 
@@ -1168,7 +1169,7 @@
         phone (connect!)]
     (hello! phone 0)
     (run-is! state "running")
-    (await-frame phone (typed "activity"))
+    (await-frame phone (activity-is "thinking"))
     ;; The worker waits for T3 to take this steer until Stop and the message after it are both in.
     (swap! state assoc :hold-dispatch-replies? true)
     (send-frame! phone {:type "message" :client_id "c0" :text "and also"})
@@ -1201,7 +1202,7 @@
         phone (connect!)]
     (hello! phone 0)
     (run-is! state "running")
-    (await-frame phone (typed "activity"))
+    (await-frame phone (activity-is "thinking"))
     (swap! state assoc :down? true)
     (drop-sockets! state)
     (is (eventually #(empty? (:channels (t3-state)))))
@@ -1221,7 +1222,7 @@
         phone (connect!)]
     (hello! phone 0)
     (run-is! state "running")
-    (await-frame phone (typed "activity"))
+    (await-frame phone (activity-is "thinking"))
     (swap! state assoc :withhold-stop-replies? true)
     (send-frame! phone {:type "stop" :chat "owner"})
     (is (eventually #(= 1 (count (stop-commands)))))
@@ -1391,7 +1392,7 @@
     (let [phone (connect!)]
       (hello! phone 0)
       (run-is! (:state *env*) "running")
-      (await-frame phone (typed "activity"))
+      (await-frame phone (activity-is "thinking"))
       (swap! (:state *env*) assoc :withhold-stop-replies? true)
       (send-frame! phone {:type "stop" :chat "owner"})
       (is (some? (await-frame phone #(str/includes? (str (:text %)) "T3 refused stop"))))
