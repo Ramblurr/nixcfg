@@ -446,27 +446,35 @@
 
 ;; Phone frames
 
+(defn- once!
+  "Do what the app's item `client-id` asks, `(f)`, which returns its ack or
+  nil, and keep that ack in the same transaction. Send `ch` the ack once it
+  commits and return it.
+
+  The app resends what it queued while offline, so a `client-id` acknowledged
+  before gets its old ack again, before anything looks at the current state,
+  and `f` is not called."
+  [{:keys [store]} ch client-id f]
+  (store/transaction
+   store
+   (fn []
+     (when-let [ack (or (store/kv store (str "ack:" client-id))
+                        (some->> (f) (store/kv-put! store (str "ack:" client-id))))]
+       (store/after-commit! store #(dots/send! ch ack))
+       ack))))
+
 (defn- accept!
   "Store the phone message `make-event` builds and acknowledge it, in one
-  transaction with `queue!`, which puts its outbox work in the store. When
-  `make-event` throws ex-info with a `:code`, store nothing and send the app
-  that error.
-
-  The app resends what it typed while offline, so a `client-id` acknowledged
-  before gets its old ack again and nothing else happens."
+  transaction with `queue!`, which puts its outbox work in the store, once per
+  `client-id` (see [[once!]]). When `make-event` throws ex-info with a `:code`,
+  store nothing and send the app that error."
   [{:keys [store] :as bridge} ch {:keys [chat client-id]} make-event queue!]
   (try
-    (store/transaction
-     store
-     (fn []
-       (if-let [old-ack (store/kv store (str "ack:" client-id))]
-         (store/after-commit! store #(dots/send! ch old-ack))
-         (let [event (publish! bridge (assoc (make-event) :client_id client-id :delivery "sent") ch)
-               ack (dots/ack client-id event)]
-           (store/kv-put! store (str "ack:" client-id) ack)
-           (store/kv-put! store (str "msg:" (:id event)) (:id event))
-           (queue! event)
-           (store/after-commit! store #(dots/send! ch ack))))))
+    (once! bridge ch client-id
+           #(let [event (publish! bridge (assoc (make-event) :client_id client-id :delivery "sent") ch)]
+              (store/kv-put! store (str "msg:" (:id event)) (:id event))
+              (queue! event)
+              (dots/ack client-id event)))
     (enqueue! bridge chat [:drain])
     (catch clojure.lang.ExceptionInfo e
       (if-let [code (:code (ex-data e))]
@@ -536,10 +544,12 @@
         (broadcast! bridge (dots/reaction (:message-id command) (:emoji command)) ch))
 
       :clarify
-      (let [{:keys [client-id clarify-id]} command]
-        (if-let [card-chat (tap! bridge clarify-id (:response command) (:responses command))]
-          (do (when client-id (dots/send! ch (dots/ack client-id {:id clarify-id :chat card-chat})))
-              (enqueue! bridge card-chat [:drain]))
+      (let [{:keys [client-id clarify-id]} command
+            tap #(some->> (tap! bridge clarify-id (:response command) (:responses command))
+                          (hash-map :id clarify-id :chat)
+                          (dots/ack client-id))]
+        (if-let [{card-chat :chat} (if client-id (once! bridge ch client-id tap) (tap))]
+          (enqueue! bridge card-chat [:drain])
           (dots/send! ch (dots/error "unknown_clarify" client-id))))
 
       :batch

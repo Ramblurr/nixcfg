@@ -795,6 +795,11 @@
   [card answer]
   #(and (= (:id card) (:id %)) (= "clarify" (:type %)) (= answer (:answer %))))
 
+(defn- closed-card
+  "Match the event that replaces question card `card` once it is closed: no card, so no buttons."
+  [card]
+  #(and (= (:id card) (:id %)) (not= "clarify" (:type %))))
+
 (defn- answer-commands []
   (filterv #(= "runtime-request.respond" (:type %)) (:commands (t3-state))))
 
@@ -845,6 +850,49 @@
         (is (= {:type "error" :code "upload_missing" :client_id "f2"} (await-frame phone (typed "error"))))
         (is (= "bad_batch_item" (:code (await-frame phone (typed "error")))))
         (is (= "c2" (:client_id (await-frame phone (typed "ack")))))))
+    (close! phone)))
+
+(deftest a-resent-tap-t3-refused-is-not-answered-again
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (swap! state assoc :failing-answers 1)
+    (ask! state "req-1" (take 1 color-and-size))
+    (let [card (await-frame phone (typed "clarify"))
+          batch {:type "batch" :items [{:type "clarify" :client_id "t1" :clarify_id (:clarify_id card) :response "Red"}]}]
+      (send-frame! phone batch)
+      (let [ack (await-frame phone (typed "ack"))]
+        (is (some? (await-frame phone (open-card card))) "T3 refuses, and the card waits again")
+        (is (some? (await-frame phone #(str/includes? (str (:text %)) "answer again"))))
+        ;; The ack never reached the phone, which sends its batch again.
+        (send-frame! phone batch)
+        (let [frames (drain phone 1000)]
+          (is (= [ack] (filter (typed "ack") frames)) "the same ack again")
+          (is (not-any? #(= (:id card) (:id %)) (remove (typed "ack") frames)) "the card does not change"))
+        (is (= 1 (count (answer-commands))) "T3 is not answered again")
+        (is (empty? (:answers (t3-state))))))
+    (close! phone)))
+
+(deftest a-resent-tap-on-a-closed-card-is-told-once
+  (let [state (:state *env*)
+        phone (connect!)
+        closed? #(= "[bridge] That question is closed." (:text %))]
+    (hello! phone 0)
+    (ask! state "req-1" (take 1 color-and-size))
+    (let [card (await-frame phone (typed "clarify"))
+          batch {:type "batch" :items [{:type "clarify" :client_id "t1" :clarify_id (:clarify_id card) :response "Red"}]}]
+      (answer-in-t3! state "req-1")
+      (is (some? (await-frame phone (closed-card card))))
+      (send-frame! phone batch)
+      (is (= "t1" (:client_id (await-frame phone (typed "ack")))))
+      (send-frame! phone batch)
+      (let [frames (drain phone 1000)]
+        (is (= ["t1"] (map :client_id (filter (typed "ack") frames))))
+        (is (not-any? closed? frames) "the phone is told once")))
+    (let [phone (connect!)]
+      (is (= 1 (count (filter closed? (:history (hello! phone 0))))))
+      (close! phone))
+    (is (empty? (answer-commands)))
     (close! phone)))
 
 (deftest a-multi-select-question-takes-several-choices
@@ -1305,11 +1353,6 @@
     (let [phone (connect!)]
       (is (= ["only once"] (filter #{"only once"} (map :text (:history (hello! phone 0))))))
       (close! phone))))
-
-(defn- closed-card
-  "Match the event that replaces question card `card` once it is closed: no card, so no buttons."
-  [card]
-  #(and (= (:id card) (:id %)) (not= "clarify" (:type %))))
 
 (deftest a-question-closed-in-t3-closes-its-card
   (let [state (:state *env*)

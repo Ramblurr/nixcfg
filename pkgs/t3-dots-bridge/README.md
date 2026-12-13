@@ -224,7 +224,9 @@ undo or stop the others.
 A `clarify` frame, alone or in a batch, may carry a `client_id`; the bridge
 then acks the tap with `{"type": "ack", "client_id", "id": <clarify_id>,
 "chat"}` once it has it, also when the card was answered or closed before, and
-answers an unknown card with `unknown_clarify` and that `client_id`.
+answers an unknown card with `unknown_clarify` and that `client_id`. A tap sent
+again under that `client_id` gets the same ack and does nothing more, whatever
+became of the card since.
 
 ## Agent tools
 
