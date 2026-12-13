@@ -42,6 +42,11 @@ mcp-client --scope orchestration:read --scope orchestration:operate`, again
 whenever T3 refuses it, and revokes the sessions it minted when it stops. It
 must run as the user that owns T3's data directory.
 
+A session minted this way is capped at the `approval-required` runtime mode, so
+T3 refuses sends to a thread that runs above it (`runtime_mode_escalation_denied`).
+Run the phone's thread in `approval-required` mode. The bridge cannot answer
+T3 approvals, so a turn that needs one waits until someone answers it in T3.
+
 The state directory holds the whole phone history and the T3 read position, so
 a restart neither repeats nor loses messages. Keep it.
 
