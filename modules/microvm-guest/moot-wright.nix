@@ -220,7 +220,7 @@ let
     user: "TS_EGRESS_PLACEHOLDER_MAIL_${lib.toUpper (lib.replaceStrings [ "-" ] [ "_" ] user.id)}";
   mailLogin = user: {
     sasl.plain = {
-      username = user.mailbox.address;
+      username = if user.mailbox.login != null then user.mailbox.login else user.mailbox.address;
       password.raw = mailPlaceholder user;
     };
   };
@@ -667,7 +667,12 @@ in
           options = {
             address = lib.mkOption {
               type = lib.types.str;
-              description = "Mail address, also the IMAP and SMTP login.";
+              description = "Mail address the member's mail is sent from and read for.";
+            };
+            login = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "IMAP and SMTP login, such as a provider identity's username; null uses the address.";
             };
             since = lib.mkOption {
               type = lib.types.nullOr lib.types.str;
