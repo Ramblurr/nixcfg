@@ -3,21 +3,41 @@ let
   inherit (pkgs) lib;
   sshKeys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
   moot = import ./lib/moot-failures.nix { inherit pkgs; };
-  guest = inputs.self.lib.nixcfg.mkGuest "workstead" {
-    hostPath = ./fixtures/moot-wright;
-    extraModules = [
-      {
-        modules.microvm-guest.mootWright = {
-          homeAssistant = {
-            enable = true;
-            frontHostKey = sshKeys.snakeOilEd25519PublicKey;
+  mailPki = pkgs.runCommand "moot-wright-mail-pki" { nativeBuildInputs = [ pkgs.openssl ]; } ''
+    mkdir $out && cd $out
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj /CN=test-ca -keyout ca.key -out ca.pem
+    for server in imap smtp; do
+      openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=$server.example.org -keyout $server.key -out $server.csr
+      printf 'subjectAltName=DNS:%s.example.org' $server > $server.san
+      openssl x509 -req -in $server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 3650 -extfile $server.san -out $server.pem
+    done
+  '';
+  mailCa = pkgs.runCommand "moot-wright-mail-ca.pem" { } "cp ${mailPki}/ca.pem $out";
+  mkGuest =
+    address:
+    inputs.self.lib.nixcfg.mkGuest "workstead" {
+      hostPath = ./fixtures/moot-wright;
+      extraModules = [
+        {
+          modules.microvm-guest.mootWright = {
+            homeAssistant = {
+              enable = true;
+              frontHostKey = sshKeys.snakeOilEd25519PublicKey;
+            };
+            inherit members;
+            egressCa = mailCa;
+            mailboxes.${casey.id} = {
+              inherit address;
+              imap.host = "imap.example.org";
+              smtp.host = "smtp.example.org";
+            };
           };
-          inherit members;
-        };
-        microvm.mem = lib.mkForce 4096;
-      }
-    ];
-  };
+          microvm.mem = lib.mkForce 4096;
+        }
+      ];
+    };
+  guest = mkGuest "casey@example.org";
+  movedGuest = mkGuest "casey@example.com";
   members = (import ../config/moot-members.nix).homestead;
   memberKey = member: "/run/keys/${member.name}-ts-authkey";
   cfg = guest.config;
@@ -320,6 +340,20 @@ assert lib.assertMsg (
     Persistent = true;
   }
 ) "the plugin sync timer fires on wall-clock time, not boot-relative monotonic time";
+assert lib.assertMsg (
+  let
+    sync = "neverest-sync-${casey.id}";
+    named = lib.filterAttrs (unit: _: lib.hasPrefix "neverest-sync" unit);
+  in
+  lib.attrNames (named cfg.systemd.user.timers) == [ sync ]
+  && lib.attrNames (named cfg.systemd.user.services) == [ sync ]
+  && cfg.systemd.user.timers.${sync}.unitConfig.ConditionUser == casey.name
+  && cfg.systemd.user.services.${sync}.unitConfig.ConditionUser == casey.name
+  &&
+    cfg.systemd.user.timers.${sync}.timerConfig == {
+      OnCalendar = "*:0/5";
+    }
+) "only the member with a mailbox gets the mail sync timer, every 5 minutes of wall-clock time";
 pkgs.testers.runNixOSTest {
   name = "moot-wright";
   node.specialArgs = { inherit inputs; };
@@ -414,7 +448,40 @@ pkgs.testers.runNixOSTest {
         "-cpu"
         "host"
       ];
-      additionalPaths = [ cfg.microvm.deploy.sshSwitch ];
+      additionalPaths = [
+        cfg.microvm.deploy.sshSwitch
+        movedGuest.config.microvm.deploy.sshSwitch
+      ];
+    };
+    users.users.casey = {
+      isNormalUser = true;
+      password = "TS_EGRESS_PLACEHOLDER_MAIL_CASEY";
+    };
+    services.dovecot2 = {
+      enable = true;
+      enablePAM = true;
+      settings = {
+        dovecot_config_version = pkgs.dovecot.version;
+        dovecot_storage_version = pkgs.dovecot.version;
+        protocols.imap = true;
+        mail_driver = "maildir";
+        mail_path = "~/Maildir";
+        auth_username_format = "%{user | username}";
+        ssl = "required";
+        ssl_server_cert_file = "${mailPki}/imap.pem";
+        ssl_server_key_file = "${mailPki}/imap.key";
+        "namespace inbox" = {
+          inbox = true;
+          "mailbox Sent" = {
+            special_use = "\\Sent";
+            auto = "subscribe";
+          };
+        };
+      };
+    };
+    systemd.services.dovecot = {
+      wantedBy = lib.mkForce [ ];
+      serviceConfig.NetworkNamespacePath = "/run/netns/${netns}";
     };
     environment.etc."microvm-test-key" = {
       source = sshKeys.snakeOilEd25519PrivateKey;
@@ -953,6 +1020,74 @@ pkgs.testers.runNixOSTest {
             env = guest(f"runuser -l {user} -c 'echo $HTTPS_PROXY $MOOT_MATRIX_ID'").split()
             assert env == [f"http://{tap_host}:{m['proxyPort']}", f"@{user}:moot.land"], env
 
+    with subtest("a member with a mailbox gets himalaya, Neverest, their config and the sync timer; one without gets none"):
+        egress_ca = "${mailCa}"
+        mailbox = "${casey.id}"
+
+        def placeholder(m):
+            return "TS_EGRESS_PLACEHOLDER_MAIL_" + m["id"].upper().replace("-", "_")
+
+        def sync_unit(m):
+            return f"neverest-sync-{m['id']}"
+
+        def mail_accounts(m):
+            home_m = f"/home/{m['name']}"
+            [(name, neverest)] = tomllib.loads(guest(f"cat {home_m}/.config/neverest/config.toml"))["accounts"].items()
+            [(other, himalaya)] = tomllib.loads(guest(f"cat {home_m}/.config/himalaya/config.toml"))["accounts"].items()
+            assert name == other == m["id"], (name, other)
+            assert himalaya["pimdir"]["root"] == neverest["store"]["root"], "himalaya reads another store than Neverest syncs"
+            return neverest, himalaya
+
+        def timer_sync(m):
+            unit = sync_unit(m)
+            as_member = lambda cmd: as_login(m["name"], cmd)
+            before = guest(as_member(f"systemctl --user show -P ConditionTimestampMonotonic {unit}.service")).strip()
+            drop = f"/run/user/{m['uid']}/systemd/user/{unit}.timer.d"
+            guest(as_member(f"install -d {drop} && printf '[Timer]\nOnActiveSec=1\n' > {drop}/now.conf && systemctl --user daemon-reload && systemctl --user restart {unit}.timer"))
+            done = f'test "$(systemctl --user show -P ConditionTimestampMonotonic {unit}.service)" != {before} && test "$(systemctl --user show -P ActiveState {unit}.service)" != activating'
+            host.wait_until_succeeds(f"{ssh} {shlex.quote(as_member(done))}", timeout=180)
+            guest(as_member(f"systemctl --user stop {unit}.timer && rm -r {drop} && systemctl --user daemon-reload"))
+            return guest(as_member(f"systemctl --user show -p ConditionResult -p Result {unit}.service"))
+
+        for m in members:
+            user, home_m = m["name"], f"/home/{m['name']}"
+            as_member = lambda cmd: as_login(user, cmd)
+            if m["id"] != mailbox:
+                guest(f"! test -e {home_m}/.config/neverest && ! test -e {home_m}/.config/himalaya")
+                guest_fail(as_member("command -v neverest"))
+                guest_fail(as_member("command -v himalaya"))
+                guest_fail(as_member("systemctl --user list-timers --no-legend 'neverest-sync*' | grep ."))
+                continue
+            assert "himalaya v3.0.0" in guest(as_member("himalaya --version")), "himalaya is not 3.0"
+            assert "neverest v1.0.0" in guest(as_member("neverest --version")), "Neverest is not 1.0"
+            login = {"username": "casey@example.org", "password": {"raw": placeholder(m)}}
+            neverest, himalaya = mail_accounts(m)
+            root = neverest["store"]["root"]
+            assert root.startswith(f"{home_m}/mail/casey@example.org-"), root
+            assert neverest == {
+                "store": {"root": root},
+                "proxy": {"url": f"http://{tap_host}:{m['proxyPort']}"},
+                "tls": {"cert": egress_ca},
+                "imap": {"server": "imaps://imap.example.org:993", "sasl": {"plain": login}},
+                "smtp": {"server": "smtps://smtp.example.org:465", "sasl": {"plain": login}},
+            }, neverest
+            assert himalaya == {
+                "default": True,
+                "email": "casey@example.org",
+                "pimdir": {"root": root},
+                "message": {"send": {"save-copy": True}},
+            }, himalaya
+            guest(as_member(f"systemctl --user is-active {sync_unit(m)}.timer"))
+            timer = guest(as_member(f"systemctl --user show -p TimersCalendar {sync_unit(m)}.timer"))
+            assert "OnCalendar=*-*-* *:00/5:00" in timer, timer
+            show = timer_sync(m)
+            assert "ConditionResult=no" in show, f"the timer synced before neverest init: {show}"
+            guest(f"! test -e {home_m}/mail")
+        for m in members:
+            for other in members:
+                if other is not m:
+                    guest(f"rc=0; grep -rlFs -e {placeholder(other)} /home/{m['name']} || rc=$?; test $rc -eq 1")
+
     with subtest("only the member's main Mycroft thread in Claude Code recalls and retains, in its own bank through its own proxy"):
         fixture = "/run/hindsight-test"
         member_nodes = [member_unit(m) for m in members]
@@ -1084,6 +1219,77 @@ pkgs.testers.runNixOSTest {
             guest(f"rm -rf {home_m}/mycroft/{m['id']}")
         guest("rm -f /run/hindsight-test-ca.pem /tmp/wright-*")
         host.succeed(f"systemctl stop {' '.join('hindsight-front-' + m['id'] for m in members)}")
+        host.succeed(f"systemctl start {' '.join(member_nodes)}")
+
+    with subtest("Neverest syncs, pushes flags and sends through the member's own proxy, naming hosts it never resolves"):
+        m = next(m for m in members if m["id"] == mailbox)
+        user, home_m = m["name"], f"/home/{m['name']}"
+        as_member = lambda cmd: as_login(user, cmd)
+        fixture = "/run/mail-test"
+        pki = "${mailPki}"
+        mail = "${lib.getExe pkgs.python3} ${./fixtures/moot-wright/mail.py}"
+        member_nodes = [member_unit(x) for x in members]
+        host.succeed(f"systemctl stop {' '.join(member_nodes)}")
+        host.succeed(f"install -d -m 0755 {fixture}")
+        seed = "From: alice@example.net\\r\\nTo: casey@example.org\\r\\nSubject: rhubarb crumble\\r\\nMessage-ID: <seed@example.net>\\r\\nDate: Sun, 13 Dec 2026 10:00:00 +0000\\r\\n\\r\\nBring a spoon.\\r\\n"
+        host.succeed(f"install -d /home/casey/Maildir/new /home/casey/Maildir/cur /home/casey/Maildir/tmp && printf '{seed}' > /home/casey/Maildir/new/1.seed && chown -R casey:users /home/casey/Maildir")
+        host.succeed("systemctl start dovecot.service")
+        host.succeed(f"systemd-run --unit=mail-smtp {in_node} {mail} smtp 127.0.0.1 465 {pki}/smtp.pem {pki}/smtp.key {fixture}/smtp.jsonl")
+        host.succeed(f"systemd-run --unit=mail-proxy {in_node} {mail} proxy {tap_host} {m['proxyPort']} {fixture}/proxy.jsonl imap.example.org:993=127.0.0.1:993,smtp.example.org:465=127.0.0.1:465")
+        for port in [993, 465, m["proxyPort"]]:
+            host.wait_until_succeeds(f"{in_node} ss -Hltn 'sport = :{port}' | grep -q .")
+
+        def jsonl(name):
+            return [json.loads(line) for line in host.succeed(f"cat {fixture}/{name} 2>/dev/null || true").splitlines()]
+
+        rejected = member_rejects(m)
+
+        guest(as_member(f"systemctl --user stop {sync_unit(m)}.timer"))
+        assert "successfully initialized" in guest(as_member("neverest init")), "neverest init failed"
+        show = timer_sync(m)
+        assert "ConditionResult=yes" in show and "Result=success" in show, f"the timer's sync did not run after init: {show}"
+        envelopes = json.loads(guest(as_member("himalaya envelope list --json")))["envelopes"]
+        [received] = [e for e in envelopes if e["subject"] == "rhubarb crumble"]
+        guest(as_member(f"himalaya flag add --flag seen {received['id']}"))
+        reply = base64.b64encode(b"From: casey@example.org\r\nTo: alice@example.net\r\nSubject: crumble reply\r\n\r\nSpoon packed.\r\n").decode()
+        sent = json.loads(guest(as_member(f"echo {reply} | base64 -d | himalaya message send --json")))
+        assert sent["queued"] and not sent["sent"], f"himalaya sent instead of queueing: {sent}"
+        assert not [s for s in jsonl("smtp.jsonl") if "auth" in s], "a send left before the sync"
+        guest(as_member("neverest sync"))
+
+        [submitted] = [s for s in jsonl("smtp.jsonl") if "auth" in s]
+        assert submitted["auth"] == {"mechanism": "PLAIN", "user": "casey@example.org", "password": placeholder(m)}, submitted
+        assert submitted["rcpt"] == ["RCPT TO:<alice@example.net>"] and "Subject: crumble reply" in submitted["data"], submitted
+        server = host.succeed("doveadm fetch -u casey 'mailbox flags hdr.subject' all")
+        assert "mailbox: INBOX\nflags: \\Seen\nhdr.subject: rhubarb crumble" in server, server
+        assert "mailbox: Sent\nflags: \\Seen\nhdr.subject: crumble reply" in server, server
+        connects = jsonl("proxy.jsonl")
+        assert connects and {c["target"] for c in connects} == {"imap.example.org:993", "smtp.example.org:465"}, connects
+        assert member_rejects(m) == rejected, "a mail tool tried a path other than the member's proxy, such as a local DNS lookup"
+
+    with subtest("a changed mailbox gets a fresh store, and the timer leaves the old one and its queued send alone"):
+        old_root = mail_accounts(m)[0]["store"]["root"]
+        reply = base64.b64encode(b"From: casey@example.org\r\nTo: alice@example.net\r\nSubject: stranded\r\n\r\nStays queued.\r\n").decode()
+        sent = json.loads(guest(as_member(f"echo {reply} | base64 -d | himalaya message send --json")))
+        assert sent["queued"] and not sent["sent"], f"himalaya sent instead of queueing: {sent}"
+        snapshot = lambda: guest(f"cd {old_root} && find . -type f -print0 | sort -z | xargs -0 sha256sum")
+        kept = snapshot()
+        submissions, connects = len(jsonl("smtp.jsonl")), len(jsonl("proxy.jsonl"))
+
+        host.succeed(f"timeout 600 ${movedGuest.config.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")
+        neverest, _ = mail_accounts(m)
+        root = neverest["store"]["root"]
+        assert root.startswith(f"{home_m}/mail/casey@example.com-"), root
+        guest(f"! test -e {root}")
+        show = timer_sync(m)
+        assert "ConditionResult=no" in show, f"the timer synced a store initialized for another mailbox: {show}"
+        assert snapshot() == kept, "the old store changed after its mailbox did"
+        assert (len(jsonl("smtp.jsonl")), len(jsonl("proxy.jsonl"))) == (submissions, connects), "a sync ran after the mailbox changed"
+
+        host.succeed(f"timeout 600 ${cfg.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")
+        assert mail_accounts(m)[0]["store"]["root"] == old_root
+        guest(f"rm -rf {home_m}/mail")
+        host.succeed("systemctl stop dovecot.service mail-smtp.service mail-proxy.service")
         host.succeed(f"systemctl start {' '.join(member_nodes)}")
 
     with subtest("a member reaches only its own node's proxy, and each T3 only its owner"):
