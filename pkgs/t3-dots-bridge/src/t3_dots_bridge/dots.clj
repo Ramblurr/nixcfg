@@ -19,6 +19,12 @@
 (def max-file-bytes (* 20 1024 1024))
 (def max-text-length 100000)
 (def upload-id-pattern #"[A-Za-z0-9_-]{1,128}")
+(def max-replies
+  "The most suggested replies a message carries."
+  4)
+(def max-reply-length
+  "The most characters of a suggested reply, which fits one row of the phone."
+  40)
 
 (defn now-ms [] (System/currentTimeMillis))
 (defn new-id [] (str (random-uuid)))

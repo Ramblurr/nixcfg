@@ -125,14 +125,20 @@
   (store/after-commit! store #(doseq [ch @clients :when (not= ch except)]
                                 (dots/send! ch frame))))
 
+(defn- replies-key [chat] (str "replies:" chat))
+(defn- turn-key [chat] (str "turn-from:" chat))
+
 (defn- publish!
   "Store `event` and send it to every app except `except`, and note it for a
-  push when it is push-worthy. Return the stored event."
+  push when it is push-worthy. Return the stored event. A user message drops
+  the replies the agent suggested in its chat's turn."
   ([bridge event] (publish! bridge event nil))
   ([{:keys [store pusher] :as bridge} event except]
    (store/transaction store
                       (fn []
                         (let [stored (store/append! store event)]
+                          (when (= "user" (:role event))
+                            (store/kv-put! store (replies-key (:chat event)) nil))
                           (broadcast! bridge stored except)
                           (when-let [summary (and pusher (dots/push-summary stored))]
                             (push/note! pusher (:chat stored) summary))
@@ -157,9 +163,29 @@
   (log chat text)
   (publish! bridge (dots/agent-message chat (str "[bridge] " text) nil)))
 
+(def ^:private turn-over? #{"idle" "failed"})
+
+(defn- end-turn!
+  "End the turn of `chat`, which ended `state`. After an idle end, put the
+  replies the agent suggested on the turn's last agent text message, the newest
+  since the previous turn ended, and send it to the apps again. Drop the
+  replies either way."
+  [{:keys [store] :as bridge} chat state]
+  (store/transaction
+   store
+   (fn []
+     (let [replies (when (= "idle" state) (store/kv store (replies-key chat)))
+           message (when replies (store/latest-agent-text store chat (store/kv store (turn-key chat) 0)))]
+       (when message
+         (broadcast! bridge (store/update-event! store (:id message) assoc :replies replies) nil)))
+     (store/kv-put! store (replies-key chat) nil)
+     (store/kv-put! store (turn-key chat) (store/last-seq store)))))
+
 (defn- set-activity! [{:keys [activities] :as bridge} chat state]
   (let [[old _] (swap-vals! activities assoc chat state)]
     (when (not= state (get old chat))
+      (when (and (turn-over? state) (not (turn-over? (get old chat))))
+        (end-turn! bridge chat state))
       (broadcast! bridge (dots/activity chat state) nil))))
 
 (def ^:private audio-suffixes
@@ -701,6 +727,10 @@
          (push/note! pusher dots/main-chat (dots/reaction-summary message emoji (store/last-seq store))))
        (str "Reacted " emoji " to: " (let [text (str (:text message))] (subs text 0 (min 80 (count text)))))))))
 
+(defn- agent-suggest-replies! [{:keys [store]} replies]
+  (store/kv-put! store (replies-key dots/main-chat) replies)
+  "The phone shows these replies under your last message once this turn ends, unless Casey writes first.")
+
 ;; Phone listener
 
 (defn- socket?
@@ -861,6 +891,7 @@
                                       {:send-file #(agent-send-file! bridge %)
                                        :render-html #(agent-render-html! bridge %)
                                        :react #(agent-react! bridge %)
+                                       :suggest-replies #(agent-suggest-replies! bridge %)
                                        :viewport #(store/kv store "viewport")})
          workers (mapv (fn [chat] (future (run-worker! bridge chat))) (keys (:chats config)))]
      (log "Dots gateway on" (phone-url listen)

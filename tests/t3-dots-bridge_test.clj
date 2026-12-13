@@ -1143,6 +1143,111 @@
     (is (some? (await-frame phone (activity-is "idle"))) "and ends well")
     (close! phone)))
 
+(defn- suggest! [replies]
+  (agent-mcp-call "suggest_replies" {:replies replies}))
+
+(defn- with-replies [id] #(and (= id (:id %)) (contains? % :replies)))
+
+(defn- turn-says!
+  "Start a run and have the agent write `texts`, each a message. Return the last one as the phone got it."
+  [phone texts]
+  (let [state (:state *env*)]
+    (run-is! state "running")
+    (await-frame phone (activity-is "thinking"))
+    (run! #(agent-says! state %) texts)
+    (await-frame phone (message-with (last texts)))))
+
+(deftest suggested-replies-come-on-the-turns-last-message-when-it-ends
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (let [{:keys [id]} (turn-says! phone ["Checking the build." "The build is green. Next is the deploy."])]
+      (is (not (:isError (suggest! ["Deploy it to dewey" "Show me the diff"]))))
+      (is (not-any? :replies (drain phone 300)) "nothing shows before the turn ends")
+      (run-is! (:state *env*) "completed")
+      (let [resent (await-frame phone (with-replies id))]
+        (is (= {:text "The build is green. Next is the deploy." :replies ["Deploy it to dewey" "Show me the diff"]}
+               (select-keys resent [:text :replies])))))
+    (close! phone)))
+
+(deftest suggested-replies-come-back-in-replay-and-reload
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (let [{:keys [id seq]} (turn-says! phone ["Done. Pick the next host."])]
+      (suggest! ["Do anvil next" "Do cinder next"])
+      (close! phone)
+      (run-is! (:state *env*) "completed")
+      (Thread/sleep 300)
+      (let [phone (connect!)
+            by-id (fn [welcome] (some #(when (= id (:id %)) %) (:history welcome)))]
+        (is (= ["Do anvil next" "Do cinder next"] (:replies (by-id (hello! phone seq)))) "replay")
+        (is (= ["Do anvil next" "Do cinder next"] (:replies (by-id (hello! phone 0)))) "full reload")
+        (close! phone)))))
+
+(deftest a-message-sent-before-the-turn-ends-drops-the-replies
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (turn-says! phone ["Built it. Next is the deploy."])
+    (suggest! ["Deploy it"])
+    (send-frame! phone {:type "message" :client_id "c1" :text "wait, check the logs first"})
+    (await-frame phone (typed "ack"))
+    (agent-says! (:state *env*) "The logs are clean.")
+    (await-frame phone (message-with "The logs are clean."))
+    (run-is! (:state *env*) "completed")
+    (await-frame phone (activity-is "idle"))
+    (is (not-any? :replies (drain phone 300)))
+    (is (not-any? :replies (:history (hello! phone 0))))
+    (close! phone)))
+
+(deftest a-turn-without-agent-text-drops-the-replies
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (turn-says! phone ["An earlier turn's text."])
+    (run-is! state "completed")
+    (await-frame phone (activity-is "idle"))
+    (run-is! state "running")
+    (await-frame phone (activity-is "thinking"))
+    (suggest! ["Deploy it"])
+    (run-is! state "completed")
+    (await-frame phone (activity-is "idle"))
+    (turn-says! phone ["A later turn that offers nothing."])
+    (run-is! state "completed")
+    (await-frame phone (activity-is "idle"))
+    (is (not-any? :replies (drain phone 300)))
+    (is (not-any? :replies (:history (hello! phone 0))))
+    (close! phone)))
+
+(deftest a-later-suggestion-in-the-turn-replaces-the-earlier
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (let [{:keys [id]} (turn-says! phone ["Done. Next is the deploy."])]
+      (suggest! ["Deploy it"])
+      (suggest! ["Deploy it to dewey" "Deploy it everywhere"])
+      (run-is! (:state *env*) "completed")
+      (is (= ["Deploy it to dewey" "Deploy it everywhere"] (:replies (await-frame phone (with-replies id))))))
+    (close! phone)))
+
+(deftest suggest-replies-refuses-bad-lists
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (let [{:keys [id]} (turn-says! phone ["Done. Next is the deploy."])]
+      (is (not (:isError (suggest! ["Deploy it"]))))
+      (doseq [[replies why] [[[] "none"]
+                             [["a" "b" "c" "d" "e"] "more than 4"]
+                             [["Deploy it" " "] "a blank entry"]
+                             [["Deploy it\nand then rest"] "more than one line"]
+                             [[(apply str (repeat 41 "x"))] "longer than 40 characters"]
+                             [[42] "not text"]
+                             ["Deploy it" "not a list"]]]
+        (let [result (suggest! replies)]
+          (is (:isError result) why)
+          (is (re-find #"(?i)repl" (result-text result)) (str why ": the error says what is wrong"))))
+      (is (not (:isError (suggest! [(apply str (repeat 40 "x"))]))) "40 characters is fine")
+      (run-is! (:state *env*) "completed")
+      (is (= [(apply str (repeat 40 "x"))] (:replies (await-frame phone (with-replies id))))
+          "a refused call leaves the list as it was"))
+    (close! phone)))
+
 (defn- delivery-after
   "The `delivery` of phone message `id` as a phone reconnecting after `last-seq` sees it."
   [id last-seq]

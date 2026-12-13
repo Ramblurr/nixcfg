@@ -1,6 +1,7 @@
 (ns t3-dots-bridge.agent-mcp
   "A loopback MCP server (Streamable HTTP, stateless) that gives T3 agents
-  tools to reach the phone: `send_file`, `render_html` and `react`."
+  tools to reach the phone: `send_file`, `render_html`, `react` and
+  `suggest_replies`."
   (:require [cheshire.core :as json]
             [clojure.string :as str]
             [mcp-toolkit.json-rpc :as rpc]
@@ -8,6 +9,7 @@
             [mcp-toolkit.server :as mcp]
             [org.httpkit.server :as http]
             [promesa.core :as p]
+            [t3-dots-bridge.dots :as dots]
             [t3-dots-bridge.html :as html]))
 
 (def protocol-versions ["2025-06-18" "2025-11-25"])
@@ -17,7 +19,7 @@
   (* 4 html/max-bytes))
 
 (def instructions
-  "Tools that reach Casey's phone in the Dots app. Your normal replies already reach the phone; use these only to send a file or a voice note, to show rendered HTML in the chat, or to react to his latest message.")
+  "Tools that reach Casey's phone in the Dots app. Your normal replies already reach the phone; use these only to send a file or a voice note, to show rendered HTML in the chat, to react to his latest message, or to suggest replies he can send with one tap.")
 
 (defn- tool-text [text] {:content [{:type "text" :text text}]})
 (defn- tool-error [text] {:is-error true :content [{:type "text" :text text}]})
@@ -47,12 +49,47 @@
        "To update HTML you rendered before, pass the id this tool returned as replace: the phone shows the new HTML "
        "in its place."))
 
+(def ^:private suggest-description
+  (str "Offer Casey one-tap replies under your last message of this turn in his Mycroft chat on his phone. "
+       "A tap sends the reply's text as his next message. The phone shows them once the turn ends; "
+       "if he sends a message first, or the turn has no text message from you, they are dropped. "
+       "A later call in the same turn replaces the earlier list.\n\n"
+       "Offer replies only at the end of a turn that leaves a likely next step or a short either-or. "
+       "Never offer them with an open question, or while a T3 question is pending.\n\n"
+       "Give 1 to " dots/max-replies " replies, the likeliest first, each one line of at most "
+       dots/max-reply-length " characters. Write each in Casey's own first-person voice, as the text he "
+       "would send, such as \"Deploy it to dewey\". Never offer \"Other\", \"Not sure\" or \"Not now\": "
+       "ignoring the replies already says that. Never make a reply a confirmation: a tap only starts the "
+       "step, and any approval the step needs still happens at that step. Your message must read correctly "
+       "without the replies; never point at them."))
+
+(defn- check-replies
+  "Return `replies` trimmed. Throw ex-info saying what is wrong unless it holds 1 to
+  [[dots/max-replies]] one-line texts of at most [[dots/max-reply-length]] characters."
+  [replies]
+  (when-not (and (sequential? replies) (<= 1 (count replies) dots/max-replies))
+    (throw (ex-info (str "replies must be a list of 1 to " dots/max-replies " texts") {})))
+  (into []
+        (map-indexed
+         (fn [i reply]
+           (let [text (when (string? reply) (str/trim reply))
+                 problem (cond
+                           (nil? text) "must be text"
+                           (str/blank? text) "is empty"
+                           (re-find #"[\r\n]" text) "must be one line"
+                           (> (count text) dots/max-reply-length)
+                           (str "is " (count text) " characters; the most is " dots/max-reply-length))]
+             (when problem
+               (throw (ex-info (str "Reply " (inc i) " " problem) {})))
+             text)))
+        replies))
+
 (defn tools
   "Return the SDK tool definitions. `send-file` takes `{:path :caption}`,
-  `render-html` takes `{:html :path :title :replace}`, `react` takes an emoji;
-  each returns a result text or throws ex-info. `viewport` returns the
-  phone's latest viewport, or nil."
-  [{:keys [send-file render-html react viewport]}]
+  `render-html` takes `{:html :path :title :replace}`, `react` takes an emoji,
+  `suggest-replies` a vector of reply texts; each returns a result text or
+  throws ex-info. `viewport` returns the phone's latest viewport, or nil."
+  [{:keys [send-file render-html react suggest-replies viewport]}]
   (letfn [(guarded
             ([f] (guarded f (constantly nil)))
             ([f footer]
@@ -96,7 +133,16 @@
       :tool-fn (guarded (fn [{:keys [emoji]}]
                           (when-not (and (string? emoji) (<= 1 (count emoji) 16))
                             (throw (ex-info "emoji must be one emoji" {})))
-                          (react emoji)))}]))
+                          (react emoji)))}
+     {:name "suggest_replies"
+      :description suggest-description
+      :input-schema {:type "object"
+                     :properties {:replies {:type "array" :items {:type "string"}
+                                            :minItems 1 :maxItems dots/max-replies
+                                            :description "The replies, the likeliest first."}}
+                     :required ["replies"]
+                     :additionalProperties false}
+      :tool-fn (guarded (fn [{:keys [replies]}] (suggest-replies (check-replies replies))))}]))
 
 (defn- request-session [tools protocol-version]
   (let [session (atom (assoc (mcp/create-session

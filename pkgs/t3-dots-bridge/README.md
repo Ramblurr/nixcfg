@@ -40,6 +40,8 @@ What crosses the bridge:
 - Reactions: the phone's are kept and shown on its other devices; the agent
   reacts with the `react` tool. Both are kept on the message, so a phone that
   was offline gets them when it reconnects.
+- Suggested replies the agent offers with the `suggest_replies` tool, carried
+  on its last message of the turn. See [Suggested replies](#suggested-replies).
 
 - Push notifications through UnifiedPush, when the app is not in the
   foreground. See [Push notifications](#push-notifications).
@@ -341,6 +343,8 @@ loopback only and refuses browser requests. Tools:
 - `render_html {html | path, title, replace?}`: show HTML in the main chat.
   See below.
 - `react {emoji}`: react to the latest message the phone sent.
+- `suggest_replies {replies}`: offer 1 to 4 one-tap replies under the agent's
+  last message of the turn. See [Suggested replies](#suggested-replies).
 
 The server takes requests of up to 1 MiB.
 
@@ -402,6 +406,30 @@ broken one, keeps the last.
 The server is stateless and keeps no stream open to a client, so it cannot
 send `notifications/tools/list_changed`: a client sees a new viewport in the
 description when it lists the tools again, and in the next result.
+
+## Suggested replies
+
+`suggest_replies` takes `replies`, a list of 1 to 4 texts, each one line of at
+most 40 characters. It refuses any other list with a tool error that says what
+is wrong, and leaves the replies it kept before as they are. The tool's
+description tells the agent when to offer replies and how to word them.
+
+The bridge keeps the list for the main chat's current turn, and a later call in
+the same turn replaces it. When the turn goes `idle`, the bridge adds the list
+to the newest agent text message of the turn and sends that message again, with
+the same `id` and `seq`:
+
+```json
+{"type": "message", "id": "...", "chat": "owner", "role": "agent", "seq": 812,
+ "ts": 1765660000000, "final": true, "text": "The build is green. Next is the deploy.",
+ "replies": ["Deploy it to dewey", "Show me the diff"]}
+```
+
+The list stays on the message, so a phone that was away gets it in its replay,
+and a full reload has it too. The bridge drops the list instead when a user
+message arrives before the turn ends, from the phone or typed in T3, when the
+turn has no agent text message, and when the turn ends `failed`. An app taps a
+reply by sending its text as an ordinary `message` frame.
 
 ## Tests
 
