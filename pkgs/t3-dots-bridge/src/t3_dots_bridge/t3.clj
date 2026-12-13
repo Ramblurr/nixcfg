@@ -141,10 +141,17 @@
             (if (sequential? cause) cause [cause]))
       "T3 failed the request"))
 
-(defn- exit-result [{:keys [exit]}]
-  (if (= "Success" (:_tag exit))
-    {:value (:value exit)}
-    {:failure (failure-message (:cause exit))}))
+(defn- exit-result
+  "Only a typed `Fail` in the cause is T3 refusing the request. An `Interrupt`
+  or `Die` says nothing about whether a command took effect, so the caller
+  treats it like a dropped socket and asks again under the same command id."
+  [{:keys [exit]}]
+  (let [cause (:cause exit)
+        causes (if (sequential? cause) cause [cause])]
+    (cond
+      (= "Success" (:_tag exit)) {:value (:value exit)}
+      (some #(= "Fail" (:_tag %)) causes) {:failure (failure-message cause)}
+      :else {:unknown (failure-message cause)})))
 
 (defn- rpc!
   "Call T3 RPC `method` with `payload`. Return its value.
@@ -171,7 +178,7 @@
                 result (if sent? (deref reply (max 1 left) ::timeout) ::lost)]
             (swap! state update :pending dissoc id)
             (cond
-              (= ::lost result) (do (Thread/sleep 200) (recur))
+              (or (= ::lost result) (contains? result :unknown)) (do (Thread/sleep 200) (recur))
               (= ::timeout result) (throw (ex-info (str method ": T3 did not answer") {}))
               (contains? result :failure) (throw (ex-info (str method ": " (:failure result)) {:refused true}))
               :else (:value result))))))))

@@ -28,7 +28,8 @@
 (defn- fake-t3-state []
   (atom {:events [] :sequence 100 :channels {} :uploads {} :commands [] :sends [] :attachment-sends []
          :dispatched #{} :answered #{} :answers [] :failing-answers 0 :stops 0 :rejected #{} :tokens-seen #{}
-         :subscriptions [] :down? false :refuse-protocol? false :withhold-answer-replies? false}))
+         :subscriptions [] :down? false :refuse-protocol? false :withhold-answer-replies? false
+         :interrupt-answer-replies 0}))
 
 (def ^:private fake-lock (Object.))
 
@@ -140,8 +141,13 @@
 
         "orchestration.dispatchCommand"
         (let [value (dispatch-command state payload)]
-          (when-not (and (:withhold-answer-replies? @state) (= "runtime-request.respond" (:type payload)))
-            (frame! ch (exit value))))
+          (cond
+            (not= "runtime-request.respond" (:type payload)) (frame! ch (exit value))
+            (:withhold-answer-replies? @state) nil
+            (pos? (:interrupt-answer-replies @state))
+            (do (swap! state update :interrupt-answer-replies dec)
+                (frame! ch {:_tag "Exit" :requestId id :exit {:_tag "Failure" :cause [{:_tag "Interrupt"}]}}))
+            :else (frame! ch (exit value))))
 
         "attachments.createUploadUrl"
         (let [upload-id (str "pending-" (random-uuid))]
@@ -484,6 +490,23 @@
       (let [phone (connect!)]
         (is (not-any? #(str/includes? (str (:text %)) "answer again") (:history (hello! phone 0))))
         (close! phone)))))
+
+(deftest a-tap-whose-reply-t3-interrupts-is-not-asked-again
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (ask! state "req-1" (take 1 color-and-size))
+    (let [card (await-frame phone (typed "clarify"))]
+      ;; T3 takes the answer, then interrupts its reply, as it does when shutting down.
+      (swap! state assoc :interrupt-answer-replies 1)
+      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Blue"})
+      (is (eventually #(< 1 (count (answer-commands)))) "the bridge asks again")
+      (Thread/sleep 500)
+      (is (= 1 (count (set (map :commandId (answer-commands))))) "under one command id")
+      (is (= [{:color "Blue"}] (:answers (t3-state))))
+      (is (not-any? #(str/includes? (str (:text %)) "answer again") (drain phone 300))
+          "the phone is not asked to tap again"))
+    (close! phone)))
 
 (deftest agent-reacts-to-the-latest-phone-message
   (let [phone (connect!)]
