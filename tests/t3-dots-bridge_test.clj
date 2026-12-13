@@ -197,16 +197,32 @@
     :else (do (provider-gets! state command)
               (steer-is! state messageId "completed"))))
 
-(defn- dispatch-command [state {:keys [type messageId requestId commandId dispatchMode deliveryIntent] :as command}]
+(defn- live-run-status [state]
+  (some #(when (= "run-live" (:id %)) (:status %)) (:runs (projection (:events @state)))))
+
+(defn- delivery
+  "Return how T3 takes a message sent with `dispatchMode` and `deliveryIntent`: `queue_after_active`
+  queues, `steer` steers the live run, and `auto` queues while the live run starts, else steers."
+  [state {:keys [dispatchMode deliveryIntent]}]
+  (let [status (live-run-status state)]
+    (cond
+      (= "queue_after_active" (:type dispatchMode)) :queue
+      (not (#{"preparing" "starting" "running" "waiting"} status)) :start
+      (= "steer" deliveryIntent) :steer
+      (and (= "auto" deliveryIntent) (#{"preparing" "starting"} status)) :queue
+      (= "auto" deliveryIntent) :steer
+      :else :start)))
+
+(defn- dispatch-command [state {:keys [type messageId requestId commandId] :as command}]
   (swap! state update :commands conj command)
   (case type
     "message.dispatch"
     (when-not (contains? (:dispatched @state) messageId)
       (swap! state update :dispatched conj messageId)
-      (cond
-        (= "queue_after_active" (:type dispatchMode)) (queue-turn! state command)
-        (= "steer" deliveryIntent) (steer! state command)
-        :else (start-turn! state command)))
+      (case (delivery state command)
+        :queue (queue-turn! state command)
+        :steer (steer! state command)
+        :start (start-turn! state command)))
 
     "runtime-request.respond"
     (cond
@@ -244,10 +260,12 @@
           (swap! state update :subscriptions conj payload)
           (let [{:keys [events]} @state
                 after (:afterSequence payload)]
+            ;; Like T3, end the first chunk with the marker the client asked for.
             (frame! ch {:_tag "Chunk" :requestId id
-                        :values (if after
-                                  (filterv #(> (:sequence %) after) events)
-                                  [{:kind "snapshot" :snapshotSequence (:sequence @state) :projection (projection events)}])})
+                        :values (cond-> (if after
+                                          (filterv #(> (:sequence %) after) events)
+                                          [{:kind "snapshot" :snapshotSequence (:sequence @state) :projection (projection events)}])
+                                  (:requestCompletionMarker payload) (conj {:kind "synchronized"}))})
             (swap! state assoc-in [:channels ch] id)))
 
         "orchestration.getThreadProjection"
@@ -956,6 +974,24 @@
         (is (= {:type "read" :id id} (await-frame phone receipt?)))
         (is (= ["before" "after"] (:sends (t3-state)))))
       (close! phone))))
+
+(deftest a-message-waiting-for-t3-reaches-a-thread-archived-meanwhile
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (swap! state assoc :down? true)
+    (drop-sockets! state)
+    (send-frame! phone {:type "message" :client_id "c1" :text "are you there?"})
+    (let [{:keys [id]} (await-frame phone (typed "ack"))]
+      (archive-in-t3! state)
+      (run-is! state "starting")
+      (swap! state assoc :down? false)
+      (is (= {:type "delivered" :id id} (await-frame phone receipt?)) "T3 queued it")
+      (run-is! state "completed")
+      (is (= {:type "read" :id id} (await-frame phone receipt?)) "its turn starts after the one ahead")
+      (is (some? (await-frame phone (message-with "echo: are you there?")))))
+    (is (= 1 (count (unarchives))))
+    (close! phone)))
 
 (deftest a-stop-t3-never-answers-tells-the-phone
   (with-redefs [t3/request-timeout-ms 1000]

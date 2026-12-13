@@ -45,8 +45,8 @@
      :log (or log (fn [& _]))
      :send-lock (Object.)
      :ids (atom 0)
-     :state (atom {:running true :token nil :sessions [] :socket nil :pending {} :streams {} :subs {}
-                   :fatal nil :heard 0})}))
+     :state (atom {:running true :token nil :sessions [] :socket nil :pending {} :streams {} :synced #{}
+                   :subs {} :fatal nil :heard 0})}))
 
 ;; Tokens
 
@@ -197,6 +197,19 @@
       (some #(= "Fail" (:_tag %)) causes) {:failure (failure-message cause)}
       :else {:unknown (failure-message cause)})))
 
+(defn- await!
+  "Wait until `ready?` holds of the client state, and return that state. Throw
+  ex-info, naming `what`, when the client fails or closes, or at `deadline`."
+  [{:keys [state]} what deadline ready?]
+  (loop []
+    (let [{:keys [fatal running] :as s} @state]
+      (cond
+        fatal (throw (ex-info fatal {}))
+        (not running) (throw (ex-info (str what ": the T3 client is closed") {}))
+        (> (now) deadline) (throw (ex-info (str what ": T3 is not reachable") {}))
+        (ready? s) s
+        :else (do (Thread/sleep 200) (recur))))))
+
 (defn- rpc!
   "Call T3 RPC `method` with `payload`. Return its value.
 
@@ -207,25 +220,18 @@
   [{:keys [state ids] :as c} method payload]
   (let [deadline (+ (now) request-timeout-ms)]
     (loop []
-      (let [{:keys [socket fatal]} @state
-            left (- deadline (now))]
+      (let [{:keys [socket]} (await! c method deadline :socket)
+            id (str (swap! ids inc))
+            reply (promise)
+            _ (swap! state assoc-in [:pending id] reply)
+            sent? (send-json! c socket {:_tag "Request" :id id :tag method :payload payload :headers []})
+            result (if sent? (deref reply (max 1 (- deadline (now))) ::timeout) ::lost)]
+        (swap! state update :pending dissoc id)
         (cond
-          fatal (throw (ex-info fatal {}))
-          (not (:running @state)) (throw (ex-info (str method ": the T3 client is closed") {}))
-          (neg? left) (throw (ex-info (str method ": T3 is not reachable") {}))
-          (nil? socket) (do (Thread/sleep 200) (recur))
-          :else
-          (let [id (str (swap! ids inc))
-                reply (promise)
-                _ (swap! state assoc-in [:pending id] reply)
-                sent? (send-json! c socket {:_tag "Request" :id id :tag method :payload payload :headers []})
-                result (if sent? (deref reply (max 1 left) ::timeout) ::lost)]
-            (swap! state update :pending dissoc id)
-            (cond
-              (= ::timeout result) (throw (ex-info (str method ": T3 did not answer") {}))
-              (or (= ::lost result) (contains? result :unknown)) (do (Thread/sleep 200) (recur))
-              (contains? result :failure) (throw (ex-info (str method ": " (:failure result)) {:refused true}))
-              :else (:value result))))))))
+          (= ::timeout result) (throw (ex-info (str method ": T3 did not answer") {}))
+          (or (= ::lost result) (contains? result :unknown)) (do (Thread/sleep 200) (recur))
+          (contains? result :failure) (throw (ex-info (str method ": " (:failure result)) {:refused true}))
+          :else (:value result))))))
 
 (defn- hang-up!
   "Drop the current socket, if any; the connection loop then reconnects or ends."
@@ -234,13 +240,18 @@
     (some-> closed (deliver true))
     (when socket (try (ws/abort! socket) (catch Exception _ nil)))))
 
-(defn- deliver-chunk! [{:keys [state]} thread-id values]
+(defn- deliver-chunk!
+  "Fold a chunk of thread `thread-id`'s subscription into its model. The `synchronized` item marks
+  the model caught up with T3 on this socket."
+  [{:keys [state]} thread-id values]
   (let [{before :model :keys [cursor on-events]} (get-in @state [:subs thread-id])
         before (or before empty-model)
         {:keys [model cursor events]} (reduce apply-stream-item
                                               {:model before :cursor cursor :events []}
-                                              values)]
-    (swap! state update-in [:subs thread-id] assoc :model model :cursor cursor)
+                                              values)
+        synced? (some #(= "synchronized" (:kind %)) values)]
+    (swap! state #(cond-> (update-in % [:subs thread-id] assoc :model model :cursor cursor)
+                    synced? (update :synced conj thread-id)))
     (on-events (-> events (into (receipt-events before model)) (into (status-events model))) cursor)))
 
 (defn- on-message [{:keys [state log] :as c} socket raw]
@@ -302,7 +313,8 @@
     (let [id (str (swap! ids inc))]
       (swap! state assoc-in [:streams id] thread-id)
       (send-json! c socket {:_tag "Request" :id id :tag "orchestration.subscribeThread"
-                            :payload (cond-> {:threadId thread-id} cursor (assoc :afterSequence cursor))
+                            :payload (cond-> {:threadId thread-id :requestCompletionMarker true}
+                                       cursor (assoc :afterSequence cursor))
                             :headers []}))))
 
 (defn- connection!
@@ -311,7 +323,7 @@
   [{:keys [state] :as c} on-open]
   (when-not (:token @state) (mint! c))
   (let [{:keys [socket closed]} (open-socket! c)]
-    (swap! state assoc :socket socket :closed closed :heard (now) :streams {})
+    (swap! state assoc :socket socket :closed closed :heard (now) :streams {} :synced #{})
     (try
       (doseq [thread-id (keys (:subs @state))]
         (subscribe-thread! c socket thread-id))
@@ -322,7 +334,7 @@
             (hang-up! c)
             (do (send-json! c socket {:_tag "Ping"}) (recur)))))
       (finally
-        (let [{:keys [pending]} (swap! state assoc :socket nil :closed nil :streams {})]
+        (let [{:keys [pending]} (swap! state assoc :socket nil :closed nil :streams {} :synced #{})]
           (doseq [[_ reply] pending] (deliver reply ::lost)))
         (try (ws/abort! socket) (catch Exception _ nil))))))
 
@@ -436,16 +448,19 @@
   `:name`, `:mime` and `:bytes`). `id` becomes the message's id in T3, so the
   message comes back from [[subscribe!]] under it; a repeated `id` sends once.
   An archived thread is unarchived first, as T3's own apps only send to live
-  threads. Throw ex-info, with `:refused true` when T3 refused the message
-  rather than could not be reached."
-  [{:keys [state] :as c} thread-id {:keys [id text files]}]
-  (let [attachments (mapv #(upload! c %) files)]
-    (when (get-in @state [:subs thread-id :model :archived?])
+  threads; the bridge decides once T3 has caught the thread up, so an archive
+  made while T3 was away counts. Throw ex-info, with `:refused true` when T3
+  refused the message rather than could not be reached."
+  [c thread-id {:keys [id text files]}]
+  (let [attachments (mapv #(upload! c %) files)
+        {:keys [subs]} (await! c "message.dispatch" (+ (now) request-timeout-ms)
+                               #(and (:socket %) (contains? (:synced %) thread-id)))]
+    (when (get-in subs [thread-id :model :archived?])
       (unarchive! c thread-id id))
     (dispatch! c (merge {:type "message.dispatch" :commandId (str "dots:" id) :threadId thread-id
                          :messageId id :text (or text "") :attachments attachments
                          :createdBy "user" :creationSource "mobile"}
-                        (delivery (get-in @state [:subs thread-id :model] empty-model))))))
+                        (delivery (get-in subs [thread-id :model] empty-model))))))
 
 (defn answer!
   "Answer question request `request-id` of thread `thread-id` with `answers`, a
