@@ -33,7 +33,8 @@
 (defn- fake-t3-state []
   (atom {:events [] :sequence 100 :channels {} :uploads {} :commands [] :sends [] :attachment-sends []
          :archived? false :dispatched #{} :queued [] :dropped-steers [] :drops-steers? false :untaken-steers []
-         :in-tool-call? false :answered #{} :answers [] :failing-answers 0 :stops 0 :rejected #{} :tokens-seen #{}
+         :in-tool-call? false :answered #{} :answers [] :failing-answers 0 :stops 0 :stopping? false :rejected #{}
+         :tokens-seen #{}
          :subscriptions [] :down? false :refuse-protocol? false :withhold-answer-replies? false
          :interrupt-answer-replies 0 :withhold-stop-replies? false}))
 
@@ -87,13 +88,13 @@
 (declare queue-turn! run-turn!)
 
 (defn- run-is!
-  "Set the live run's `status`. When it ends, T3 requeues the steers the agent dropped, then runs
-  the queued turns in order, unless the thread is archived: T3 starts no queued run of an archived
-  thread, and unarchiving it does not start one either."
+  "Set the live run's `status`. When it ends, a Stop is done, and T3 requeues the steers the agent
+  dropped, then runs the queued turns in order, unless the thread is archived: T3 starts no queued
+  run of an archived thread, and unarchiving it does not start one either."
   [state status]
   (run-event! state "run.updated" "run-live" "msg-live" status)
   (when (#{"completed" "interrupted" "failed" "cancelled"} status)
-    (let [[{:keys [dropped-steers]}] (swap-vals! state assoc :dropped-steers [])]
+    (let [[{:keys [dropped-steers]}] (swap-vals! state assoc :dropped-steers [] :stopping? false)]
       (run! #(queue-turn! state %) dropped-steers))
     (when-not (:archived? @state)
       (let [[{:keys [queued]}] (swap-vals! state assoc :queued [])]
@@ -201,17 +202,17 @@
   (some #(when (= "run-live" (:id %)) (:status %)) (:runs (projection (:events @state)))))
 
 (defn- delivery
-  "Return how T3 takes a message sent with `dispatchMode` and `deliveryIntent`: `queue_after_active`
-  queues, `steer` steers the live run, and `auto` queues while the live run starts, else steers."
+  "Return how T3 takes a message sent with deliveryIntent `auto`, the only way the bridge sends: it
+  starts a turn when no run is live, queues while the live run starts or Stop has reached it, and
+  else steers the live run."
   [state {:keys [dispatchMode deliveryIntent]}]
+  (when-not (and (= "start_immediately" (:type dispatchMode)) (= "auto" deliveryIntent))
+    (throw (ex-info "The fake T3 takes only start_immediately with deliveryIntent auto." {})))
   (let [status (live-run-status state)]
     (cond
-      (= "queue_after_active" (:type dispatchMode)) :queue
       (not (#{"preparing" "starting" "running" "waiting"} status)) :start
-      (= "steer" deliveryIntent) :steer
-      (and (= "auto" deliveryIntent) (#{"preparing" "starting"} status)) :queue
-      (= "auto" deliveryIntent) :steer
-      :else :start)))
+      (or (:stopping? @state) (#{"preparing" "starting"} status)) :queue
+      :else :steer)))
 
 (defn- dispatch-command [state {:keys [type messageId requestId commandId] :as command}]
   (swap! state update :commands conj command)
@@ -242,7 +243,7 @@
       (throw (ex-info (str "Runtime request " requestId " was not found.") {})))
 
     "thread.stop"
-    (swap! state update :stops inc)
+    (swap! state #(-> % (update :stops inc) (assoc :stopping? true)))
 
     "thread.unarchive"
     (if (:archived? @state)
@@ -837,6 +838,22 @@
   (await-frame phone (typed "activity"))
   (send-frame! phone {:type "message" :client_id (str "c-" text) :text text})
   (await-frame phone (typed "ack")))
+
+(deftest a-message-sent-right-after-stop-is-answered
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (run-is! state "running")
+    (await-frame phone (typed "activity"))
+    (send-frame! phone {:type "stop" :chat "owner"})
+    (send-frame! phone {:type "message" :client_id "c1" :text "no, do this instead"})
+    (let [{:keys [id]} (await-frame phone (typed "ack"))]
+      (is (= {:type "delivered" :id id} (await-frame phone receipt?)) "T3 queued it behind the stopping run")
+      (is (= 1 (:stops (t3-state))))
+      (run-is! state "interrupted")
+      (is (= {:type "read" :id id} (await-frame phone (typed "read"))) "its own turn starts once the run stops")
+      (is (some? (await-frame phone (message-with "echo: no, do this instead")))))
+    (close! phone)))
 
 (deftest a-queued-message-is-delivered-until-its-turn-starts
   (let [state (:state *env*)

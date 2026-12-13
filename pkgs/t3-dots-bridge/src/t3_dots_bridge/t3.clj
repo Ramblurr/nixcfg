@@ -410,16 +410,6 @@
 (defn- dispatch! [c command]
   (rpc! c "orchestration.dispatchCommand" command))
 
-(defn- delivery
-  "Return how a new message joins the thread, as T3's own apps choose it:
-  start a turn when idle, queue while a turn starts, else steer the running turn."
-  [{:keys [runs]}]
-  (let [statuses (set (map :status (vals runs)))]
-    (cond
-      (some #{"preparing" "starting"} statuses) {:dispatchMode {:type "queue_after_active"}}
-      (some active-run-statuses statuses) {:dispatchMode {:type "start_immediately"} :deliveryIntent "steer"}
-      :else {:dispatchMode {:type "start_immediately"} :deliveryIntent "auto"})))
-
 (defn- upload! [{:keys [url] :as c} {:keys [name mime bytes]}]
   (let [size (alength ^bytes bytes)
         kind (if (and (image-mime-types mime) (<= size max-image-bytes)) "image" "file")
@@ -457,10 +447,12 @@
                                #(and (:socket %) (contains? (:synced %) thread-id)))]
     (when (get-in subs [thread-id :model :archived?])
       (unarchive! c thread-id id))
-    (dispatch! c (merge {:type "message.dispatch" :commandId (str "dots:" id) :threadId thread-id
-                         :messageId id :text (or text "") :attachments attachments
-                         :createdBy "user" :creationSource "mobile"}
-                        (delivery (get-in subs [thread-id :model] empty-model))))))
+    ;; With `auto`, T3 picks from its own state: start a turn when idle, steer the running turn,
+    ;; and queue while a turn starts or stops, where a steer would be refused.
+    (dispatch! c {:type "message.dispatch" :commandId (str "dots:" id) :threadId thread-id
+                  :messageId id :text (or text "") :attachments attachments
+                  :createdBy "user" :creationSource "mobile"
+                  :dispatchMode {:type "start_immediately"} :deliveryIntent "auto"})))
 
 (defn answer!
   "Answer question request `request-id` of thread `thread-id` with `answers`, a
