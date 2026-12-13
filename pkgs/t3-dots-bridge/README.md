@@ -41,8 +41,11 @@ What crosses the bridge:
   reacts with the `react` tool. Both are kept on the message, so a phone that
   was offline gets them when it reconnects.
 
-Approvals, tool badges, the browser view, sub-dots, push notifications and web
-pairing are not supported. The app gets an `error` frame for those.
+- Push notifications through UnifiedPush, when the app is not in the
+  foreground. See [Push notifications](#push-notifications).
+
+Approvals, tool badges, the browser view, sub-dots and web pairing are not
+supported. The app gets an `error` frame for those.
 
 ## Configuration
 
@@ -58,7 +61,8 @@ One EDN file:
  :t3 {:url "http://127.0.0.1:3773"            ; T3 server
       :bin "t3"                               ; T3 CLI, used to mint tokens
       :token-ttl "24h"}
- :chats {"owner" {:thread-id "mcp:..."}}}     ; the app's main chat
+ :chats {"owner" {:thread-id "mcp:..."}}      ; the app's main chat
+ :push {:subject "mailto:push@example.org"}}  ; optional, turns on Web Push
 ```
 
 Without `:phone-token-file` the token is read from
@@ -181,6 +185,74 @@ The states follow T3's own reading of a thread: a tool call is a
 `command_execution`, `file_change`, `file_search`, `web_search` or
 `dynamic_tool` turn item whose status is `pending`, `running` or `waiting`,
 and the last run is the one T3's client shows the outcome of.
+
+## Push notifications
+
+The bridge sends the phone a Web Push (RFC 8291 encryption, RFC 8292 VAPID)
+through the push server of its UnifiedPush distributor when the agent writes
+while the app is not in the foreground. There is no Firebase. Push is off until
+the config sets `:push {:subject ...}`, the contact the push server sees in the
+VAPID token: a `mailto:` or `https://` URI.
+
+With push on, `welcome` carries the bridge's VAPID public key, base64url
+without padding, which the app registers with its distributor:
+
+```json
+{"type": "welcome", ..., "push": {"vapid": "BP4z9KsN..."}}
+```
+
+The bridge generates the key pair once and keeps it in `vapid.json` in the
+state directory, mode 0600. A push server binds an endpoint to the key it was
+registered with, so keep that file: with a new key every endpoint has to be
+registered again.
+
+The app hands over its endpoint, and takes it back, with:
+
+```json
+{"type": "push_register", "endpoint": "https://...", "p256dh": "<base64url P-256 point>", "auth": "<base64url 16 bytes>"}
+{"type": "push_unregister", "endpoint": "https://..."}
+```
+
+The bridge does not answer them. It keeps up to 4 endpoints, replacing one
+registered again and dropping the oldest beyond 4, and forgets an unregistered
+one. An endpoint that is not `https`, or broken keys, get `{"type": "error",
+"code": "invalid_push"}`; an `http` endpoint is taken only on a loopback host,
+for a local push server. Without `:push` both frames get `push_disabled`.
+
+The app reports whether it is in the foreground as `foreground` in `hello`
+and in `{"type": "presence", "foreground": false}`. The phone is away while
+none of its connections is in the foreground, even when one is still open.
+Then each agent message, bridge notices included, each question card and each
+agent reaction is noted for a push:
+
+- The first waits 3 s, so a turn's message and its question go out as one push.
+- After that a chat gets at most one push a minute, carrying its newest event
+  and how many there were since the phone last looked.
+- Each push has `Topic: <chat>`, so the push server replaces one it has not
+  delivered yet, `TTL: 43200`, and `Urgency: high` for a question, else
+  `normal`.
+- When the app comes to the foreground, everything is seen and no push waits.
+
+The decrypted payload is flat JSON, at most 1024 bytes:
+
+```json
+{"v": 1, "agent": "<agent_id>", "kind": "message", "id": "<event id>", "chat": "owner", "title": "",
+ "name": "T3", "seq": 4182, "count": 3, "body": "Deployed dewey; two checks still failing on..."}
+```
+
+`kind` is `message`, `clarify` or `reaction`, `title` is empty for the main
+chat, and `body` is the message text, the question, or `Reacted <emoji> to:
+<text>`, cut to 240 characters with a trailing ellipsis, and shorter still
+when the whole payload would exceed 1024 bytes.
+
+The state directory keeps the highest event the phone has seen, the last
+event pushed per chat and what is still owed, so a restart neither repeats a
+push nor loses one. Pushes go out on a thread of their own, so a slow push
+server never holds up T3 or the phone. On 404, 410, 401 or 403 the bridge
+drops the endpoint; the app registers again after its next `welcome`. On 429,
+5xx or a network error it retries after 5 s, 30 s, 2 min, then every 10 min
+until the TTL runs out, or when `Retry-After` says. Other refusals drop that
+push and keep the endpoint.
 
 ## Files from the phone
 

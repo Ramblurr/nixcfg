@@ -13,13 +13,19 @@
             [clojure.test :refer [deftest is run-tests testing use-fixtures]]
             [org.httpkit.server :as http]
             [t3-dots-bridge.core :as bridge]
+            [t3-dots-bridge.dots :as dots]
             [t3-dots-bridge.html :as html]
+            [t3-dots-bridge.push :as push]
             [t3-dots-bridge.store :as store]
             [t3-dots-bridge.t3 :as t3])
   (:import [java.net ServerSocket StandardProtocolFamily URI URLDecoder UnixDomainSocketAddress]
            [java.nio ByteBuffer]
            [java.nio.channels ServerSocketChannel SocketChannel]
-           [java.util Base64]
+           [java.security KeyFactory KeyPairGenerator Signature]
+           [java.security.spec ECGenParameterSpec PKCS8EncodedKeySpec X509EncodedKeySpec]
+           [java.util Arrays Base64]
+           [javax.crypto Cipher KeyAgreement Mac]
+           [javax.crypto.spec GCMParameterSpec SecretKeySpec]
            [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
 (defn- free-port []
@@ -1745,6 +1751,335 @@
                       :listen {:ip "127.0.0.1" :port (free-port)} :agent-mcp {:port (free-port)})
         error (try (bridge/start! config) nil (catch clojure.lang.ExceptionInfo e e))]
     (is (re-find #"HTTP 426.*version" (str (ex-message error))))))
+
+;; Web Push: a fake push server, a phone's UnifiedPush keys, and a clock the test moves.
+
+(def ^:private push-subject "mailto:test@example.invalid")
+(def ^:private clock-start 1765584000000)
+
+(defn- b64url ^String [^bytes bs] (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) bs))
+(defn- unb64url ^bytes [s] (.decode (Base64/getUrlDecoder) (str s)))
+(defn- cat-bytes ^bytes [& arrays] (byte-array (mapcat seq arrays)))
+(defn- hex-bytes ^bytes [s] (byte-array (map #(unchecked-byte (Integer/parseInt (apply str %) 16)) (partition 2 s))))
+
+(defn- ec-public [^bytes raw]
+  (.generatePublic (KeyFactory/getInstance "EC")
+                   (X509EncodedKeySpec. (cat-bytes (hex-bytes "3059301306072a8648ce3d020106082a8648ce3d030107034200") raw))))
+
+(defn- ec-private [^bytes d]
+  (.generatePrivate (KeyFactory/getInstance "EC")
+                    (PKCS8EncodedKeySpec. (cat-bytes (hex-bytes "3041020100301306072a8648ce3d020106082a8648ce3d030107042730250201010420") d))))
+
+(defn- phone-keys
+  "A phone's UnifiedPush keys: its P-256 pair and auth secret."
+  []
+  (let [pair (.generateKeyPair (doto (KeyPairGenerator/getInstance "EC") (.initialize (ECGenParameterSpec. "secp256r1"))))
+        der (.getEncoded (.getPublic pair))
+        auth (byte-array 16)]
+    (.nextBytes (java.security.SecureRandom.) auth)
+    {:private (.getPrivate pair) :public (Arrays/copyOfRange der (- (alength der) 65) (alength der)) :auth auth}))
+
+(defn- hkdf ^bytes [salt ikm ^bytes info n]
+  (let [mac #(.doFinal (doto (Mac/getInstance "HmacSHA256") (.init (SecretKeySpec. %1 "HmacSHA256"))) ^bytes %2)]
+    (Arrays/copyOf ^bytes (mac (mac salt ikm) (cat-bytes info [1])) (int n))))
+
+(defn- decrypt
+  "The plaintext of the aes128gcm push `body`, decrypted with the phone's own `keys`."
+  [{:keys [private public auth]} ^bytes body]
+  (let [salt (Arrays/copyOfRange body 0 16)
+        id-length (aget body 20)
+        sender (Arrays/copyOfRange body 21 (+ 21 id-length))
+        ecdh (.generateSecret (doto (KeyAgreement/getInstance "ECDH") (.init private) (.doPhase (ec-public sender) true)))
+        ikm (hkdf auth ecdh (cat-bytes (.getBytes "WebPush: info\u0000") public sender) 32)
+        cek (hkdf salt ikm (.getBytes "Content-Encoding: aes128gcm\u0000") 16)
+        nonce (hkdf salt ikm (.getBytes "Content-Encoding: nonce\u0000") 12)
+        padded (.doFinal (doto (Cipher/getInstance "AES/GCM/NoPadding")
+                           (.init Cipher/DECRYPT_MODE (SecretKeySpec. cek "AES") (GCMParameterSpec. 128 nonce)))
+                         (Arrays/copyOfRange body (+ 21 id-length) (alength body)))]
+    (is (= 2 (aget padded (dec (alength padded)))) "one record, the last")
+    (String. (Arrays/copyOf padded (dec (alength padded))) "UTF-8")))
+
+(defn- vapid-claims
+  "The claims of the VAPID `authorization` header and its key, `[claims k]`, or nil when its ES256 signature does not verify."
+  [authorization]
+  (let [[_ token k] (re-matches #"vapid t=([^,]+), k=(\S+)" (str authorization))
+        [head claims signature] (str/split (str token) #"\.")
+        verifier (doto (Signature/getInstance "SHA256withECDSAinP1363Format")
+                   (.initVerify (ec-public (unb64url k)))
+                   (.update (.getBytes (str head "." claims) "UTF-8")))]
+    (when (and (= {:typ "JWT" :alg "ES256"} (json/parse-string (String. (unb64url head) "UTF-8") true))
+               (.verify verifier (unb64url signature)))
+      [(json/parse-string (String. (unb64url claims) "UTF-8") true) k])))
+
+(defn- push-server!
+  "Start a fake push server. It answers each push with the next of `replies`, then 201.
+  Return `{:url :pushes :stop}`; `pushes` holds each request's path, headers and body bytes."
+  ([] (push-server! []))
+  ([replies]
+   (let [port (free-port)
+         pushes (atom [])
+         replies (atom replies)
+         stop (http/run-server (fn [{:keys [uri headers body]}]
+                                 (swap! pushes conj {:path uri :headers headers
+                                                     :body (some-> ^java.io.InputStream body .readAllBytes)})
+                                 (let [[reply] (swap-vals! replies #(vec (rest %)))]
+                                   (or (first reply) {:status 201})))
+                               {:ip "127.0.0.1" :port port})]
+     {:url (str "http://127.0.0.1:" port) :pushes pushes :stop stop})))
+
+(defn- push-config [] (assoc (bridge-config *env*) :push {:subject push-subject} :agent-id "agent-1"))
+
+(defn- restart-pushing!
+  "Stop the bridge, call `while-stopped`, and start it again on the same state with Web Push on and the test's clock."
+  ([] (restart-pushing! (fn [])))
+  ([while-stopped]
+   (let [running (:bridge *env*)
+         clock (:clock *env*)]
+     (bridge/stop! @running)
+     (while-stopped)
+     (reset! running (bridge/start! (push-config) {:now #(deref clock)})))))
+
+(defn- with-push-server
+  "Call `(f server)` with a push server replying `replies` and a bridge with Web Push on."
+  [replies f]
+  (let [server (push-server! replies)]
+    (try
+      (binding [*env* (assoc *env* :clock (atom clock-start))]
+        (restart-pushing!)
+        (f server))
+      (finally ((:stop server))))))
+
+(defn- advance! [ms] (swap! (:clock *env*) + ms))
+
+(defn- subscribe!
+  "Register a phone with `keys` at `path` on `server` over a connection that says it is in the
+  background, then close it. Return the endpoint."
+  [server keys path]
+  (let [phone (connect!)
+        endpoint (str (:url server) path)]
+    (hello! phone 0)
+    (send-frame! phone {:type "push_register" :endpoint endpoint
+                        :p256dh (b64url (:public keys)) :auth (b64url (:auth keys))})
+    (send-frame! phone {:type "presence" :foreground false})
+    (Thread/sleep 200)
+    (close! phone)
+    endpoint))
+
+(defn- pushes-after
+  "The pushes `server` has once `ms` of real time pass, for the push thread to run."
+  [server ms]
+  (Thread/sleep ms)
+  @(:pushes server))
+
+(defn- await-pushes
+  "The pushes `server` has once it has `n`, or after 15 s."
+  [server n]
+  (eventually #(>= (count @(:pushes server)) n))
+  @(:pushes server))
+
+(deftest push-encryption-matches-the-rfc-8291-vector
+  (let [salt (unb64url "DGv6ra1nlYgDCS1FRnbzlw")
+        sender (unb64url "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8")
+        body (push/encrypt (unb64url "V2hlbiBJIGdyb3cgdXAsIEkgd2FudCB0byBiZSBhIHdhdGVybWVsb24")
+                           (unb64url "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4")
+                           (unb64url "BTBZMqHH6r4Tts7J_aSIgg")
+                           {:salt salt
+                            :key-pair {:private (ec-private (unb64url "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"))
+                                       :public sender}})]
+    (is (= (b64url (cat-bytes salt (hex-bytes "0000100041") sender
+                              (unb64url "8pfeW0KbunFT06SuDKoJH9Ql87S1QUrdirN6GcG7sFz1y1sqLgVi1VhjVkHsUoEsbI_0LpXMuGvnzQ")))
+           (b64url body))
+        "RFC 8291 Appendix A: header, then the ciphertext")))
+
+(deftest a-push-payload-is-cut-to-its-budget
+  (let [config {:agent-id "t3" :agent-name "T3"}
+        pending (fn [body] {:count 1 :latest {:kind "message" :id "e1" :seq 7 :body body}})
+        short (json/parse-string (dots/push-payload config "owner" (pending "hi")) true)
+        long (json/parse-string (dots/push-payload config "owner" (pending (apply str (repeat 300 "x")))) true)
+        wide (dots/push-payload config "owner" (pending (apply str (repeat 240 "中文é"))))]
+    (is (= {:v 1 :agent "t3" :kind "message" :id "e1" :chat "owner" :title "" :name "T3" :seq 7 :count 1 :body "hi"} short))
+    (is (= (str (apply str (repeat 240 "x")) "…") (:body long)) "240 code points and an ellipsis")
+    (is (<= (alength (.getBytes ^String wide "UTF-8")) dots/max-push-bytes))
+    (is (str/ends-with? (:body (json/parse-string wide true)) "…"))))
+
+(deftest a-push-registration-survives-a-restart
+  (testing "without a subject the bridge offers no push"
+    (let [phone (connect!)]
+      (is (not (contains? (hello! phone 0) :push)))
+      (send-frame! phone {:type "push_register" :endpoint "https://push.example.invalid/x" :p256dh "x" :auth "x"})
+      (is (= "push_disabled" (:code (await-frame phone (typed "error")))))
+      (close! phone)))
+  (with-push-server []
+    (fn [server]
+      (let [keys (phone-keys)
+            phone (connect!)
+            vapid (get-in (hello! phone 0) [:push :vapid])]
+        (is (= 87 (count vapid)))
+        (testing "a subscription that is not https, nor http on loopback, is refused"
+          (send-frame! phone {:type "push_register" :endpoint "http://push.example.invalid/x"
+                              :p256dh (b64url (:public keys)) :auth (b64url (:auth keys))})
+          (is (= "invalid_push" (:code (await-frame phone (typed "error"))))))
+        (close! phone)
+        (subscribe! server keys "/sub/1")
+        (restart-pushing!)
+        (is (= "rw-------" (fs/posix->str (fs/posix-file-permissions (fs/path (:dir *env*) "state" "vapid.json")))) "the private key is the bridge's alone")
+        (let [phone (connect!)]
+          (is (= vapid (get-in (hello! phone 0) [:push :vapid])) "the key pair is kept")
+          (send-frame! phone {:type "presence" :foreground false})
+          (Thread/sleep 200)
+          (agent-says! (:state *env*) "after the restart")
+          (Thread/sleep 300)
+          (advance! push/debounce-ms)
+          (let [[push] (await-pushes server 1)]
+            (is (= "/sub/1" (:path push)))
+            (is (= "after the restart" (:body (json/parse-string (decrypt keys (:body push)) true)))))
+          (close! phone))))))
+
+(deftest a-message-while-no-phone-is-present-is-pushed-once
+  (with-push-server []
+    (fn [server]
+      (let [keys (phone-keys)
+            _ (subscribe! server keys "/sub/once")
+            vapid (fn [] (get-in (let [phone (connect!)] (try (hello! phone 0) (finally (close! phone)))) [:push :vapid]))]
+        (agent-says! (:state *env*) "the build is green")
+        (is (empty? (pushes-after server 500)) "the push waits for the debounce")
+        (advance! push/debounce-ms)
+        (let [[push :as pushes] (await-pushes server 1)
+              payload (json/parse-string (decrypt keys (:body push)) true)
+              [claims k] (vapid-claims (get-in push [:headers "authorization"]))]
+          (is (= 1 (count pushes)))
+          (is (= {:v 1 :agent "agent-1" :kind "message" :chat "owner" :title "" :name "T3 test" :count 1
+                  :body "the build is green"}
+                 (dissoc payload :id :seq)))
+          (is (= {:aud (:url server) :sub push-subject} (dissoc claims :exp)) "a valid VAPID JWT")
+          (is (< (quot @(:clock *env*) 1000) (:exp claims) (+ (quot @(:clock *env*) 1000) (* 24 3600))))
+          (is (= {"content-encoding" "aes128gcm" "ttl" "43200" "topic" "owner" "urgency" "normal"}
+                 (select-keys (:headers push) ["content-encoding" "ttl" "topic" "urgency"])))
+          (testing "the next welcome carries the key that signed it"
+            (advance! 1000)
+            (Thread/sleep 300)
+            (is (= k (vapid)))))
+        (advance! (* 5 push/interval-ms))
+        (is (= 1 (count (pushes-after server 500))) "and none after")))))
+
+(deftest a-foreground-phone-gets-no-push
+  (with-push-server []
+    (fn [server]
+      (let [keys (phone-keys)
+            _ (subscribe! server keys "/sub/fg")
+            phone (connect!)]
+        (hello! phone 0)
+        (agent-says! (:state *env*) "you are looking")
+        (await-frame phone (message-with "you are looking"))
+        (advance! (* 2 push/interval-ms))
+        (is (empty? (pushes-after server 500)))
+        (testing "a push still waiting is cancelled once the phone comes to the foreground"
+          (send-frame! phone {:type "presence" :foreground false})
+          (Thread/sleep 200)
+          (agent-says! (:state *env*) "while you look away")
+          (await-frame phone (message-with "while you look away"))
+          (send-frame! phone {:type "presence" :foreground true})
+          (Thread/sleep 200)
+          (advance! (* 2 push/interval-ms))
+          (is (empty? (pushes-after server 500))))
+        (close! phone)))))
+
+(deftest a-backgrounded-phone-still-connected-gets-a-push
+  (with-push-server []
+    (fn [server]
+      (let [keys (phone-keys)
+            _ (subscribe! server keys "/sub/bg")
+            phone (connect!)]
+        (hello! phone 0)
+        (send-frame! phone {:type "presence" :foreground false})
+        (Thread/sleep 200)
+        (ask! (:state *env*) "req-push" color-and-size)
+        (is (await-frame phone (typed "clarify")) "the open socket still gets the card")
+        (advance! push/debounce-ms)
+        (let [[push] (await-pushes server 1)]
+          (is (= {:kind "clarify" :count 2 :body "Which size?"}
+                 (select-keys (json/parse-string (decrypt keys (:body push)) true) [:kind :count :body]))
+              "the card and its sibling coalesce into one push")
+          (is (= "high" (get-in push [:headers "urgency"])) "a question is urgent"))
+        (close! phone)))))
+
+(deftest away-pushes-coalesce-and-update-once-a-minute-per-chat
+  (with-push-server []
+    (fn [server]
+      (let [keys (phone-keys)
+            state (:state *env*)
+            payloads #(mapv (fn [push] (select-keys (json/parse-string (decrypt keys (:body push)) true) [:count :body]))
+                            @(:pushes server))]
+        (subscribe! server keys "/sub/coalesce")
+        (agent-says! state "one")
+        (agent-says! state "two")
+        (Thread/sleep 300)
+        (advance! push/debounce-ms)
+        (await-pushes server 1)
+        (is (= [{:count 2 :body "two"}] (payloads)) "a turn's messages go out as one push")
+        (agent-says! state "three")
+        (Thread/sleep 300)
+        (advance! (quot push/interval-ms 2))
+        (is (= 1 (count (pushes-after server 500))) "no second push within the minute")
+        (agent-says! state "four")
+        (Thread/sleep 300)
+        (advance! (quot push/interval-ms 2))
+        (await-pushes server 2)
+        (is (= [{:count 2 :body "two"} {:count 4 :body "four"}] (payloads))
+            "a minute after the first, the newest event and the count since the phone last looked")
+        (is (= ["owner" "owner"] (map #(get-in % [:headers "topic"]) @(:pushes server)))
+            "each replaces the last at the push server")
+        (advance! (* 5 push/interval-ms))
+        (is (= 2 (count (pushes-after server 500))) "nothing new, nothing sent")))))
+
+(deftest a-gone-endpoint-is-dropped
+  (with-push-server [{:status 410}]
+    (fn [server]
+      (let [keys (phone-keys)
+            state (:state *env*)]
+        (subscribe! server keys "/sub/gone")
+        (agent-says! state "first")
+        (Thread/sleep 300)
+        (advance! push/debounce-ms)
+        (await-pushes server 1)
+        (agent-says! state "second")
+        (Thread/sleep 300)
+        (advance! (* 2 push/interval-ms))
+        (is (= 1 (count (pushes-after server 500))) "the endpoint is never used again")))))
+
+(deftest a-busy-push-server-is-retried-when-it-says
+  (with-push-server [{:status 429 :headers {"Retry-After" "20"}}]
+    (fn [server]
+      (let [keys (phone-keys)]
+        (subscribe! server keys "/sub/busy")
+        (agent-says! (:state *env*) "try again")
+        (Thread/sleep 300)
+        (advance! push/debounce-ms)
+        (await-pushes server 1)
+        (advance! 10000)
+        (is (= 1 (count (pushes-after server 500))) "Retry-After wins over the 5 s first retry")
+        (advance! 10000)
+        (let [pushes (await-pushes server 2)]
+          (is (= 2 (count pushes)))
+          (is (= "try again" (:body (json/parse-string (decrypt keys (:body (second pushes))) true)))))
+        (advance! (* 5 push/interval-ms))
+        (is (= 2 (count (pushes-after server 500))) "the push it took is not sent again")))))
+
+(deftest a-restart-neither-repeats-nor-loses-a-push
+  (with-push-server []
+    (fn [server]
+      (let [keys (phone-keys)
+            state (:state *env*)]
+        (subscribe! server keys "/sub/restart")
+        (agent-says! state "said before the restart")
+        (Thread/sleep 300)
+        (restart-pushing!)
+        (advance! push/debounce-ms)
+        (let [[push] (await-pushes server 1)]
+          (is (= "said before the restart" (:body (json/parse-string (decrypt keys (:body push)) true))) "not lost"))
+        (restart-pushing!)
+        (advance! (* 5 push/interval-ms))
+        (is (= 1 (count (pushes-after server 500))) "not repeated")))))
 
 ;; Phone over a Unix socket
 

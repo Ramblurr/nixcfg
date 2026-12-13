@@ -30,7 +30,31 @@
   (let [chat (:chat frame)]
     (if (and (string? chat) (seq chat)) chat main-chat)))
 
-(def ^:private ignored-types #{"presence" "push_token"})
+(def ^:private ignored-types #{"push_token"})
+
+(defn- foreground
+  "Whether `frame` says the app is in the foreground. An app that does not say is."
+  [frame]
+  (let [f (:foreground frame)] (if (boolean? f) f true)))
+
+(defn- loopback?
+  "Whether `host` names the loopback interface, without a DNS lookup."
+  [host]
+  (boolean (or (#{"localhost" "[::1]"} host) (re-matches #"127\.\d{1,3}\.\d{1,3}\.\d{1,3}" host))))
+
+(defn- push-endpoint
+  "`s` when it is a push endpoint the bridge may POST to: an https URL, or an
+  http URL on a loopback host, where only a local test push server can be."
+  [s]
+  (when (and (string? s) (<= (count s) 2048))
+    (try
+      (let [uri (java.net.URI. s)
+            host (.getHost uri)]
+        (when (and (not (str/blank? host))
+                   (or (= "https" (.getScheme uri))
+                       (and (= "http" (.getScheme uri)) (loopback? host))))
+          s))
+      (catch Exception _ nil))))
 
 (defn- attached
   "The upload a file or voice `frame` names, else its inline base64 `field`, of
@@ -62,7 +86,15 @@
       {:type :invalid :code "bad_json"}
       (case (:type frame)
         "hello" {:type :hello :last-seq (if (number? (:last_seq frame)) (long (:last_seq frame)) 0)
-                 :viewport (viewport (:viewport frame))}
+                 :viewport (viewport (:viewport frame)) :foreground (foreground frame)}
+        "presence" {:type :presence :foreground (foreground frame)}
+        "push_register" (let [{:keys [p256dh auth]} frame]
+                          (if-let [endpoint (and (string? p256dh) (string? auth) (push-endpoint (:endpoint frame)))]
+                            {:type :push-register :subscription {:endpoint endpoint :p256dh p256dh :auth auth}}
+                            {:type :invalid :code "invalid_push"}))
+        "push_unregister" (if (string? (:endpoint frame))
+                            {:type :push-unregister :endpoint (:endpoint frame)}
+                            {:type :invalid :code "invalid_push"})
         "history_page" {:type :history-page :chat (chat-of frame)
                         :before-seq (let [n (:before_seq frame)] (when (and (number? n) (pos? n)) (long n)))
                         :limit (let [n (:limit frame)] (if (number? n) (max 1 (min max-page (long n))) 80))}
@@ -179,12 +211,57 @@
   `events-since` returns the events added or changed after a seq, or nil when
   too many exist;
   `newest-page` returns `[events has-more]` for the main chat."
-  [{:keys [agent-name agent-id seq activities]} last-seq events-since newest-page]
+  [{:keys [agent-name agent-id seq activities vapid]} last-seq events-since newest-page]
   (let [replay (when (pos? last-seq) (events-since last-seq replay-limit))
         [history has-more] (if replay [replay false] (newest-page initial-page))]
-    {:type "welcome" :agent agent-name :agent_id agent-id :seq seq
-     :activity (get activities main-chat "idle") :activities activities :speakers {}
-     :history history :reset (nil? replay) :has_more has-more :dots []}))
+    (cond-> {:type "welcome" :agent agent-name :agent_id agent-id :seq seq
+             :activity (get activities main-chat "idle") :activities activities :speakers {}
+             :history history :reset (nil? replay) :has_more has-more :dots []}
+      vapid (assoc :push {:vapid vapid}))))
+
+(def ^:private preview-length 240)
+(def max-push-bytes 1024)
+
+(defn- code-points [^String s] (.codePointCount s 0 (count s)))
+
+(defn- cut
+  "`s` cut to `n` code points, with a trailing ellipsis when cut."
+  [^String s n]
+  (if (<= (code-points s) n) s (str (subs s 0 (.offsetByCodePoints s 0 (int n))) "\u2026")))
+
+(defn push-summary
+  "What a push says about stored `event`, `{:kind :id :seq :body}`, when it is
+  push-worthy: an agent message, bridge notices included, or a question card.
+  Else nil."
+  [{:keys [type role id seq kind text name question]}]
+  (let [summary (fn [kind body] {:kind kind :id id :seq seq :body (cut (str body) preview-length)})]
+    (cond
+      (= "clarify" type) (summary "clarify" question)
+      (and (= "message" type) (= "agent" role))
+      (summary "message" (cond (not (str/blank? text)) text
+                               (= "voice" kind) "Voice note"
+                               :else name)))))
+
+(defn reaction-summary
+  "What a push says about the agent's `emoji` on phone message `message`, stored as change `seq`."
+  [message emoji seq]
+  {:kind "reaction" :id (:id message) :seq seq
+   :body (cut (str "Reacted " emoji " to: " (:text message)) preview-length)})
+
+(defn push-payload
+  "The plaintext JSON of the push for `chat`, from its pending record: the
+  newest event and how many the phone has not seen. At most [[max-push-bytes]]
+  bytes of UTF-8; the body is shortened until it fits."
+  [{:keys [agent-id agent-name]} chat {:keys [latest] unseen :count}]
+  (let [render #(render {:v 1 :agent agent-id :kind (:kind latest) :id (:id latest) :chat chat
+                         :title (if (= main-chat chat) "" chat) :name agent-name
+                         :seq (:seq latest) :count unseen :body %})]
+    (loop [body (cut (str (:body latest)) preview-length)]
+      (let [json (render body)
+            n (code-points body)]
+        (if (or (<= (alength (.getBytes ^String json "UTF-8")) max-push-bytes) (zero? n))
+          json
+          (recur (if (= 1 n) "" (cut body (- n 2)))))))))
 
 (defn history-page [chat before-seq [events has-more]]
   {:type "history_page" :chat chat :before_seq before-seq :events events :has_more has-more})

@@ -20,6 +20,7 @@
             [t3-dots-bridge.agent-mcp :as agent-mcp]
             [t3-dots-bridge.dots :as dots]
             [t3-dots-bridge.html :as html]
+            [t3-dots-bridge.push :as push]
             [t3-dots-bridge.qr :as qr]
             [t3-dots-bridge.store :as store]
             [t3-dots-bridge.t3 :as t3])
@@ -71,7 +72,8 @@
   | `:agent-name`, `:agent-id` | Name and stable id the app shows. |
   | `:agent-mcp` | `{:port}` of the loopback agent MCP server. |
   | `:t3` | `{:url :bin :token-ttl}`: T3 base URL, `t3` CLI, token lifetime. |
-  | `:chats` | Map of Dots chat to `{:thread-id}`; must hold `\"owner\"`. |"
+  | `:chats` | Map of Dots chat to `{:thread-id}`; must hold `\"owner\"`. |
+  | `:push` | Optional `{:subject}`: the VAPID contact, a `mailto:` or `https:` URI. Web Push is off without it. |"
   [path]
   (let [raw (edn/read-string (slurp (str path)))
         socket? (or (= :socket (:listen raw)) (and (map? (:listen raw)) (contains? (:listen raw) :socket)))
@@ -85,7 +87,11 @@
                           [:state-dir string? "a path"]
                           [:chats #(and (map? %) (every? (comp string? :thread-id) (vals %))
                                         (contains? % dots/main-chat))
-                           "a map of chat to {:thread-id ...} with an \"owner\" chat"]]]
+                           "a map of chat to {:thread-id ...} with an \"owner\" chat"]
+                          [:push #(or (nil? %)
+                                      (and (map? %) (string? (:subject %))
+                                           (re-matches #"(mailto:|https://)\S+" (:subject %))))
+                           "{:subject \"mailto:...\"} or {:subject \"https://...\"}"]]]
       (when-not (ok? (get config k))
         (throw (ex-info (str "Config " k " must be " what) {}))))
     config))
@@ -120,14 +126,30 @@
                                 (dots/send! ch frame))))
 
 (defn- publish!
-  "Store `event` and send it to every app except `except`. Return the stored event."
+  "Store `event` and send it to every app except `except`, and note it for a
+  push when it is push-worthy. Return the stored event."
   ([bridge event] (publish! bridge event nil))
-  ([{:keys [store] :as bridge} event except]
+  ([{:keys [store pusher] :as bridge} event except]
    (store/transaction store
                       (fn []
                         (let [stored (store/append! store event)]
                           (broadcast! bridge stored except)
+                          (when-let [summary (and pusher (dots/push-summary stored))]
+                            (push/note! pusher (:chat stored) summary))
                           stored)))))
+
+(defn- present?
+  "Whether some app that got its welcome is in the foreground."
+  [{:keys [clients foreground]}]
+  (boolean (some @foreground @clients)))
+
+(defn- set-foreground!
+  "Record whether the app on `ch` is in the foreground. An app coming to the
+  foreground has seen everything, so no push waits any more."
+  [{:keys [store foreground pusher]} ch foreground?]
+  (store/transaction store
+                     #(do (swap! foreground (if foreground? conj disj) ch)
+                          (when (and foreground? pusher) (push/seen! pusher)))))
 
 (defn- notice!
   "Tell the phone about a bridge failure in `chat` as an agent message."
@@ -508,7 +530,7 @@
 (defn- queue-send! [{:keys [store]} {:keys [chat id]}]
   (store/outbox-put! store chat {:op "send" :event-id id}))
 
-(defn- on-frame [{:keys [store t3 config activities clients] :as bridge} ch {:keys [type chat] :as command}]
+(defn- on-frame [{:keys [store t3 config activities clients pusher] :as bridge} ch {:keys [type chat] :as command}]
   (if (and chat (not (contains? (:chats config) chat)))
     (dots/send! ch (dots/error "unknown_chat" (:client-id command)))
     (case type
@@ -518,11 +540,23 @@
        #(do (some->> (:viewport command) (store/kv-put! store "viewport"))
             (dots/send! ch (dots/welcome {:agent-name (:agent-name config) :agent-id (:agent-id config)
                                           :seq (store/last-seq store)
-                                          :activities (merge (zipmap (keys (:chats config)) (repeat "idle")) @activities)}
+                                          :activities (merge (zipmap (keys (:chats config)) (repeat "idle")) @activities)
+                                          :vapid (some-> pusher push/vapid-public)}
                                          (:last-seq command)
                                          (fn [seq limit] (store/since store seq limit))
                                          (fn [limit] (store/page store dots/main-chat nil limit))))
-            (swap! clients conj ch)))
+            (swap! clients conj ch)
+            (set-foreground! bridge ch (:foreground command))))
+
+      :presence
+      (set-foreground! bridge ch (:foreground command))
+
+      :push-register
+      (cond (nil? pusher) (dots/send! ch (dots/error "push_disabled"))
+            (not (push/register! pusher (:subscription command))) (dots/send! ch (dots/error "invalid_push")))
+
+      :push-unregister
+      (when pusher (push/unregister! pusher (:endpoint command)))
 
       :history-page
       (dots/send! ch (dots/history-page chat (:before-seq command)
@@ -653,12 +687,17 @@
          (str "Shown on the phone as rendered HTML " id (when old (str ", revision " rev)) ". "
               "To update it in place, call render_html with replace \"" id "\"."))))))
 
-(defn- agent-react! [{:keys [store] :as bridge} emoji]
-  (let [message (or (store/latest-phone-message store dots/main-chat)
-                    (throw (ex-info "The phone has sent no message yet." {})))]
-    (store/update-event! store (:id message) assoc :agent_reaction emoji)
-    (broadcast! bridge (dots/reaction (:id message) emoji) nil)
-    (str "Reacted " emoji " to: " (let [text (str (:text message))] (subs text 0 (min 80 (count text)))))))
+(defn- agent-react! [{:keys [store pusher] :as bridge} emoji]
+  (store/transaction
+   store
+   (fn []
+     (let [message (or (store/latest-phone-message store dots/main-chat)
+                       (throw (ex-info "The phone has sent no message yet." {})))]
+       (store/update-event! store (:id message) assoc :agent_reaction emoji)
+       (broadcast! bridge (dots/reaction (:id message) emoji) nil)
+       (when pusher
+         (push/note! pusher dots/main-chat (dots/reaction-summary message emoji (store/last-seq store))))
+       (str "Reacted " emoji " to: " (let [text (str (:text message))] (subs text 0 (min 80 (count text)))))))))
 
 ;; Phone listener
 
@@ -776,50 +815,64 @@
 ;; Lifecycle
 
 (defn start!
-  "Start the bridge from `config` (see [[read-config]]). Return a bridge map; stop it with [[stop!]]."
-  [config]
-  (let [token (read-token config)
-        listen (if (= :socket (:listen config)) {:socket (runtime-socket!)} (:listen config))
-        store (store/open! (:state-dir config))
-        bridge {:config config
-                :store store
-                :t3 (t3/client {:url (get-in config [:t3 :url]) :bin (get-in config [:t3 :bin])
-                                :ttl (get-in config [:t3 :token-ttl]) :log log})
-                :clients (atom #{})
-                :activities (atom {})
-                :running (atom true)
-                :queues (into {} (map (fn [chat] [chat (LinkedBlockingQueue.)])) (keys (:chats config)))}
-        _ (doseq [[chat {:keys [thread-id]}] (:chats config)]
-            (t3/subscribe! (:t3 bridge) thread-id (store/kv store (str "cursor:" thread-id))
-                           #(enqueue! bridge chat [:t3-events %1 %2])))
-        stop-phone (try (t3/start! (:t3 bridge))
-                        (serve-phone! (dots/handler {:token token
-                                                     :on-close #(swap! (:clients bridge) disj %)
-                                                     :on-frame #(on-frame bridge %1 %2)
-                                                     :upload #(store/upload store %)
-                                                     :put-upload! #(store/put-upload! store %1 %2)})
-                                      listen)
-                        (catch Exception e
-                          (t3/close! (:t3 bridge))
-                          (store/close! store)
-                          (throw e)))
-        stop-agent (agent-mcp/start! (get-in config [:agent-mcp :port])
-                                     {:send-file #(agent-send-file! bridge %)
-                                      :render-html #(agent-render-html! bridge %)
-                                      :react #(agent-react! bridge %)
-                                      :viewport #(store/kv store "viewport")})
-        workers (mapv (fn [chat] (future (run-worker! bridge chat))) (keys (:chats config)))]
-    (log "Dots gateway on" (phone-url listen)
-         "agent MCP on" (str "http://127.0.0.1:" (get-in config [:agent-mcp :port]) "/mcp"))
-    (assoc bridge :stop-servers [stop-phone stop-agent] :workers workers)))
+  "Start the bridge from `config` (see [[read-config]]). Return a bridge map; stop it with [[stop!]].
+
+  `now` is the push clock, in epoch ms."
+  ([config] (start! config {:now #(System/currentTimeMillis)}))
+  ([config {:keys [now]}]
+   (let [token (read-token config)
+         listen (if (= :socket (:listen config)) {:socket (runtime-socket!)} (:listen config))
+         store (store/open! (:state-dir config))
+         clients (atom #{})
+         foreground (atom #{})
+         bridge {:config config
+                 :store store
+                 :t3 (t3/client {:url (get-in config [:t3 :url]) :bin (get-in config [:t3 :bin])
+                                 :ttl (get-in config [:t3 :token-ttl]) :log log})
+                 :clients clients
+                 :foreground foreground
+                 :activities (atom {})
+                 :running (atom true)
+                 :queues (into {} (map (fn [chat] [chat (LinkedBlockingQueue.)])) (keys (:chats config)))
+                 :pusher (when-let [subject (get-in config [:push :subject])]
+                           (push/start! {:store store :state-dir (:state-dir config) :subject subject
+                                         :chats (keys (:chats config)) :now now :log log
+                                         :present? #(present? {:clients clients :foreground foreground})
+                                         :payload #(dots/push-payload config %1 %2)}))}
+         _ (doseq [[chat {:keys [thread-id]}] (:chats config)]
+             (t3/subscribe! (:t3 bridge) thread-id (store/kv store (str "cursor:" thread-id))
+                            #(enqueue! bridge chat [:t3-events %1 %2])))
+         stop-phone (try (t3/start! (:t3 bridge))
+                         (serve-phone! (dots/handler {:token token
+                                                      :on-close #(do (swap! (:clients bridge) disj %)
+                                                                     (swap! foreground disj %))
+                                                      :on-frame #(on-frame bridge %1 %2)
+                                                      :upload #(store/upload store %)
+                                                      :put-upload! #(store/put-upload! store %1 %2)})
+                                       listen)
+                         (catch Exception e
+                           (t3/close! (:t3 bridge))
+                           (some-> (:pusher bridge) push/stop!)
+                           (store/close! store)
+                           (throw e)))
+         stop-agent (agent-mcp/start! (get-in config [:agent-mcp :port])
+                                      {:send-file #(agent-send-file! bridge %)
+                                       :render-html #(agent-render-html! bridge %)
+                                       :react #(agent-react! bridge %)
+                                       :viewport #(store/kv store "viewport")})
+         workers (mapv (fn [chat] (future (run-worker! bridge chat))) (keys (:chats config)))]
+     (log "Dots gateway on" (phone-url listen)
+          "agent MCP on" (str "http://127.0.0.1:" (get-in config [:agent-mcp :port]) "/mcp"))
+     (assoc bridge :stop-servers [stop-phone stop-agent] :workers workers))))
 
 (defn stop!
   "Stop `bridge`: close the servers and the T3 connection, finish the workers, revoke its T3 sessions."
-  [{:keys [running stop-servers workers t3 store]}]
+  [{:keys [running stop-servers workers t3 store pusher]}]
   (reset! running false)
   (doseq [stop stop-servers] (stop :timeout 1000))
   (t3/close! t3)
   (doseq [worker workers] (deref worker 10000 nil))
+  (some-> pusher push/stop!)
   (store/close! store))
 
 (def ^:private pair-usage
