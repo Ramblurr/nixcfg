@@ -125,7 +125,8 @@
 (defn welcome
   "Return the `welcome` frame for an app that last saw `last-seq`.
 
-  `events-since` returns the events after a seq, or nil when too many exist;
+  `events-since` returns the events added or changed after a seq, or nil when
+  too many exist;
   `newest-page` returns `[events has-more]` for the main chat."
   [{:keys [agent-name agent-id seq activities]} last-seq events-since newest-page]
   (let [replay (when (pos? last-seq) (events-since last-seq replay-limit))

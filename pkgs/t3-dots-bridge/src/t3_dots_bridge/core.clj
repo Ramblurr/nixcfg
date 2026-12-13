@@ -9,7 +9,8 @@
   subscription and the phone's stop requests, in arrival order.
 
   Frames reach the apps only after the store transaction that wrote them
-  commits, under the store lock, so every app sees events in `seq` order."
+  commits, under the store lock, so every app sees events and their changes
+  in the order the store numbered them."
   (:require [babashka.fs :as fs]
             [clojure.edn :as edn]
             [clojure.string :as str]
@@ -122,10 +123,10 @@
 (defn- listed-key [chat] (str "t3-pending:" chat))
 
 (defn- reshow-card!
-  "Send question card `clarify-id` to the apps again as `(f event)`."
+  "Change question card `clarify-id` to `(f event)` and send it to the apps again."
   [{:keys [store] :as bridge} clarify-id f]
-  (when-let [event (store/event store clarify-id)]
-    (broadcast! bridge (store/reissue! store (f (assoc event :ts (dots/now-ms)))) nil)))
+  (when-let [event (store/update-event! store clarify-id f)]
+    (broadcast! bridge event nil)))
 
 (defn- change-request!
   "Replace question request `request-id` by `(f request)`, in one transaction.

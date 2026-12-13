@@ -1,8 +1,9 @@
 (ns t3-dots-bridge.store
   "The phone's conversation history and the bridge's own state, in one SQLite file.
 
-  `events` holds every conversation event the phone can see, numbered by `seq`.
-  It is the only source for `welcome`, `history_page` and replay. `kv` holds
+  `events` holds every conversation event the phone can see. An event keeps
+  its `seq` for life; a change to it is stamped `changed`, a number from the
+  same counter. It is the only source for `welcome`, `history_page` and replay. `kv` holds
   bridge state, such as the T3 read cursor and the T3 item to event id map.
   `outbox` holds the work the phone handed over and T3 has not taken yet, per
   chat and in order. Files and voice notes live beside the database, named by
@@ -20,8 +21,11 @@
   (fs/create-dirs (fs/path state-dir "blobs"))
   (let [db (sqlite/open (str (fs/path state-dir "bridge.sqlite")) {})]
     (sqlite/query db "PRAGMA journal_mode=WAL")
-    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, id TEXT NOT NULL, chat TEXT NOT NULL, data TEXT NOT NULL)")
+    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, id TEXT NOT NULL, chat TEXT NOT NULL, data TEXT NOT NULL, changed INTEGER)")
+    (when-not (some #(= "changed" (:name %)) (sqlite/query db "PRAGMA table_info(events)"))
+      (sqlite/execute! db "ALTER TABLE events ADD COLUMN changed INTEGER"))
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS events_id ON events(id)")
+    (sqlite/execute! db "CREATE INDEX IF NOT EXISTS events_changed ON events(changed)")
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS events_chat ON events(chat, seq)")
     (sqlite/execute! db "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
     (sqlite/execute! db "CREATE TABLE IF NOT EXISTS outbox (n INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL, work TEXT NOT NULL)")
@@ -57,47 +61,41 @@
 
 (defn- decode [row] (json/parse-string (:data row) true))
 
+(defn last-seq
+  "Return the counter's current value: the highest `seq` or `changed`, or 0 for an empty store."
+  [{:keys [db lock]}]
+  (locking lock
+    (:n (first (sqlite/query db "SELECT MAX((SELECT COALESCE(MAX(seq), 0) FROM events), (SELECT COALESCE(MAX(changed), 0) FROM events)) AS n")))))
+
 (defn append!
-  "Store `event`, which must carry `:id` and `:chat`. Return it with its new `:seq`."
+  "Store `event`, which must carry `:id` and `:chat`, under the next number of
+  the counter. Return it with its `:seq`."
   [{:keys [db] :as store} event]
   (transaction store
                (fn []
-                 (let [{:keys [last-insert-rowid]}
-                       (sqlite/execute! db ["INSERT INTO events (id, chat, data) VALUES (?, ?, '{}')" (:id event) (:chat event)])
-                       event (assoc event :seq last-insert-rowid)]
-                   (sqlite/execute! db ["UPDATE events SET data = ? WHERE seq = ?" (json/generate-string event) last-insert-rowid])
+                 (let [event (assoc event :seq (inc (last-seq store)))]
+                   (sqlite/execute! db ["INSERT INTO events (seq, id, chat, data) VALUES (?, ?, ?, ?)"
+                                        (:seq event) (:id event) (:chat event) (json/generate-string event)])
                    event))))
 
 (defn event
   "Return the stored event with `id`, or nil."
   [{:keys [db lock]} id]
   (locking lock
-    (some-> (first (sqlite/query db ["SELECT data FROM events WHERE id = ? ORDER BY seq DESC LIMIT 1" id])) decode)))
+    (some-> (first (sqlite/query db ["SELECT data FROM events WHERE id = ?" id])) decode)))
 
 (defn update-event!
-  "Replace the stored event with `id` by `(apply f event args)`. Return the new event, or nil."
-  [{:keys [db lock] :as store} id f & args]
-  (locking lock
-    (when-let [old (event store id)]
-      (let [new (apply f old args)]
-        (sqlite/execute! db ["UPDATE events SET data = ? WHERE seq = ?" (json/generate-string new) (:seq old)])
-        new))))
-
-(defn reissue!
-  "Replace the stored event with the id of `event` by `event` under a new
-  `seq`, so an app that saw the old one gets it again. Return it with its new `:seq`."
-  [{:keys [db] :as store} event]
+  "Replace the stored event with `id` by `(apply f event args)`, keeping its
+  `seq`, and stamp it changed with the next number of the counter. Return the
+  new event, or nil."
+  [{:keys [db] :as store} id f & args]
   (transaction store
                (fn []
-                 (let [new (append! store (dissoc event :seq))]
-                   (sqlite/execute! db ["DELETE FROM events WHERE id = ? AND seq < ?" (:id event) (:seq new)])
-                   new))))
-
-(defn last-seq
-  "Return the highest `seq`, or 0 for an empty store."
-  [{:keys [db lock]}]
-  (locking lock
-    (:s (first (sqlite/query db "SELECT COALESCE(MAX(seq), 0) AS s FROM events")))))
+                 (when-let [old (event store id)]
+                   (let [new (assoc (apply f old args) :seq (:seq old))]
+                     (sqlite/execute! db ["UPDATE events SET data = ?, changed = ? WHERE seq = ?"
+                                          (json/generate-string new) (inc (last-seq store)) (:seq old)])
+                     new)))))
 
 (defn page
   "Return `[events has-more]`: up to `limit` events of `chat` before `before-seq`, oldest first.
@@ -110,10 +108,11 @@
       [(mapv decode (reverse (take limit rows))) (> (count rows) limit)])))
 
 (defn since
-  "Return up to `limit` events of every chat after `seq`, oldest first, or nil when more exist."
+  "Return up to `limit` events of every chat added or changed after `seq`, in
+  `seq` order, or nil when more exist."
   [{:keys [db lock]} seq limit]
   (locking lock
-    (let [rows (sqlite/query db ["SELECT data FROM events WHERE seq > ? ORDER BY seq LIMIT ?" seq (inc limit)])]
+    (let [rows (sqlite/query db ["SELECT data FROM events WHERE seq > ? OR changed > ? ORDER BY seq LIMIT ?" seq seq (inc limit)])]
       (when (<= (count rows) limit) (mapv decode rows)))))
 
 (defn latest-phone-message

@@ -635,7 +635,7 @@
     (ask! state "req-1" (take 1 color-and-size))
     (let [card (await-frame phone (typed "clarify"))]
       (answer-in-t3! state "req-1")
-      (is (some? (await-frame phone (closed-card card))) "the phone sees the card closed"))
+      (is (= (:seq card) (:seq (await-frame phone (closed-card card)))) "the phone sees the card closed in its place"))
     (testing "a question closed while the bridge was down"
       (ask! state "req-2" (take 1 color-and-size))
       (let [card (await-frame phone (typed "clarify"))]
@@ -671,22 +671,32 @@
           (is (some (closed-card card) (:history (hello! phone (:seq welcome)))) "the card comes back closed")
           (close! phone))))))
 
-(deftest a-reissued-card-keeps-the-history-in-time-order
+(deftest a-card-closed-while-the-phone-was-away-keeps-its-place
   (let [state (:state *env*)
-        phone (connect!)]
+        phone (connect!)
+        neighbour (fn [text] (agent-says! state text) (await-frame phone (message-with text)))]
     (hello! phone 0)
+    (neighbour "before")
     (ask! state "req-1" (take 1 color-and-size))
-    (let [card (await-frame phone (typed "clarify"))]
-      (Thread/sleep 50)
-      (agent-says! state "meanwhile")
-      (await-frame phone (message-with "meanwhile"))
+    (let [card (await-frame phone (typed "clarify"))
+          after (neighbour "after")]
+      (close! phone)
       (Thread/sleep 50)
       (answer-in-t3! state "req-1")
-      (await-frame phone (closed-card card))
-      (let [history (:history (hello! phone 0))]
-        (is (= ["meanwhile" (:id card)] (map #(or (#{"meanwhile"} (:text %)) (:id %)) history)))
-        (is (apply <= (map :ts history)) "the reissued card is not older than the event before it")))
-    (close! phone)))
+      (Thread/sleep 500)
+      (let [phone (connect!)
+            welcome (hello! phone (:seq after))]
+        (is (= [[(:id card) (:seq card) (:ts card)]] (map (juxt :id :seq :ts) (:history welcome)))
+            "the reconnecting phone gets the change, with the card's own seq and time")
+        (is ((closed-card card) (first (:history welcome))))
+        (is (< (:seq after) (:seq welcome)) "the welcome's seq covers the change")
+        (is (empty? (:history (hello! phone (:seq welcome)))) "a phone that has the change gets nothing more")
+        (let [history (:history (hello! phone 0))]
+          (is (= ["before" (:id card) "after"]
+                 (keep #(if (= (:id card) (:id %)) (:id card) (#{"before" "after"} (:text %))) history)))
+          (is (= [(:seq card) (:ts card)] ((juxt :seq :ts) (first (filter (closed-card card) history)))))
+          (is (apply < (map :seq history))))
+        (close! phone)))))
 
 (deftest agent-sends-a-file-without-an-extension
   (let [phone (connect!)
