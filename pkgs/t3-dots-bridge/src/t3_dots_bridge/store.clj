@@ -22,29 +22,48 @@
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS events_id ON events(id)")
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS events_chat ON events(chat, seq)")
     (sqlite/execute! db "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
-    {:db db :lock (Object.) :blob-dir (fs/path state-dir "blobs")}))
+    {:db db :lock (Object.) :after-commit (atom nil) :blob-dir (fs/path state-dir "blobs")}))
 
 (defn close!
   "Close the database of `store`."
   [{:keys [db lock]}]
   (locking lock (sqlite/close! db)))
 
-(defn atomically
-  "Call `f` while holding the store's lock, so no other store call interleaves. Return its value."
-  [{:keys [lock]} f]
-  (locking lock (f)))
+(defn transaction
+  "Call `f` in one transaction while holding the store's lock, so no other
+  store call interleaves. Return its value; roll back when it throws.
+
+  A nested call joins the outer transaction. The thunks [[after-commit!]] gets
+  inside run after the commit, in order, still under the lock."
+  [{:keys [db lock after-commit]} f]
+  (locking lock
+    (if @after-commit
+      (f)
+      (let [[result thunks] (try
+                              (reset! after-commit [])
+                              (sqlite/with-transaction db [(f) @after-commit])
+                              (finally (reset! after-commit nil)))]
+        (doseq [thunk thunks] (thunk))
+        result))))
+
+(defn after-commit!
+  "Call `thunk` once the current [[transaction]] commits, or now outside one."
+  [{:keys [lock after-commit]} thunk]
+  (locking lock
+    (if @after-commit (swap! after-commit conj thunk) (thunk))))
 
 (defn- decode [row] (json/parse-string (:data row) true))
 
 (defn append!
   "Store `event`, which must carry `:id` and `:chat`. Return it with its new `:seq`."
-  [{:keys [db lock]} event]
-  (locking lock
-    (let [{:keys [last-insert-rowid]}
-          (sqlite/execute! db ["INSERT INTO events (id, chat, data) VALUES (?, ?, '{}')" (:id event) (:chat event)])
-          event (assoc event :seq last-insert-rowid)]
-      (sqlite/execute! db ["UPDATE events SET data = ? WHERE seq = ?" (json/generate-string event) last-insert-rowid])
-      event)))
+  [{:keys [db] :as store} event]
+  (transaction store
+               (fn []
+                 (let [{:keys [last-insert-rowid]}
+                       (sqlite/execute! db ["INSERT INTO events (id, chat, data) VALUES (?, ?, '{}')" (:id event) (:chat event)])
+                       event (assoc event :seq last-insert-rowid)]
+                   (sqlite/execute! db ["UPDATE events SET data = ? WHERE seq = ?" (json/generate-string event) last-insert-rowid])
+                   event))))
 
 (defn event
   "Return the stored event with `id`, or nil."

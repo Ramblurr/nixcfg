@@ -6,7 +6,10 @@
   commands the phone asks for (send, answer, stop) and the event batches of
   the chat's T3 thread subscription, in arrival order. Only the worker writes
   the chat's T3 state to the store, so a message the phone sends is recorded
-  under its T3 id before T3 can report it back."
+  under its T3 id before T3 can report it back.
+
+  Frames reach the apps only after the store transaction that wrote them
+  commits, under the store lock, so every app sees events in `seq` order."
   (:require [babashka.fs :as fs]
             [clojure.edn :as edn]
             [clojure.string :as str]
@@ -54,20 +57,20 @@
   (binding [*out* *err*] (apply println (str (java.time.Instant/now)) xs)))
 
 (defn- broadcast!
-  "Send `frame` to every connected app except `except`."
-  [{:keys [clients]} frame except]
-  (doseq [ch @clients :when (not= ch except)]
-    (dots/send! ch frame)))
+  "Send `frame` to every app that got its welcome except `except`, once the current store transaction commits."
+  [{:keys [store clients]} frame except]
+  (store/after-commit! store #(doseq [ch @clients :when (not= ch except)]
+                                (dots/send! ch frame))))
 
 (defn- publish!
-  "Store `event` and send it to every connected app except `except`. Return the stored event."
+  "Store `event` and send it to every app except `except`. Return the stored event."
   ([bridge event] (publish! bridge event nil))
   ([{:keys [store] :as bridge} event except]
-   (store/atomically store
-                     (fn []
-                       (let [stored (store/append! store event)]
-                         (broadcast! bridge stored except)
-                         stored)))))
+   (store/transaction store
+                      (fn []
+                        (let [stored (store/append! store event)]
+                          (broadcast! bridge stored except)
+                          stored)))))
 
 (defn- notice!
   "Tell the phone about a bridge failure in `chat` as an agent message."
@@ -96,31 +99,37 @@
 
   A message the phone sent is already recorded under its id, so it is not shown twice."
   [{:keys [store] :as bridge} chat {:keys [id role text turn]}]
-  (let [message-key (str "msg:" id)
-        event-id (or (store/kv store message-key)
-                     (store/kv-put! store message-key
-                                    (cond
-                                      (str/blank? text) "none"
-                                      (= role :user) (:id (publish! bridge (dots/user-message chat text)))
-                                      :else (:id (publish! bridge (dots/agent-message
-                                                                   chat text
-                                                                   (some->> turn (str "turn:") (store/kv store))))))))]
-    (when (and (= role :user) turn (not= "none" event-id))
-      (store/kv-put! store (str "turn:" turn) event-id))))
+  (store/transaction
+   store
+   (fn []
+     (let [message-key (str "msg:" id)
+           event-id (or (store/kv store message-key)
+                        (store/kv-put! store message-key
+                                       (cond
+                                         (str/blank? text) "none"
+                                         (= role :user) (:id (publish! bridge (dots/user-message chat text)))
+                                         :else (:id (publish! bridge (dots/agent-message
+                                                                      chat text
+                                                                      (some->> turn (str "turn:") (store/kv store))))))))]
+       (when (and (= role :user) turn (not= "none" event-id))
+         (store/kv-put! store (str "turn:" turn) event-id))))))
 
 (defn- import-question!
   "Show a new pending T3 question request as question cards, one card per question."
   [{:keys [store] :as bridge} chat thread-id {request-id :id questions :questions}]
-  (when (nil? (store/kv store (str "request:" request-id)))
-    (doseq [{:keys [id question options multi-select?]} questions]
-      (let [event (publish! bridge (dots/clarify chat question (map :label options)))]
-        (store/kv-put! store (str "clarify:" (:id event))
-                       {:chat chat :request-id request-id :question-id id
-                        :options options :multi-select? multi-select?})
-        (when (empty? options)
-          (store/kv-put! store (str "awaiting-text:" chat) (:id event)))))
-    (store/kv-put! store (str "request:" request-id)
-                   {:thread-id thread-id :required (mapv :id (filter :required? questions)) :answers []})))
+  (store/transaction
+   store
+   (fn []
+     (when (nil? (store/kv store (str "request:" request-id)))
+       (doseq [{:keys [id question options multi-select?]} questions]
+         (let [event (publish! bridge (dots/clarify chat question (map :label options)))]
+           (store/kv-put! store (str "clarify:" (:id event))
+                          {:chat chat :request-id request-id :question-id id
+                           :options options :multi-select? multi-select?})
+           (when (empty? options)
+             (store/kv-put! store (str "awaiting-text:" chat) (:id event)))))
+       (store/kv-put! store (str "request:" request-id)
+                      {:thread-id thread-id :required (mapv :id (filter :required? questions)) :answers []})))))
 
 (defn- import-events!
   "Apply a batch of T3 thread events to `chat`, then keep `cursor` for the next start."
@@ -231,19 +240,20 @@
       (dots/send! ch ack)
       event)))
 
-(defn- on-frame [{:keys [store config activities] :as bridge} ch {:keys [type chat] :as command}]
+(defn- on-frame [{:keys [store config activities clients] :as bridge} ch {:keys [type chat] :as command}]
   (if (and chat (not (contains? (:chats config) chat)))
     (dots/send! ch (dots/error "unknown_chat" (:client-id command)))
     (case type
       :hello
-      (dots/send! ch (store/atomically
-                      store
-                      #(dots/welcome {:agent-name (:agent-name config) :agent-id (:agent-id config)
-                                      :seq (store/last-seq store)
-                                      :activities (merge (zipmap (keys (:chats config)) (repeat "idle")) @activities)}
-                                     (:last-seq command)
-                                     (fn [seq limit] (store/since store seq limit))
-                                     (fn [limit] (store/page store dots/main-chat nil limit)))))
+      (store/transaction
+       store
+       #(do (dots/send! ch (dots/welcome {:agent-name (:agent-name config) :agent-id (:agent-id config)
+                                          :seq (store/last-seq store)
+                                          :activities (merge (zipmap (keys (:chats config)) (repeat "idle")) @activities)}
+                                         (:last-seq command)
+                                         (fn [seq limit] (store/since store seq limit))
+                                         (fn [limit] (store/page store dots/main-chat nil limit))))
+            (swap! clients conj ch)))
 
       :history-page
       (dots/send! ch (dots/history-page chat (:before-seq command)
@@ -361,7 +371,6 @@
                  (store/close! store)
                  (throw e)))
         stop-phone (http/run-server (dots/handler {:token token
-                                                   :on-open #(swap! (:clients bridge) conj %)
                                                    :on-close #(swap! (:clients bridge) disj %)
                                                    :on-frame #(on-frame bridge %1 %2)})
                                     {:ip (get-in config [:listen :ip]) :port (get-in config [:listen :port])

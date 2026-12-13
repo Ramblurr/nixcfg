@@ -158,9 +158,9 @@
   "Return a Ring handler serving the app's WebSocket at `/dots/ws`.
 
   Reject a request without `Authorization: Bearer <token>` with HTTP 401
-  before the upgrade. Call `on-open` and `on-close` with the channel, and
-  `on-frame` with the channel and the parsed command of each text frame."
-  [{:keys [token on-open on-close on-frame]}]
+  before the upgrade. Call `on-close` with the channel, and `on-frame` with
+  the channel and the parsed command of each text frame."
+  [{:keys [token on-close on-frame]}]
   (let [expected (str "Bearer " token)]
     (fn [request]
       (cond
@@ -171,8 +171,7 @@
         {:status 401 :body "unauthorized"}
         (not (:websocket? request)) {:status 426 :body "websocket upgrade required"}
         :else (http/as-channel request
-                               {:on-open on-open
-                                :on-close (fn [ch _] (on-close ch))
+                               {:on-close (fn [ch _] (on-close ch))
                                 :on-receive (fn [ch raw] (on-frame ch (parse raw)))})))))
 
 (defn send!

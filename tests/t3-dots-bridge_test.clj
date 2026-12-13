@@ -5,6 +5,7 @@
   (:require [babashka.fs :as fs]
             [babashka.http-client :as http-client]
             [babashka.http-client.websocket :as ws]
+            [babashka.sqlite :as sqlite]
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests testing use-fixtures]]
@@ -202,12 +203,26 @@
 
 (use-fixtures :each with-env)
 
-(defn- restart-bridge! []
-  (let [running (:bridge *env*)]
-    (bridge/stop! @running)
-    (reset! running (bridge/start! (bridge-config *env*)))))
+(defn- restart-bridge!
+  "Stop the bridge, call `while-stopped`, and start it again on the same state."
+  ([] (restart-bridge! (fn [])))
+  ([while-stopped]
+   (let [running (:bridge *env*)]
+     (bridge/stop! @running)
+     (while-stopped)
+     (reset! running (bridge/start! (bridge-config *env*))))))
 
 (defn- t3-state [] @(:state *env*))
+
+(defn- eventually
+  "Return true once `pred` holds, or false after 15 s."
+  [pred]
+  (let [deadline (+ (System/currentTimeMillis) 15000)]
+    (loop []
+      (cond (pred) true
+            (> (System/currentTimeMillis) deadline) false
+            :else (do (Thread/sleep 100) (recur))))))
+
 
 ;; Phone client
 
@@ -490,6 +505,38 @@
       (agent-mcp-call "react" {:emoji "👍"})
       (is (= id (:message_id (await-frame phone (typed "reaction"))))))
     (close! phone)))
+
+
+(deftest a-connecting-phone-gets-its-welcome-before-live-events
+  (let [state (:state *env*)
+        phone (connect!)]
+    (agent-says! state "before hello")
+    (Thread/sleep 300)
+    (let [talker (future (dotimes [i 20] (agent-says! state (str "live " i))))]
+      (send-frame! phone {:type "hello" :last_seq 0 :foreground true})
+      @talker)
+    (is (eventually #(some (message-with "live 19") (seq (:frames phone)))))
+    (let [[welcome & later] (drain phone 100)
+          live (filter (typed "message") later)]
+      (is (= "welcome" (:type welcome)))
+      (is (every? #(> (:seq %) (:seq welcome)) live))
+      (is (= (cons "before hello" (map #(str "live " %) (range 20)))
+             (map :text (concat (:history welcome) live)))))
+    (close! phone)))
+
+
+(deftest a-crash-while-importing-a-reply-does-not-duplicate-it
+  (let [state (:state *env*)
+        db (str (fs/path (:dir *env*) "state" "bridge.sqlite"))]
+    ;; The disk refuses the write that records which T3 message a phone event came from.
+    (sqlite/execute! db "CREATE TRIGGER crash BEFORE INSERT ON kv WHEN NEW.k LIKE 'msg:%' BEGIN SELECT RAISE(ABORT, 'disk gone'); END")
+    (agent-says! state "only once")
+    (Thread/sleep 500)
+    (restart-bridge! #(sqlite/execute! db "DROP TRIGGER crash"))
+    (Thread/sleep 500)
+    (let [phone (connect!)]
+      (is (= ["only once"] (filter #{"only once"} (map :text (:history (hello! phone 0))))))
+      (close! phone))))
 
 
 (deftest refuses-to-start-against-another-t3-protocol
