@@ -35,6 +35,7 @@ One EDN file:
 ```clojure
 {:listen {:ip "127.0.0.1" :port 8787}          ; phone WebSocket, at /dots/ws
  :phone-token-file "/run/secrets/dots-token"  ; bearer the app presents
+ :public-url "wss://host:port/dots/ws"        ; optional, where the phone connects, for pair
  :state-dir "/var/lib/t3-dots-bridge"         ; SQLite history and files
  :agent-name "T3"                             ; name the app shows
  :agent-mcp {:port 8788}                      ; loopback MCP server for agents
@@ -94,11 +95,34 @@ it.
 t3-dots-bridge /path/to/config.edn
 ```
 
-The config path may also come from `T3_DOTS_BRIDGE_CONFIG`. In the app, pair
-with `ws://<host>:<port>/dots/ws` (or `wss://` behind a TLS proxy) and the
-token from the token file. Behind a proxy on a Unix socket, the app uses the
-proxy's URL; the proxy forwards `/dots/ws` and the `Authorization` header to
-the socket.
+The config path may also come from `T3_DOTS_BRIDGE_CONFIG`.
+
+## Pair a phone
+
+The app pairs with one string that holds the gateway URL and the phone token:
+
+```text
+mycroft://pair?v=1&url=<URL-encoded gateway URL>&token=<URL-encoded token>
+```
+
+1. Find the URL the phone reaches the gateway at: `wss://<host>:<port>/dots/ws`
+   behind a TLS proxy, or `ws://<host>:<port>/dots/ws` without one. Behind a
+   proxy on a Unix socket, use the proxy's URL; the proxy forwards `/dots/ws`
+   and the `Authorization` header to the socket.
+2. Print the pairing string and its QR code, on the machine that holds the
+   token file, as a user who can read it:
+
+   ```sh
+   t3-dots-bridge pair /path/to/config.edn --url wss://host:port/dots/ws
+   ```
+
+   Put the URL in the config as `:public-url` to leave out `--url`; `--url`
+   wins when both are set.
+3. In the app, scan the QR code from the terminal, or paste the string.
+
+The string holds the token, so treat it as a secret. The QR code is drawn black
+on white with Unicode half blocks; use a terminal font with them and make the
+window wide enough that no line wraps.
 
 From a checkout, without the package:
 
