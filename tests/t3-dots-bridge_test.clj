@@ -27,7 +27,7 @@
 
 (defn- fake-t3-state []
   (atom {:events [] :sequence 100 :channels {} :uploads {} :commands [] :sends [] :attachment-sends []
-         :dispatched #{} :answers [] :failing-answers 0 :stops 0 :rejected #{} :tokens-seen #{}
+         :dispatched #{} :answered #{} :answers [] :failing-answers 0 :stops 0 :rejected #{} :tokens-seen #{}
          :subscriptions [] :down? false :refuse-protocol? false}))
 
 (def ^:private fake-lock (Object.))
@@ -75,7 +75,7 @@
                                     :requestId request-id :questions questions})
   (emit! state "runtime-request.updated" {:id request-id :kind "user_input" :status "pending"}))
 
-(defn- dispatch-command [state {:keys [type messageId text attachments requestId] :as command}]
+(defn- dispatch-command [state {:keys [type messageId text attachments requestId commandId] :as command}]
   (swap! state update :commands conj command)
   (case type
     "message.dispatch"
@@ -96,12 +96,16 @@
 
     "runtime-request.respond"
     (cond
+      ;; T3 keeps a receipt per commandId and replays it for a repeat.
+      (contains? (:answered @state) commandId)
+      nil
+
       (pos? (:failing-answers @state))
       (do (swap! state update :failing-answers dec)
           (throw (ex-info "T3 is busy" {})))
 
       (some #(and (= requestId (:id %)) (= "pending" (:status %))) (:runtimeRequests (projection (:events @state))))
-      (do (swap! state update :answers conj (:answers command))
+      (do (swap! state #(-> % (update :answers conj (:answers command)) (update :answered conj commandId)))
           (emit! state "runtime-request.updated" {:id requestId :kind "user_input" :status "resolved"}))
 
       :else
@@ -572,6 +576,24 @@
     (Thread/sleep 300)
     (is (empty? (:sends (t3-state))) "neither answer goes out as a chat message")
     (close! phone)))
+
+(deftest an-accepted-typed-answer-never-goes-out-again-as-chat
+  (let [state (:state *env*)
+        db (str (fs/path (:dir *env*) "state" "bridge.sqlite"))
+        phone (connect!)]
+    (hello! phone 0)
+    (ask! state "req-1" [{:id "name" :header "" :question "What name?" :options []}])
+    (await-frame phone (typed "clarify"))
+    ;; The disk refuses to take the answer out of the outbox once T3 accepted it.
+    (sqlite/execute! db "CREATE TRIGGER crash BEFORE DELETE ON outbox BEGIN SELECT RAISE(ABORT, 'disk gone'); END")
+    (send-frame! phone {:type "message" :client_id "a1" :text "Rex"})
+    (is (eventually #(= [{:name "Rex"}] (:answers (t3-state)))))
+    (Thread/sleep 300)
+    (close! phone)
+    (restart-bridge! #(sqlite/execute! db "DROP TRIGGER crash"))
+    (Thread/sleep 1000)
+    (is (= [{:name "Rex"}] (:answers (t3-state))))
+    (is (empty? (message-dispatches)) "the answer does not also go out as a chat message")))
 
 (deftest agent-sends-a-file-without-an-extension
   (let [phone (connect!)
