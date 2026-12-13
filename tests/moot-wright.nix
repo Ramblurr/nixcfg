@@ -769,6 +769,23 @@ pkgs.testers.runNixOSTest {
             assert pi_mcp["code-search"]["url"] == read, pi_mcp
         assert "https://moot-git.example.ts.net/ramblurr/skills.git" in guest(f"cat {home}/.config/ol-plugins-sync/config.edn")
 
+    hindsight_scripts = {"SessionStart": "sessionstart-hook", "UserPromptSubmit": "hook", "Stop": "stop-hook"}
+
+    def system_codex_hooks():
+        return tomllib.loads(guest("cat /etc/codex/config.toml"))["hooks"]
+
+    def hook_command(groups, event):
+        return groups[event][0]["hooks"][0]["command"]
+
+    with subtest("the base wright has no Hindsight hooks, and the system Codex hooks do nothing for it"):
+        assert "hooks" not in json.loads(guest(f"cat {home}/.config/claude/settings.json")), "the base wright has Claude hooks"
+        assert "hooks" not in tomllib.loads(guest(f"cat {home}/.config/codex/config.toml")), "the base wright has Codex hooks"
+        guest(f"! test -e {home}/.hindsight")
+        for event in hindsight_scripts:
+            assert wright(f"{hook_command(system_codex_hooks(), event)} < /dev/null") == "", event
+        guest(f"! test -e {home}/.hindsight")
+        assert "HINDSIGHT" not in wright("env"), "the base wright has Hindsight variables"
+
     with subtest("the base wright has neither the household server nor Codex code mode nor swamp"):
         assert "household" not in json.loads(guest(f"cat {home}/.config/claude/.claude.json"))["mcpServers"]
         for d in ["pi", "pi-t3"]:
@@ -851,6 +868,28 @@ pkgs.testers.runNixOSTest {
             codex_config = tomllib.loads(guest(f"cat {home_m}/.config/codex/config.toml"))
             assert codex_config["mcp_servers"]["household"] == {"url": household}, codex_config
             assert codex_config["features"] == {"code_mode": True}, codex_config
+            for harness, groups in [("claude", json.loads(guest(f"cat {home_m}/.config/claude/settings.json"))["hooks"]), ("codex", system_codex_hooks())]:
+                assert sorted(groups) == sorted(hindsight_scripts), groups
+                for event, script in hindsight_scripts.items():
+                    hook = guest(f"cat {hook_command(groups, event)}")
+                    assert f"/dist/{harness}-{script}.js" in hook and user in hook, hook
+            agent = json.loads(guest(f"cat {home_m}/.hindsight/coding-agent.json"))
+            assert agent["bankId"] == m["bank"] == f"mycroft-{m['id']}", agent
+            assert agent["apiUrl"] == "https://moot-hindsight.example.ts.net" and agent["apiToken"] == "tailnet", agent
+            assert agent["autoInject"] == "recall" and agent["autoInjectEveryTurns"] == 1, agent
+            assert agent["writeTools"] is False and agent["autoUpdate"] is False and agent["autoSeed"] is False, agent
+            assert "HINDSIGHT" not in t3_env and "HINDSIGHT" not in guest(as_login(user, "env")), "member has Hindsight variables"
+            recall = hook_command(system_codex_hooks(), "UserPromptSubmit")
+            prompt = shlex.quote(json.dumps({"session_id": "s", "cwd": home_m, "hook_event_name": "UserPromptSubmit", "prompt": "what do I like?"}))
+            delegated = guest(as_login(user, f"echo {prompt} | T3CODE_THREAD_ID=thread:delegated-task:x strace -f -qq -e trace=connect {recall} 2>&1"))
+            assert "AF_INET" not in delegated, delegated
+            guest(f"! test -e {home_m}/.hindsight/coding-agents-logs")
+            trace = guest(as_login(user, f"echo {prompt} | HINDSIGHT_INJECT_TIMEOUT_MS=2000 strace -f -qq -e trace=connect {recall} 2>&1 >/dev/null"))
+            inet = [line for line in trace.splitlines() if "AF_INET" in line]
+            proxy = f'sin_port=htons({m["proxyPort"]}), sin_addr=inet_addr("{tap_host}")'
+            assert inet and all(proxy in line for line in inet), trace
+            diag = guest(f"cat {home_m}/.hindsight/coding-agents-logs/diag.jsonl")
+            assert '"harness":"codex"' in diag and '"event":"inject_recall' in diag, diag
             guest_fail(as_login(user, "command -v swamp"))
             assert "SWAMP_SERVE_URL" not in t3_env, t3_env
             assert "SWAMP_SERVE_URL" not in guest(as_login(user, "env")), "member has SWAMP_SERVE_URL"
