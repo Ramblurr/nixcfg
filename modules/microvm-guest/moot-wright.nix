@@ -93,6 +93,27 @@ let
   '';
 
   hindsight = "${pkgs.hindsight-coding-agents}/share/hindsight-coding-agents";
+  skipDelegated = {
+    claude = ''
+      case "''${T3CODE_THREAD_ID:-}" in
+        thread:delegated-task:*) exit 0 ;;
+      esac
+    '';
+    codex = ''
+      # Codex runs hooks in its app-server's environment, which lacks T3's
+      # per-thread T3CODE_THREAD_ID. T3 starts a delegated task's thread with
+      # threadSource "subagent", and Codex writes that into the transcript's
+      # first line, its session_meta.
+      input=$(${lib.getExe' pkgs.coreutils "cat"})
+      transcript=$(${jq} -r '.transcript_path // empty' <<< "$input")
+      if [ -n "$transcript" ] &&
+        ${lib.getExe' pkgs.coreutils "head"} -n 1 -- "$transcript" |
+        ${jq} -e '.payload.thread_source == "subagent"' > /dev/null 2>&1; then
+        exit 0
+      fi
+      exec <<< "$input"
+    '';
+  };
   hindsightHooks =
     harness:
     lib.mapAttrs
@@ -106,9 +127,7 @@ let
                   ${lib.concatMapStringsSep "|" (user: user.name) members}) ;;
                   *) exit 0 ;;
                 esac
-                case "''${T3CODE_THREAD_ID:-}" in
-                  thread:delegated-task:*) exit 0 ;;
-                esac
+                ${skipDelegated.${harness}}
                 exec ${lib.getExe pkgs.nodejs} ${hindsight}/dist/${harness}-${hook.script}.js
               ''}";
               inherit (hook) timeout;
