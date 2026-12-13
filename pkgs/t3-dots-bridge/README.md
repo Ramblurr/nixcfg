@@ -30,7 +30,9 @@ What crosses the bridge:
   what you type on the phone is chat. A question resolved in T3 closes its
   cards.
 - Stop, which interrupts the running turn.
-- Thinking and idle activity.
+- The agent's activity, as `activity` frames: `thinking` while a run is
+  under way, `working` while it runs a tool call, `failed` once a run has
+  failed, and `idle` otherwise. See [Activity](#activity).
 - HTML the agent renders with the `render_html` tool, shown inline in the
   chat and updatable in place.
 - Reactions: the phone's are kept and shown on its other devices; the agent
@@ -153,6 +155,30 @@ From a checkout, without the package:
 nix build .#t3-dots-bridge
 ./result/bin/t3-dots-bridge config.edn
 ```
+
+## Activity
+
+The bridge sends the main chat's state as
+`{"type": "activity", "chat": "owner", "state": ...}` whenever it changes, and
+in `welcome` as `activity` and `activities`:
+
+| State      | When                                                                                     |
+|------------|------------------------------------------------------------------------------------------|
+| `thinking` | A run is under way and no tool call of it is in progress.                                |
+| `working`  | A tool call of a running run is in progress: a shell command, a file change, a file or web search, or an MCP or dynamic tool. |
+| `failed`   | The run that ran last failed, until the next run starts.                                 |
+| `idle`     | No run is under way and the last one did not fail, or a question waits for the user.     |
+
+A run goes `thinking`, then `working` for each tool call and back to
+`thinking` while the agent writes its reply, and ends `idle` or `failed`. A
+run you stop ends `idle`: T3 marks it interrupted, not failed. `failed` holds
+across reconnects and restarts until the next run starts. An app that does
+not know `working` or `failed` shows them as `idle`.
+
+The states follow T3's own reading of a thread: a tool call is a
+`command_execution`, `file_change`, `file_search`, `web_search` or
+`dynamic_tool` turn item whose status is `pending`, `running` or `waiting`,
+and the last run is the one T3's client shows the outcome of.
 
 ## Files from the phone
 
