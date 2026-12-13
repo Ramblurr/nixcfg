@@ -19,7 +19,6 @@ let
   agents = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system};
   models = import ../dev/llms/models.nix;
   json = pkgs.formats.json { };
-  toml = pkgs.formats.toml { };
 
   proxyAddress = "${vm.network.hostAddress}:${toString vm.network.proxyPort}";
 
@@ -93,63 +92,52 @@ let
   '';
 
   hindsight = "${pkgs.hindsight-coding-agents}/share/hindsight-coding-agents";
-  skipDelegated = {
-    claude = ''
-      case "''${T3CODE_THREAD_ID:-}" in
-        thread:delegated-task:*) exit 0 ;;
-      esac
-    '';
-    codex = ''
-      # Codex runs hooks in its app-server's environment, which lacks T3's
-      # per-thread T3CODE_THREAD_ID. T3 starts a delegated task's thread with
-      # threadSource "subagent", and Codex writes that into the transcript's
-      # first line, its session_meta.
-      input=$(${lib.getExe' pkgs.coreutils "cat"})
-      transcript=$(${jq} -r '.transcript_path // empty' <<< "$input")
-      if [ -n "$transcript" ] &&
-        ${lib.getExe' pkgs.coreutils "head"} -n 1 -- "$transcript" |
-        ${jq} -e '.payload.thread_source == "subagent"' > /dev/null 2>&1; then
-        exit 0
-      fi
-      exec <<< "$input"
-    '';
+  hindsightScripts = {
+    SessionStart = {
+      script = "sessionstart-hook";
+      timeout = 30;
+    };
+    UserPromptSubmit = {
+      script = "hook";
+      timeout = 30;
+    };
+    Stop = {
+      script = "stop-hook";
+      timeout = 60;
+    };
   };
-  hindsightHookName = harness: script: "hindsight-${harness}-${script}";
+  hindsightHookName = script: "hindsight-claude-${script}";
+  hindsightHookCommand = "^${builtins.storeDir}/[0-9a-z]{32}-(${
+    lib.concatMapStringsSep "|" (hook: hindsightHookName hook.script) (lib.attrValues hindsightScripts)
+  })$";
   hindsightHooks =
-    harness:
-    lib.mapAttrs
-      (_: hook: [
-        {
-          hooks = [
-            {
-              type = "command";
-              command = "${pkgs.writeShellScript (hindsightHookName harness hook.script) ''
-                case "$(${lib.getExe' pkgs.coreutils "id"} -un)" in
-                  ${lib.concatMapStringsSep "|" (user: user.name) members}) ;;
-                  *) exit 0 ;;
-                esac
-                ${skipDelegated.${harness}}
-                exec ${lib.getExe pkgs.nodejs} ${hindsight}/dist/${harness}-${hook.script}.js
-              ''}";
-              inherit (hook) timeout;
-            }
-          ];
-        }
-      ])
+    user:
+    let
+      mainThread = "/home/${user.name}/mycroft/${user.id}/.mycroft/main-thread";
+    in
+    lib.mapAttrs (_: hook: [
       {
-        SessionStart = {
-          script = "sessionstart-hook";
-          timeout = 30;
-        };
-        UserPromptSubmit = {
-          script = "hook";
-          timeout = 30;
-        };
-        Stop = {
-          script = "stop-hook";
-          timeout = 60;
-        };
-      };
+        hooks = [
+          {
+            type = "command";
+            command = "${pkgs.writeShellScript (hindsightHookName hook.script) ''
+              [ "$(${lib.getExe' pkgs.coreutils "id"} -un)" = ${user.name} ] || exit 0
+              case "''${T3CODE_THREAD_ID:-}" in
+                "" | thread:delegated-task:*) exit 0 ;;
+              esac
+              [ -f ${mainThread} ] || exit 0
+              main=$(${lib.getExe' pkgs.coreutils "head"} -c 257 -- ${mainThread} 2> /dev/null && echo .) || exit 0
+              main=''${main%.}
+              [ "''${#main}" -le 256 ] || exit 0
+              [[ $main =~ ^[[:space:]]*([^[:space:]]+)[[:space:]]*$ ]] || exit 0
+              [ "''${BASH_REMATCH[1]}" = "$T3CODE_THREAD_ID" ] || exit 0
+              exec ${lib.getExe pkgs.nodejs} ${hindsight}/dist/claude-${hook.script}.js
+            ''}";
+            inherit (hook) timeout;
+          }
+        ];
+      }
+    ]) hindsightScripts;
   hindsightConfig =
     user:
     json.generate "coding-agent.json" {
@@ -375,17 +363,19 @@ let
         umask 077
         cd ${home}
         ${mergeJson "${dirs.claude}/settings.json" {
-          managed =
-            claudeSettings // lib.optionalAttrs (user.bank != null) { hooks = hindsightHooks "claude"; };
+          managed = claudeSettings // lib.optionalAttrs (user.bank != null) { hooks = hindsightHooks user; };
           filter =
             "del(.env.ANTHROPIC_AUTH_TOKEN, .env.ANTHROPIC_API_KEY)"
             + lib.optionalString (user.bank != null) ''
-              | .hooks = reduce ($managed[0].hooks | to_entries[]) as $event (
+              | def managed: (.command // "") | test("${hindsightHookCommand}");
+                .hooks = reduce ($managed[0].hooks | to_entries[]) as $event (
                   ($user.hooks // {})
-                  | map_values(map(select(
-                      any(.hooks[]?; (.command // "") | test("^${builtins.storeDir}/[^/]+-${hindsightHookName "claude" "[a-z-]+"}$"))
-                      | not
-                    )));
+                  | map_values(map(
+                      if any(.hooks[]?; managed)
+                      then .hooks |= map(select(managed | not)) | select(.hooks != [])
+                      else .
+                      end
+                    ));
                   .[$event.key] += $event.value
                 )
             '';
@@ -589,8 +579,12 @@ in
             bank = lib.mkOption {
               type = lib.types.strMatching "[a-z][a-z0-9-]*";
               description = ''
-                Hindsight bank the member's Claude Code and Codex retain into and
-                recall from on every turn, through the moot-hindsight front.
+                Hindsight bank that the member's main Mycroft thread in Claude Code
+                retains into and recalls from, through the moot-hindsight front.
+                The hooks run only when T3CODE_THREAD_ID equals the id in
+                ~/mycroft/<id>/.mycroft/main-thread; every other turn, Codex, a
+                delegated or scheduled thread, another project, or a thread
+                that cannot be identified, neither recalls nor retains.
               '';
             };
           };
@@ -888,9 +882,6 @@ in
             OnCalendar = "*-*-* 02:30:00";
             Persistent = true;
           };
-        };
-        environment.etc."codex/config.toml".source = toml.generate "codex-system-config.toml" {
-          hooks = hindsightHooks "codex";
         };
         nix.settings.allowed-users = [
           "root"
