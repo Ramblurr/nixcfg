@@ -895,6 +895,20 @@
     (is (or (fs/directory? (socket-path)) (= "keep me" (slurp (socket-path)))) "the file is left alone")
     (fs/delete-tree (socket-path))))
 
+(deftest a-second-bridge-on-a-live-socket-fails-to-start
+  (start-on-socket!)
+  (is (re-find #"another process is listening on .*phone\.sock" (str (start-error (socket-path)))))
+  (let [phone (connect-unix! (socket-path))]
+    (is (= "T3 test" (:agent (hello! phone 0))) "the first bridge still answers the phone")
+    (close! phone))
+  (testing "a bridge stopping leaves a socket that replaced its own"
+    (fs/delete (socket-path))
+    (with-open [_other (doto (ServerSocketChannel/open StandardProtocolFamily/UNIX)
+                         (.bind (UnixDomainSocketAddress/of (socket-path))))]
+      (bridge/stop! @(:bridge *env*))
+      (is (fs/exists? (socket-path) {:nofollow-links true})))
+    (reset! (:bridge *env*) (bridge/start! (bridge-config *env*)))))
+
 (deftest a-socket-directory-others-can-write-stops-the-start
   (let [shared (fs/path (:dir *env*) "shared")
         link (fs/path (:dir *env*) "link")]

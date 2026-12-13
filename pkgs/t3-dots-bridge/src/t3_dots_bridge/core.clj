@@ -20,8 +20,9 @@
             [t3-dots-bridge.store :as store]
             [t3-dots-bridge.t3 :as t3])
   (:import [java.net UnixDomainSocketAddress StandardProtocolFamily]
-           [java.nio.channels ServerSocketChannel]
+           [java.nio.channels ServerSocketChannel SocketChannel]
            [java.nio.file Files LinkOption]
+           [java.nio.file.attribute BasicFileAttributes]
            [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
 (def defaults
@@ -487,6 +488,14 @@
   (= 0140000 (bit-and 0170000 (Files/getAttribute (fs/path path) "unix:mode"
                                                   (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])))))
 
+(defn- file-key
+  "Return the identity (device and inode) of the file at `path`, not following a symlink, or nil when
+  there is none."
+  [path]
+  (try (.fileKey (Files/readAttributes (fs/path path) BasicFileAttributes
+                                       (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])))
+       (catch java.nio.file.NoSuchFileException _ nil)))
+
 (defn- check-socket-dir!
   "Throw unless the directory holding the socket at `path` is a real directory this process's user owns
   and no other user can write, so no one else can take the socket's name while the bridge is down."
@@ -508,15 +517,20 @@
 
 (defn- serve-unix!
   "Run `handler` on a Unix socket at `path`, mode 0600, replacing a stale socket
-  there. Return a stop function that also removes the socket file.
+  there but not one a live process listens on. Return a stop function that also
+  removes the socket file, unless another socket has replaced it.
 
   The socket is bound in a new directory only this user can enter, set to
   0600, then renamed into place, so no other user can connect to it at any
   moment whatever the umask."
   [handler path opts]
   (check-socket-dir! path)
-  (when (and (fs/exists? path {:nofollow-links true}) (not (socket? path)))
-    (throw (ex-info (str "Config :listen :socket " path " exists and is not a socket") {})))
+  (when (fs/exists? path {:nofollow-links true})
+    (when-not (socket? path)
+      (throw (ex-info (str "Config :listen :socket " path " exists and is not a socket") {})))
+    (when (try (.close (SocketChannel/open (UnixDomainSocketAddress/of (str path)))) true
+               (catch java.io.IOException _ false))
+      (throw (ex-info (str "Config :listen :socket: another process is listening on " path) {}))))
   (let [private (fs/create-temp-dir {:dir (fs/parent (fs/absolutize path)) :prefix ".sock-"
                                      :posix-file-permissions "rwx------"})
         bound (fs/path private "s")]
@@ -524,15 +538,18 @@
       (let [stop (http/run-server handler (assoc opts
                                                  :address-finder #(UnixDomainSocketAddress/of (str bound))
                                                  :channel-factory (fn [_] (ServerSocketChannel/open StandardProtocolFamily/UNIX))))]
-        (try
-          (fs/set-posix-file-permissions bound "rw-------")
-          (fs/move bound path {:atomic-move true})
-          (catch Exception e
-            (stop)
-            (throw e)))
-        (fn [& args]
-          (apply stop args)
-          (fs/delete-if-exists path)))
+        (let [key (try
+                    (fs/set-posix-file-permissions bound "rw-------")
+                    (let [key (file-key bound)]
+                      (fs/move bound path {:atomic-move true})
+                      key)
+                    (catch Exception e
+                      (stop)
+                      (throw e)))]
+          (fn [& args]
+            (apply stop args)
+            (when (= key (file-key path))
+              (fs/delete-if-exists path)))))
       (finally
         (fs/delete-if-exists bound)
         (fs/delete private)))))
