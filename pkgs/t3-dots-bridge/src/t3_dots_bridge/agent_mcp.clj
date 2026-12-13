@@ -11,7 +11,10 @@
             [t3-dots-bridge.html :as html]))
 
 (def protocol-versions ["2025-06-18" "2025-11-25"])
-(def max-request-bytes 65536)
+(def max-request-bytes
+  "The largest request body: room for the largest HTML render_html takes, even
+  when JSON escaping grows it to several times its size."
+  (* 4 html/max-bytes))
 
 (def instructions
   "Tools that reach Casey's phone in the Dots app. Your normal replies already reach the phone; use these only to send a file or a voice note, to show rendered HTML in the chat, or to react to his latest message.")

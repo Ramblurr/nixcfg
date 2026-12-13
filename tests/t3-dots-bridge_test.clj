@@ -1518,6 +1518,19 @@
           (is (str/includes? (second (fetch-html phone id)) "Run 3 of 3"))
           (close! phone))))))
 
+(deftest a-page-of-html-fits-and-an-oversized-one-is-refused
+  (let [phone (connect!)
+        ;; Quotes grow in JSON: a page of 250,000 bytes is a request of 290,000.
+        page (fn [n] (apply str (repeat n "<b class=\"mc-num\">\"x\"</b>")))]
+    (hello! phone 0)
+    (is (shown? (agent-mcp-call "render_html" {:html (page 10000) :title "Big"})))
+    (is (= "Big" (:title (await-frame phone rendered-html?))))
+    (let [result (agent-mcp-call "render_html" {:html (page 11000) :title "Too big"})]
+      (is (:isError result))
+      (is (str/includes? (result-text result) "256 KiB")))
+    (is (not-any? rendered-html? (drain phone 300)))
+    (close! phone)))
+
 (deftest refuses-to-start-against-another-t3-protocol
   (swap! (:state *env*) assoc :refuse-protocol? true)
   (let [config (assoc (bridge-config *env*) :state-dir (str (fs/path (:dir *env*) "other-state"))
