@@ -33,6 +33,7 @@ let
           proxyPort
           t3Port
           ;
+        ingressPort = node.t3Port;
         capture = true;
       };
     }
@@ -51,6 +52,7 @@ let
   ) nodes;
   proxyPorts = node: [ node.proxyPort ] ++ lib.mapAttrsToList (_: m: m.proxyPort) node.members;
   t3Ports = node: [ node.t3Port ] ++ lib.mapAttrsToList (_: m: m.t3Port) node.members;
+  ingressPorts = node: [ node.t3Port ] ++ lib.mapAttrsToList (_: m: m.ingressPort) node.members;
 
   linkOption =
     description:
@@ -111,6 +113,7 @@ let
       lib.optional (node.builder != null) "${scope} is a builder's node and cannot have members."
       ++ clash "proxy ports" (proxyPorts node)
       ++ clash "T3 ports" (t3Ports node)
+      ++ clash "ingress ports" (ingressPorts node)
       ++ map (id: "${scope}.members.${id} needs an id of lowercase letters, digits and dashes.") (
         lib.filter (id: builtins.match "[a-z][a-z0-9-]*" id == null) (builtins.attrNames node.members)
       )
@@ -146,9 +149,15 @@ let
               guest.mootWright.t3Port
             ];
             members = [
-              (lib.mapAttrs (_: m: { inherit (m) proxyPort t3Port; }) node.members)
+              (lib.mapAttrs (_: m: { inherit (m) proxyPort t3Port ingressPort; }) node.members)
               (lib.listToAttrs (
-                map (m: lib.nameValuePair m.id { inherit (m) proxyPort t3Port; }) (guest.mootWright.members or [ ])
+                map (
+                  m:
+                  lib.nameValuePair m.id {
+                    inherit (m) proxyPort t3Port;
+                    ingressPort = if m.phone then m.splitterPort else m.t3Port;
+                  }
+                ) (guest.mootWright.members or [ ])
               ))
             ];
           }
@@ -452,36 +461,49 @@ in
                   Member nodes of an agent VM, keyed by member id, one per
                   member wright. Each runs as moot-node@<vm>-<id> in the VM's
                   namespace under its own tailnet identity, with an HTTP proxy
-                  on the tap and HTTPS on 443 to the member's T3. Only the
+                  on the tap and HTTPS on 443 to the member's ingressPort. Only the
                   VM's own node captures the VM's other flows, and the member
                   nodes share its exit node and DNS resolver.
                 '';
                 type = lib.types.attrsOf (
-                  lib.types.submodule {
-                    options = {
-                      hostname = lib.mkOption {
-                        type = lib.types.strMatching "[a-zA-Z0-9-]+";
-                        description = "Tailnet hostname of the member node.";
+                  lib.types.submodule (
+                    { config, ... }:
+                    {
+                      options = {
+                        hostname = lib.mkOption {
+                          type = lib.types.strMatching "[a-zA-Z0-9-]+";
+                          description = "Tailnet hostname of the member node.";
+                        };
+                        advertiseTags = lib.mkOption {
+                          type = lib.types.listOf (lib.types.strMatching "tag:[a-zA-Z0-9-]+");
+                          default = [ ];
+                          description = "ACL tags the member node requests; empty for a pre-tagged auth key.";
+                        };
+                        authKeyFile = lib.mkOption {
+                          type = lib.types.strMatching "/.+";
+                          description = "Host path of the member node's Tailscale auth key.";
+                        };
+                        proxyPort = lib.mkOption {
+                          type = lib.types.port;
+                          description = "Port of the member node's HTTP proxy on the tap.";
+                        };
+                        t3Port = lib.mkOption {
+                          type = lib.types.port;
+                          description = "Guest port of the member's T3.";
+                        };
+                        ingressPort = lib.mkOption {
+                          type = lib.types.port;
+                          default = config.t3Port;
+                          defaultText = lib.literalExpression "t3Port";
+                          description = ''
+                            Guest port the member node serves on tailnet 443: the
+                            member's T3, or the member's splitter when the phone
+                            bridge is on.
+                          '';
+                        };
                       };
-                      advertiseTags = lib.mkOption {
-                        type = lib.types.listOf (lib.types.strMatching "tag:[a-zA-Z0-9-]+");
-                        default = [ ];
-                        description = "ACL tags the member node requests; empty for a pre-tagged auth key.";
-                      };
-                      authKeyFile = lib.mkOption {
-                        type = lib.types.strMatching "/.+";
-                        description = "Host path of the member node's Tailscale auth key.";
-                      };
-                      proxyPort = lib.mkOption {
-                        type = lib.types.port;
-                        description = "Port of the member node's HTTP proxy on the tap.";
-                      };
-                      t3Port = lib.mkOption {
-                        type = lib.types.port;
-                        description = "Guest port of the member's T3, served on the member node's tailnet 443.";
-                      };
-                    };
-                  }
+                    }
+                  )
                 );
               };
             };
@@ -523,7 +545,7 @@ in
               MOOT_STATIC_ENDPOINT=${lib.optionalString (endpoint != null) (endpointString instance)}
               MOOT_EXIT_NODE=${node.exitNode}
               MOOT_DNS_RESOLVER=${node.dnsResolver}
-              MOOT_T3_PORT=${lib.optionalString (builder == null) (toString instance.t3Port)}
+              MOOT_T3_PORT=${lib.optionalString (builder == null) (toString instance.ingressPort)}
               MOOT_SSH_STDIO=${
                 lib.optionalString (builder != null) "${node.tap.guestAddress}:${toString builder.daemonPort}"
               }
