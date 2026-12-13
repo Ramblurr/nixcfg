@@ -119,46 +119,29 @@
 (defn- request-key [request-id] (str "question:" request-id))
 (defn- card-key [clarify-id] (str "card:" clarify-id))
 (defn- open-key [chat] (str "open-questions:" chat))
+(defn- listed-key [chat] (str "t3-pending:" chat))
 
 (defn- reshow-card!
-  "Send question card `clarify-id` to the apps again as `(f event)`, under a
-  new seq and with the time of now, so events stay in time order."
+  "Send question card `clarify-id` to the apps again as `(f event)`."
   [{:keys [store] :as bridge} clarify-id f]
   (when-let [event (store/event store clarify-id)]
     (broadcast! bridge (store/reissue! store (f (assoc event :ts (dots/now-ms)))) nil)))
-
-(defn- release!
-  "Undo the phone's answer to `card`, which T3 did not take: its outbox entry
-  `n` becomes the typed message `event-id` as chat, in the same place, or goes
-  away for a tapped choice."
-  [{:keys [store]} chat {:keys [n event-id]}]
-  (when n
-    (if event-id
-      (store/outbox-replace! store chat n {:op "send" :event-id event-id})
-      (store/outbox-done! store n))))
 
 (defn- change-request!
   "Replace question request `request-id` by `(f request)`, in one transaction.
   Keep the chat's list of open requests and show the phone every card that
   became pending again or closed. Return the new request.
 
-  A request holds one card per question and is `open` until T3 takes the
-  phone's answers (`answered`) or closes it elsewhere (`closed`). While the
-  bridge sends T3 the answers, `:asked` holds the answer id. A request T3
-  closed while asked, which only a restart in between shows, is `closing`
-  until the answer goes again: T3 replays it when it took it. A card is:
+  A request whose every question has choices is `open` with one card per
+  question until T3 takes the phone's answers (`answered`) or closes it
+  elsewhere (`closed`). Any other request is `desk`: the phone was told to
+  answer it in T3 and has no card for it. A card is:
 
   | State | Meaning |
   |-------|---------|
-  | `pending` | Shown and waiting. A free-text card takes the phone's next typed message. |
-  | `sending` | The phone's answer waits in the outbox. |
-  | `answered` | Its answer is recorded. T3 took it, or takes it with the request's last required answer. |
-  | `closed` | T3 closed the request without it. The phone shows it closed. |
-
-  A `sending` or `answered` card keeps its outbox entry number `:n` and, for a
-  typed answer, the phone message `:event-id`. A card that goes back to
-  `pending` or to `closed` gives that message back to the outbox as chat,
-  where it was, so a typed answer either reaches T3 as an answer or as chat.
+  | `pending` | Shown and waiting for a tap. |
+  | `answered` | Tapped; `:answer` holds the choice. Once every card of an open request is answered, its answers wait in the outbox until T3 takes or refuses them. |
+  | `closed` | T3 closed the request without the phone's answers. The phone shows it closed. |
 
   Every change of a request or a card goes through here."
   [{:keys [store] :as bridge} request-id f]
@@ -176,81 +159,82 @@
        (doseq [[before after] (map vector (:cards old) cards)
                :when (not= (:state before) (:state after))]
          (case (:state after)
-           "pending" (do (release! bridge chat before)
-                         (reshow-card! bridge (:clarify-id after) identity))
-           "closed" (do (release! bridge chat before)
-                        (reshow-card! bridge (:clarify-id after) dots/closed-clarify))
+           "pending" (reshow-card! bridge (:clarify-id after) identity)
+           "closed" (reshow-card! bridge (:clarify-id after) dots/closed-clarify)
            nil))
        new))))
 
-(defn- card-of [request clarify-id]
-  (some #(when (= clarify-id (:clarify-id %)) %) (:cards request)))
+(defn- in-flight?
+  "Return true when every card of open `request` is answered, so its answers wait for T3."
+  [{:keys [state cards]}]
+  (and (= "open" state) (every? #(= "answered" (:state %)) cards)))
 
-(defn- update-card [request clarify-id f & args]
-  (update request :cards (partial mapv #(if (= clarify-id (:clarify-id %)) (apply f % args) %))))
+(defn- with-cards [request state]
+  (update request :cards (partial mapv #(-> % (assoc :state state) (dissoc :answer)))))
 
-(defn- claim
-  "Return `request` with card `clarify-id` waiting on the phone's answer in
-  outbox entry `n`, typed as phone message `event-id` or nil for a tap."
-  [request clarify-id n event-id]
-  (update-card request clarify-id #(cond-> %
-                                     (= "pending" (:state %)) (assoc :state "sending" :n n :event-id event-id))))
-
-(defn- unanswered [card state]
-  (-> card (assoc :state state) (dissoc :answer :n :event-id)))
-
-(defn- retry
-  "Return `request` after T3 did not take its answers: card `clarify-id` and
-  every card with a typed answer wait again, so the typed answers go out as chat in order."
-  [request clarify-id]
-  (-> request
-      (dissoc :asked)
-      (update :cards (partial mapv #(cond-> %
-                                      (or (= clarify-id (:clarify-id %)) (:event-id %)) (unanswered "pending"))))))
-
-(defn- accept
-  "Return `request` taken by T3: cards with an answer are answered, the rest closed."
-  [request]
-  (-> request
-      (assoc :state "answered")
-      (dissoc :asked)
-      (update :cards (partial mapv #(if (some? (:answer %)) (assoc % :state "answered") (unanswered % "closed"))))))
-
-(defn- close [request]
-  (-> request
-      (assoc :state "closed")
-      (dissoc :asked)
-      (update :cards (partial mapv #(unanswered % "closed")))))
+(defn- answer-value [{:keys [options multi-select?]} response]
+  (let [value (or (some #(when (= response (:label %)) (or (:value %) (:label %))) options) response)]
+    (if multi-select? [value] value)))
 
 (defn- ask!
-  "Show T3 question request `request-id` as question cards, one per question, unless it was shown before."
+  "Show T3 question request `request-id` to the phone, unless it was shown
+  before: one card per question when every question has choices, else one
+  message that asks the user to answer in T3."
   [{:keys [store] :as bridge} chat thread-id {request-id :id questions :questions}]
   (store/transaction
    store
    #(when (nil? (store/kv store (request-key request-id)))
-      (let [cards (mapv (fn [{:keys [id question options multi-select? required?]}]
+      (change-request!
+       bridge request-id
+       (constantly
+        (if (every? (comp seq :options) questions)
+          {:id request-id :chat chat :thread-id thread-id :state "open"
+           :cards (mapv (fn [{:keys [id question options multi-select?]}]
                           (let [event (publish! bridge (dots/clarify chat question (map :label options)))]
                             (store/kv-put! store (card-key (:id event)) request-id)
                             {:clarify-id (:id event) :question-id id :options options
-                             :multi-select? multi-select? :required? required? :state "pending"}))
-                        questions)]
-        (change-request! bridge request-id
-                         (constantly {:id request-id :chat chat :thread-id thread-id :state "open" :cards cards}))))))
+                             :multi-select? multi-select? :state "pending"}))
+                        questions)}
+          (do (publish! bridge (dots/agent-message chat (str (str/join "\n\n" (map :question questions))
+                                                             "\n\n(Answer this in T3.)")
+                                                   nil))
+              {:id request-id :chat chat :state "desk"})))))))
+
+(defn- tap!
+  "Record the phone's tap `response` on question card `clarify-id`. Once every
+  card of its request is answered, put the answers in the outbox under one
+  answer id. Return the card's chat, or nil for an unknown card."
+  [{:keys [store] :as bridge} clarify-id response]
+  (store/transaction
+   store
+   (fn []
+     (when-let [request-id (store/kv store (card-key clarify-id))]
+       (let [{:keys [chat state cards]} (store/kv store (request-key request-id))
+             tapped (fn [card]
+                      (cond-> card
+                        (= clarify-id (:clarify-id card)) (assoc :state "answered" :answer (answer-value card response))))]
+         (if (and (= "open" state) (some #(and (= clarify-id (:clarify-id %)) (= "pending" (:state %))) cards))
+           (when (in-flight? (change-request! bridge request-id #(update % :cards (partial mapv tapped))))
+             (store/outbox-put! store chat {:op "answer" :id (dots/new-id) :request-id request-id}))
+           (notice! bridge chat "That question is closed."))
+         chat)))))
 
 (defn- sync-questions!
-  "Follow T3's `pending` question requests in `chat`: show the new ones, close
-  the open ones T3 no longer has pending, or leave one T3 was asked to take
-  answers for `closing`."
+  "Follow T3's `pending` question requests in `chat`: show the new ones, and
+  close the open ones T3 no longer has pending, unless their answers wait for
+  T3, which then decides."
   [{:keys [store] :as bridge} chat thread-id pending]
   (store/transaction
    store
    (fn []
+     (store/kv-put! store (listed-key chat) (not-empty (mapv :id pending)))
      (doseq [request pending]
        (ask! bridge chat thread-id request))
      (let [pending-ids (set (map :id pending))]
        (doseq [request-id (store/kv store (open-key chat) [])
-               :when (not (pending-ids request-id))]
-         (change-request! bridge request-id #(if (:asked %) (assoc % :state "closing") (close %))))))))
+               :when (not (or (pending-ids request-id)
+                              (in-flight? (store/kv store (request-key request-id)))))]
+         (change-request! bridge request-id #(-> % (assoc :state "closed") (with-cards "closed"))))))))
 
 (defn- import-events!
   "Apply a batch of T3 thread events to `chat`, then keep `cursor` for the next start."
@@ -269,89 +253,50 @@
 
 (def ^:private retry-ms 5000)
 
-(defn- answer-value [{:keys [options multi-select?]} response]
-  (let [value (or (some #(when (= response (:label %)) (or (:value %) (:label %))) options) response)]
-    (if multi-select? [value] value)))
-
 (defn- attachment [store {:keys [id kind name mime audio] :as event}]
   {:name (if (= "voice" kind) (str "voice-note-" (subs id 0 8) (suffix-of audio)) name)
    :mime mime
    :bytes (store/read-blob store (dots/blob-name event))})
 
-(defn- t3-failure
-  "Call `f`. Return nil when T3 took the call, else the ex-info it failed with."
-  [f]
-  (try (f) nil (catch clojure.lang.ExceptionInfo e e)))
+(defn- hand-over!
+  "Make the T3 call `f` for outbox entry `n`. When T3 takes it, remove the
+  entry and call `taken`; when T3 refuses it, remove the entry and call
+  `(refused e)`; each in one transaction. Return false when T3 could not be
+  reached or the call's outcome is unknown, so the entry goes again later,
+  unchanged."
+  [{:keys [store]} chat n f taken refused]
+  (let [e (try (f) nil (catch clojure.lang.ExceptionInfo e e))]
+    (if (and e (not (:refused (ex-data e))))
+      (do (log chat "T3 did not take outbox entry" n "yet:" (ex-message e)) false)
+      (do (store/transaction store #(do (store/outbox-done! store n) (if e (refused e) (taken))))
+          true))))
 
 (defn- send-event!
-  "Send phone event `event` to T3 as a message under the event's id, and
-  remove outbox entry `n`. Return false when T3 could not be reached, so it
-  goes again later."
+  "Send phone event `event`, outbox entry `n`, to T3 as a message under the event's id."
   [{:keys [store t3 config] :as bridge} chat n {:keys [id text] :as event}]
-  (let [e (t3-failure #(t3/send-message! t3 (thread-of config chat)
-                                         {:id id :text text
-                                          :files (if (dots/blob-name event) [(attachment store event)] [])}))]
-    (cond
-      (nil? e)
-      (do (store/transaction store #(do (store/outbox-done! store n)
-                                        (broadcast! bridge (dots/read-receipt id) nil)))
-          true)
-
-      (:refused (ex-data e))
-      (do (store/transaction store #(do (store/outbox-done! store n)
-                                        (notice! bridge chat (str "T3 refused the message: " (ex-message e)))))
-          true)
-
-      :else
-      (do (log chat "T3 did not take message" id "yet:" (ex-message e)) false))))
+  (hand-over! bridge chat n
+              #(t3/send-message! t3 (thread-of config chat)
+                                 {:id id :text text
+                                  :files (if (dots/blob-name event) [(attachment store event)] [])})
+              #(broadcast! bridge (dots/read-receipt id) nil)
+              #(notice! bridge chat (str "T3 refused the message: " (ex-message %)))))
 
 (defn- answer!
-  "Record the phone's answer `response` to question card `clarify-id`, outbox
-  entry `n`. Send the request's answers to T3 under answer `id` once every
-  required question has one. When T3 does not take them, the request closes
-  if T3 closed it, else its cards wait again and the phone is told. Return
-  true: the entry is finished.
-
-  Only this chat's worker closes a request, so a request open here stays open
-  until this returns. A typed answer to a request that closed went back to the
-  outbox as chat when it closed; a tap on a closed card gets a notice. T3
-  replays a repeated answer `id`, so an answer it took before a restart stays
-  an answer."
-  [{:keys [store t3] :as bridge} chat n {:keys [id clarify-id response]}]
-  (let [request-id (store/kv store (card-key clarify-id))
-        request (some->> request-id request-key (store/kv store))
-        with-answer (fn [request]
-                      (update-card request clarify-id assoc :state "answered"
-                                   :answer (answer-value (card-of request clarify-id) response)))
-        answered (with-answer request)
-        finish! (fn [f] (store/transaction store #(do (store/outbox-done! store n) (f))))]
-    (cond
-      (not (or (= "open" (:state request)) (= id (:asked request))))
-      (finish! #(notice! bridge chat "That question is closed."))
-
-      (not (every? #(some? (:answer %)) (filter :required? (:cards answered))))
-      (finish! #(change-request! bridge request-id with-answer))
-
-      :else
-      (let [e (do (change-request! bridge request-id #(assoc % :asked id))
-                  (t3-failure #(t3/answer! t3 (:thread-id request)
-                                           {:id id :request-id request-id
-                                            :answers (into {} (keep (fn [{:keys [question-id answer]}]
-                                                                      (when (some? answer) [question-id answer])))
-                                                           (:cards answered))})))]
-        (cond
-          (nil? e)
-          (finish! #(do (change-request! bridge request-id (comp accept with-answer))
-                        (when-let [event-id (:event-id (card-of request clarify-id))]
-                          (broadcast! bridge (dots/read-receipt event-id) nil))))
-
-          (= "closing" (:state request))
-          (finish! #(change-request! bridge request-id close))
-
-          :else
-          (finish! #(do (change-request! bridge request-id (fn [request] (retry request clarify-id)))
-                        (notice! bridge chat (str "Your answer did not reach T3, answer again: " (ex-message e))))))))
-    true))
+  "Send the answers of question request `request-id`, outbox entry `n`, to T3
+  under answer `id`. T3 replays a repeated `id`, so an answer it took before a
+  restart stays an answer. When T3 refuses them, the cards wait again, or
+  close when T3 no longer lists the request."
+  [{:keys [store t3] :as bridge} chat n {:keys [id request-id]}]
+  (let [{:keys [thread-id cards]} (store/kv store (request-key request-id))]
+    (hand-over! bridge chat n
+                #(t3/answer! t3 thread-id {:id id :request-id request-id
+                                           :answers (into {} (map (juxt :question-id :answer)) cards)})
+                #(change-request! bridge request-id (fn [request] (assoc request :state "answered")))
+                (fn [e]
+                  (if (some #{request-id} (store/kv store (listed-key chat)))
+                    (do (change-request! bridge request-id #(with-cards % "pending"))
+                        (notice! bridge chat (str "T3 refused your answer, answer again: " (ex-message e))))
+                    (change-request! bridge request-id #(-> % (assoc :state "closed") (with-cards "closed"))))))))
 
 (defn- drain-outbox!
   "Hand the outbox of `chat` to T3 in order. Each entry is removed in the
@@ -422,19 +367,6 @@
 (defn- queue-send! [{:keys [store]} {:keys [chat id]}]
   (store/outbox-put! store chat {:op "send" :event-id id}))
 
-(defn- queue-text!
-  "Queue typed phone message `event` as the answer to the oldest pending
-  free-text question card in its chat, else as a message to send."
-  [{:keys [store] :as bridge} {:keys [chat id text] :as event}]
-  (if-let [{:keys [request-id clarify-id]}
-           (first (for [request-id (store/kv store (open-key chat) [])
-                        {:keys [state options clarify-id]} (:cards (store/kv store (request-key request-id)))
-                        :when (and (= "pending" state) (empty? options))]
-                    {:request-id request-id :clarify-id clarify-id}))]
-    (let [n (store/outbox-put! store chat {:op "answer" :id (dots/new-id) :clarify-id clarify-id :response text})]
-      (change-request! bridge request-id #(claim % clarify-id n id)))
-    (queue-send! bridge event)))
-
 (defn- on-frame [{:keys [store config activities clients] :as bridge} ch {:keys [type chat] :as command}]
   (if (and chat (not (contains? (:chats config) chat)))
     (dots/send! ch (dots/error "unknown_chat" (:client-id command)))
@@ -455,7 +387,7 @@
                                         (store/page store chat (:before-seq command) (:limit command))))
 
       :message
-      (accept! bridge ch command #(dots/user-message chat (:text command)) #(queue-text! bridge %))
+      (accept! bridge ch command #(dots/user-message chat (:text command)) #(queue-send! bridge %))
 
       :voice
       (accept! bridge ch command
@@ -487,18 +419,9 @@
         (broadcast! bridge (dots/reaction (:message-id command) (:emoji command)) ch))
 
       :clarify
-      (let [clarify-id (:clarify-id command)
-            card-chat (store/transaction
-                       store
-                       #(when-let [request-id (store/kv store (card-key clarify-id))]
-                          (let [card-chat (:chat (store/kv store (request-key request-id)))
-                                n (store/outbox-put! store card-chat {:op "answer" :id (dots/new-id) :clarify-id clarify-id
-                                                                      :response (:response command)})]
-                            (change-request! bridge request-id (fn [request] (claim request clarify-id n nil)))
-                            card-chat)))]
-        (if card-chat
-          (enqueue! bridge card-chat [:drain])
-          (dots/send! ch (dots/error "unknown_clarify"))))
+      (if-let [card-chat (tap! bridge (:clarify-id command) (:response command))]
+        (enqueue! bridge card-chat [:drain])
+        (dots/send! ch (dots/error "unknown_clarify")))
 
       :stop
       (enqueue! bridge chat [:stop])

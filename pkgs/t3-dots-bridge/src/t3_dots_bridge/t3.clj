@@ -66,12 +66,11 @@
 
 (def empty-model {:runs {} :requests {} :questions {}})
 
-(defn- question [{:keys [id header question options multiSelect required]}]
+(defn- question [{:keys [id header question options multiSelect]}]
   {:id id
    :question (if (str/blank? header) question (str header ": " question))
    :options (mapv #(select-keys % [:label :value]) options)
-   :multi-select? (boolean multiSelect)
-   :required? (not= false required)})
+   :multi-select? (boolean multiSelect)})
 
 (defn- message-event
   "Return the bridge event for a finished conversation message, or nil."
@@ -314,7 +313,7 @@
   |-------|---------|
   | `{:kind :message :id :role :text :turn}` | A finished message; `:role` is `:user` or `:agent`; `:turn` is shared by a user message and the agent messages that answer it. The same message can come again. |
   | `{:kind :activity :busy?}` | The agent works (or not); sent after every batch. |
-  | `{:kind :questions :pending}` | Every pending question request, each `{:id :questions}`; each question has `:id`, `:question`, `:options` (`:label`, `:value`), `:multi-select?` and `:required?`. Sent after every batch. A request missing from it is resolved, expired or cancelled. |
+  | `{:kind :questions :pending}` | Every pending question request, each `{:id :questions}`; each question has `:id`, `:question`, `:options` (`:label`, `:value`) and `:multi-select?`. Sent after every batch. A request missing from it is resolved, expired or cancelled. |
   | `{:kind :failed :message}` | The client gave up on T3 for good; `cursor` is nil. |"
   [{:keys [state]} thread-id cursor on-events]
   (swap! state assoc-in [:subs thread-id] {:cursor cursor :model nil :on-events on-events}))

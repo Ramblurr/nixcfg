@@ -28,7 +28,7 @@
 (defn- fake-t3-state []
   (atom {:events [] :sequence 100 :channels {} :uploads {} :commands [] :sends [] :attachment-sends []
          :dispatched #{} :answered #{} :answers [] :failing-answers 0 :stops 0 :rejected #{} :tokens-seen #{}
-         :subscriptions [] :down? false :refuse-protocol? false}))
+         :subscriptions [] :down? false :refuse-protocol? false :withhold-answer-replies? false}))
 
 (def ^:private fake-lock (Object.))
 
@@ -139,7 +139,9 @@
         (frame! ch (exit (projection (:events @state))))
 
         "orchestration.dispatchCommand"
-        (frame! ch (exit (dispatch-command state payload)))
+        (let [value (dispatch-command state payload)]
+          (when-not (and (:withhold-answer-replies? @state) (= "runtime-request.respond" (:type payload)))
+            (frame! ch (exit value))))
 
         "attachments.createUploadUrl"
         (let [upload-id (str "pending-" (random-uuid))]
@@ -410,24 +412,78 @@
         (is (:isError (agent-mcp-call "send_file" {:path "/nonexistent/file"})))))
     (close! phone)))
 
-(deftest t3-questions-become-cards-and-answers-go-back
+(def ^:private color-and-size
+  [{:id "color" :header "Color" :question "Which color?"
+    :options [{:label "Red" :description "" :value "red"} {:label "Blue" :description ""}]}
+   {:id "size" :header "" :question "Which size?"
+    :options [{:label "S" :description ""} {:label "L" :description ""}]}])
+
+(defn- answer-commands []
+  (filterv #(= "runtime-request.respond" (:type %)) (:commands (t3-state))))
+
+(deftest t3-questions-become-cards-and-taps-go-back
   (let [phone (connect!)]
     (hello! phone 0)
-    (ask! (:state *env*) "req-1"
-          [{:id "color" :header "Color" :question "Which color?"
-            :options [{:label "Red" :description "" :value "red"} {:label "Blue" :description ""}]}
-           {:id "name" :header "" :question "What name?" :options []}])
+    (ask! (:state *env*) "req-1" color-and-size)
     (let [cards [(await-frame phone (typed "clarify")) (await-frame phone (typed "clarify"))]
           by-question (into {} (map (juxt :question identity)) cards)]
       (is (= ["Red" "Blue"] (:choices (by-question "Color: Which color?"))))
-      (is (= [] (:choices (by-question "What name?"))))
+      (is (= ["S" "L"] (:choices (by-question "Which size?"))))
+      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id (by-question "Which size?")) :response "L"})
+      (Thread/sleep 300)
+      (is (empty? (answer-commands)) "T3 gets nothing until every question is answered")
       (send-frame! phone {:type "clarify" :clarify_id (:clarify_id (by-question "Color: Which color?")) :response "Red"})
-      (send-frame! phone {:type "message" :client_id "a1" :text "Rex"})
-      (await-frame phone (typed "ack"))
-      (Thread/sleep 400)
-      (is (= [{:color "red" :name "Rex"}] (:answers (t3-state))))
-      (is (empty? (:sends (t3-state))) "the typed answer is not sent as a chat message"))
+      (is (eventually #(= [{:color "red" :size "L"}] (:answers (t3-state)))))
+      (Thread/sleep 300)
+      (is (= 1 (count (answer-commands))) "the answers go in one command"))
     (close! phone)))
+
+(deftest a-question-without-choices-is-answered-in-t3
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (ask! (:state *env*) "req-1" [{:id "name" :header "" :question "What name?" :options []}])
+    (let [notice (await-frame phone #(str/includes? (str (:text %)) "What name?"))]
+      (is (= ["message" "agent"] ((juxt :type :role) notice)))
+      (is (str/includes? (:text notice) "Answer this in T3")))
+    (send-frame! phone {:type "message" :client_id "c1" :text "Rex"})
+    (is (some? (await-frame phone (message-with "echo: Rex"))))
+    (is (= ["Rex"] (:sends (t3-state))) "the next phone message is chat")
+    (is (empty? (answer-commands)))
+    (close! phone)))
+
+(deftest a-request-with-a-question-without-choices-has-no-cards
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (ask! (:state *env*) "req-1" (conj color-and-size {:id "name" :header "" :question "What name?" :options []}))
+    (let [notice (await-frame phone #(str/includes? (str (:text %)) "What name?"))]
+      (is (every? #(str/includes? (:text notice) %) ["Color: Which color?" "Which size?" "Answer this in T3"]))
+      (is (not-any? (typed "clarify") (drain phone 300)) "no question becomes a card")
+      (send-frame! phone {:type "clarify" :clarify_id (:id notice) :response "Red"})
+      (is (= "unknown_clarify" (:code (await-frame phone (typed "error"))))))
+    (Thread/sleep 300)
+    (is (empty? (answer-commands)))
+    (close! phone)))
+
+(deftest a-tap-t3-took-before-a-restart-is-answered-once
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (ask! state "req-1" (take 1 color-and-size))
+    (let [card (await-frame phone (typed "clarify"))]
+      ;; T3 takes the answer, but its reply never reaches the bridge.
+      (swap! state assoc :withhold-answer-replies? true)
+      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Blue"})
+      (is (eventually #(= [{:color "Blue"}] (:answers (t3-state)))))
+      (close! phone)
+      (restart-bridge! #(swap! state assoc :withhold-answer-replies? false))
+      (is (eventually #(< 1 (count (answer-commands)))) "the bridge asks again with the same answer")
+      (Thread/sleep 500)
+      (is (= 1 (count (set (map :commandId (answer-commands))))) "under one command id")
+      (is (= [{:color "Blue"}] (:answers (t3-state))))
+      (is (empty? (message-dispatches)) "the tap never becomes chat")
+      (let [phone (connect!)]
+        (is (not-any? #(str/includes? (str (:text %)) "answer again") (:history (hello! phone 0))))
+        (close! phone)))))
 
 (deftest agent-reacts-to-the-latest-phone-message
   (let [phone (connect!)]
@@ -532,7 +588,7 @@
     (let [card (await-frame phone (typed "clarify"))]
       (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Red"})
       (is (= (:id card) (:id (await-frame phone (typed "clarify")))) "the card comes back unanswered")
-      (is (some? (await-frame phone #(str/includes? (str (:text %)) "did not reach T3"))))
+      (is (some? (await-frame phone #(str/includes? (str (:text %)) "answer again"))))
       (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Blue"})
       (is (eventually #(= [{:color "Blue"}] (:answers (t3-state))))))
     (close! phone)))
@@ -567,54 +623,28 @@
       (is (= ["only once"] (filter #{"only once"} (map :text (:history (hello! phone 0))))))
       (close! phone))))
 
-(deftest free-text-questions-take-the-next-messages-in-order
-  (let [state (:state *env*)
-        phone (connect!)]
-    (hello! phone 0)
-    (ask! state "req-2" [{:id "first" :header "" :question "First name?" :options []}
-                         {:id "last" :header "" :question "Last name?" :options []}])
-    (await-frame phone (typed "clarify"))
-    (await-frame phone (typed "clarify"))
-    (send-frame! phone {:type "message" :client_id "a1" :text "Ada"})
-    (send-frame! phone {:type "message" :client_id "a2" :text "Lovelace"})
-    (is (eventually #(= [{:first "Ada" :last "Lovelace"}] (:answers (t3-state)))))
-    (Thread/sleep 300)
-    (is (empty? (:sends (t3-state))) "neither answer goes out as a chat message")
-    (close! phone)))
-
-(defn- answer-commands []
-  (filterv #(= "runtime-request.respond" (:type %)) (:commands (t3-state))))
-
 (defn- closed-card
   "Match the event that replaces question card `card` once it is closed: no card, so no buttons."
   [card]
   #(and (= (:id card) (:id %)) (not= "clarify" (:type %))))
 
-(deftest a-question-closed-in-t3-releases-the-phone-chat
+(deftest a-question-closed-in-t3-closes-its-card
   (let [state (:state *env*)
         phone (connect!)]
     (hello! phone 0)
-    (ask! state "req-1" [{:id "name" :header "" :question "What name?" :options []}])
+    (ask! state "req-1" (take 1 color-and-size))
     (let [card (await-frame phone (typed "clarify"))]
       (answer-in-t3! state "req-1")
-      (is (some? (await-frame phone (closed-card card))) "the phone sees the card closed")
-      (send-frame! phone {:type "message" :client_id "c1" :text "one"})
-      (send-frame! phone {:type "message" :client_id "c2" :text "two"})
-      (is (eventually #(= ["one" "two"] (:sends (t3-state)))) "both messages go out as chat"))
+      (is (some? (await-frame phone (closed-card card))) "the phone sees the card closed"))
     (testing "a question closed while the bridge was down"
-      (ask! state "req-2" [{:id "name" :header "" :question "Other name?" :options []}])
+      (ask! state "req-2" (take 1 color-and-size))
       (let [card (await-frame phone (typed "clarify"))]
         (close! phone)
         (restart-bridge! #(answer-in-t3! state "req-2"))
         (let [phone (connect!)
               welcome (hello! phone 0)]
           (is (or (some (closed-card card) (:history welcome)) (await-frame phone (closed-card card))))
-          (send-frame! phone {:type "message" :client_id "c3" :text "three"})
-          (send-frame! phone {:type "message" :client_id "c4" :text "four"})
-          (is (eventually #(= ["one" "two" "three" "four"] (:sends (t3-state)))))
           (close! phone))))
-    (Thread/sleep 300)
-    (is (= 4 (count (message-dispatches))))
     (is (empty? (answer-commands)) "T3 gets no answer")))
 
 (deftest a-reconnecting-phone-sees-a-card-change-it-missed
@@ -641,75 +671,11 @@
           (is (some (closed-card card) (:history (hello! phone (:seq welcome)))) "the card comes back closed")
           (close! phone))))))
 
-(deftest an-accepted-typed-answer-never-goes-out-again-as-chat
-  (let [state (:state *env*)
-        db (str (fs/path (:dir *env*) "state" "bridge.sqlite"))
-        phone (connect!)]
-    (hello! phone 0)
-    (ask! state "req-1" [{:id "name" :header "" :question "What name?" :options []}])
-    (await-frame phone (typed "clarify"))
-    ;; The disk refuses to take the answer out of the outbox once T3 accepted it.
-    (sqlite/execute! db "CREATE TRIGGER crash BEFORE DELETE ON outbox BEGIN SELECT RAISE(ABORT, 'disk gone'); END")
-    (send-frame! phone {:type "message" :client_id "a1" :text "Rex"})
-    (is (eventually #(= [{:name "Rex"}] (:answers (t3-state)))))
-    (Thread/sleep 300)
-    (close! phone)
-    (restart-bridge! #(sqlite/execute! db "DROP TRIGGER crash"))
-    (Thread/sleep 1000)
-    (is (= [{:name "Rex"}] (:answers (t3-state))))
-    (is (empty? (message-dispatches)) "the answer does not also go out as a chat message")))
-
-(defn- type-into-a-question-closed-while-t3-is-away
-  "Ask `questions` (free text), take T3's socket to the bridge down, resolve
-  the request at the desk, and have the phone type `text`. Call `while-away`
-  once the bridge acknowledged it, then bring the socket back and wait until
-  T3 has a chat message."
-  ([questions text] (type-into-a-question-closed-while-t3-is-away questions text (fn [])))
-  ([questions text while-away]
-   (let [state (:state *env*)
-         phone (connect!)]
-     (hello! phone 0)
-     (ask! state "req-1" questions)
-     (dotimes [_ (count questions)] (await-frame phone (typed "clarify")))
-     (swap! state assoc :down? true)
-     (drop-sockets! state)
-     (answer-in-t3! state "req-1")
-     (send-frame! phone {:type "message" :client_id "c1" :text text})
-     (is (= "c1" (:client_id (await-frame phone (typed "ack")))))
-     (close! phone)
-     (Thread/sleep 300)
-     (while-away)
-     (swap! state assoc :down? false)
-     (is (eventually #(seq (message-dispatches))))
-     (Thread/sleep 500))))
-
-(def ^:private two-names
-  [{:id "first" :header "" :question "First name?" :options []}
-   {:id "last" :header "" :question "Last name?" :options []}])
-
-(deftest text-typed-into-a-question-closed-elsewhere-goes-out-as-chat
-  (type-into-a-question-closed-while-t3-is-away two-names "Ada")
-  (is (= ["Ada"] (:sends (t3-state))))
-  (is (= 1 (count (message-dispatches))) "T3 gets the text once")
-  (is (empty? (answer-commands)) "T3 gets no answer"))
-
-(deftest text-typed-into-a-question-closed-elsewhere-survives-a-restart
-  (type-into-a-question-closed-while-t3-is-away two-names "Ada" restart-bridge!)
-  (is (= ["Ada"] (:sends (t3-state))))
-  (is (= 1 (count (message-dispatches))) "T3 gets the text once")
-  (is (empty? (answer-commands)) "T3 gets no answer"))
-
-(deftest text-t3-refused-as-the-answer-goes-out-as-chat
-  (type-into-a-question-closed-while-t3-is-away [{:id "name" :header "" :question "What name?" :options []}] "Rex")
-  (is (= ["Rex"] (:sends (t3-state))))
-  (is (= 1 (count (message-dispatches))) "T3 gets the text once")
-  (is (empty? (:answers (t3-state))) "T3 takes no answer"))
-
 (deftest a-reissued-card-keeps-the-history-in-time-order
   (let [state (:state *env*)
         phone (connect!)]
     (hello! phone 0)
-    (ask! state "req-1" [{:id "name" :header "" :question "What name?" :options []}])
+    (ask! state "req-1" (take 1 color-and-size))
     (let [card (await-frame phone (typed "clarify"))]
       (Thread/sleep 50)
       (agent-says! state "meanwhile")
