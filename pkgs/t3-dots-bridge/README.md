@@ -44,6 +44,24 @@ One EDN file:
  :chats {"owner" {:thread-id "mcp:..."}}}     ; the app's main chat
 ```
 
+`:listen` takes exactly one of two forms. `{:ip "127.0.0.1" :port 8787}`
+listens on TCP. `{:socket "/run/user/1000/dots/phone.sock"}` listens on a Unix
+socket instead, for a reverse proxy on the same machine:
+
+```clojure
+{:listen {:socket "/run/user/1000/dots/phone.sock"}}
+```
+
+Use the socket when other users share the machine. A loopback port is open to
+every local user, and while the bridge is down another user can bind it and
+receive the phone's bearer. The socket file is created with mode 0600 and
+removed when the bridge stops; a stale socket left at the path is replaced,
+and any other file there stops the start. Put it in a directory owned by the
+bridge's user with mode 0700, and give the proxy access through that
+directory, for example by running the proxy as the same user. The bridge
+binds the socket in a private directory beside the path, then renames it into
+place, so the parent directory must be writable by the bridge's user.
+
 The bridge mints its own T3 bearer with `t3 auth session issue --scope
 orchestration:read --scope orchestration:operate`, again whenever T3 refuses
 it, and revokes the sessions it minted when it stops. It must run as the user
@@ -71,7 +89,9 @@ t3-dots-bridge /path/to/config.edn
 
 The config path may also come from `T3_DOTS_BRIDGE_CONFIG`. In the app, pair
 with `ws://<host>:<port>/dots/ws` (or `wss://` behind a TLS proxy) and the
-token from the token file.
+token from the token file. Behind a proxy on a Unix socket, the app uses the
+proxy's URL; the proxy forwards `/dots/ws` and the `Authorization` header to
+the socket.
 
 From a checkout, without the package:
 
@@ -93,6 +113,6 @@ loopback only and refuses browser requests. Tools:
 ## Tests
 
 `tests/t3-dots-bridge_test.clj` runs against a fake T3 WebSocket RPC server,
-a fake `t3` CLI and a real WebSocket client. The package runs it in its install check. To update `deps.lock.json`,
+a fake `t3` CLI and a real WebSocket client, over TCP and over a Unix socket. The package runs it in its install check. To update `deps.lock.json`,
 build the package's `locker` passthru from the repository root and run it from
 this directory.
