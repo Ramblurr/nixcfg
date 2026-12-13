@@ -3,10 +3,10 @@
   agent tools.
 
   Each chat has one worker thread. It hands the chat's outbox in the store,
-  the messages and answers the phone sent, to T3 in order, and removes each
-  entry once T3 took it, so an acknowledged message survives a restart or a T3
-  outage. Its memory queue holds the event batches of the chat's T3 thread
-  subscription and the phone's stop requests, in arrival order.
+  the messages, answers and stops the phone sent, to T3 in the order the phone
+  sent them, and removes each entry once T3 took it, so an acknowledged message
+  survives a restart or a T3 outage. Its memory queue holds the event batches
+  of the chat's T3 thread subscription, in arrival order.
 
   Frames reach the apps only after the store transaction that wrote them
   commits, under the store lock, so every app sees events and their changes
@@ -401,6 +401,18 @@
                         (notice! bridge chat (str "T3 refused your answer, answer again: " (ex-message e))))
                     (change-request! bridge request-id #(-> % (assoc :state "closed") (with-cards "closed"))))))))
 
+(defn- stop-turn!
+  "Stop the running turn of `chat`, outbox entry `n`. A stop is tried once:
+  when it fails, the entry goes and the phone is told, unless the bridge is
+  stopping, when it waits for the next start."
+  [{:keys [store t3 config running] :as bridge} chat n]
+  (let [e (try (t3/stop! t3 (thread-of config chat)) nil (catch clojure.lang.ExceptionInfo e e))]
+    (if (and e (not @running))
+      (do (log chat "Stopped before stop finished:" (ex-message e)) false)
+      (do (store/transaction store #(do (store/outbox-done! store n)
+                                        (when e (notice! bridge chat (str "T3 refused stop: " (ex-message e))))))
+          true))))
+
 (defn- drain-outbox!
   "Hand the outbox of `chat` to T3 in order. Each entry is removed in the
   transaction that records what T3 did with it. Return true when T3 could not
@@ -410,15 +422,15 @@
     (when-let [{:keys [n work]} (and @running (store/outbox-first store chat))]
       (if (case (:op work)
             "send" (send-event! bridge chat n (store/event store (:event-id work)))
-            "answer" (answer! bridge chat n work))
+            "answer" (answer! bridge chat n work)
+            "stop" (stop-turn! bridge chat n))
         (recur)
         true))))
 
-(defn- perform! [{:keys [t3 config running] :as bridge} chat [op & args]]
+(defn- perform! [{:keys [running] :as bridge} chat [op & args]]
   (try
     (case op
       :drain nil
-      :stop (t3/stop! t3 (thread-of config chat))
       :t3-events (apply import-events! bridge chat args))
     (catch clojure.lang.ExceptionInfo e
       (if @running
@@ -559,7 +571,8 @@
         (on-frame bridge ch item))
 
       :stop
-      (enqueue! bridge chat [:stop])
+      (do (store/outbox-put! store chat {:op "stop"})
+          (enqueue! bridge chat [:drain]))
 
       :ignored nil
 
