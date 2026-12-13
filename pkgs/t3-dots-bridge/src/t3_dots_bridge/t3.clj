@@ -70,7 +70,7 @@
 (def ^:private tool-item-types #{"command_execution" "file_change" "file_search" "web_search" "dynamic_tool"})
 (def ^:private in-progress-item-statuses #{"pending" "running" "waiting"})
 
-;; `:runs` maps a run id to `{:status :started-at :ordinal :completed-at}`; `:user-messages` maps a
+;; `:runs` maps a run id to `{:status :started-at :held? :ordinal :completed-at}`; `:user-messages` maps a
 ;; user message id to the run that carries it now; `:user-items` maps it to `{:steer? :taken?}` from
 ;; its turn item; `:running-tools` maps each tool call in progress to its run.
 (def empty-model {:archived? false :runs {} :user-messages {} :user-items {} :requests {} :questions {}
@@ -103,9 +103,11 @@
   {:kind :run-ended :run id :completed? (= "completed" status)})
 
 ;; T3 stamps a run's `startedAt` when the run starts running, and never clears it. A message T3
-;; takes before a run starts, such as the one that starts it, has an earlier `createdAt`.
-(defn- apply-run [model {:keys [id status startedAt ordinal completedAt]}]
-  (assoc-in model [:runs id] {:status status :started-at (some-> startedAt java.time.Instant/parse) :ordinal ordinal
+;; takes before a run starts, such as the one that starts it, has an earlier `createdAt`. T3 marks
+;; a queued run `queueHeld` while the queue waits for the user.
+(defn- apply-run [model {:keys [id status startedAt queueHeld ordinal completedAt]}]
+  (assoc-in model [:runs id] {:status status :started-at (some-> startedAt java.time.Instant/parse)
+                              :held? (true? queueHeld) :ordinal ordinal
                               :completed-at (some-> completedAt java.time.Instant/parse)}))
 
 ;; T3 puts a user message in the thread under the run that carries it, as soon as it takes the
@@ -206,12 +208,22 @@
       (= "failed" (:status (latest-executed-run runs))) :failed
       :else :idle)))
 
+(defn- queue-event
+  "Return the queue event of `model`: whether T3 holds a queued run, as T3's clients read a held
+  queue, and whether the run that ran last failed. T3 holds the queue after a provider failure and
+  on Stop, and a message the user sends from a client releases it."
+  [{:keys [runs]}]
+  {:kind :queue
+   :held? (boolean (some (fn [{:keys [status held?]}] (and held? (= "queued" status))) (vals runs)))
+   :failed? (= "failed" (:status (latest-executed-run runs)))})
+
 (defn- status-events
-  "Return the activity event and the questions event of `model`."
+  "Return the activity event, the questions event and the queue event of `model`."
   [model]
   (let [asking (pending-questions model)]
     [{:kind :activity :state (activity model asking)}
-     {:kind :questions :pending asking}]))
+     {:kind :questions :pending asking}
+     (queue-event model)]))
 
 (defn- snapshot-ends
   "Return a run-ended event for each run that `before` has under way and `after` has ended."
@@ -465,6 +477,7 @@
   | `{:kind :receipt :id :read?}` | User message `:id` is in the thread; `:read?` once the agent has it, false while it waits in T3's queue or as a steer the agent has not taken. Sent when it changes. |
   | `{:kind :activity :state}` | What the agent does: `:thinking`, `:working` in a tool call, `:failed` after a failed run until the next run starts, or `:idle`. Sent after every batch. |
   | `{:kind :questions :pending}` | Every pending question request, each `{:id :questions}`; each question has `:id`, `:question`, `:options` (`:label`, `:value`) and `:multi-select?`. Sent after every batch. A request missing from it is resolved, expired or cancelled. |
+  | `{:kind :queue :held? :failed?}` | Whether T3 holds queued runs until the user sends a message, and whether the run that ran last failed. Sent after every batch. |
   | `{:kind :run-ended :run :completed?}` | Run `:run` ended, `:completed?` or else failed, interrupted or cancelled. It comes after the run's messages. It can come again, and does not come for a run that ended before the client followed it, or while a snapshot replaced the events it missed. |
   | `{:kind :synchronized :runs}` | The client caught the thread up with T3, as of the events before it. `:runs` maps each run of the thread to whether it has ended. |
   | `{:kind :failed :message}` | The client gave up on T3 for good; `cursor` is nil. |"

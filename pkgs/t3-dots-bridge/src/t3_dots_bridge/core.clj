@@ -430,6 +430,18 @@
                               (in-flight? (store/kv store (request-key request-id)))))]
          (change-request! bridge request-id #(-> % (assoc :state "closed") (with-cards "closed"))))))))
 
+(defn- follow-queue!
+  "Tell the phone when T3 starts holding the queue of `chat`, once until T3 releases it."
+  [{:keys [store] :as bridge} chat {:keys [held? failed?]}]
+  (store/transaction
+   store
+   (fn []
+     (let [k (str "queue-held:" chat)]
+       (when (and held? (not (store/kv store k)))
+         (notice! bridge chat (str (when failed? "The run failed, so ") "T3 is holding the queued messages. "
+                                   "Send any message to release them; they run after it.")))
+       (store/kv-put! store k (when held? true))))))
+
 (defn- import-events!
   "Apply a batch of T3 thread events to `chat`, then keep `cursor` for the next start."
   [{:keys [store config] :as bridge} chat events cursor]
@@ -440,6 +452,7 @@
         :receipt (follow-receipt! bridge event)
         :questions (sync-questions! bridge chat thread-id (:pending event))
         :activity (set-activity! bridge chat (name (:state event)))
+        :queue (follow-queue! bridge chat event)
         :run-ended (end-run! bridge chat event)
         :synchronized (drop-ended-offers! bridge chat (:runs event))
         :failed (notice! bridge chat (:message event))))
