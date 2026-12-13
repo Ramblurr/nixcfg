@@ -48,6 +48,7 @@ let
     moot-builder = import ../tests/moot-builder.nix { inherit inputs pkgs; };
     moot-lan-fronts = import ../tests/moot-lan-fronts.nix { inherit pkgs; };
     moot-ha = import ../tests/moot-ha.nix { inherit pkgs; };
+    moot-swamp = import ../tests/moot-swamp.nix { inherit inputs pkgs; };
     moot-home-git = import ../tests/moot-home-git.nix { inherit pkgs; };
     moot-ci = import ../tests/moot-ci.nix { inherit pkgs; };
     immich-machine-learning = import ../tests/immich-machine-learning.nix { inherit inputs pkgs; };
