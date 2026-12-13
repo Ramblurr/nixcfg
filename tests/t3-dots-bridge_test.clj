@@ -468,6 +468,17 @@
     (is (= ["before the drop" "after the drop"] (:sends (t3-state))))
     (close! phone)))
 
+(deftest agent-sends-a-file-without-an-extension
+  (let [phone (connect!)
+        makefile (str (fs/path (:dir *env*) "Makefile"))]
+    (hello! phone 0)
+    (spit makefile "all:\n\ttrue\n")
+    (is (not (:isError (agent-mcp-call "send_file" {:path makefile}))))
+    (is (= ["Makefile" "application/octet-stream"]
+           ((juxt :name :mime) (await-frame phone #(= "file" (:kind %))))))
+    (close! phone)))
+
+
 (deftest refuses-to-start-against-another-t3-protocol
   (swap! (:state *env*) assoc :refuse-protocol? true)
   (let [config (assoc (bridge-config *env*) :state-dir (str (fs/path (:dir *env*) "other-state"))

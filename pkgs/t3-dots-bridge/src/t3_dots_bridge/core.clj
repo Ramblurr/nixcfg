@@ -317,7 +317,7 @@
     (when (> (fs/size file) dots/max-file-bytes)
       (throw (ex-info "The file is larger than 20 MB, the most the phone takes." {})))
     (let [file-name (fs/file-name file)
-          mime (get mime-types (str/lower-case (fs/extension file-name)) "application/octet-stream")
+          mime (get mime-types (some-> (fs/extension file-name) str/lower-case) "application/octet-stream")
           voice? (str/starts-with? mime "audio/")
           id (dots/new-id)
           blob-name (store/write-blob! store id (suffix-of file-name) (fs/read-all-bytes file))
