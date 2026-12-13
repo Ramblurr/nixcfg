@@ -522,6 +522,16 @@
    {:id "size" :header "" :question "Which size?"
     :options [{:label "S" :description ""} {:label "L" :description ""}]}])
 
+(defn- open-card
+  "Match question card `card` shown open, waiting for a tap."
+  [card]
+  #(and (= (:id card) (:id %)) (= "clarify" (:type %)) (nil? (:answer %))))
+
+(defn- answered-card
+  "Match question card `card` shown answered with `answer`."
+  [card answer]
+  #(and (= (:id card) (:id %)) (= "clarify" (:type %)) (= answer (:answer %))))
+
 (defn- answer-commands []
   (filterv #(= "runtime-request.respond" (:type %)) (:commands (t3-state))))
 
@@ -541,6 +551,65 @@
       (Thread/sleep 300)
       (is (= 1 (count (answer-commands))) "the answers go in one command"))
     (close! phone)))
+
+(deftest a-multi-select-question-takes-several-choices
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (ask! state "req-1" [{:id "Which toppings?" :header "" :question "Which toppings?" :multiSelect true
+                          :options [{:label "Cheese" :description "" :value "cheese"}
+                                    {:label "Ham" :description ""} {:label "Olives" :description ""}]}])
+    (let [card (await-frame phone (typed "clarify"))]
+      (is (= [true ["Cheese" "Ham" "Olives"]] ((juxt :multi_select :choices) card)))
+      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card)
+                          :response "Cheese, Olives" :responses ["Cheese" "Olives"]})
+      (is (some? (await-frame phone (answered-card card "Cheese, Olives"))))
+      (is (eventually #(= [{(keyword "Which toppings?") ["cheese" "Olives"]}] (:answers (t3-state))))))
+    (testing "a single-select question is not marked multi-select"
+      (ask! state "req-2" (take 1 color-and-size))
+      (is (not (contains? (await-frame phone (typed "clarify")) :multi_select))))
+    (close! phone)))
+
+(deftest a-tapped-card-keeps-its-answer
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (ask! state "req-1" (take 1 color-and-size))
+    (let [card (await-frame phone (typed "clarify"))]
+      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Blue"})
+      (is (some? (await-frame phone (answered-card card "Blue"))) "the phone sees the card answered")
+      (is (eventually #(= [{:color "Blue"}] (:answers (t3-state)))))
+      (close! phone)
+      (doseq [last-seq [(:seq card) 0]]
+        (let [phone (connect!)]
+          (is (some (answered-card card "Blue") (:history (hello! phone last-seq)))
+              (str "a phone reconnecting after " last-seq " sees it answered"))
+          (testing "the app's repeat of a tap T3 took changes nothing"
+            (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Blue"})
+            (is (not-any? #(str/includes? (str (:text %)) "closed") (drain phone 500)))
+            (is (= 1 (count (answer-commands)))))
+          (close! phone))))))
+
+(deftest a-reaction-made-while-the-phone-was-away-shows-after-reconnect
+  (let [phone (connect!)
+        tablet (connect!)]
+    (hello! phone 0)
+    (hello! tablet 0)
+    (send-frame! phone {:type "message" :client_id "c1" :text "react later"})
+    (let [{:keys [id seq]} (await-frame phone (typed "ack"))
+          reply (await-frame phone (message-with "echo: react later"))]
+      (close! phone)
+      (agent-mcp-call "react" {:emoji "👍"})
+      (send-frame! tablet {:type "reaction" :message_id (:id reply) :emoji "❤️"})
+      (Thread/sleep 500)
+      (let [phone (connect!)
+            history (:history (hello! phone (:seq reply)))
+            by-id (into {} (map (juxt :id identity)) history)]
+        (is (= "👍" (:agent_reaction (by-id id))) "the agent's reaction on the phone's message")
+        (is (= "❤️" (:user_reaction (by-id (:id reply)))) "the user's reaction from another device")
+        (is (< seq (:seq reply)))
+        (close! phone)))
+    (close! tablet)))
 
 (deftest a-question-without-choices-is-answered-in-t3
   (let [phone (connect!)]
@@ -749,7 +818,7 @@
                           :options [{:label "Red" :description ""} {:label "Blue" :description ""}]}])
     (let [card (await-frame phone (typed "clarify"))]
       (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Red"})
-      (is (= (:id card) (:id (await-frame phone (typed "clarify")))) "the card comes back unanswered")
+      (is (some? (await-frame phone (open-card card))) "the card comes back unanswered")
       (is (some? (await-frame phone #(str/includes? (str (:text %)) "answer again"))))
       (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Blue"})
       (is (eventually #(= [{:color "Blue"}] (:answers (t3-state))))))
@@ -824,7 +893,7 @@
       (Thread/sleep 300)
       (let [phone (connect!)
             welcome (hello! phone (:seq card))]
-        (is (= ["clarify"] (map :type (filter #(= (:id card) (:id %)) (:history welcome))))
+        (is (= [["clarify" nil]] (map (juxt :type :answer) (filter #(= (:id card) (:id %)) (:history welcome))))
             "the card comes back open")
         (close! phone)
         (answer-in-t3! state "req-1")

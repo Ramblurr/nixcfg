@@ -71,7 +71,12 @@
         "file_get" {:type :blob-get :reply "file_data" :id (str (:id frame))}
         "reaction" {:type :reaction :message-id (str (:message_id frame))
                     :emoji (let [e (:emoji frame)] (when (and (string? e) (seq e)) e))}
-        "clarify" {:type :clarify :clarify-id (str (:clarify_id frame)) :response (str (:response frame))}
+        "clarify" (let [response (str (:response frame))
+                        responses (:responses frame)]
+                    {:type :clarify :clarify-id (str (:clarify_id frame)) :response response
+                     :responses (if (and (sequential? responses) (seq responses) (every? string? responses))
+                                  (vec responses)
+                                  [response])})
         "stop" {:type :stop :chat (chat-of frame)}
         (if (ignored-types (:type frame))
           {:type :ignored}
@@ -105,10 +110,12 @@
    :file blob-name :name name :mime mime :size size})
 
 (defn clarify
-  "Return a question card event with `choices` (strings; empty asks for a typed answer)."
-  [chat question choices]
+  "Return a question card event with `choices` (strings; empty asks for a typed answer), of which
+  the user may tap several when `multi-select?`."
+  [chat question choices multi-select?]
   (let [id (new-id)]
-    {:type "clarify" :id id :clarify_id id :chat chat :ts (now-ms) :question question :choices (vec choices)}))
+    (cond-> {:type "clarify" :id id :clarify_id id :chat chat :ts (now-ms) :question question :choices (vec choices)}
+      multi-select? (assoc :multi_select true))))
 
 (defn closed-clarify
   "Return question card `event` closed. The app has no closed card, and puts

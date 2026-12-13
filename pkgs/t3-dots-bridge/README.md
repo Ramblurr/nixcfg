@@ -19,7 +19,9 @@ What crosses the bridge:
   file, without transcription.
 - T3 questions to the user. A request whose every question has choices
   becomes one card per question; the phone answers by tapping a choice on
-  each, and the bridge sends T3 the answers together once all are tapped. A
+  each, or several on a multi-select question, and the bridge sends T3 the
+  answers together once all are tapped. A tapped card keeps its answer, also
+  after a reload. A
   request with a question that has no choices cannot be answered from the
   phone: it arrives as an agent message that asks you to answer it in T3, and
   what you type on the phone is chat. A question resolved in T3 closes its
@@ -27,7 +29,8 @@ What crosses the bridge:
 - Stop, which interrupts the running turn.
 - Thinking and idle activity.
 - Reactions: the phone's are kept and shown on its other devices; the agent
-  reacts with the `react` tool.
+  reacts with the `react` tool. Both are kept on the message, so a phone that
+  was offline gets them when it reconnects.
 
 Approvals, tool badges, the browser view, sub-dots, push notifications and web
 pairing are not supported. The app gets an `error` frame for those.

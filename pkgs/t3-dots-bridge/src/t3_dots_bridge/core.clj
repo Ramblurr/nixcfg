@@ -197,9 +197,9 @@
 (defn- listed-key [chat] (str "t3-pending:" chat))
 
 (defn- reshow-card!
-  "Change question card `clarify-id` to `(f event)` and send it to the apps again."
-  [{:keys [store] :as bridge} clarify-id f]
-  (when-let [event (store/update-event! store clarify-id f)]
+  "Change question card `clarify-id` to `(apply f event args)` and send it to the apps again."
+  [{:keys [store] :as bridge} clarify-id f & args]
+  (when-let [event (apply store/update-event! store clarify-id f args)]
     (broadcast! bridge event nil)))
 
 (defn- change-request!
@@ -215,7 +215,7 @@
   | State | Meaning |
   |-------|---------|
   | `pending` | Shown and waiting for a tap. |
-  | `answered` | Tapped; `:answer` holds the choice. Once every card of an open request is answered, its answers wait in the outbox until T3 takes or refuses them. |
+  | `answered` | Tapped; `:answer` holds the choice for T3 and `:response` the text the phone shows on the card, its `answer`. Once every card of an open request is answered, its answers wait in the outbox until T3 takes or refuses them. |
   | `closed` | T3 closed the request without the phone's answers. The phone shows it closed. |
 
   Every change of a request or a card goes through here."
@@ -234,7 +234,8 @@
        (doseq [[before after] (map vector (:cards old) cards)
                :when (not= (:state before) (:state after))]
          (case (:state after)
-           "pending" (reshow-card! bridge (:clarify-id after) identity)
+           "pending" (reshow-card! bridge (:clarify-id after) dissoc :answer)
+           "answered" (reshow-card! bridge (:clarify-id after) assoc :answer (:response after))
            "closed" (reshow-card! bridge (:clarify-id after) dots/closed-clarify)
            nil))
        new))))
@@ -245,11 +246,13 @@
   (and (= "open" state) (every? #(= "answered" (:state %)) cards)))
 
 (defn- with-cards [request state]
-  (update request :cards (partial mapv #(-> % (assoc :state state) (dissoc :answer)))))
+  (update request :cards (partial mapv #(-> % (assoc :state state) (dissoc :answer :response)))))
 
-(defn- answer-value [{:keys [options multi-select?]} response]
-  (let [value (or (some #(when (= response (:label %)) (or (:value %) (:label %))) options) response)]
-    (if multi-select? [value] value)))
+(defn- answer-value
+  "The answer T3 takes for the choices tapped on `card`: each choice's value, else its label."
+  [{:keys [options multi-select?]} responses]
+  (let [value (fn [response] (or (some #(when (= response (:label %)) (or (:value %) (:label %))) options) response))]
+    (if multi-select? (mapv value responses) (value (first responses)))))
 
 (defn- ask!
   "Show T3 question request `request-id` to the phone, unless it was shown
@@ -265,7 +268,7 @@
         (if (every? (comp seq :options) questions)
           {:id request-id :chat chat :thread-id thread-id :state "open"
            :cards (mapv (fn [{:keys [id question options multi-select?]}]
-                          (let [event (publish! bridge (dots/clarify chat question (map :label options)))]
+                          (let [event (publish! bridge (dots/clarify chat question (map :label options) multi-select?))]
                             (store/kv-put! store (card-key (:id event)) request-id)
                             {:clarify-id (:id event) :question-id id :options options
                              :multi-select? multi-select? :state "pending"}))
@@ -276,22 +279,30 @@
               {:id request-id :chat chat :state "desk"})))))))
 
 (defn- tap!
-  "Record the phone's tap `response` on question card `clarify-id`. Once every
-  card of its request is answered, put the answers in the outbox under one
-  answer id. Return the card's chat, or nil for an unknown card."
-  [{:keys [store] :as bridge} clarify-id response]
+  "Record the phone's tap on question card `clarify-id`: the choices `responses`,
+  shown on the card as `response`. Once every card of its request is answered,
+  put the answers in the outbox under one answer id. A repeated tap on an
+  answered card changes nothing. Return the card's chat, or nil for an unknown
+  card."
+  [{:keys [store] :as bridge} clarify-id response responses]
   (store/transaction
    store
    (fn []
      (when-let [request-id (store/kv store (card-key clarify-id))]
        (let [{:keys [chat state cards]} (store/kv store (request-key request-id))
+             card (some #(when (= clarify-id (:clarify-id %)) %) cards)
              tapped (fn [card]
                       (cond-> card
-                        (= clarify-id (:clarify-id card)) (assoc :state "answered" :answer (answer-value card response))))]
-         (if (and (= "open" state) (some #(and (= clarify-id (:clarify-id %)) (= "pending" (:state %))) cards))
+                        (= clarify-id (:clarify-id card))
+                        (assoc :state "answered" :answer (answer-value card responses) :response response)))]
+         (cond
+           (and (= "open" state) (= "pending" (:state card)))
            (when (in-flight? (change-request! bridge request-id #(update % :cards (partial mapv tapped))))
              (store/outbox-put! store chat {:op "answer" :id (dots/new-id) :request-id request-id}))
-           (notice! bridge chat "That question is closed."))
+
+           (= "answered" (:state card)) nil
+
+           :else (notice! bridge chat "That question is closed."))
          chat)))))
 
 (defn- sync-questions!
@@ -494,7 +505,7 @@
         (broadcast! bridge (dots/reaction (:message-id command) (:emoji command)) ch))
 
       :clarify
-      (if-let [card-chat (tap! bridge (:clarify-id command) (:response command))]
+      (if-let [card-chat (tap! bridge (:clarify-id command) (:response command) (:responses command))]
         (enqueue! bridge card-chat [:drain])
         (dots/send! ch (dots/error "unknown_clarify")))
 
