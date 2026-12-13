@@ -1400,6 +1400,20 @@
           "the refused calls left the list as it was"))
     (close! phone)))
 
+(deftest a-reply-counts-characters-not-utf-16-units
+  (let [forty "Send the update to the family chat now 🌱"
+        phone (connect!)]
+    (is (= 40 (.codePointCount forty 0 (count forty))))
+    (hello! phone 0)
+    (let [{:keys [id]} (turn-says! phone ["Drafted the update."])]
+      (is (= "Queued." (result-text (suggest! [forty]))) "40 characters, an emoji among them")
+      (let [result (suggest! [(str "x" forty)])]
+        (is (:isError result))
+        (is (str/includes? (result-text result) "is 41 characters")))
+      (run-is! (:state *env*) "completed")
+      (is (= [forty] (:replies (await-frame phone (with-replies id))))))
+    (close! phone)))
+
 (defn- delivery-after
   "The `delivery` of phone message `id` as a phone reconnecting after `last-seq` sees it."
   [id last-seq]

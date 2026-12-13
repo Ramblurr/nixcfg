@@ -68,20 +68,22 @@
 
 (defn- check-replies
   "Return `replies` trimmed. Throw ex-info saying what is wrong unless it holds 1 to
-  [[dots/max-replies]] one-line texts of at most [[dots/max-reply-length]] characters."
+  [[dots/max-replies]] one-line texts of at most [[dots/max-reply-length]] characters, counted as
+  Unicode code points."
   [replies]
   (when-not (and (sequential? replies) (<= 1 (count replies) dots/max-replies))
     (throw (ex-info (str "replies must be a list of 1 to " dots/max-replies " texts") {})))
   (into []
         (map-indexed
          (fn [i reply]
-           (let [text (when (string? reply) (str/trim reply))
+           (let [^String text (when (string? reply) (str/trim reply))
+                 length (some-> text (.codePointCount 0 (.length text)))
                  problem (cond
                            (nil? text) "must be text"
                            (str/blank? text) "is empty"
                            (re-find #"[\r\n]" text) "must be one line"
-                           (> (count text) dots/max-reply-length)
-                           (str "is " (count text) " characters; the most is " dots/max-reply-length))]
+                           (> length dots/max-reply-length)
+                           (str "is " length " characters; the most is " dots/max-reply-length))]
              (when problem
                (throw (ex-info (str "Reply " (inc i) " " problem) {})))
              text)))
