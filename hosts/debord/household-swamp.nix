@@ -14,6 +14,9 @@ let
 
   unit = "household-swamp";
   syncUnit = "${unit}-sync";
+  installUnit = "${unit}-install";
+  installDir = "/var/lib/${installUnit}";
+  installInput = "/run/${installUnit}-input";
   stateDir = "/var/lib/${unit}";
   syncDir = "/var/lib/${syncUnit}";
   releasesDir = "/var/lib/${unit}-releases";
@@ -113,7 +116,11 @@ let
       mkdir -m 0700 "$new"
       snapshot household "$household"
       snapshot swamp-extensions "$extensions"
-      rm -rf "$new/git"
+      rm -rf "$new/git" ${installInput}
+      install -d -m 0755 ${installInput}
+      install -m 0644 "$new/household/.swamp.yaml" "$new/household/extensions/models/upstream_extensions.json" ${installInput}
+      systemctl start ${installUnit}.service
+      cp -R ${installDir}/repo/.swamp/pulled-extensions "$new/pulled-extensions"
       if [ -n "$(find "$new" -type l -print -quit)" ]; then
         echo "The pair holds a symlink; refusing it:" >&2
         find "$new" -type l >&2
@@ -133,6 +140,17 @@ let
     mv -T ${current}.new ${current}
     systemctl start ${unit}.service
     cat ${current}/revisions
+  '';
+
+  installPinned = pkgs.writeShellScript installUnit ''
+    set -euo pipefail
+    cd ${installDir}
+    rm -rf repo
+    mkdir -p repo/.swamp repo/extensions/models
+    cp ${installInput}/.swamp.yaml repo/
+    cp ${installInput}/upstream_extensions.json repo/extensions/models/
+    cd repo
+    swamp extension install --json
   '';
 
   serve = pkgs.writeShellScript "${unit}-serve" ''
@@ -241,6 +259,7 @@ in
 
   modules.services.onepassword-systemd-credentials.consumers = {
     ${unit}.swamp-api-key = "op://home-ops-prod/${unit}/swamp-api-key";
+    ${installUnit}.swamp-api-key = "op://home-ops-prod/${unit}/swamp-api-key";
     ${syncUnit}.forgejo-token = "op://home-ops-prod/${unit}/forgejo-token";
   };
 
@@ -275,6 +294,9 @@ in
       ];
       StateDirectoryMode = "0700";
       BindPaths = [ "${repoState}:${current}/household/.swamp" ];
+      BindReadOnlyPaths = [
+        "${current}/pulled-extensions:${current}/household/.swamp/pulled-extensions"
+      ];
     }
     // hardening;
   };
@@ -292,6 +314,23 @@ in
       User = syncUnit;
       Group = syncUnit;
       StateDirectory = syncUnit;
+      StateDirectoryMode = "0700";
+    }
+    // hardening;
+  };
+
+  systemd.services.${installUnit} = {
+    description = "Fetch the extensions a household swamp pair pins";
+    path = [ swamp ];
+    environment = environment // {
+      HOME = installDir;
+      SWAMP_API_KEY_FILE = "%d/swamp-api-key";
+    };
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = installPinned;
+      DynamicUser = true;
+      StateDirectory = installUnit;
       StateDirectoryMode = "0700";
     }
     // hardening;
