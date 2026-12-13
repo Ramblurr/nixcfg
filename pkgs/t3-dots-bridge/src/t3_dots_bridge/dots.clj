@@ -110,6 +110,13 @@
   (let [id (new-id)]
     {:type "clarify" :id id :clarify_id id :chat chat :ts (now-ms) :question question :choices (vec choices)}))
 
+(defn closed-clarify
+  "Return question card `event` closed. The app has no closed card, and puts
+  this agent message, which has the card's id, in the card's place."
+  [{:keys [id chat ts question]}]
+  {:type "message" :id id :chat chat :role "agent" :text (str question "\n\n(This question is closed.)")
+   :ts ts :final true})
+
 (defn blob-name
   "Return the blob name a voice or file event points at, or nil."
   [event]

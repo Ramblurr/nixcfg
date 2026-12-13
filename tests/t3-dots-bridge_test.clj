@@ -75,6 +75,11 @@
                                     :requestId request-id :questions questions})
   (emit! state "runtime-request.updated" {:id request-id :kind "user_input" :status "pending"}))
 
+(defn- answer-in-t3!
+  "Answer question request `request-id` at the desk, in T3's own UI."
+  [state request-id]
+  (emit! state "runtime-request.updated" {:id request-id :kind "user_input" :status "resolved"}))
+
 (defn- dispatch-command [state {:keys [type messageId text attachments requestId commandId] :as command}]
   (swap! state update :commands conj command)
   (case type
@@ -580,6 +585,38 @@
 (defn- answer-commands []
   (filterv #(= "runtime-request.respond" (:type %)) (:commands (t3-state))))
 
+(defn- closed-card
+  "Match the event that replaces question card `card` once it is closed: no card, so no buttons."
+  [card]
+  #(and (= (:id card) (:id %)) (not= "clarify" (:type %))))
+
+(deftest a-question-closed-in-t3-releases-the-phone-chat
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (ask! state "req-1" [{:id "name" :header "" :question "What name?" :options []}])
+    (let [card (await-frame phone (typed "clarify"))]
+      (answer-in-t3! state "req-1")
+      (is (some? (await-frame phone (closed-card card))) "the phone sees the card closed")
+      (send-frame! phone {:type "message" :client_id "c1" :text "one"})
+      (send-frame! phone {:type "message" :client_id "c2" :text "two"})
+      (is (eventually #(= ["one" "two"] (:sends (t3-state)))) "both messages go out as chat"))
+    (testing "a question closed while the bridge was down"
+      (ask! state "req-2" [{:id "name" :header "" :question "Other name?" :options []}])
+      (let [card (await-frame phone (typed "clarify"))]
+        (close! phone)
+        (restart-bridge! #(answer-in-t3! state "req-2"))
+        (let [phone (connect!)
+              welcome (hello! phone 0)]
+          (is (or (some (closed-card card) (:history welcome)) (await-frame phone (closed-card card))))
+          (send-frame! phone {:type "message" :client_id "c3" :text "three"})
+          (send-frame! phone {:type "message" :client_id "c4" :text "four"})
+          (is (eventually #(= ["one" "two" "three" "four"] (:sends (t3-state)))))
+          (close! phone))))
+    (Thread/sleep 300)
+    (is (= 4 (count (message-dispatches))))
+    (is (empty? (answer-commands)) "T3 gets no answer")))
+
 (deftest a-reconnecting-phone-sees-a-card-change-it-missed
   (let [state (:state *env*)
         phone (connect!)]
@@ -597,7 +634,12 @@
             welcome (hello! phone (:seq card))]
         (is (= ["clarify"] (map :type (filter #(= (:id card) (:id %)) (:history welcome))))
             "the card comes back open")
-        (close! phone)))))
+        (close! phone)
+        (answer-in-t3! state "req-1")
+        (Thread/sleep 500)
+        (let [phone (connect!)]
+          (is (some (closed-card card) (:history (hello! phone (:seq welcome)))) "the card comes back closed")
+          (close! phone))))))
 
 (deftest an-accepted-typed-answer-never-goes-out-again-as-chat
   (let [state (:state *env*)

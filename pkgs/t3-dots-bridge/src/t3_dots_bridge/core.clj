@@ -121,25 +121,25 @@
 (defn- open-key [chat] (str "open-questions:" chat))
 
 (defn- reshow-card!
-  "Send question card `clarify-id` to the apps again, under a new seq."
-  [{:keys [store] :as bridge} clarify-id]
+  "Send question card `clarify-id` to the apps again as `(f event)`, under a new seq."
+  [{:keys [store] :as bridge} clarify-id f]
   (when-let [event (store/event store clarify-id)]
-    (broadcast! bridge (store/reissue! store event) nil)))
+    (broadcast! bridge (store/reissue! store (f event)) nil)))
 
 (defn- change-request!
   "Replace question request `request-id` by `(f request)`, in one transaction.
   Keep the chat's list of open requests and show the phone every card that
-  became pending again. Return the new request.
+  became pending again or closed. Return the new request.
 
   A request holds one card per question and is `open` until T3 takes the
-  phone's answers (`answered`). A card is:
+  phone's answers (`answered`) or closes it elsewhere (`closed`). A card is:
 
   | State | Meaning |
   |-------|---------|
   | `pending` | Shown and waiting. A free-text card takes the phone's next typed message. |
   | `sending` | The phone's answer waits in the outbox. |
   | `answered` | Its answer is recorded. T3 took it, or takes it with the request's last required answer. |
-  | `closed` | T3 took the request without it. |
+  | `closed` | T3 closed the request without it. The phone shows it closed. |
 
   Every change of a request or a card goes through here."
   [{:keys [store] :as bridge} request-id f]
@@ -155,8 +155,11 @@
                                        (some #{request-id} open) open
                                        :else (conj open request-id))))
        (doseq [[before after] (map vector (:cards old) cards)
-               :when (and (not= (:state before) (:state after)) (= "pending" (:state after)))]
-         (reshow-card! bridge (:clarify-id after)))
+               :when (not= (:state before) (:state after))]
+         (case (:state after)
+           "pending" (reshow-card! bridge (:clarify-id after) identity)
+           "closed" (reshow-card! bridge (:clarify-id after) dots/closed-clarify)
+           nil))
        new))))
 
 (defn- card-of [request clarify-id]
@@ -180,6 +183,11 @@
       (assoc :state "answered")
       (update :cards (partial mapv #(assoc % :state (if (some? (:answer %)) "answered" "closed"))))))
 
+(defn- close [request]
+  (-> request
+      (assoc :state "closed")
+      (update :cards (partial mapv #(assoc % :state "closed")))))
+
 (defn- ask!
   "Show T3 question request `request-id` as question cards, one per question, unless it was shown before."
   [{:keys [store] :as bridge} chat thread-id {request-id :id questions :questions}]
@@ -195,6 +203,20 @@
         (change-request! bridge request-id
                          (constantly {:id request-id :chat chat :thread-id thread-id :state "open" :cards cards}))))))
 
+(defn- sync-questions!
+  "Follow T3's `pending` question requests in `chat`: show the new ones, close
+  the open ones T3 no longer has pending."
+  [{:keys [store] :as bridge} chat thread-id pending]
+  (store/transaction
+   store
+   (fn []
+     (doseq [request pending]
+       (ask! bridge chat thread-id request))
+     (let [pending-ids (set (map :id pending))]
+       (doseq [request-id (store/kv store (open-key chat) [])
+               :when (not (pending-ids request-id))]
+         (change-request! bridge request-id close))))))
+
 (defn- import-events!
   "Apply a batch of T3 thread events to `chat`, then keep `cursor` for the next start."
   [{:keys [store config] :as bridge} chat events cursor]
@@ -202,7 +224,7 @@
     (doseq [{:keys [kind] :as event} events]
       (case kind
         :message (import-message! bridge chat event)
-        :question (ask! bridge chat thread-id event)
+        :questions (sync-questions! bridge chat thread-id (:pending event))
         :activity (set-activity! bridge chat (if (:busy? event) "thinking" "idle"))
         :failed (notice! bridge chat (:message event))))
     (when cursor
