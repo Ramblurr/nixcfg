@@ -837,7 +837,7 @@ pkgs.testers.runNixOSTest {
     hindsight_scripts = {"SessionStart": "sessionstart-hook", "UserPromptSubmit": "hook", "Stop": "stop-hook"}
 
     def hook_command(groups, event):
-        [command] = [h["command"] for g in groups[event] for h in g["hooks"] if "-hindsight-" in h["command"]]
+        [command] = [h["command"] for g in groups[event] for h in g["hooks"] if "-hindsight-" in h["command"] and not h["command"].endswith("\n")]
         return command
 
     with subtest("neither the base wright, root, nor any Codex has Hindsight hooks"):
@@ -998,9 +998,10 @@ pkgs.testers.runNixOSTest {
             settings = json.loads(guest(f"cat {settings_path}"))
             stale = "/nix/store/00000000000000000000000000000000-hindsight-claude-stop-hook"
             lookalike = f"{home_m}/bin/hindsight-claude-stop-hook"
+            newline_lookalike = stale + "\n"
             mine = {"hooks": [{"type": "command", "command": f"{home_m}/session-start.sh"}]}
             settings["hooks"]["SessionStart"].insert(0, mine)
-            settings["hooks"]["Stop"].insert(0, {"matcher": "", "hooks": [{"type": "command", "command": c} for c in [f"{home_m}/stop.sh", stale, lookalike]]})
+            settings["hooks"]["Stop"].insert(0, {"matcher": "", "hooks": [{"type": "command", "command": c} for c in [f"{home_m}/stop.sh", stale, lookalike, newline_lookalike]]})
             settings["hooks"]["PreToolUse"] = [{"matcher": "Bash", "hooks": [{"type": "command", "command": f"{home_m}/pre-tool.sh"}]}]
             data = base64.b64encode(json.dumps(settings).encode()).decode()
             guest(f"echo {data} | base64 -d > {settings_path}")
@@ -1010,7 +1011,7 @@ pkgs.testers.runNixOSTest {
                 commands = {event: [[h["command"] for h in g["hooks"]] for g in gs] for event, gs in groups.items()}
                 assert commands["SessionStart"] == [[f"{home_m}/session-start.sh"], [hook_command(groups, "SessionStart")]], commands
                 assert commands["PreToolUse"] == [[f"{home_m}/pre-tool.sh"]], commands
-                assert commands["Stop"] == [[f"{home_m}/stop.sh", lookalike], [hook_command(groups, "Stop")]], commands
+                assert commands["Stop"] == [[f"{home_m}/stop.sh", lookalike, newline_lookalike], [hook_command(groups, "Stop")]], commands
                 assert groups["Stop"][0]["matcher"] == "", groups
                 assert commands["UserPromptSubmit"] == [[hook_command(groups, "UserPromptSubmit")]], commands
             claude = {event: hook_command(groups, event) for event in hindsight_scripts}
@@ -1044,6 +1045,7 @@ pkgs.testers.runNixOSTest {
                 ("", as_member, f"T3CODE_THREAD_ID={main_id}", "an empty main-thread file"),
                 (f"{main_id}\n{main_id}\n", as_member, f"T3CODE_THREAD_ID={main_id}", "a malformed main-thread file"),
                 (f"{main_id} x\n", as_member, f"T3CODE_THREAD_ID={main_id}", "a main-thread file with two words"),
+                (f"{main_id}\x00x\n", as_member, f"T3CODE_THREAD_ID={main_id}x", "a main-thread file with a NUL byte"),
                 (f"{main_id}\n", lambda cmd: as_login(name, cmd), f"T3CODE_THREAD_ID={main_id}", "the base wright"),
                 (f"{main_id}\n", lambda cmd: cmd, f"T3CODE_THREAD_ID={main_id}", "root"),
             ]

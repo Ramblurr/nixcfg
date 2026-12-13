@@ -107,9 +107,9 @@ let
     };
   };
   hindsightHookName = script: "hindsight-claude-${script}";
-  hindsightHookCommand = "^${builtins.storeDir}/[0-9a-z]{32}-(${
+  hindsightHookCommand = "\\\\A${builtins.storeDir}/[0-9a-z]{32}-(${
     lib.concatMapStringsSep "|" (hook: hindsightHookName hook.script) (lib.attrValues hindsightScripts)
-  })$";
+  })\\\\z";
   hindsightHooks =
     user:
     let
@@ -126,6 +126,9 @@ let
                 "" | thread:delegated-task:*) exit 0 ;;
               esac
               [ -f ${mainThread} ] || exit 0
+              size=$(${lib.getExe' pkgs.coreutils "stat"} -c %s -- ${mainThread} 2> /dev/null) || exit 0
+              [ "$size" -le 256 ] || exit 0
+              [ "$(${lib.getExe' pkgs.coreutils "tr"} -d '\000' < ${mainThread} | ${lib.getExe' pkgs.coreutils "wc"} -c)" = "$size" ] || exit 0
               main=$(${lib.getExe' pkgs.coreutils "head"} -c 257 -- ${mainThread} 2> /dev/null && echo .) || exit 0
               main=''${main%.}
               [ "''${#main}" -le 256 ] || exit 0
