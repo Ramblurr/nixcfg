@@ -75,6 +75,7 @@ let
     test -f "$repo/../swamp-extensions/README.md"
     test "$(cat "$repo/.swamp/pulled-extensions/@swamp/1password/manifest.yaml")" = pinned
     if touch "$repo/.swamp/pulled-extensions/x" 2>/dev/null; then exit 1; fi
+    "$(which deno)" --version > /dev/null
     echo "$repo" > /var/lib/household-swamp/probe-repo
   '';
   install = pkgs.writeShellScript "household-swamp-install-stub" ''
@@ -396,7 +397,9 @@ pkgs.testers.runNixOSTest {
         assert debord.succeed("ls /var/lib/household-swamp-releases").split() in ([], [".new"])
 
     with subtest("activation snapshots exactly the given commits, with the pinned extensions, out of every other user's reach"):
+        debord.succeed("chgrp root /var/lib/household-swamp-releases")
         assert activate(first_pair)
+        assert debord.succeed("stat -c '%U:%G %a' /var/lib/household-swamp-releases").strip() == "root:household-swamp 750"
         release = current()
         assert release.endswith(f"/{hh[:12]}-{ext[:12]}"), release
         assert debord.succeed(f"cat {release}/revisions") == f"household {hh}\nswamp-extensions {ext}\n"
