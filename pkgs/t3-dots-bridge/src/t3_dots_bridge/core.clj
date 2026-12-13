@@ -2,11 +2,11 @@
   "Wiring: configuration, the phone connections, one worker per chat, and the
   agent tools.
 
-  Each chat has one worker thread and one queue. The queue holds the T3
-  commands the phone asks for (send, answer, stop) and the event batches of
-  the chat's T3 thread subscription, in arrival order. Only the worker writes
-  the chat's T3 state to the store, so a message the phone sends is recorded
-  under its T3 id before T3 can report it back.
+  Each chat has one worker thread. It hands the chat's outbox in the store,
+  the messages and answers the phone sent, to T3 in order, and removes each
+  entry once T3 took it, so an acknowledged message survives a restart or a T3
+  outage. Its memory queue holds the event batches of the chat's T3 thread
+  subscription and the phone's stop requests, in arrival order.
 
   Frames reach the apps only after the store transaction that wrote them
   commits, under the store lock, so every app sees events in `seq` order."
@@ -114,8 +114,11 @@
        (when (and (= role :user) turn (not= "none" event-id))
          (store/kv-put! store (str "turn:" turn) event-id))))))
 
+(defn- awaiting-key [chat] (str "awaiting-text:" chat))
+
 (defn- import-question!
-  "Show a new pending T3 question request as question cards, one card per question."
+  "Show a new pending T3 question request as question cards, one card per
+  question. The phone's next messages answer its free-text cards, in order."
   [{:keys [store] :as bridge} chat thread-id {request-id :id questions :questions}]
   (store/transaction
    store
@@ -127,7 +130,7 @@
                           {:chat chat :request-id request-id :question-id id
                            :options options :multi-select? multi-select?})
            (when (empty? options)
-             (store/kv-put! store (str "awaiting-text:" chat) (:id event)))))
+             (store/kv-put! store (awaiting-key chat) (conj (vec (store/kv store (awaiting-key chat))) (:id event))))))
        (store/kv-put! store (str "request:" request-id)
                       {:thread-id thread-id :required (mapv :id (filter :required? questions)) :answers []})))))
 
@@ -146,65 +149,90 @@
 
 ;; Phone to T3, run by the chat worker
 
+(def ^:private retry-ms 5000)
+
 (defn- answer-value [{:keys [options multi-select?]} response]
   (let [value (or (some #(when (= response (:label %)) (or (:value %) (:label %))) options) response)]
     (if multi-select? [value] value)))
 
-(defn- send-message!
-  "Send phone event `event` to T3 as a message with `text` and `files`, under the event's id."
-  [{:keys [store t3 config] :as bridge} chat {:keys [id]} text files]
-  (store/kv-put! store (str "msg:" id) id)
-  (t3/send-message! t3 (thread-of config chat) {:id id :text text :files files})
-  (broadcast! bridge (dots/read-receipt id) nil))
+(defn- attachment [store {:keys [id kind name mime audio] :as event}]
+  {:name (if (= "voice" kind) (str "voice-note-" (subs id 0 8) (suffix-of audio)) name)
+   :mime mime
+   :bytes (store/read-blob store (dots/blob-name event))})
 
-(defn- send-text! [bridge chat event]
-  (send-message! bridge chat event (:text event) []))
-
-(defn- send-file! [{:keys [store] :as bridge} chat event]
-  (let [voice? (= "voice" (:kind event))]
-    (send-message! bridge chat event (:text event)
-                   [{:name (if voice? (str "voice-note-" (subs (:id event) 0 8) (suffix-of (:audio event))) (:name event))
-                     :mime (:mime event)
-                     :bytes (store/read-blob store (dots/blob-name event))}])))
+(defn- send-event!
+  "Send phone event `event` to T3 as a message under the event's id. Return
+  false when T3 could not be reached, so it goes again later."
+  [{:keys [store t3 config] :as bridge} chat {:keys [id text] :as event}]
+  (try
+    (t3/send-message! t3 (thread-of config chat)
+                      {:id id :text text :files (if (dots/blob-name event) [(attachment store event)] [])})
+    (broadcast! bridge (dots/read-receipt id) nil)
+    true
+    (catch clojure.lang.ExceptionInfo e
+      (if (:refused (ex-data e))
+        (do (notice! bridge chat (str "T3 refused the message: " (ex-message e))) true)
+        (do (log chat "T3 did not take message" id "yet:" (ex-message e)) false)))))
 
 (defn- answer!
-  "Record the phone's answer to question card `clarify-id`. Send the request's
-  answers to T3 once every required question has one.
+  "Record the phone's answer `response` to question card `clarify-id`. Send the
+  request's answers to T3 under answer `id` once every required question has
+  one. When T3 does not take them, the card stays open and the phone is told.
 
-  `typed-event` is the phone message that carried a typed answer, or nil."
-  [{:keys [store t3] :as bridge} chat clarify-id response typed-event]
-  (let [{:keys [request-id question-id] :as card} (store/kv store (str "clarify:" clarify-id))
-        request (some->> request-id (str "request:") (store/kv store))]
-    (when (= clarify-id (store/kv store (str "awaiting-text:" chat)))
-      (store/kv-put! store (str "awaiting-text:" chat) nil))
-    (cond
-      (or (nil? request) (:answered request))
-      (if typed-event (send-text! bridge chat typed-event) (notice! bridge chat "That question is closed."))
-
-      :else
+  `event-id` is the phone message that carried a typed answer, or nil. Return
+  false when that message must go again later."
+  [{:keys [store t3] :as bridge} chat {:keys [id clarify-id response event-id]}]
+  (let [{:keys [request-id question-id options] :as card} (store/kv store (str "clarify:" clarify-id))
+        request-key (str "request:" request-id)
+        request (when request-id (store/kv store request-key))]
+    (if (or (nil? request) (:answered request))
+      (if event-id
+        (send-event! bridge chat (store/event store event-id))
+        (do (notice! bridge chat "That question is closed.") true))
       (let [answers (conj (filterv #(not= question-id (:id %)) (:answers request))
                           {:id question-id :value (answer-value card response)})
             answered (set (map :id answers))
-            complete? (every? answered (:required request))]
-        (store/update-event! store clarify-id assoc :answer response)
-        (store/kv-put! store (str "request:" request-id) (assoc request :answers answers))
-        (when complete?
+            request (assoc request :answers answers)]
+        (store/transaction store
+                           #(do (store/update-event! store clarify-id assoc :answer response)
+                                (store/kv-put! store request-key request)))
+        (when (every? answered (:required request))
           (try
-            (t3/answer! t3 (:thread-id request) request-id (into {} (map (juxt :id :value)) answers))
-            (store/kv-put! store (str "request:" request-id) (assoc request :answers answers :answered true))
-            (when typed-event (broadcast! bridge (dots/read-receipt (:id typed-event)) nil))
+            (t3/answer! t3 (:thread-id request)
+                        {:id id :request-id request-id :answers (into {} (map (juxt :id :value)) answers)})
+            (store/transaction
+             store
+             #(do (store/kv-put! store request-key (assoc request :answered true))
+                  (store/kv-put! store (awaiting-key chat)
+                                 (not-empty (filterv (fn [other] (not= request-id (:request-id (store/kv store (str "clarify:" other)))))
+                                                     (store/kv store (awaiting-key chat) []))))
+                  (when event-id (broadcast! bridge (dots/read-receipt event-id) nil))))
             (catch clojure.lang.ExceptionInfo e
-              (store/kv-put! store (str "request:" request-id) (assoc request :answered true))
-              (if typed-event
-                (send-text! bridge chat typed-event)
-                (notice! bridge chat (str "T3 did not take the answer: " (ex-message e)))))))))))
+              (store/transaction
+               store
+               #(do (when (empty? options)
+                      (store/kv-put! store (awaiting-key chat)
+                                     (into [clarify-id] (remove #{clarify-id}) (store/kv store (awaiting-key chat) []))))
+                    (broadcast! bridge (store/update-event! store clarify-id dissoc :answer) nil)
+                    (notice! bridge chat (str "Your answer did not reach T3, answer again: " (ex-message e))))))))
+        true))))
+
+(defn- drain-outbox!
+  "Hand the outbox of `chat` to T3 in order, removing each entry T3 took.
+  Return true when T3 could not be reached and the rest waits."
+  [{:keys [store running] :as bridge} chat]
+  (loop []
+    (when-let [{:keys [n work]} (and @running (store/outbox-first store chat))]
+      (if (case (:op work)
+            "send" (send-event! bridge chat (store/event store (:event-id work)))
+            "answer" (answer! bridge chat work))
+        (do (store/outbox-done! store n) (recur))
+        true))))
 
 (defn- perform! [{:keys [t3 config running] :as bridge} chat [op & args]]
   (try
     (case op
-      :send-text (send-text! bridge chat (first args))
-      :send-file (send-file! bridge chat (first args))
-      :answer (apply answer! bridge chat args)
+      :drain nil
       :stop (t3/stop! t3 (thread-of config chat))
       :t3-events (apply import-events! bridge chat args))
     (catch clojure.lang.ExceptionInfo e
@@ -214,12 +242,20 @@
 
 (defn- run-worker! [{:keys [queues running] :as bridge} chat]
   (let [^LinkedBlockingQueue queue (get queues chat)]
-    (while @running
-      (try
-        (when-let [command (.poll queue 250 TimeUnit/MILLISECONDS)]
-          (perform! bridge chat command))
-        (catch Exception e
-          (log chat "Worker failed:" (ex-message e)))))))
+    (loop [retry-at 0]
+      (when @running
+        (try
+          (when-let [command (.poll queue 250 TimeUnit/MILLISECONDS)]
+            (perform! bridge chat command))
+          (catch Exception e
+            (log chat "Worker failed:" (ex-message e))))
+        (recur (if (< (System/currentTimeMillis) retry-at)
+                 retry-at
+                 (try
+                   (if (drain-outbox! bridge chat) (+ (System/currentTimeMillis) retry-ms) 0)
+                   (catch Exception e
+                     (log chat "Outbox failed:" (ex-message e))
+                     (+ (System/currentTimeMillis) retry-ms)))))))))
 
 (defn- enqueue! [{:keys [queues]} chat command]
   (.put ^LinkedBlockingQueue (get queues chat) command))
@@ -227,18 +263,36 @@
 ;; Phone frames
 
 (defn- accept!
-  "Store a phone message built by `make-event` and acknowledge it.
+  "Store the phone message `make-event` builds, with the outbox work
+  `work-for` returns for it, in one transaction, and acknowledge it.
 
-  Return the new event, or nil when `client-id` was already acknowledged (the
-  app resends what it typed while offline); then send the old ack again."
-  [{:keys [store] :as bridge} ch client-id make-event]
-  (if-let [old-ack (store/kv store (str "ack:" client-id))]
-    (do (dots/send! ch old-ack) nil)
-    (let [event (publish! bridge (assoc (make-event) :client_id client-id) ch)
-          ack (dots/ack client-id event)]
-      (store/kv-put! store (str "ack:" client-id) ack)
-      (dots/send! ch ack)
-      event)))
+  The app resends what it typed while offline, so a `client-id` acknowledged
+  before gets its old ack again and nothing else happens."
+  [{:keys [store] :as bridge} ch {:keys [chat client-id]} make-event work-for]
+  (store/transaction
+   store
+   (fn []
+     (if-let [old-ack (store/kv store (str "ack:" client-id))]
+       (store/after-commit! store #(dots/send! ch old-ack))
+       (let [event (publish! bridge (assoc (make-event) :client_id client-id) ch)
+             ack (dots/ack client-id event)]
+         (store/kv-put! store (str "ack:" client-id) ack)
+         (store/kv-put! store (str "msg:" (:id event)) (:id event))
+         (store/outbox-put! store chat (work-for event))
+         (store/after-commit! store #(dots/send! ch ack))))))
+  (enqueue! bridge chat [:drain]))
+
+(defn- send-work [event] {:op "send" :event-id (:id event)})
+
+(defn- text-work
+  "Return the outbox work for typed phone message `event`: the answer to the
+  oldest free-text question card waiting in its chat, else a message to send."
+  [store {:keys [chat id text] :as event}]
+  (let [[clarify-id & waiting] (store/kv store (awaiting-key chat) [])]
+    (if clarify-id
+      (do (store/kv-put! store (awaiting-key chat) (some-> waiting vec))
+          {:op "answer" :id (dots/new-id) :clarify-id clarify-id :response text :event-id id})
+      (send-work event))))
 
 (defn- on-frame [{:keys [store config activities clients] :as bridge} ch {:keys [type chat] :as command}]
   (if (and chat (not (contains? (:chats config) chat)))
@@ -260,30 +314,27 @@
                                         (store/page store chat (:before-seq command) (:limit command))))
 
       :message
-      (when-let [event (accept! bridge ch (:client-id command) #(dots/user-message chat (:text command)))]
-        (if-let [clarify-id (store/kv store (str "awaiting-text:" chat))]
-          (enqueue! bridge chat [:answer clarify-id (:text command) event])
-          (enqueue! bridge chat [:send-text event])))
+      (accept! bridge ch command #(dots/user-message chat (:text command)) #(text-work store %))
 
       :voice
-      (when-let [event (accept! bridge ch (:client-id command)
-                                #(let [id (dots/new-id)]
-                                   (dots/voice-message
-                                    (assoc (select-keys command [:chat :mime :duration-ms :waveform])
-                                           :id id :role "user"
-                                           :blob-name (store/write-blob! store id (get audio-suffixes (:mime command) ".audio")
-                                                                         (:bytes command))))))]
-        (enqueue! bridge chat [:send-file event]))
+      (accept! bridge ch command
+               #(let [id (dots/new-id)]
+                  (dots/voice-message
+                   (assoc (select-keys command [:chat :mime :duration-ms :waveform])
+                          :id id :role "user"
+                          :blob-name (store/write-blob! store id (get audio-suffixes (:mime command) ".audio")
+                                                        (:bytes command)))))
+               send-work)
 
       :file
-      (when-let [event (accept! bridge ch (:client-id command)
-                                #(let [id (dots/new-id)]
-                                   (dots/file-message
-                                    (assoc (select-keys command [:chat :name :mime :caption])
-                                           :id id :role "user" :size (alength ^bytes (:bytes command))
-                                           :blob-name (store/write-blob! store id (suffix-of (:name command))
-                                                                         (:bytes command))))))]
-        (enqueue! bridge chat [:send-file event]))
+      (accept! bridge ch command
+               #(let [id (dots/new-id)]
+                  (dots/file-message
+                   (assoc (select-keys command [:chat :name :mime :caption])
+                          :id id :role "user" :size (alength ^bytes (:bytes command))
+                          :blob-name (store/write-blob! store id (suffix-of (:name command))
+                                                        (:bytes command)))))
+               send-work)
 
       :blob-get
       (let [event (store/event store (:id command))]
@@ -296,7 +347,9 @@
 
       :clarify
       (if-let [{card-chat :chat} (store/kv store (str "clarify:" (:clarify-id command)))]
-        (enqueue! bridge card-chat [:answer (:clarify-id command) (:response command) nil])
+        (do (store/outbox-put! store card-chat {:op "answer" :id (dots/new-id) :clarify-id (:clarify-id command)
+                                                :response (:response command)})
+            (enqueue! bridge card-chat [:drain]))
         (dots/send! ch (dots/error "unknown_clarify")))
 
       :stop

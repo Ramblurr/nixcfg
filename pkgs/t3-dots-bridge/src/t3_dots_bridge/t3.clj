@@ -152,7 +152,8 @@
 
   Wait for the socket when it is down, and send the request again when the
   socket drops before the answer; T3 commands carry ids, so a repeat is
-  harmless. Throw ex-info when T3 fails the request or stays unreachable."
+  harmless. Throw ex-info when T3 fails the request, with `:refused true`, or
+  stays unreachable."
   [{:keys [state ids] :as c} method payload]
   (let [deadline (+ (now) request-timeout-ms)]
     (loop []
@@ -173,7 +174,7 @@
             (cond
               (= ::lost result) (do (Thread/sleep 200) (recur))
               (= ::timeout result) (throw (ex-info (str method ": T3 did not answer") {}))
-              (contains? result :failure) (throw (ex-info (str method ": " (:failure result)) {}))
+              (contains? result :failure) (throw (ex-info (str method ": " (:failure result)) {:refused true}))
               :else (:value result))))))))
 
 (defn- hang-up!
@@ -358,19 +359,22 @@
   (let [size (alength ^bytes bytes)
         kind (if (and (image-mime-types mime) (<= size max-image-bytes)) "image" "file")
         _ (when (> size max-file-bytes)
-            (throw (ex-info (str name " is larger than T3 accepts") {})))
+            (throw (ex-info (str name " is larger than T3 accepts") {:refused true})))
         {:keys [attachmentId relativeUrl]}
         (rpc! c "attachments.createUploadUrl" {:type kind :name name :mimeType mime :sizeBytes size})
         response (http/post (str url relativeUrl)
                             {:headers {"content-type" mime} :body bytes :timeout 60000 :throw false})]
     (when-not (<= 200 (:status response) 299)
-      (throw (ex-info (str "Upload of " name " failed with HTTP " (:status response)) {})))
+      (throw (ex-info (str "Upload of " name " failed with HTTP " (:status response))
+                      {:refused (< (:status response) 500)})))
     {:type kind :id attachmentId :name name :mimeType mime :sizeBytes size}))
 
 (defn send-message!
   "Send a user message to thread `thread-id`: `text` and `files` (maps of
   `:name`, `:mime` and `:bytes`). `id` becomes the message's id in T3, so the
-  message comes back from [[subscribe!]] under it; a repeated `id` sends once."
+  message comes back from [[subscribe!]] under it; a repeated `id` sends once.
+  Throw ex-info, with `:refused true` when T3 refused the message rather than
+  could not be reached."
   [{:keys [state] :as c} thread-id {:keys [id text files]}]
   (let [attachments (mapv #(upload! c %) files)]
     (dispatch! c (merge {:type "message.dispatch" :commandId (str "dots:" id) :threadId thread-id
@@ -379,9 +383,10 @@
                         (delivery (get-in @state [:subs thread-id :model] empty-model))))))
 
 (defn answer!
-  "Answer question request `request-id` of thread `thread-id` with `answers`, a map of question id to answer."
-  [c thread-id request-id answers]
-  (dispatch! c {:type "runtime-request.respond" :commandId (str (random-uuid)) :threadId thread-id
+  "Answer question request `request-id` of thread `thread-id` with `answers`, a
+  map of question id to answer. `id` names this answer; a repeated `id` answers once."
+  [c thread-id {:keys [id request-id answers]}]
+  (dispatch! c {:type "runtime-request.respond" :commandId (str "dots-answer:" id) :threadId thread-id
                 :requestId request-id :answers answers}))
 
 (defn stop!

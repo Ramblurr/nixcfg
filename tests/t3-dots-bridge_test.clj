@@ -26,9 +26,9 @@
 (def thread-id "mcp:test-thread")
 
 (defn- fake-t3-state []
-  (atom {:events [] :sequence 100 :channels {} :uploads {} :sends [] :attachment-sends [] :dispatched #{}
-         :answers [] :stops 0 :rejected #{} :tokens-seen #{} :subscriptions [] :down? false
-         :refuse-protocol? false}))
+  (atom {:events [] :sequence 100 :channels {} :uploads {} :commands [] :sends [] :attachment-sends []
+         :dispatched #{} :answers [] :failing-answers 0 :stops 0 :rejected #{} :tokens-seen #{}
+         :subscriptions [] :down? false :refuse-protocol? false}))
 
 (def ^:private fake-lock (Object.))
 
@@ -76,6 +76,7 @@
   (emit! state "runtime-request.updated" {:id request-id :kind "user_input" :status "pending"}))
 
 (defn- dispatch-command [state {:keys [type messageId text attachments requestId] :as command}]
+  (swap! state update :commands conj command)
   (case type
     "message.dispatch"
     (when-not (contains? (:dispatched @state) messageId)
@@ -94,9 +95,16 @@
         (emit! state "run.updated" {:id run-id :status "completed" :userMessageId messageId})))
 
     "runtime-request.respond"
-    (if (some #(and (= requestId (:id %)) (= "pending" (:status %))) (:runtimeRequests (projection (:events @state))))
+    (cond
+      (pos? (:failing-answers @state))
+      (do (swap! state update :failing-answers dec)
+          (throw (ex-info "T3 is busy" {})))
+
+      (some #(and (= requestId (:id %)) (= "pending" (:status %))) (:runtimeRequests (projection (:events @state))))
       (do (swap! state update :answers conj (:answers command))
           (emit! state "runtime-request.updated" {:id requestId :kind "user_input" :status "resolved"}))
+
+      :else
       (throw (ex-info (str "Runtime request " requestId " was not found.") {})))
 
     "thread.stop"
@@ -214,6 +222,9 @@
 
 (defn- t3-state [] @(:state *env*))
 
+(defn- message-dispatches []
+  (filterv #(= "message.dispatch" (:type %)) (:commands (t3-state))))
+
 (defn- eventually
   "Return true once `pred` holds, or false after 15 s."
   [pred]
@@ -222,7 +233,6 @@
       (cond (pred) true
             (> (System/currentTimeMillis) deadline) false
             :else (do (Thread/sleep 100) (recur))))))
-
 
 ;; Phone client
 
@@ -483,29 +493,40 @@
     (is (= ["before the drop" "after the drop"] (:sends (t3-state))))
     (close! phone)))
 
-(deftest agent-sends-a-file-without-an-extension
-  (let [phone (connect!)
-        makefile (str (fs/path (:dir *env*) "Makefile"))]
+(deftest acknowledged-messages-reach-t3-after-a-restart-during-an-outage
+  (let [state (:state *env*)
+        phone (connect!)
+        notes (.getBytes "buy milk" "UTF-8")]
     (hello! phone 0)
-    (spit makefile "all:\n\ttrue\n")
-    (is (not (:isError (agent-mcp-call "send_file" {:path makefile}))))
-    (is (= ["Makefile" "application/octet-stream"]
-           ((juxt :name :mime) (await-frame phone #(= "file" (:kind %))))))
-    (close! phone)))
+    (swap! state assoc :down? true)
+    (drop-sockets! state)
+    (send-frame! phone {:type "message" :client_id "c1" :text "sent during the outage"})
+    (send-frame! phone {:type "file" :client_id "f1" :name "notes.txt" :mime "text/plain" :data (b64 notes)})
+    (is (= #{"c1" "f1"} (set (map :client_id [(await-frame phone (typed "ack")) (await-frame phone (typed "ack"))]))))
+    (close! phone)
+    (restart-bridge!)
+    (swap! state assoc :down? false)
+    (is (eventually #(= 2 (count (message-dispatches)))))
+    (Thread/sleep 500)
+    (is (= 2 (count (message-dispatches))) "T3 gets each message once")
+    (is (= ["sent during the outage"] (:sends (t3-state))))
+    (is (= [["notes.txt" (seq notes)]]
+           (map (juxt :name (comp seq :bytes)) (mapcat :files (:attachment-sends (t3-state))))))))
 
-
-(deftest agent-reacts-to-the-phone-not-to-the-desk
-  (let [phone (connect!)]
+(deftest an-answer-t3-does-not-take-leaves-the-question-open
+  (let [state (:state *env*)
+        phone (connect!)]
     (hello! phone 0)
-    (send-frame! phone {:type "message" :client_id "c1" :text "from the phone"})
-    (let [{:keys [id]} (await-frame phone (typed "ack"))]
-      (await-frame phone (message-with "echo: from the phone"))
-      (user-types-in-t3! (:state *env*) "typed at the desk")
-      (await-frame phone (message-with "typed at the desk"))
-      (agent-mcp-call "react" {:emoji "👍"})
-      (is (= id (:message_id (await-frame phone (typed "reaction"))))))
+    (swap! state assoc :failing-answers 1)
+    (ask! state "req-1" [{:id "color" :header "" :question "Which color?"
+                          :options [{:label "Red" :description ""} {:label "Blue" :description ""}]}])
+    (let [card (await-frame phone (typed "clarify"))]
+      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Red"})
+      (is (= (:id card) (:id (await-frame phone (typed "clarify")))) "the card comes back unanswered")
+      (is (some? (await-frame phone #(str/includes? (str (:text %)) "did not reach T3"))))
+      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Blue"})
+      (is (eventually #(= [{:color "Blue"}] (:answers (t3-state))))))
     (close! phone)))
-
 
 (deftest a-connecting-phone-gets-its-welcome-before-live-events
   (let [state (:state *env*)
@@ -524,7 +545,6 @@
              (map :text (concat (:history welcome) live)))))
     (close! phone)))
 
-
 (deftest a-crash-while-importing-a-reply-does-not-duplicate-it
   (let [state (:state *env*)
         db (str (fs/path (:dir *env*) "state" "bridge.sqlite"))]
@@ -538,6 +558,42 @@
       (is (= ["only once"] (filter #{"only once"} (map :text (:history (hello! phone 0))))))
       (close! phone))))
 
+(deftest free-text-questions-take-the-next-messages-in-order
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (ask! state "req-2" [{:id "first" :header "" :question "First name?" :options []}
+                         {:id "last" :header "" :question "Last name?" :options []}])
+    (await-frame phone (typed "clarify"))
+    (await-frame phone (typed "clarify"))
+    (send-frame! phone {:type "message" :client_id "a1" :text "Ada"})
+    (send-frame! phone {:type "message" :client_id "a2" :text "Lovelace"})
+    (is (eventually #(= [{:first "Ada" :last "Lovelace"}] (:answers (t3-state)))))
+    (Thread/sleep 300)
+    (is (empty? (:sends (t3-state))) "neither answer goes out as a chat message")
+    (close! phone)))
+
+(deftest agent-sends-a-file-without-an-extension
+  (let [phone (connect!)
+        makefile (str (fs/path (:dir *env*) "Makefile"))]
+    (hello! phone 0)
+    (spit makefile "all:\n\ttrue\n")
+    (is (not (:isError (agent-mcp-call "send_file" {:path makefile}))))
+    (is (= ["Makefile" "application/octet-stream"]
+           ((juxt :name :mime) (await-frame phone #(= "file" (:kind %))))))
+    (close! phone)))
+
+(deftest agent-reacts-to-the-phone-not-to-the-desk
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (send-frame! phone {:type "message" :client_id "c1" :text "from the phone"})
+    (let [{:keys [id]} (await-frame phone (typed "ack"))]
+      (await-frame phone (message-with "echo: from the phone"))
+      (user-types-in-t3! (:state *env*) "typed at the desk")
+      (await-frame phone (message-with "typed at the desk"))
+      (agent-mcp-call "react" {:emoji "👍"})
+      (is (= id (:message_id (await-frame phone (typed "reaction"))))))
+    (close! phone)))
 
 (deftest refuses-to-start-against-another-t3-protocol
   (swap! (:state *env*) assoc :refuse-protocol? true)

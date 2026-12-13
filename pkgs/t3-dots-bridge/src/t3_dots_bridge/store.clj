@@ -4,7 +4,9 @@
   `events` holds every conversation event the phone can see, numbered by `seq`.
   It is the only source for `welcome`, `history_page` and replay. `kv` holds
   bridge state, such as the T3 read cursor and the T3 item to event id map.
-  Files and voice notes live beside the database, named by event id."
+  `outbox` holds the work the phone handed over and T3 has not taken yet, per
+  chat and in order. Files and voice notes live beside the database, named by
+  event id."
   (:require [babashka.fs :as fs]
             [babashka.sqlite :as sqlite]
             [cheshire.core :as json]))
@@ -22,6 +24,7 @@
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS events_id ON events(id)")
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS events_chat ON events(chat, seq)")
     (sqlite/execute! db "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS outbox (n INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL, work TEXT NOT NULL)")
     {:db db :lock (Object.) :after-commit (atom nil) :blob-dir (fs/path state-dir "blobs")}))
 
 (defn close!
@@ -127,6 +130,25 @@
       (sqlite/execute! db ["DELETE FROM kv WHERE k = ?" k])
       (sqlite/execute! db ["INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v" k (json/generate-string v)]))
     v))
+
+(defn outbox-put!
+  "Add `work`, any JSON value, to the end of the outbox of `chat`."
+  [{:keys [db lock]} chat work]
+  (locking lock
+    (sqlite/execute! db ["INSERT INTO outbox (chat, work) VALUES (?, ?)" chat (json/generate-string work)])))
+
+(defn outbox-first
+  "Return `{:n :work}` for the oldest work in the outbox of `chat`, or nil."
+  [{:keys [db lock]} chat]
+  (locking lock
+    (some-> (first (sqlite/query db ["SELECT n, work FROM outbox WHERE chat = ? ORDER BY n LIMIT 1" chat]))
+            (update :work json/parse-string true))))
+
+(defn outbox-done!
+  "Remove outbox entry `n`."
+  [{:keys [db lock]} n]
+  (locking lock
+    (sqlite/execute! db ["DELETE FROM outbox WHERE n = ?" n])))
 
 (defn write-blob!
   "Write `bytes` as the blob of event `id` with file `suffix`. Return the blob name."
