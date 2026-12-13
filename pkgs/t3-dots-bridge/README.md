@@ -72,7 +72,9 @@ loopback only and refuses browser requests. Tools:
   phone. An audio file arrives as a voice note.
 - `react {emoji}`: react to the latest message the phone sent.
 
-## Dependencies
+## Tests
 
-To update `deps.lock.json`, build the package's `locker` passthru from the
-repository root and run it from this directory.
+`tests/t3-dots-bridge_test.clj` runs against a fake T3 and a real WebSocket
+client. The package runs it in its install check. To update `deps.lock.json`,
+build the package's `locker` passthru from the repository root and run it from
+this directory.

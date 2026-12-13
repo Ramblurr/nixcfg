@@ -31,6 +31,7 @@ stdenvNoCC.mkDerivation {
     clojure
     makeWrapper
   ];
+  nativeInstallCheckInputs = [ babashka ];
   dontConfigure = true;
 
   buildPhase = ''
@@ -62,6 +63,18 @@ stdenvNoCC.mkDerivation {
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ sqlite ]} \
       --add-flags "--config $app/bb.edn --classpath $classpath -m t3-dots-bridge.core"
     runHook postInstall
+  '';
+
+  doInstallCheck = true;
+  installCheckPhase = ''
+    runHook preInstallCheck
+    export HOME="$TMPDIR/test-home"
+    mkdir -p "$HOME"
+    export LD_LIBRARY_PATH=${lib.makeLibraryPath [ sqlite ]}
+    ${babashka}/bin/bb --config "$out/share/t3-dots-bridge/bb.edn" \
+      --classpath "$(< "$out/share/t3-dots-bridge/classpath")" \
+      ${../../tests/t3-dots-bridge_test.clj}
+    runHook postInstallCheck
   '';
 
   passthru.locker = locked.commandLocker ''
