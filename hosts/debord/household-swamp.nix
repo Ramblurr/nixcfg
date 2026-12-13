@@ -37,15 +37,6 @@ let
   port = 3414;
   serveUrl = "ws://127.0.0.1:${toString port}";
 
-  adminOnlyCommands = [
-    "workflow.cancel"
-    "workflow.resume"
-    "workflow.signal"
-    "workflow.approve"
-    "workflow.reject"
-    "data.search"
-  ];
-
   connect = {
     tokenFile = "/persist/etc/op-connect-token-household-swamp";
     url = tls.url (builtins.head config.site.net.mgmt.hosts4.onepassword-connect);
@@ -218,8 +209,6 @@ let
         "--approve-requires-explicit-grant"
         "--tag-requires-explicit-grant"
         "--steps-require-explicit-grant"
-        "--restricted-commands"
-        (lib.concatStringsSep "," adminOnlyCommands)
         "--auto-resume"
         "--mcp"
         "--shutdown-drain-timeout"

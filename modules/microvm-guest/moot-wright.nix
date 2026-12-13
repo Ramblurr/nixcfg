@@ -763,7 +763,7 @@ in
             household = lib.mkIf (members != [ ]) {
               scope = "members";
               url = "${fronts.swamp}/mcp";
-              description = "The household swamp server: your own and the household's calendars, contacts, school messages, documents and shop accounts. It runs only read methods; propose any change to your person, who makes it.";
+              description = "The household swamp server: your own and the household's calendars, contacts, school messages, documents and shop accounts. It acts for your person, within what they ask.";
             };
           };
           mootVm = {
