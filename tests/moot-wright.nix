@@ -369,6 +369,7 @@ pkgs.testers.runNixOSTest {
     import base64
     import json
     import shlex
+    import tomllib
 
     name = "${name}"
     uid = 2001
@@ -768,6 +769,16 @@ pkgs.testers.runNixOSTest {
             assert pi_mcp["code-search"]["url"] == read, pi_mcp
         assert "https://moot-git.example.ts.net/ramblurr/skills.git" in guest(f"cat {home}/.config/ol-plugins-sync/config.edn")
 
+    with subtest("the base wright has neither the household server nor Codex code mode nor swamp"):
+        assert "household" not in json.loads(guest(f"cat {home}/.config/claude/.claude.json"))["mcpServers"]
+        for d in ["pi", "pi-t3"]:
+            assert "household" not in json.loads(guest(f"cat {home}/.config/{d}/agent/mcp.json"))["mcpServers"]
+        codex_config = tomllib.loads(guest(f"cat {home}/.config/codex/config.toml"))
+        assert "household" not in codex_config["mcp_servers"], codex_config
+        assert "code_mode" not in codex_config.get("features", {}), codex_config
+        guest_fail(as_login(name, "command -v swamp"))
+        assert "SWAMP_SERVE_URL" not in wright("env"), "the base wright has SWAMP_SERVE_URL"
+
     with subtest("Home Assistant through moot-ha: MCP in every harness, REST URL, SSH key and route"):
         ha = "https://moot-ha.example.ts.net/api/webhook/mcp_workstead"
         claude_mcp = json.loads(guest(f"cat {home}/.config/claude/.claude.json"))["mcpServers"]
@@ -830,8 +841,19 @@ pkgs.testers.runNixOSTest {
             assert f"NO_PROXY=localhost,127.0.0.1,::1,{guest_addr}" in t3_env, t3_env
             assert guest(as_login(user, f"curl -s -o /dev/null -w '%{{http_code}}' http://{guest_addr}:{m['t3Port']}/")).strip() != "000"
             guest(f"! test -e {home_m}/.ssh/id_ed25519")
+            household = "https://moot-swamp.example.ts.net/mcp"
             claude_mcp = json.loads(guest(f"cat {home_m}/.config/claude/.claude.json"))["mcpServers"]
             assert "code-search" in claude_mcp and "home-assistant" not in claude_mcp, claude_mcp
+            assert claude_mcp["household"] == {"type": "http", "url": household}, claude_mcp
+            for d in ["pi", "pi-t3"]:
+                pi_mcp = json.loads(guest(f"cat {home_m}/.config/{d}/agent/mcp.json"))["mcpServers"]
+                assert pi_mcp["household"]["url"] == household and "scope" not in pi_mcp["household"], pi_mcp
+            codex_config = tomllib.loads(guest(f"cat {home_m}/.config/codex/config.toml"))
+            assert codex_config["mcp_servers"]["household"] == {"url": household}, codex_config
+            assert codex_config["features"] == {"code_mode": True}, codex_config
+            guest_fail(as_login(user, "command -v swamp"))
+            assert "SWAMP_SERVE_URL" not in t3_env, t3_env
+            assert "SWAMP_SERVE_URL" not in guest(as_login(user, "env")), "member has SWAMP_SERVE_URL"
             for unit in ["harness-plugins-sync.timer", "mycroft-sync.timer"]:
                 guest(as_login(user, f"systemctl --user is-active {unit}"))
             guest(as_login(user, "command -v bb"))
