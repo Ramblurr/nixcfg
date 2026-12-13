@@ -659,6 +659,52 @@
     (is (= [{:name "Rex"}] (:answers (t3-state))))
     (is (empty? (message-dispatches)) "the answer does not also go out as a chat message")))
 
+(defn- type-into-a-question-closed-while-t3-is-away
+  "Ask `questions` (free text), take T3's socket to the bridge down, resolve
+  the request at the desk, and have the phone type `text`. Call `while-away`
+  once the bridge acknowledged it, then bring the socket back and wait until
+  T3 has a chat message."
+  ([questions text] (type-into-a-question-closed-while-t3-is-away questions text (fn [])))
+  ([questions text while-away]
+   (let [state (:state *env*)
+         phone (connect!)]
+     (hello! phone 0)
+     (ask! state "req-1" questions)
+     (dotimes [_ (count questions)] (await-frame phone (typed "clarify")))
+     (swap! state assoc :down? true)
+     (drop-sockets! state)
+     (answer-in-t3! state "req-1")
+     (send-frame! phone {:type "message" :client_id "c1" :text text})
+     (is (= "c1" (:client_id (await-frame phone (typed "ack")))))
+     (close! phone)
+     (Thread/sleep 300)
+     (while-away)
+     (swap! state assoc :down? false)
+     (is (eventually #(seq (message-dispatches))))
+     (Thread/sleep 500))))
+
+(def ^:private two-names
+  [{:id "first" :header "" :question "First name?" :options []}
+   {:id "last" :header "" :question "Last name?" :options []}])
+
+(deftest text-typed-into-a-question-closed-elsewhere-goes-out-as-chat
+  (type-into-a-question-closed-while-t3-is-away two-names "Ada")
+  (is (= ["Ada"] (:sends (t3-state))))
+  (is (= 1 (count (message-dispatches))) "T3 gets the text once")
+  (is (empty? (answer-commands)) "T3 gets no answer"))
+
+(deftest text-typed-into-a-question-closed-elsewhere-survives-a-restart
+  (type-into-a-question-closed-while-t3-is-away two-names "Ada" restart-bridge!)
+  (is (= ["Ada"] (:sends (t3-state))))
+  (is (= 1 (count (message-dispatches))) "T3 gets the text once")
+  (is (empty? (answer-commands)) "T3 gets no answer"))
+
+(deftest text-t3-refused-as-the-answer-goes-out-as-chat
+  (type-into-a-question-closed-while-t3-is-away [{:id "name" :header "" :question "What name?" :options []}] "Rex")
+  (is (= ["Rex"] (:sends (t3-state))))
+  (is (= 1 (count (message-dispatches))) "T3 gets the text once")
+  (is (empty? (:answers (t3-state))) "T3 takes no answer"))
+
 (deftest agent-sends-a-file-without-an-extension
   (let [phone (connect!)
         makefile (str (fs/path (:dir *env*) "Makefile"))]

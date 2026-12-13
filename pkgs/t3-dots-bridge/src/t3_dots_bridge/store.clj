@@ -142,10 +142,17 @@
     v))
 
 (defn outbox-put!
-  "Add `work`, any JSON value, to the end of the outbox of `chat`."
+  "Add `work`, any JSON value, to the end of the outbox of `chat`. Return its entry number `n`."
   [{:keys [db lock]} chat work]
   (locking lock
-    (sqlite/execute! db ["INSERT INTO outbox (chat, work) VALUES (?, ?)" chat (json/generate-string work)])))
+    (:last-insert-rowid (sqlite/execute! db ["INSERT INTO outbox (chat, work) VALUES (?, ?)" chat (json/generate-string work)]))))
+
+(defn outbox-replace!
+  "Make `work` outbox entry `n` of `chat`, whether entry `n` is still there or
+  was removed. The entry keeps its place in the order."
+  [{:keys [db lock]} chat n work]
+  (locking lock
+    (sqlite/execute! db ["INSERT OR REPLACE INTO outbox (n, chat, work) VALUES (?, ?, ?)" n chat (json/generate-string work)])))
 
 (defn outbox-first
   "Return `{:n :work}` for the oldest work in the outbox of `chat`, or nil."
