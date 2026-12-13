@@ -405,7 +405,7 @@
   "Stop the run `work` names in `chat`, outbox entry `n`: the run that ran
   when the phone asked. A stop is tried once: when it fails, the entry goes
   and the phone is told, unless the bridge is stopping, when it waits for the
-  next start."
+  next start and goes again under the same command id."
   [{:keys [store t3 config running] :as bridge} chat n work]
   (let [e (try (t3/stop! t3 (thread-of config chat) work) nil (catch clojure.lang.ExceptionInfo e e))]
     (if (and e (not @running))
@@ -573,7 +573,7 @@
 
       :stop
       (if-let [run-id (t3/active-run t3 (thread-of config chat))]
-        (do (store/outbox-put! store chat {:op "stop" :run-id run-id})
+        (do (store/outbox-put! store chat {:op "stop" :run-id run-id :command-id (str "dots-stop:" (random-uuid))})
             (enqueue! bridge chat [:drain]))
         (notice! bridge chat "Nothing to stop: no turn is running."))
 

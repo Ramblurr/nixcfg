@@ -1210,6 +1210,21 @@
     (is (= [] (:interrupted (t3-state))))
     (close! phone)))
 
+(deftest a-stop-a-restart-cut-short-goes-again-under-its-command-id
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (run-is! state "running")
+    (await-frame phone (typed "activity"))
+    (swap! state assoc :withhold-stop-replies? true)
+    (send-frame! phone {:type "stop" :chat "owner"})
+    (is (eventually #(= 1 (count (stop-commands)))))
+    (close! phone)
+    (restart-bridge! #(swap! state assoc :withhold-stop-replies? false))
+    (is (eventually #(= 2 (count (stop-commands)))) "the bridge sends it again")
+    (is (= 1 (count (set (map :commandId (stop-commands))))) "under the same command id")
+    (is (= ["run-live"] (:interrupted (t3-state))) "so T3 stops the run once")))
+
 (deftest a-queued-message-is-delivered-until-its-turn-starts
   (let [state (:state *env*)
         phone (connect!)

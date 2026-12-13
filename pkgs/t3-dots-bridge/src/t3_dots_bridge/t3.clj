@@ -533,9 +533,10 @@
 
 (defn stop!
   "Stop run `run-id` of thread `thread-id` as T3's Stop does, and no other run:
-  T3 refuses once that run has ended."
-  [c thread-id {:keys [run-id]}]
+  T3 refuses once that run has ended. `command-id` names this stop; a repeated
+  `command-id` stops once."
+  [c thread-id {:keys [run-id command-id]}]
   ;; `thread.stop` takes no run and stops whatever runs when T3 gets it. It interrupts that run with
   ;; this command and `holdQueue`, which holds the runs queued before the stop.
-  (dispatch! c {:type "run.interrupt" :commandId (str (random-uuid)) :threadId thread-id :runId run-id
+  (dispatch! c {:type "run.interrupt" :commandId command-id :threadId thread-id :runId run-id
                 :holdQueue true :reason "Stopped from the phone"}))
