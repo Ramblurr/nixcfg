@@ -239,7 +239,8 @@ let
           server = "smtps://${user.mailbox.smtp.host}:${toString user.mailbox.smtp.port}";
         }
         // mailLogin user;
-      };
+      }
+      // lib.optionalAttrs (user.mailbox.since != null) { mail.filter.since = user.mailbox.since; };
     };
   himalayaConfig =
     user:
@@ -667,6 +668,12 @@ in
             address = lib.mkOption {
               type = lib.types.str;
               description = "Mail address, also the IMAP and SMTP login.";
+            };
+            since = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              example = "365d";
+              description = "Oldest mail Neverest syncs, as a duration, a date or an RFC 3339 instant; null syncs all of it.";
             };
             imap = {
               host = lib.mkOption {
