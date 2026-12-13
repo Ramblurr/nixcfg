@@ -1573,6 +1573,10 @@
     (await-frame phone (typed "welcome"))
     (is (str/includes? (:description (render-tool)) said))
     (is (str/includes? (result-text (agent-mcp-call "render_html" {:html "<p>hi</p>" :title "Hi"})) said))
+    (testing "a refused render repeats it too"
+      (let [result (agent-mcp-call "render_html" {:path (str (fs/path (:dir *env*) "missing.html")) :title "Hi"})]
+        (is (:isError result))
+        (is (str/includes? (result-text result) said))))
     (testing "a hello with a broken viewport keeps the last one"
       (send-frame! phone {:type "hello" :last_seq 0 :viewport {:width "wide"}})
       (await-frame phone (typed "welcome"))

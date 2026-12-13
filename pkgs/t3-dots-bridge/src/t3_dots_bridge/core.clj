@@ -635,8 +635,7 @@
            (broadcast! bridge (store/update-event! store id merge (dissoc event :ts)) nil)
            (publish! bridge event))
          (str "Shown on the phone as rendered HTML " id (when old (str ", revision " rev)) ". "
-              "To update it in place, call render_html with replace \"" id "\".\n"
-              (html/viewport-text (store/kv store "viewport"))))))))
+              "To update it in place, call render_html with replace \"" id "\"."))))))
 
 (defn- agent-react! [{:keys [store] :as bridge} emoji]
   (let [message (or (store/latest-phone-message store dots/main-chat)

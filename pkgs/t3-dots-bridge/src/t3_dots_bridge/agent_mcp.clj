@@ -25,7 +25,7 @@
 (defn- render-description [viewport]
   (str "Show HTML you write (a card, chart, table, checklist, small report) inline in Casey's Mycroft chat on his phone, "
        "as its own message. Your text replies still reach the phone as usual; T3's html_render shows only in T3.\n\n"
-       (html/viewport-text viewport) " The viewport can change; every result of this tool repeats the latest.\n\n"
+       (html/viewport-text viewport) " The viewport can change; every result of this tool repeats the latest, errors included.\n\n"
        "Preview first: call T3's html_preview at that width and appearance with the kit inlined: put the contents of "
        html/kit-path " in a <style> at the top of the HTML you pass it. Then call render_html with the HTML alone; "
        "the bridge adds the kit.\n\n"
@@ -53,10 +53,13 @@
   each returns a result text or throws ex-info. `viewport` returns the
   phone's latest viewport, or nil."
   [{:keys [send-file render-html react viewport]}]
-  (letfn [(guarded [f]
-            (fn [_context args]
-              (try (tool-text (f (or args {})))
-                   (catch clojure.lang.ExceptionInfo e (tool-error (ex-message e))))))]
+  (letfn [(guarded
+            ([f] (guarded f (constantly nil)))
+            ([f footer]
+             (fn [_context args]
+               (let [footer (some->> (footer) (str "\n"))]
+                 (try (tool-text (str (f (or args {})) footer))
+                      (catch clojure.lang.ExceptionInfo e (tool-error (str (ex-message e) footer))))))))]
     [{:name "send_file"
       :description "Send a file from this machine to the phone. An audio file arrives as a voice note."
       :input-schema {:type "object"
@@ -82,7 +85,8 @@
                             (throw (ex-info "Pass either html or path" {})))
                           (when-not (and (string? title) (not (str/blank? title)) (<= (count title) html/max-title))
                             (throw (ex-info (str "title is required, at most " html/max-title " characters") {})))
-                          (render-html (select-keys args [:html :path :title :replace]))))}
+                          (render-html (select-keys args [:html :path :title :replace])))
+                        #(html/viewport-text (viewport)))}
      {:name "react"
       :description "React with an emoji to the latest message the user sent from the phone."
       :input-schema {:type "object"

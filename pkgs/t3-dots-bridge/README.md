@@ -296,8 +296,8 @@ The app reports its viewport in its `hello` frame:
 in CSS px of the chat's visible area, `density` device pixels per CSS px, and
 `appearance` `light` or `dark`. The bridge keeps the latest valid viewport, also
 across restarts, and puts it in the `render_html` description and in every
-`render_html` result. A `hello` without a viewport, or with a broken one,
-keeps the last.
+`render_html` result, errors included. A `hello` without a viewport, or with a
+broken one, keeps the last.
 
 The server is stateless and keeps no stream open to a client, so it cannot
 send `notifications/tools/list_changed`: a client sees a new viewport in the
