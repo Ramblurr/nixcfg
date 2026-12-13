@@ -32,7 +32,8 @@
 
 (defn- fake-t3-state []
   (atom {:events [] :sequence 100 :channels {} :uploads {} :commands [] :sends [] :attachment-sends []
-         :dispatched #{} :queued [] :dropped-steers [] :drops-steers? false :answered #{} :answers [] :failing-answers 0 :stops 0 :rejected #{} :tokens-seen #{}
+         :dispatched #{} :queued [] :dropped-steers [] :drops-steers? false :untaken-steers [] :in-tool-call? false
+         :answered #{} :answers [] :failing-answers 0 :stops 0 :rejected #{} :tokens-seen #{}
          :subscriptions [] :down? false :refuse-protocol? false :withhold-answer-replies? false
          :interrupt-answer-replies 0 :withhold-stop-replies? false}))
 
@@ -112,9 +113,38 @@
       (swap! state update :sends conj text))
     files))
 
-(defn- message-joins! [state run-id {:keys [messageId text attachments]}]
+(defn- clock
+  "Return a T3 timestamp that moves with the fake's event sequence."
+  [state]
+  (str (java.time.Instant/ofEpochMilli (+ 1765584000000 (:sequence @state)))))
+
+(defn- message-joins!
+  "Put message `command` in the thread under run `run-id`, as T3 does when it takes it: the message,
+  then its turn item, which T3 writes completed even for a steer the agent does not have yet."
+  [state run-id intent {:keys [messageId text attachments]}]
   (emit! state "message.updated" {:id messageId :role "user" :runId run-id :text text :streaming false
-                                  :attachments attachments}))
+                                  :attachments attachments})
+  (let [at (clock state)]
+    (emit! state "turn-item.updated" {:id (str "item-" messageId) :type "user_message" :messageId messageId
+                                      :runId run-id :inputIntent intent :status "completed"
+                                      :startedAt at :completedAt at :updatedAt at})))
+
+(defn- steer-is!
+  "Report the provider's state of steer `message-id` as T3 does: its turn item goes `pending` while
+  the agent has not taken it, and `completed`, stamped now, once it has."
+  [state message-id status]
+  (let [item (some #(when (= message-id (:messageId %)) %) (:turnItems (projection (:events @state))))
+        at (clock state)]
+    (emit! state "turn-item.updated" (assoc item :status status :updatedAt at
+                                            :completedAt (when (= "completed" status) at)))))
+
+(defn agent-takes-steers!
+  "The agent, done with its tool call, takes the steers that waited for it."
+  [state]
+  (let [[{:keys [untaken-steers]}] (swap-vals! state assoc :untaken-steers [] :in-tool-call? false)]
+    (doseq [{:keys [messageId] :as command} untaken-steers]
+      (provider-gets! state command)
+      (steer-is! state messageId "completed"))))
 
 (defn- run-turn!
   "Run the created run `run-id` of message `command`: it starts and the agent echoes the message."
@@ -131,7 +161,7 @@
   [state {:keys [messageId] :as command}]
   (let [run-id (str "run-" (random-uuid))]
     (run-event! state "run.created" run-id messageId "starting")
-    (message-joins! state run-id command)
+    (message-joins! state run-id "turn_start" command)
     (run-turn! state run-id command)))
 
 (defn- queue-turn!
@@ -140,17 +170,21 @@
   [state {:keys [messageId] :as command}]
   (let [run-id (str "run-" (random-uuid))]
     (run-event! state "run.created" run-id messageId "queued")
-    (message-joins! state run-id command)
+    (message-joins! state run-id "queued_turn" command)
     (swap! state update :queued conj [run-id command])))
 
 (defn- steer!
   "Steer the running live run with message `command`. T3 puts the message in the thread under the
-  live run at once; an agent that drops it leaves it for T3 to requeue when the run ends."
-  [state command]
-  (message-joins! state "run-live" command)
-  (if (:drops-steers? @state)
-    (swap! state update :dropped-steers conj command)
-    (provider-gets! state command)))
+  live run at once and hands it to the provider. The agent takes it at once, or when its tool call
+  ends; an agent that drops it leaves it for T3 to requeue when the run ends."
+  [state {:keys [messageId] :as command}]
+  (message-joins! state "run-live" "steer" command)
+  (steer-is! state messageId "pending")
+  (cond
+    (:drops-steers? @state) (swap! state update :dropped-steers conj command)
+    (:in-tool-call? @state) (swap! state update :untaken-steers conj command)
+    :else (do (provider-gets! state command)
+              (steer-is! state messageId "completed"))))
 
 (defn- dispatch-command [state {:keys [type messageId requestId commandId dispatchMode deliveryIntent] :as command}]
   (swap! state update :commands conj command)
@@ -800,18 +834,47 @@
       (is (= "read" (delivery-after id seq))))
     (close! phone)))
 
-(deftest a-steer-the-agent-drops-is-delivered-again-until-its-own-turn-starts
+(deftest a-steer-sent-during-a-tool-call-is-delivered-until-the-agent-takes-it
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (swap! state assoc :in-tool-call? true)
+    (let [{:keys [id seq]} (send-while-run-is! phone "running" "and this")]
+      (is (= {:type "delivered" :id id} (await-frame phone receipt?)) "T3 handed it to the running turn")
+      (is (not-any? receipt? (drain phone 500)) "not read while the agent is in its tool call")
+      (is (= "delivered" (delivery-after id seq)))
+      (agent-takes-steers! state)
+      (is (= {:type "read" :id id} (await-frame phone receipt?)) "read once the agent takes it")
+      (is (= ["and this"] (:sends (t3-state))))
+      (is (= "read" (delivery-after id seq))))
+    (close! phone)))
+
+(deftest a-steer-not-yet-taken-stays-delivered-across-a-restart
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (swap! state assoc :in-tool-call? true)
+    (let [{:keys [id]} (send-while-run-is! phone "running" "still there?")]
+      (await-frame phone receipt?)
+      (close! phone)
+      (restart-bridge!)
+      (Thread/sleep 500)
+      (is (= "delivered" (delivery-after id 0)) "the restarted bridge still waits for the agent")
+      (agent-takes-steers! state)
+      (is (eventually #(= "read" (delivery-after id 0)))))))
+
+(deftest a-steer-the-agent-drops-is-never-read-before-its-own-turn-starts
   (let [state (:state *env*)
         phone (connect!)]
     (hello! phone 0)
     (swap! state assoc :drops-steers? true)
     (let [{:keys [id]} (send-while-run-is! phone "running" "too late")]
-      (is (= {:type "read" :id id} (await-frame phone (typed "read"))))
+      (is (= {:type "delivered" :id id} (await-frame phone receipt?)))
+      (is (not-any? receipt? (drain phone 500)) "not read: the agent never took it")
       (run-is! state "completed")
-      (is (= [{:type "delivered" :id id} {:type "read" :id id}]
-             [(await-frame phone receipt?) (await-frame phone receipt?)])
-          "T3 requeues it, then runs it as its own turn")
+      (is (= {:type "read" :id id} (await-frame phone receipt?)) "T3 requeues it, then runs it as its own turn")
       (is (some? (await-frame phone (message-with "echo: too late"))))
+      (is (not-any? receipt? (drain phone 500)))
       (is (= "read" (delivery-after id 0))))
     (close! phone)))
 

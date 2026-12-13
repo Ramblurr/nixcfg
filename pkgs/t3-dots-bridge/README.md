@@ -13,8 +13,9 @@ What crosses the bridge:
   the phone.
 - Delivery receipts for what the phone sends: sent once the bridge stores it,
   delivered once T3 takes it, also while it waits in T3's queue, and read once
-  the agent has it: its turn has started, or it steered the running turn. A
-  steer the agent drops goes back to delivered until T3 runs it as a turn of
+  the agent has it: its turn has started, or, for a message steered into the
+  running turn, the agent has taken it, which can wait until a long tool call
+  ends. A steer the agent drops stays delivered until T3 runs it as a turn of
   its own. A reconnecting phone gets each message's current state.
 - Files and voice notes, both ways. A voice note reaches the thread as an audio
   file, without transcription.

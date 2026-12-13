@@ -165,12 +165,13 @@
        (broadcast! bridge (dots/receipt delivery id) nil)))))
 
 (defn- follow-receipt!
-  "Show T3 message `id` as T3 has it: read or waiting. T3 can requeue a steer the agent dropped, so
-  read can go back to delivered."
+  "Show T3 message `id` as T3 has it: read or waiting. Read is final, as on the phone: T3 requeues
+  only a steer the agent never took."
   [{:keys [store] :as bridge} {:keys [id read?]}]
   (when-let [event-id (store/kv store (str "msg:" id))]
-    (let [delivery (if read? "read" "delivered")]
-      (set-delivery! bridge event-id (disj #{"sent" "delivered" "read"} delivery) delivery))))
+    (if read?
+      (set-delivery! bridge event-id #{"sent" "delivered"} "read")
+      (set-delivery! bridge event-id #{"sent"} "delivered"))))
 
 (defn- import-message!
   "Turn a T3 thread message into a phone event, once per message id.

@@ -65,8 +65,8 @@
 (def ^:private active-run-statuses #{"preparing" "starting" "running" "waiting"})
 
 ;; `:runs` maps a run id to `{:status :started?}`; `:user-messages` maps a user message id to the
-;; run that carries it now.
-(def empty-model {:runs {} :user-messages {} :requests {} :questions {}})
+;; run that carries it now; `:user-items` maps it to `{:steer? :taken?}` from its turn item.
+(def empty-model {:runs {} :user-messages {} :user-items {} :requests {} :questions {}})
 
 (defn- question [{:keys [id header question options multiSelect]}]
   {:id id
@@ -93,8 +93,23 @@
 (defn- apply-request [model {:keys [id kind status]}]
   (if (= "user_input" kind) (assoc-in model [:requests id] status) model))
 
-(defn- apply-turn-item [model {:keys [type requestId questions]}]
-  (if (= "user_input_request" type) (assoc-in model [:questions requestId] questions) model))
+(def ^:private steer-intents #{"steer" "promoted_queued_to_steer"})
+
+;; With each user message T3 writes a `user_message` turn item. A steer's item starts out
+;; completed, stamped once, before the provider has it. The provider sets it pending when it hands
+;; the steer to the agent and completed again once the agent has taken it, which stamps a later
+;; `completedAt`. T3 itself calls a pending steer unread.
+(defn- steer-taken? [{:keys [status startedAt completedAt]}]
+  (and (= "completed" status)
+       (some? completedAt)
+       (.isAfter (java.time.Instant/parse completedAt) (java.time.Instant/parse startedAt))))
+
+(defn- apply-turn-item [model {:keys [type requestId questions messageId inputIntent] :as item}]
+  (case type
+    "user_input_request" (assoc-in model [:questions requestId] questions)
+    "user_message" (assoc-in model [:user-items messageId] {:steer? (contains? steer-intents inputIntent)
+                                                            :taken? (steer-taken? item)})
+    model))
 
 (defn- projection-model [{:keys [runs messages runtimeRequests turnItems]}]
   (as-> empty-model m
@@ -112,9 +127,13 @@
     model))
 
 (defn- reads
-  "Map each user message of `model` to whether the agent has it: the run carrying it has started."
-  [{:keys [runs user-messages]}]
-  (update-vals user-messages #(boolean (get-in runs [% :started?]))))
+  "Map each user message of `model` to whether the agent has it: the agent took it, for a steer, or
+  else the run carrying it has started. A message whose turn item has not come yet is unread."
+  [{:keys [runs user-messages user-items]}]
+  (into {}
+        (for [[id run-id] user-messages
+              :let [{:keys [steer? taken?] :as item} (get user-items id)]]
+          [id (boolean (and item (if steer? taken? (get-in runs [run-id :started?]))))])))
 
 (defn- receipt-events
   "Return a receipt event for each user message whose read state differs from `before`."
@@ -345,7 +364,7 @@
   | Event | Meaning |
   |-------|---------|
   | `{:kind :message :id :role :text :turn}` | A finished message; `:role` is `:user` or `:agent`; `:turn` is shared by a user message and the agent messages that answer it. The same message can come again. |
-  | `{:kind :receipt :id :read?}` | User message `:id` is in the thread; `:read?` once the agent has it, false while it waits in T3's queue. It can go back to false when T3 requeues a steer the agent dropped. Sent when it changes. |
+  | `{:kind :receipt :id :read?}` | User message `:id` is in the thread; `:read?` once the agent has it, false while it waits in T3's queue or as a steer the agent has not taken. Sent when it changes. |
   | `{:kind :activity :busy?}` | The agent works (or not); sent after every batch. |
   | `{:kind :questions :pending}` | Every pending question request, each `{:id :questions}`; each question has `:id`, `:question`, `:options` (`:label`, `:value`) and `:multi-select?`. Sent after every batch. A request missing from it is resolved, expired or cancelled. |
   | `{:kind :failed :message}` | The client gave up on T3 for good; `cursor` is nil. |"
