@@ -103,11 +103,13 @@ pkgs.testers.runNixOSTest {
     token = "test-ha-token-0f3c9a"
     webhook = "mcp_real_7b1e2d"
     requests = "/tmp/home-assistant.jsonl"
-    front = "http://127.0.0.1:3413"
+    sock = "/run/moot-ha-proxy/http.sock"
+    front = "http://moot-ha.example.ts.net"
+    as_front = "runuser -u moot-lan --"
     responses = []
 
     def call(want, args):
-        out = debord.succeed(f"curl -s -D - -o /tmp/body -w '\\n%{{http_code}}' -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' {args}")
+        out = debord.succeed(f"{as_front} curl -s -D - -o /tmp/body --unix-socket {sock} -w '\\n%{{http_code}}' -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' {args}")
         headers, code = out.rsplit("\n", 1)
         body = debord.succeed("cat /tmp/body")
         responses.append(headers + body)
@@ -134,7 +136,7 @@ pkgs.testers.runNixOSTest {
         debord.succeed("systemctl start caddy moot-ha-proxy")
         debord.wait_for_unit("caddy.service")
         debord.wait_for_unit("moot-ha-proxy.service")
-        debord.wait_for_open_port(3413, "127.0.0.1")
+        debord.wait_for_file(sock)
 
     with subtest("the MCP webhook arrives on the real id, without the caller's credentials"):
         call(200, f"-X POST -H 'Content-Type: application/json' -d '{{\"jsonrpc\":\"2.0\"}}' '{front}/api/webhook/mcp_homestead?x=1'")
@@ -181,11 +183,13 @@ pkgs.testers.runNixOSTest {
         for r in responses:
             assert token not in r and webhook not in r, r
         pid = debord.succeed("systemctl show -P MainPID moot-ha-proxy").strip()
-        listening = debord.succeed(f"ss -Hltnp | grep 'pid={pid},' | awk '{{print $4}}'").split()
-        assert listening == ["127.0.0.1:3413"], listening
+        listening = debord.succeed(f"ss -Hltnp | awk '/pid={pid},/ {{print $4}}'").split()
+        assert listening == [], listening
+        for user in ["nobody", "caddy"]:
+            debord.fail(f"runuser -u {user} -- curl -s --unix-socket {sock} {front}/api/states")
         debord.fail("curl -s --unix-socket /run/caddy/admin.sock http://localhost/config/")
         admin = debord.succeed("curl -s http://127.0.0.1:2019/config/")
-        assert "3413" not in admin and "moot-ha" not in admin, admin
+        assert "moot-ha" not in admin, admin
         leaked = debord.succeed(f"nix-store -qR /run/current-system | xargs grep -rlFs -e {token} -e {webhook} || true")
         assert leaked == "", leaked
 
@@ -211,7 +215,7 @@ pkgs.testers.runNixOSTest {
         for want in [
             "-hostname moot-ha ",
             "-advertise-tags tag:moot-ha ",
-            "-https-port 443:127.0.0.1:3413 ",
+            f"-https-port 443:unix:{sock} ",
             "-ssh-stdio 10.9.4.25:22 -ssh-allow-tags tag:moot-homestead\n",
         ]:
             assert want in script, script

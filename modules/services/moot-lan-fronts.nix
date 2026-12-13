@@ -82,37 +82,44 @@ let
           default = null;
           description = ''
             A Caddy of the front's own as its upstream, apart from the host's
-            main Caddy: its own unit with its own credentials, listening on
-            127.0.0.1:port with the admin API off.
+            main Caddy: its own unit with its own credentials, with the admin
+            API off, listening on a Unix socket only the moot-lan group (the
+            fronts' ts-plug) can reach, so no other local process can send it
+            requests.
           '';
           type = lib.types.nullOr (
-            lib.types.submodule {
-              options = {
-                port = lib.mkOption {
-                  type = lib.types.port;
-                  description = "Loopback TCP port the proxy listens on.";
+            lib.types.submodule (
+              { config, ... }:
+              {
+                options = {
+                  site = lib.mkOption {
+                    type = lib.types.lines;
+                    description = "Caddyfile directives of the proxy's one site: its matchers and handle blocks.";
+                  };
+                  credentials = lib.mkOption {
+                    type = lib.types.attrsOf (lib.types.strMatching "op://.+");
+                    default = { };
+                    description = ''
+                      1Password references the proxy loads as systemd credentials,
+                      by credential ID; their paths are in
+                      modules.services.onepassword-systemd-credentials.creds.<unit>.
+                    '';
+                  };
+                  unit = lib.mkOption {
+                    type = lib.types.str;
+                    default = "moot-${name}-proxy";
+                    readOnly = true;
+                    description = "The proxy's systemd service name.";
+                  };
+                  socket = lib.mkOption {
+                    type = lib.types.str;
+                    default = "/run/${config.unit}/http.sock";
+                    readOnly = true;
+                    description = "The Unix socket the proxy listens on.";
+                  };
                 };
-                site = lib.mkOption {
-                  type = lib.types.lines;
-                  description = "Caddyfile directives of the proxy's one site: its matchers and handle blocks.";
-                };
-                credentials = lib.mkOption {
-                  type = lib.types.attrsOf (lib.types.strMatching "op://.+");
-                  default = { };
-                  description = ''
-                    1Password references the proxy loads as systemd credentials,
-                    by credential ID; their paths are in
-                    modules.services.onepassword-systemd-credentials.creds.<unit>.
-                  '';
-                };
-                unit = lib.mkOption {
-                  type = lib.types.str;
-                  default = "moot-${name}-proxy";
-                  readOnly = true;
-                  description = "The proxy's systemd service name.";
-                };
-              };
-            }
+              }
+            )
           );
         };
         unit = lib.mkOption {
@@ -122,7 +129,7 @@ let
           description = "The front's systemd service name.";
         };
       };
-      config.upstream = lib.mkIf (config.proxy != null) "127.0.0.1:${toString config.proxy.port}";
+      config.upstream = lib.mkIf (config.proxy != null) "unix:${config.proxy.socket}";
     };
 
   hardening = {
@@ -228,8 +235,8 @@ let
           auto_https off
         }
 
-        http://:${toString front.proxy.port} {
-          bind 127.0.0.1
+        http:// {
+          bind unix/${front.proxy.socket}|0222
 
           ${front.proxy.site}
         }
@@ -245,7 +252,9 @@ let
         RestartSec = 5;
 
         DynamicUser = true;
+        Group = "moot-lan";
         RuntimeDirectory = unit;
+        RuntimeDirectoryMode = "0750";
         Environment = [
           "XDG_CONFIG_HOME=%t/${unit}"
           "XDG_DATA_HOME=%t/${unit}"

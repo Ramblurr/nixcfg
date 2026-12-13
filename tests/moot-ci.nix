@@ -84,10 +84,11 @@ pkgs.testers.runNixOSTest {
     import json
 
     requests = "/tmp/nixbot.jsonl"
-    front = "http://127.0.0.1:3412"
+    sock = "/run/moot-ci-proxy/http.sock"
+    front = "http://moot-ci.example.ts.net"
 
     def call(want, args):
-        out = mootforge.succeed(f"curl -s -D - -o /dev/null -w '\\n%{{http_code}}' -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' {args}")
+        out = mootforge.succeed(f"runuser -u moot-lan -- curl -s -D - -o /dev/null --unix-socket {sock} -w '\\n%{{http_code}}' -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' {args}")
         headers, code = out.rsplit("\n", 1)
         assert code == str(want), f"{args}: {code}, want {want}"
         assert "set-cookie" not in headers.lower(), headers
@@ -101,7 +102,7 @@ pkgs.testers.runNixOSTest {
     mootforge.wait_for_open_port(${toString nixbotPort}, "127.0.0.1")
     mootforge.succeed("systemctl start moot-ci-proxy")
     mootforge.wait_for_unit("moot-ci-proxy.service")
-    mootforge.wait_for_open_port(3412, "127.0.0.1")
+    mootforge.wait_for_file(sock)
 
     with subtest("GET and HEAD reach nixbot as its own domain, without the caller's credentials"):
         for method, flag, path in [("GET", "", "/"), ("GET", "", "/api/repos"), ("GET", "", "/builds/42?tab=logs"), ("HEAD", "-I", "/api/repos")]:
@@ -133,10 +134,11 @@ pkgs.testers.runNixOSTest {
             call(403, args)
         assert len(recorded()) == before, recorded()[before:]
 
-    with subtest("the proxy listens only on loopback and has no admin API"):
+    with subtest("the proxy listens only on a socket the fronts' ts-plug reaches, and has no admin API"):
         pid = mootforge.succeed("systemctl show -P MainPID moot-ci-proxy").strip()
-        listening = mootforge.succeed(f"ss -Hltnp | grep 'pid={pid},' | awk '{{print $4}}'").split()
-        assert listening == ["127.0.0.1:3412"], listening
+        listening = mootforge.succeed(f"ss -Hltnp | awk '/pid={pid},/ {{print $4}}'").split()
+        assert listening == [], listening
+        mootforge.fail(f"runuser -u nobody -- curl -s --unix-socket {sock} {front}/")
         mootforge.fail("curl -s http://127.0.0.1:2019/config/")
 
     with subtest("the front is the moot-ci node in front of the proxy"):
@@ -146,7 +148,7 @@ pkgs.testers.runNixOSTest {
             "-hostname moot-ci ",
             "-advertise-tags tag:moot-lan ",
             "-dir /var/lib/moot-lan-ci ",
-            "-https-port 443:127.0.0.1:3412 ",
+            f"-https-port 443:unix:{sock} ",
         ]:
             assert want in script, script
         assert "-ssh-stdio" not in script and "-node-users" not in script, script

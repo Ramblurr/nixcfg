@@ -194,7 +194,6 @@ in
         creds = onepassword.creds.${config.modules.services.mootLanFronts.swamp.proxy.unit};
       in
       {
-        port = 3415;
         credentials = lib.listToAttrs (
           map (
             member: lib.nameValuePair "token-${member.id}" "op://home-ops-prod/moot-swamp/token-${member.id}"

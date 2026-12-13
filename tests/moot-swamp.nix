@@ -128,12 +128,14 @@ pkgs.testers.runNixOSTest {
 
     tokens = {"wright-casey": "casey.secret-1f4e", "wright-viki": "viki.secret-9a2c"}
     requests = "/tmp/swamp-serve.jsonl"
-    front = "http://127.0.0.1:3415"
+    sock = "/run/moot-swamp-proxy/http.sock"
+    front = "http://moot-swamp.example.ts.net"
+    as_front = "runuser -u moot-lan --"
     responses = []
 
     def call(want, node_user, args):
         user = f"-H 'Tailscale-Node-User: {node_user}'" if node_user is not None else ""
-        out = debord.succeed(f"curl -s -D - -o /tmp/body -w '\\n%{{http_code}}' -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' -H 'Origin: https://evil.example' {user} {args}")
+        out = debord.succeed(f"{as_front} curl -s -D - -o /tmp/body --unix-socket {sock} -w '\\n%{{http_code}}' -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' -H 'Origin: https://evil.example' {user} {args}")
         headers, code = out.rsplit("\n", 1)
         body = debord.succeed("cat /tmp/body")
         responses.append(headers + body)
@@ -148,7 +150,7 @@ pkgs.testers.runNixOSTest {
         return recorded()[-1]
 
     debord.wait_for_unit("multi-user.target")
-    debord.succeed(f"touch {requests}")
+    debord.succeed(f"touch {requests} && chmod 0666 {requests}")
     debord.succeed(f"python3 ${server} {requests} >/dev/null 2>&1 &")
     debord.wait_for_open_port(3414, "127.0.0.1")
 
@@ -157,7 +159,7 @@ pkgs.testers.runNixOSTest {
         for user, token in tokens.items():
             debord.succeed(f"printf %s {token} > ${secrets}/token-{user.removeprefix('wright-')}")
         debord.succeed("systemctl start moot-swamp-proxy")
-        debord.wait_for_open_port(3415, "127.0.0.1")
+        debord.wait_for_file(sock)
 
     with subtest("each member node reaches the server with its own token, never the caller's"):
         for user, token in tokens.items():
@@ -172,7 +174,7 @@ pkgs.testers.runNixOSTest {
             assert last()["headers"]["authorization"] == f"Bearer {token}", last()
 
     with subtest("a WebSocket session from a member streams with that member's token"):
-        out = debord.succeed("echo ping | websocat -1 ws://127.0.0.1:3415/ -H='Tailscale-Node-User: wright-viki' -H='Authorization: Bearer stolen'")
+        out = debord.succeed(f"echo ping | {as_front} websocat -1 --ws-c-uri={front.replace('http', 'ws')}/ -H='Tailscale-Node-User: wright-viki' -H='Authorization: Bearer stolen' - ws-c:unix:{sock}")
         assert out.strip() == "echo:ping", out
         got = last()
         assert got["path"] == "/" and got["headers"]["upgrade"].lower() == "websocket", got
@@ -195,7 +197,7 @@ pkgs.testers.runNixOSTest {
             f"--path-as-is '{front}/api/v1/%2e%2e/%2e%2e/mcp'",
         ]:
             call(403, "wright-casey", args)
-        debord.fail("echo ping | websocat -1 ws://127.0.0.1:3415/")
+        debord.fail(f"echo ping | {as_front} websocat -1 --ws-c-uri=ws://moot-swamp/ - ws-c:unix:{sock}")
         assert len(recorded()) == before, recorded()[before:]
 
     with subtest("the tokens appear in no response, log or store path"):
@@ -214,7 +216,7 @@ pkgs.testers.runNixOSTest {
         for want in [
             "-hostname moot-swamp ",
             "-advertise-tags tag:moot-swamp ",
-            "-https-port 443:127.0.0.1:3415 ",
+            f"-https-port 443:unix:{sock} ",
             "-node-user-tag tag:moot-homestead -node-users wright-casey,wright-viki",
         ]:
             assert want in script, script

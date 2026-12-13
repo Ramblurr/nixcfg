@@ -7,7 +7,6 @@ in
   modules.services.mootLanFronts.ci = {
     hostname = nodes.ci;
     proxy = {
-      port = 3412;
       site = ''
         @closed path /login /login/* /logout /auth/* /settings /settings/* /metrics /api/v1/* /webhooks/*
         @read method GET HEAD

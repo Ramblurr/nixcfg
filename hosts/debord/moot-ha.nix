@@ -26,7 +26,6 @@ in
       allowTags = [ "tag:moot-homestead" ];
     };
     proxy = {
-      port = 3413;
       credentials = {
         token = "op://home-ops-prod/moot-ha/token";
         webhook-id = "op://home-ops-prod/moot-ha/webhook-id";
