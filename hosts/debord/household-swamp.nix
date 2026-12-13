@@ -323,8 +323,10 @@ in
     unitConfig.ConditionPathExists = "${current}/revisions";
     path = [
       op
+      pkgs.deno
       pkgs.git
       pkgs.spel
+      pkgs.which
     ];
     environment = environment // {
       SWAMP_API_KEY_FILE = "%d/swamp-api-key";
