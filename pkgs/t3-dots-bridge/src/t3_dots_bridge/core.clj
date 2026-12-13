@@ -19,6 +19,7 @@
             [org.httpkit.server :as http]
             [t3-dots-bridge.agent-mcp :as agent-mcp]
             [t3-dots-bridge.dots :as dots]
+            [t3-dots-bridge.html :as html]
             [t3-dots-bridge.qr :as qr]
             [t3-dots-bridge.store :as store]
             [t3-dots-bridge.t3 :as t3])
@@ -596,6 +597,45 @@
         (publish! bridge (dots/file-message (assoc base :size (fs/size file) :caption caption))))
       (str "Sent " file-name " to the phone" (when voice? " as a voice note") "."))))
 
+(defn- agent-html
+  "Return the agent's HTML: `html`, or the text of the file at `path`. Throw
+  ex-info when the file is missing or the HTML is larger than the phone takes."
+  [html path]
+  (let [too-large #(ex-info (str "The HTML is " (quot % 1024) " KiB; the most is " (quot html/max-bytes 1024)
+                                 " KiB. Make it smaller, for example by linking large images instead of inlining them.")
+                            {})]
+    (when path
+      (when-not (fs/regular-file? path) (throw (ex-info (str "No such file: " path) {})))
+      (when (> (fs/size path) html/max-bytes) (throw (too-large (fs/size path)))))
+    (let [html (if path (slurp (str path)) html)
+          n (count (.getBytes ^String html "UTF-8"))]
+      (when (> n html/max-bytes) (throw (too-large n)))
+      html)))
+
+(defn- agent-render-html!
+  "Show the agent's HTML in the main chat as a new message, or as revision n+1
+  of rendered HTML message `replace`, in its place."
+  [{:keys [store] :as bridge} {:keys [html path title replace]}]
+  (let [page (.getBytes ^String (html/page (agent-html html path)) "UTF-8")]
+    (store/transaction
+     store
+     (fn []
+       (let [old (when replace
+                   (let [event (store/event store replace)]
+                     (when-not (= "html" (:kind event))
+                       (throw (ex-info (str "No rendered HTML " replace " to replace") {})))
+                     event))
+             id (or replace (dots/new-id))
+             rev (inc (:rev old 0))
+             event (dots/html-message {:id id :chat dots/main-chat :title title :size (alength page) :rev rev
+                                       :blob-name (store/write-blob! store id (str "-" rev ".html") page)})]
+         (if old
+           (broadcast! bridge (store/update-event! store id merge (dissoc event :ts)) nil)
+           (publish! bridge event))
+         (str "Shown on the phone as rendered HTML " id (when old (str ", revision " rev)) ". "
+              "To update it in place, call render_html with replace \"" id "\".\n"
+              (html/viewport-text (store/kv store "viewport"))))))))
+
 (defn- agent-react! [{:keys [store] :as bridge} emoji]
   (let [message (or (store/latest-phone-message store dots/main-chat)
                     (throw (ex-info "The phone has sent no message yet." {})))]
@@ -748,7 +788,9 @@
                           (throw e)))
         stop-agent (agent-mcp/start! (get-in config [:agent-mcp :port])
                                      {:send-file #(agent-send-file! bridge %)
-                                      :react #(agent-react! bridge %)})
+                                      :render-html #(agent-render-html! bridge %)
+                                      :react #(agent-react! bridge %)
+                                      :viewport #(store/kv store "viewport")})
         workers (mapv (fn [chat] (future (run-worker! bridge chat))) (keys (:chats config)))]
     (log "Dots gateway on" (phone-url listen)
          "agent MCP on" (str "http://127.0.0.1:" (get-in config [:agent-mcp :port]) "/mcp"))

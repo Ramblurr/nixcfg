@@ -530,15 +530,23 @@
 (defn- typed [type] #(= type (:type %)))
 (defn- message-with [text] #(and (= "message" (:type %)) (= text (:text %))))
 
-(defn- agent-mcp-call [tool args]
+(defn- agent-mcp
+  "Make the JSON-RPC request `method` with `params` to the agent MCP server. Return its result, or nil."
+  [method params]
   (let [response (http-client/post (str "http://127.0.0.1:" (:agent-port *env*) "/mcp")
                                    {:headers {"content-type" "application/json"
                                               "accept" "application/json, text/event-stream"
                                               "mcp-protocol-version" "2025-06-18"}
-                                    :body (json/generate-string {:jsonrpc "2.0" :id 1 :method "tools/call"
-                                                                 :params {:name tool :arguments args}})})
-        data (some #(when (str/starts-with? % "data: ") (subs % 6)) (str/split-lines (:body response)))]
+                                    :throw false
+                                    :body (json/generate-string {:jsonrpc "2.0" :id 1 :method method :params params})})
+        data (some #(when (str/starts-with? % "data: ") (subs % 6)) (str/split-lines (str (:body response))))]
     (:result (json/parse-string data true))))
+
+(defn- agent-mcp-call [tool args]
+  (agent-mcp "tools/call" {:name tool :arguments args}))
+
+(defn- result-text [result]
+  (str/join "\n" (map :text (:content result))))
 
 ;; Behaviour
 
@@ -1445,6 +1453,70 @@
       (agent-mcp-call "react" {:emoji "👍"})
       (is (= id (:message_id (await-frame phone (typed "reaction"))))))
     (close! phone)))
+
+;; Rendered HTML: the agent's page as a message of kind html, fetched with file_get.
+
+(defn- rendered-html? [message] (= "html" (:kind message)))
+
+(defn- shown? [result]
+  (str/starts-with? (result-text result) "Shown on the phone"))
+
+(defn- fetch-html
+  "Return `[mime page]` of rendered HTML message `id`, fetched as the app does."
+  [phone id]
+  (send-frame! phone {:type "file_get" :id id})
+  (let [{:keys [mime data]} (await-frame phone #(and (= "file_data" (:type %)) (= id (:id %))))]
+    [mime (String. (unb64 data) "UTF-8")]))
+
+(defn- render-tool []
+  (some #(when (= "render_html" (:name %)) %) (:tools (agent-mcp "tools/list" {}))))
+
+(deftest an-agent-renders-html-and-the-phone-gets-it
+  (let [phone (connect!)
+        page "<div class=\"mc-card\">Backups: 6 of 7</div>"]
+    (hello! phone 0)
+    (let [result (agent-mcp-call "render_html" {:html page :title "Backups this week"})
+          message (await-frame phone rendered-html?)
+          [mime stored] (fetch-html phone (:id message))]
+      (is (shown? result))
+      (is (str/includes? (result-text result) (:id message)) "the result names the id that replaces it")
+      (is (= ["agent" "Backups this week" "Backups this week" 1] ((juxt :role :title :text :rev) message)))
+      (is (= "text/html" mime))
+      (is (str/includes? stored page))
+      (is (str/includes? stored "--mc-accent:") "the kit comes with the page"))
+    (testing "from a file, the kit goes into the page's head before its own styles"
+      (let [file (str (fs/path (:dir *env*) "report.html"))]
+        (spit file "<!doctype html><html><head><style>p{color:red}</style></head><body><p>From disk</p></body></html>")
+        (is (shown? (agent-mcp-call "render_html" {:path file :title "Report"})))
+        (let [[_ stored] (fetch-html phone (:id (await-frame phone rendered-html?)))]
+          (is (str/starts-with? stored "<!doctype html><html><head>"))
+          (is (< (str/index-of stored "--mc-accent:") (str/index-of stored "p{color:red}")))
+          (is (str/includes? stored "<p>From disk</p>")))))
+    (testing "a call that names no page, two pages, no title or an unknown render is refused"
+      (doseq [args [{:title "Nothing"}
+                    {:html page :path "/tmp/x.html" :title "Both"}
+                    {:html page :title " "}
+                    {:html page :title "Unknown" :replace "no-such-id"}]]
+        (is (:isError (agent-mcp-call "render_html" args)) (pr-str args)))
+      (is (not-any? rendered-html? (drain phone 300))))
+    (close! phone)))
+
+(deftest a-replaced-render-updates-in-place
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (agent-mcp-call "render_html" {:html "<p>Run 1 of 3</p>" :title "Progress"})
+    (let [{:keys [id seq]} (await-frame phone rendered-html?)]
+      (is (shown? (agent-mcp-call "render_html" {:html "<p>Run 3 of 3</p>" :title "Done" :replace id})))
+      (is (= [seq "Done" 2] ((juxt :seq :title :rev) (await-frame phone #(= id (:id %))))) "it keeps its place")
+      (is (str/includes? (second (fetch-html phone id)) "Run 3 of 3"))
+      (close! phone)
+      (testing "a reconnecting phone sees the latest, by replay and by a full reload"
+        (let [phone (connect!)
+              latest (fn [welcome] (map (juxt :id :rev :title) (filter rendered-html? (:history welcome))))]
+          (is (= [[id 2 "Done"]] (latest (hello! phone seq))))
+          (is (= [[id 2 "Done"]] (latest (hello! phone 0))))
+          (is (str/includes? (second (fetch-html phone id)) "Run 3 of 3"))
+          (close! phone))))))
 
 (deftest refuses-to-start-against-another-t3-protocol
   (swap! (:state *env*) assoc :refuse-protocol? true)

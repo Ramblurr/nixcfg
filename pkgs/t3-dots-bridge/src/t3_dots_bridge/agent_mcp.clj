@@ -1,27 +1,54 @@
 (ns t3-dots-bridge.agent-mcp
   "A loopback MCP server (Streamable HTTP, stateless) that gives T3 agents
-  tools to reach the phone: `send_file` and `react`."
+  tools to reach the phone: `send_file`, `render_html` and `react`."
   (:require [cheshire.core :as json]
             [clojure.string :as str]
             [mcp-toolkit.json-rpc :as rpc]
             [mcp-toolkit.protocol :as protocol]
             [mcp-toolkit.server :as mcp]
             [org.httpkit.server :as http]
-            [promesa.core :as p]))
+            [promesa.core :as p]
+            [t3-dots-bridge.html :as html]))
 
 (def protocol-versions ["2025-06-18" "2025-11-25"])
 (def max-request-bytes 65536)
 
 (def instructions
-  "Tools that reach Casey's phone in the Dots app. Your normal replies already reach the phone; use these only to send a file or a voice note, or to react to his latest message.")
+  "Tools that reach Casey's phone in the Dots app. Your normal replies already reach the phone; use these only to send a file or a voice note, to show rendered HTML in the chat, or to react to his latest message.")
 
 (defn- tool-text [text] {:content [{:type "text" :text text}]})
 (defn- tool-error [text] {:is-error true :content [{:type "text" :text text}]})
 
+(defn- render-description [viewport]
+  (str "Show HTML you write (a card, chart, table, checklist, small report) inline in Casey's Mycroft chat on his phone, "
+       "as its own message. Your text replies still reach the phone as usual; T3's html_render shows only in T3.\n\n"
+       (html/viewport-text viewport) " The viewport can change; every result of this tool repeats the latest.\n\n"
+       "Preview first: call T3's html_preview at that width and appearance with the kit inlined: put the contents of "
+       html/kit-path " in a <style> at the top of the HTML you pass it. Then call render_html with the HTML alone; "
+       "the bridge adds the kit.\n\n"
+       "Write a fragment or a whole page, up to " (quot html/max-bytes 1024) " KiB, with inline <style> and <script>; "
+       "for a larger page, write it to a file and pass its absolute path. Scripts, network and remote images work. "
+       "Links to http(s) open in the phone's browser. The page is as tall as its content, however tall, and sits on "
+       "the chat background: leave html and body transparent with no padding, give charts a fixed pixel height, and "
+       "use no vh units or height:100% on html or body.\n\n"
+       "Use the kit, already loaded: .mc-card (outer card, optional), .mc-stack, .mc-row, .mc-spread, .mc-grid, "
+       ".mc-box, .mc-tint, .mc-stat with .mc-value, .mc-title, .mc-subtitle, .mc-caption, .mc-label, .mc-num, "
+       ".mc-pill (is-accent, is-success, is-warning, is-danger), .mc-list, .mc-bar > span, "
+       ".mc-table-wrap > .mc-table, .mc-code. Colours only through its variables, which follow the phone's theme "
+       "and dark mode: --mc-text, --mc-text-2, --mc-text-3, --mc-raised, --mc-fill, --mc-separator, --mc-accent, "
+       "--mc-accent-strong (links, accent text), --mc-accent-soft, --mc-on-accent, --mc-success, --mc-warning, "
+       "--mc-danger, --mc-chart-1 to --mc-chart-6. Type: font: var(--mc-text-title), and -subtitle, -body, "
+       "-caption, -label, -code. Radii --mc-radius-card, -box, -sm, -pill; spacing --mc-space-1 to --mc-space-6 "
+       "(4 to 24 px).\n\n"
+       "To update HTML you rendered before, pass the id this tool returned as replace: the phone shows the new HTML "
+       "in its place."))
+
 (defn tools
-  "Return the SDK tool definitions. `send-file` takes `{:path :caption}` and
-  `react` takes an emoji; each returns a result text or throws ex-info."
-  [{:keys [send-file react]}]
+  "Return the SDK tool definitions. `send-file` takes `{:path :caption}`,
+  `render-html` takes `{:html :path :title :replace}`, `react` takes an emoji;
+  each returns a result text or throws ex-info. `viewport` returns the
+  phone's latest viewport, or nil."
+  [{:keys [send-file render-html react viewport]}]
   (letfn [(guarded [f]
             (fn [_context args]
               (try (tool-text (f (or args {})))
@@ -37,6 +64,21 @@
                           (when-not (and (string? path) (seq path))
                             (throw (ex-info "path is required" {})))
                           (send-file {:path path :caption caption})))}
+     {:name "render_html"
+      :description (render-description (viewport))
+      :input-schema {:type "object"
+                     :properties {:html {:type "string" :description "The HTML: a fragment or a whole page."}
+                                  :path {:type "string" :description "Absolute path of an HTML file, instead of html."}
+                                  :title {:type "string" :description "A short title, shown where the HTML cannot be."}
+                                  :replace {:type "string" :description "The id of HTML rendered before, to update in place."}}
+                     :required ["title"]
+                     :additionalProperties false}
+      :tool-fn (guarded (fn [{:keys [html path title] :as args}]
+                          (when-not (= 1 (count (filter string? [html path])))
+                            (throw (ex-info "Pass either html or path" {})))
+                          (when-not (and (string? title) (not (str/blank? title)) (<= (count title) html/max-title))
+                            (throw (ex-info (str "title is required, at most " html/max-title " characters") {})))
+                          (render-html (select-keys args [:html :path :title :replace]))))}
      {:name "react"
       :description "React with an emoji to the latest message the user sent from the phone."
       :input-schema {:type "object"
@@ -95,7 +137,9 @@
       :else (dispatch request (request-session tools version) message))))
 
 (defn handler
-  "Return a Ring handler serving `tools` at `/mcp` on loopback port `port`.
+  "Return a Ring handler serving the tools `(tools)` returns at `/mcp` on
+  loopback port `port`. Each request gets them afresh, so a tool description
+  can follow the phone.
 
   Requests from browsers (with an `Origin` header) and with a foreign `Host`
   are refused, so a web page cannot reach the tools."
@@ -107,10 +151,10 @@
         (get headers "origin") (text-response 403 "Forbidden Origin")
         (not= "/mcp" uri) (text-response 404 "Not found")
         (not= :post request-method) (assoc-in (text-response 405 "Use POST") [:headers "allow"] "POST")
-        :else (post-message request tools)))))
+        :else (post-message request (tools))))))
 
 (defn start!
   "Serve the agent tools on 127.0.0.1:`port`. Return a stop function."
   [port callbacks]
-  (http/run-server (handler (tools callbacks) port)
+  (http/run-server (handler #(tools callbacks) port)
                    {:ip "127.0.0.1" :port port :max-body max-request-bytes}))

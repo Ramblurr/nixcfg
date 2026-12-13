@@ -137,6 +137,13 @@
            :file blob-name :name name :mime mime :size size}
     upload-id (assoc :upload_id upload-id)))
 
+(defn html-message
+  "Return a rendered HTML event from the agent: revision `rev` of the page
+  titled `title`, kept as blob `blob-name` of `size` bytes."
+  [{:keys [id chat title blob-name size rev]}]
+  {:type "message" :id id :chat chat :role "agent" :kind "html" :text title :title title :ts (now-ms) :final true
+   :html blob-name :mime "text/html" :size size :rev rev})
+
 (defn clarify
   "Return a question card event with `choices` (strings; empty asks for a typed answer), of which
   the user may tap several when `multi-select?`."
@@ -153,9 +160,9 @@
    :ts ts :final true})
 
 (defn blob-name
-  "Return the blob name a voice or file event points at, or nil."
+  "Return the blob name a voice, file or rendered HTML event points at, or nil."
   [event]
-  (or (:audio event) (:file event)))
+  (or (:audio event) (:file event) (:html event)))
 
 (defn welcome
   "Return the `welcome` frame for an app that last saw `last-seq`.
