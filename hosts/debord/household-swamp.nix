@@ -173,6 +173,7 @@ let
         "--tag-requires-explicit-grant"
         "--steps-require-explicit-grant"
         "--auto-resume"
+        "--mcp"
         "--shutdown-drain-timeout"
         "5m"
       ]
@@ -380,7 +381,8 @@ in
       ${lib.concatMapStrings (member: ''
         @${member.id} {
           header Tailscale-Node-User ${member.name}
-          path / /health /ready /api/v1/*
+          method POST
+          path /mcp
         }
         handle @${member.id} {
           reverse_proxy 127.0.0.1:${toString port} {
@@ -393,6 +395,14 @@ in
             header_down -Set-Cookie
             flush_interval -1
           }
+        }
+        @${member.id}-stream {
+          header Tailscale-Node-User ${member.name}
+          path /mcp
+        }
+        handle @${member.id}-stream {
+          header Allow POST
+          respond 405
         }
       '') members}
       handle {
