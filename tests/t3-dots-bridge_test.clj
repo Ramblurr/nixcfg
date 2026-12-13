@@ -1004,7 +1004,7 @@
   "The text `zbarimg` reads from the QR code in `printed`, drawn as a black-on-white image."
   [printed]
   (let [lines (->> (str/split-lines printed)
-                   (filter #(str/includes? % "\033[30;107m"))
+                   (filter #(str/includes? % "\033[38;2;0;0;0;48;2;255;255;255m"))
                    (map #(str/replace % #"\033\[[0-9;]*m" "")))
         rows (mapcat (fn [line] [(map #(if (#{\█ \▀} %) 1 0) line) (map #(if (#{\█ \▄} %) 1 0) line)]) lines)
         scale 4
@@ -1033,7 +1033,25 @@
 
 (deftest pairing-without-a-gateway-url-is-refused
   (is (re-find #"^No gateway URL: pass --url" (str (pair-with! {} "tok" nil))))
-  (is (re-find #"must start with wss:// or ws://" (str (pair-with! {} "tok" "https://h.example/dots/ws")))))
+  (doseq [bad ["https://h.example/dots/ws" "wss:///dots/ws" "wss://" "wss://gateway.example:bad/dots/ws"
+               "wss://gateway.example:70000/dots/ws"]]
+    (is (re-find #"must be wss:// or ws:// with a host" (str (pair-with! {} "tok" bad))) bad)))
+
+(deftest a-public-url-only-matters-to-pair
+  (let [config {:public-url "https://gateway.example/dots/ws"}]
+    (is (re-find #"must be wss:// or ws:// with a host" (str (pair-with! config "tok" nil))))
+    (is (= "wss://gateway.example/dots/ws"
+           (:url (pairing-fields (first (str/split-lines (pair-with! config "tok" "wss://gateway.example/dots/ws")))))))
+    (let [path (str (fs/path (:dir *env*) "run.edn"))]
+      (spit path (pr-str (merge (bridge-config *env*) config)))
+      (is (= "https://gateway.example/dots/ws" (:public-url (bridge/read-config path)))
+          "running the bridge does not validate a URL only pair uses"))))
+
+(deftest the-qr-code-is-drawn-in-colours-no-theme-can-remap
+  (let [qr-lines (->> (str/split-lines (pair-with! {} "tok" "wss://quine.example:18900/dots/ws")) (drop 2) (remove str/blank?))]
+    (is (seq qr-lines))
+    (is (every? #(str/starts-with? % "\033[38;2;0;0;0;48;2;255;255;255m") qr-lines))
+    (is (not-any? #(re-find #"\033\[(3[0-7]|9[0-7]|4[0-7]|10[0-7])[;m]" %) qr-lines))))
 
 (deftest the-qr-code-scans-back-to-the-pairing-string
   (doseq [token ["short" "t&o=k+e/n ünï 𝄞" (apply str (repeat 300 "x"))]]

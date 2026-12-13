@@ -202,6 +202,11 @@
         data (data-cells size function (mapcat #(map odd? (bits % 8)) codewords))]
     (apply min-key penalty (map #(masked size function data %) (range 8)))))
 
+(def ^:private black-on-white
+  "Explicit 24-bit black text on a white background. Indexed colours would follow the
+  terminal's theme, and some light themes map black and white to the same colour."
+  "\033[38;2;0;0;0;48;2;255;255;255m")
+
 (defn render
   "Draw `rows` from [[encode]] in black on white with half blocks, two rows to a line, inside a 4-module border."
   [rows]
@@ -212,6 +217,6 @@
                        (map #(concat border % border) rows)
                        (repeat 5 blank))]
     (str/join "\n" (for [[top bottom] (partition 2 padded)]
-                     (str "\033[30;107m"
+                     (str black-on-white
                           (apply str (map (fn [t b] (cond (and t b) \█ t \▀ b \▄ :else \space)) top bottom))
                           "\033[0m")))))

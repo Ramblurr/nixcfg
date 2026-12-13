@@ -21,7 +21,7 @@
             [t3-dots-bridge.qr :as qr]
             [t3-dots-bridge.store :as store]
             [t3-dots-bridge.t3 :as t3])
-  (:import [java.net UnixDomainSocketAddress StandardProtocolFamily]
+  (:import [java.net URI UnixDomainSocketAddress StandardProtocolFamily]
            [java.nio.channels ServerSocketChannel SocketChannel]
            [java.nio.file Files LinkOption]
            [java.nio.file.attribute BasicFileAttributes]
@@ -34,8 +34,16 @@
    :agent-mcp {:port 8788}
    :t3 {:url "http://127.0.0.1:3773" :bin "t3" :token-ttl "24h"}})
 
-(defn- gateway-url? [s]
-  (and (string? s) (boolean (re-find #"^wss?://" s))))
+(defn- gateway-url?
+  "Whether `s` is a ws:// or wss:// URL with a host and, if it names one, a valid port."
+  [s]
+  (try
+    (let [uri (URI. s)
+          port (.getPort uri)]
+      (and (#{"ws" "wss"} (.getScheme uri))
+           (not (str/blank? (.getHost uri)))
+           (or (= -1 port) (< 0 port 65536))))
+    (catch Exception _ false)))
 
 (defn- deep-merge [a b]
   (if (and (map? a) (map? b)) (merge-with deep-merge a b) b))
@@ -61,7 +69,7 @@
                                         (and (map? %) (= #{:ip :port} (set (keys %))) (string? (:ip %)) (int? (:port %))))
                            "either {:socket \"/path\"} or {:ip \"127.0.0.1\" :port 8787}, not both"]
                           [:phone-token-file string? "a path"]
-                          [:public-url #(or (nil? %) (gateway-url? %)) "a ws:// or wss:// URL"]
+                          [:public-url #(or (nil? %) (string? %)) "a URL"]
                           [:state-dir string? "a path"]
                           [:chats #(and (map? %) (every? (comp string? :thread-id) (vals %))
                                         (contains? % dots/main-chat))
@@ -665,7 +673,7 @@
                                      path "\n" pair-usage)
                                 {})))
         _ (when-not (gateway-url? url)
-            (throw (ex-info (str "The gateway URL must start with wss:// or ws://, not: " url) {})))
+            (throw (ex-info (str "The gateway URL must be wss:// or ws:// with a host, like wss://host:port/dots/ws, not: " url) {})))
         text (pairing-string url (read-token config))]
     (str text "\n\n" (qr/render (qr/encode text)))))
 
