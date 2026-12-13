@@ -13,6 +13,7 @@
             [clojure.test :refer [deftest is run-tests testing use-fixtures]]
             [org.httpkit.server :as http]
             [t3-dots-bridge.core :as bridge]
+            [t3-dots-bridge.store :as store]
             [t3-dots-bridge.t3 :as t3])
   (:import [java.net ServerSocket StandardProtocolFamily URI URLDecoder UnixDomainSocketAddress]
            [java.nio ByteBuffer]
@@ -1517,6 +1518,32 @@
           (is (= [[id 2 "Done"]] (latest (hello! phone 0))))
           (is (str/includes? (second (fetch-html phone id)) "Run 3 of 3"))
           (close! phone))))))
+
+(deftest a-fetch-that-crosses-a-replace-names-the-revision-it-holds
+  (let [phone (connect!)
+        read-blob store/read-blob
+        paused? (atom false)
+        reading (promise)
+        resume (promise)
+        file-data (fn [] (let [{:keys [rev data]} (await-frame phone (typed "file_data"))]
+                           [rev (re-find #"Run \d of 3" (String. (unb64 data) "UTF-8"))]))]
+    (hello! phone 0)
+    (agent-mcp-call "render_html" {:html "<p>Run 1 of 3</p>" :title "Progress"})
+    (let [{:keys [id]} (await-frame phone rendered-html?)]
+      (with-redefs [store/read-blob (fn [store blob-name]
+                                      (when (compare-and-set! paused? false true)
+                                        (deliver reading true)
+                                        (deref resume 5000 nil))
+                                      (read-blob store blob-name))]
+        (send-frame! phone {:type "file_get" :id id})
+        (is (deref reading 5000 false) "the first fetch is reading revision 1")
+        (agent-mcp-call "render_html" {:html "<p>Run 2 of 3</p>" :title "Progress" :replace id})
+        (is (= 2 (:rev (await-frame phone #(and (rendered-html? %) (= id (:id %)))))))
+        (deliver resume true)
+        (is (= [1 "Run 1 of 3"] (file-data)) "the late reply says it holds revision 1, so the app can drop it")
+        (send-frame! phone {:type "file_get" :id id})
+        (is (= [2 "Run 2 of 3"] (file-data))))
+      (close! phone))))
 
 (def ^:private dark-phone {:width 383 :height 780 :density 2.75 :appearance "dark"})
 

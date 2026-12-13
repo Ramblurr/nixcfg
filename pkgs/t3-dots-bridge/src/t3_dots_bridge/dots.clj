@@ -206,11 +206,13 @@
 (defn reaction [message-id emoji] {:type "reaction" :message_id message-id :emoji emoji})
 
 (defn blob-reply
-  "Return the `audio` or `file_data` reply for `event` with `bytes`, or a not-found reply."
+  "Return the `audio` or `file_data` reply for `event` with `bytes`, or a not-found reply.
+  A rendered HTML reply carries the `rev` of `event`, the revision its bytes are."
   [reply id event bytes]
   (if bytes
-    {:type reply :id id :mime (or (:mime event) "application/octet-stream") :name (or (:name event) "file")
-     :data (.encodeToString (Base64/getEncoder) ^bytes bytes)}
+    (cond-> {:type reply :id id :mime (or (:mime event) "application/octet-stream") :name (or (:name event) "file")
+             :data (.encodeToString (Base64/getEncoder) ^bytes bytes)}
+      (:rev event) (assoc :rev (:rev event)))
     {:type reply :id id :error "not_found"}))
 
 (defn error

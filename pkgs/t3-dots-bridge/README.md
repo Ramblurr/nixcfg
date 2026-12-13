@@ -272,6 +272,16 @@ gets it in a `file_data` reply. A replaced page arrives as the same message,
 same `id` and `seq`, with the next `rev`; a phone that was away gets it in its
 replay. An app that does not know `kind: html` shows `text`, the title.
 
+The `file_data` reply for a page carries the `rev` of the page it holds:
+
+```json
+{"type": "file_data", "id": "...", "mime": "text/html", "name": "file", "rev": 1, "data": "<base64>"}
+```
+
+A fetch can cross a replacement: the app can get the message with `rev` 2,
+then the reply to its earlier fetch with `rev` 1. An app drops a reply whose
+`rev` is older than the message's and fetches again.
+
 ### The phone's viewport
 
 The app reports its viewport in its `hello` frame:
