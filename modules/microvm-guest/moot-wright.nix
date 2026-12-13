@@ -185,7 +185,8 @@ let
           env_key = "CLIPROXY_API_KEY";
         };
         mcp_servers = lib.mapAttrs (_: server: { inherit (server) url; }) mcpServers;
-      };
+      }
+      // lib.optionalAttrs (user.scope == "members") { features.code_mode = true; };
       piPackages = profile: {
         packages = [
           "${pluginsStateDir}/profiles/${profile}"
