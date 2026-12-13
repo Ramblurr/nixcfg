@@ -51,9 +51,12 @@
 
 (def ^:private suggest-description
   (str "Offer Casey one-tap replies under your last message of this turn in his Mycroft chat on his phone. "
-       "A tap sends the reply's text as his next message. The phone shows them once the turn ends; "
-       "if he sends a message first, or the turn has no text message from you, they are dropped. "
-       "A later call in the same turn replaces the earlier list.\n\n"
+       "A tap sends the reply's text as his next message. The phone shows them once the turn completes. "
+       "They are dropped if he writes to you during the turn, if the turn fails or is stopped, or if it has "
+       "no text message from you. A later call in the same turn replaces the earlier list.\n\n"
+       "Make this your final tool call. The replies go under your final chat message, so write your "
+       "substantive answer as that message. If you already gave the answer, end the turn without another "
+       "message. Never announce this call, and never repeat the replies in your message.\n\n"
        "Offer replies only at the end of a turn that leaves a likely next step or a short either-or. "
        "Never offer them with an open question, or while a T3 question is pending.\n\n"
        "Give 1 to " dots/max-replies " replies, the likeliest first, each one line of at most "

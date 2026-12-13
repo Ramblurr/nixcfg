@@ -126,13 +126,6 @@
     (some-> (first (sqlite/query db ["SELECT data FROM events WHERE chat = ? AND json_extract(data, '$.type') = 'message' AND json_extract(data, '$.client_id') IS NOT NULL ORDER BY seq DESC LIMIT 1" chat]))
             decode)))
 
-(defn latest-agent-text
-  "Return the newest text message the agent wrote in `chat` after `seq`, or nil."
-  [{:keys [db lock]} chat seq]
-  (locking lock
-    (some-> (first (sqlite/query db ["SELECT data FROM events WHERE chat = ? AND seq > ? AND json_extract(data, '$.type') = 'message' AND json_extract(data, '$.role') = 'agent' AND json_extract(data, '$.kind') IS NULL ORDER BY seq DESC LIMIT 1" chat seq]))
-            decode)))
-
 (defn kv
   "Return the value stored under `k`, or `default`."
   ([store k] (kv store k nil))

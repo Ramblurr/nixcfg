@@ -79,15 +79,22 @@
             {:thread {:id thread-id :archivedAt nil} :messages [] :runs [] :runtimeRequests [] :turnItems []}
             events)))
 
-(defn agent-says! [state text]
-  (emit! state "message.updated" {:id (str "msg-" (random-uuid)) :role "assistant" :runId "run-x"
-                                  :text text :streaming false :attachments []}))
-
-(defn user-types-in-t3! [state text]
-  (emit! state "message.updated" {:id (str "msg-" (random-uuid)) :role "user" :runId (str "run-" (random-uuid))
-                                  :text text :streaming false :attachments []}))
-
 (declare clock)
+
+(defn agent-says!
+  "Have the agent write `text` in run `run-id`, by default a run of its own."
+  ([state text] (agent-says! state text "run-x"))
+  ([state text run-id]
+   (emit! state "message.updated" {:id (str "msg-" (random-uuid)) :role "assistant" :runId run-id
+                                   :text text :streaming false :attachments [] :createdAt (clock state)})))
+
+(defn user-types-in-t3!
+  "Have the user type `text` in T3's own UI, as message `message-id` under run `run-id`, by default
+  the run of a turn of its own."
+  ([state text] (user-types-in-t3! state text (str "msg-" (random-uuid)) (str "run-" (random-uuid))))
+  ([state text message-id run-id]
+   (emit! state "message.updated" {:id message-id :role "user" :runId run-id
+                                   :text text :streaming false :attachments [] :createdAt (clock state)})))
 
 (defn- run-event!
   "Emit run `run-id`, which carries user message `message-id`, in `status`. Like T3, number runs in
@@ -95,10 +102,17 @@
   once it has ended."
   [state type run-id message-id status]
   (let [ordinal (get-in (swap! state update-in [:ordinals run-id] #(or % (inc (count (:ordinals @state)))))
-                        [:ordinals run-id])]
+                        [:ordinals run-id])
+        started? (not (#{"queued" "preparing" "starting"} status))
+        ended? (#{"completed" "interrupted" "failed" "cancelled"} status)
+        started-at (when started?
+                     (let [at (clock state)]
+                       (get-in (swap! state update-in [:started-at run-id] #(or % at)) [:started-at run-id])))]
     (emit! state type {:id run-id :ordinal ordinal :status status :userMessageId message-id
-                       :startedAt (when-not (#{"queued" "preparing" "starting"} status) "2026-12-13T00:00:01.000Z")
-                       :completedAt (when (#{"completed" "interrupted" "failed" "cancelled"} status) (clock state))})))
+                       :startedAt started-at
+                       :completedAt (when ended? (clock state))})
+    ;; The tests run the live run again after it ended, as a new run under the same id.
+    (when ended? (swap! state update :started-at dissoc run-id))))
 
 (declare queue-turn! run-turn!)
 
@@ -150,7 +164,7 @@
   then its turn item, which T3 writes completed even for a steer the agent does not have yet."
   [state run-id intent {:keys [messageId text attachments]}]
   (emit! state "message.updated" {:id messageId :role "user" :runId run-id :text text :streaming false
-                                  :attachments attachments})
+                                  :attachments attachments :createdAt (clock state)})
   (let [at (clock state)]
     (emit! state "turn-item.updated" {:id (str "item-" messageId) :type "user_message" :messageId messageId
                                       :runId run-id :inputIntent intent :status "completed"
@@ -186,7 +200,7 @@
     (run-event! state "run.updated" run-id messageId "running")
     (emit! state "message.updated" {:id (str "msg-" (random-uuid)) :role "assistant" :runId run-id
                                     :text (if (seq files) (str "got " (count files) " attachment(s)") (str "echo: " text))
-                                    :streaming false :attachments []})
+                                    :streaming false :attachments [] :createdAt (clock state)})
     (run-event! state "run.updated" run-id messageId "completed")))
 
 (defn- start-turn!
@@ -1149,20 +1163,40 @@
 (defn- with-replies [id] #(and (= id (:id %)) (contains? % :replies)))
 
 (defn- turn-says!
-  "Start a run and have the agent write `texts`, each a message. Return the last one as the phone got it."
+  "Start the live run and have the agent write `texts` in it, each a message. Return the last one
+  as the phone got it."
   [phone texts]
   (let [state (:state *env*)]
     (run-is! state "running")
     (await-frame phone (activity-is "thinking"))
-    (run! #(agent-says! state %) texts)
+    (run! #(agent-says! state % "run-live") texts)
     (await-frame phone (message-with (last texts)))))
 
-(deftest suggested-replies-come-on-the-turns-last-message-when-it-ends
+(defn- end-run!
+  "End the live run in `status` and wait for the phone to see it."
+  [phone status]
+  (run-is! (:state *env*) status)
+  (await-frame phone (activity-is (if (= "failed" status) "failed" "idle"))))
+
+(defn- replies-shown
+  "Map the text of each message that carries replies, after a full reload, to its replies."
+  [phone]
+  (into {} (keep #(when (:replies %) [(:text %) (:replies %)])) (:history (hello! phone 0))))
+
+(defn- caught-up!
+  "Have the agent write a message in a run of its own and wait for the phone to get it, so the
+  bridge has handled every T3 event before it."
+  [phone]
+  (let [text (str "marker " (random-uuid))]
+    (agent-says! (:state *env*) text)
+    (await-frame phone (message-with text))))
+
+(deftest suggested-replies-come-on-the-runs-last-message-when-it-completes
   (let [phone (connect!)]
     (hello! phone 0)
     (let [{:keys [id]} (turn-says! phone ["Checking the build." "The build is green. Next is the deploy."])]
-      (is (not (:isError (suggest! ["Deploy it to dewey" "Show me the diff"]))))
-      (is (not-any? :replies (drain phone 300)) "nothing shows before the turn ends")
+      (is (= "Queued." (result-text (suggest! ["Deploy it to dewey" "Show me the diff"]))))
+      (is (not-any? :replies (drain phone 300)) "nothing shows before the run ends")
       (run-is! (:state *env*) "completed")
       (let [resent (await-frame phone (with-replies id))]
         (is (= {:text "The build is green. Next is the deploy." :replies ["Deploy it to dewey" "Show me the diff"]}
@@ -1183,41 +1217,160 @@
         (is (= ["Do anvil next" "Do cinder next"] (:replies (by-id (hello! phone 0)))) "full reload")
         (close! phone)))))
 
-(deftest a-message-sent-before-the-turn-ends-drops-the-replies
+(deftest a-message-sent-before-the-run-ends-drops-the-replies
   (let [phone (connect!)]
     (hello! phone 0)
     (turn-says! phone ["Built it. Next is the deploy."])
     (suggest! ["Deploy it"])
     (send-frame! phone {:type "message" :client_id "c1" :text "wait, check the logs first"})
     (await-frame phone (typed "ack"))
-    (agent-says! (:state *env*) "The logs are clean.")
+    (agent-says! (:state *env*) "The logs are clean." "run-live")
     (await-frame phone (message-with "The logs are clean."))
-    (run-is! (:state *env*) "completed")
-    (await-frame phone (activity-is "idle"))
+    (end-run! phone "completed")
     (is (not-any? :replies (drain phone 300)))
-    (is (not-any? :replies (:history (hello! phone 0))))
+    (is (empty? (replies-shown phone)))
     (close! phone)))
 
-(deftest a-turn-without-agent-text-drops-the-replies
+(deftest a-message-sent-before-the-call-refuses-it
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (turn-says! phone ["Ready to deploy."])
+    (send-frame! phone {:type "message" :client_id "c1" :text "Hold the deploy"})
+    (await-frame phone (typed "ack"))
+    (let [result (suggest! ["Deploy it"])]
+      (is (:isError result) "the call that crossed the message offers nothing")
+      (is (str/includes? (result-text result) "during this turn") "and the agent learns why"))
+    (agent-says! (:state *env*) "All checks passed." "run-live")
+    (await-frame phone (message-with "All checks passed."))
+    (end-run! phone "completed")
+    (is (not-any? :replies (drain phone 300)))
+    (is (empty? (replies-shown phone)))
+    (close! phone)))
+
+(deftest a-call-with-no-running-turn-is-refused
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (let [result (suggest! ["Deploy it"])]
+      (is (:isError result) "an idle thread has no turn to end with replies")
+      (is (str/includes? (result-text result) "No turn is running")))
+    (testing "a call that comes after its run was stopped"
+      (turn-says! phone ["Deploying."])
+      (end-run! phone "interrupted")
+      (is (:isError (suggest! ["Deploy it again"]))))
+    (turn-says! phone ["A later turn that offers nothing."])
+    (end-run! phone "completed")
+    (caught-up! phone)
+    (is (empty? (replies-shown phone)))
+    (close! phone)))
+
+(deftest a-message-typed-at-the-desk-during-the-run-drops-the-replies
   (let [state (:state *env*)
         phone (connect!)]
     (hello! phone 0)
-    (turn-says! phone ["An earlier turn's text."])
-    (run-is! state "completed")
-    (await-frame phone (activity-is "idle"))
-    (run-is! state "running")
-    (await-frame phone (activity-is "thinking"))
-    (suggest! ["Deploy it"])
-    (run-is! state "completed")
-    (await-frame phone (activity-is "idle"))
-    (turn-says! phone ["A later turn that offers nothing."])
-    (run-is! state "completed")
-    (await-frame phone (activity-is "idle"))
-    (is (not-any? :replies (drain phone 300)))
-    (is (not-any? :replies (:history (hello! phone 0))))
+    (testing "typed before the call"
+      (turn-says! phone ["Ready to deploy."])
+      (user-types-in-t3! state "Hold the deploy" "msg-desk-1" "run-live")
+      (await-frame phone (message-with "Hold the deploy"))
+      (is (:isError (suggest! ["Deploy it"])))
+      (agent-says! state "Holding." "run-live")
+      (end-run! phone "completed"))
+    (testing "typed after the call"
+      (turn-says! phone ["Ready to deploy again."])
+      (suggest! ["Deploy it"])
+      (user-types-in-t3! state "Not yet" "msg-desk-2" "run-live")
+      (agent-says! state "Still holding." "run-live")
+      (end-run! phone "completed"))
+    (caught-up! phone)
+    (is (empty? (replies-shown phone)))
+    (testing "the message that started the run is no reason to drop them"
+      (user-types-in-t3! state "Deploy it now" "msg-start" "run-desk")
+      (run-event! state "run.created" "run-desk" "msg-start" "starting")
+      (run-event! state "run.updated" "run-desk" "msg-start" "running")
+      (await-frame phone (activity-is "thinking"))
+      (agent-says! state "Deployed. Next is the cleanup." "run-desk")
+      (let [{:keys [id]} (await-frame phone (message-with "Deployed. Next is the cleanup."))]
+        (is (= "Queued." (result-text (suggest! ["Clean up now"]))))
+        (run-event! state "run.updated" "run-desk" "msg-start" "completed")
+        (is (= ["Clean up now"] (:replies (await-frame phone (with-replies id)))))))
     (close! phone)))
 
-(deftest a-later-suggestion-in-the-turn-replaces-the-earlier
+(deftest a-restart-puts-the-replies-on-the-text-that-came-while-the-bridge-was-down
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (turn-says! phone ["Progress"])
+    (suggest! ["Deploy it"])
+    (close! phone)
+    (restart-bridge! #(do (agent-says! state "Final substantive answer" "run-live")
+                          (run-is! state "completed")))
+    (let [phone (connect!)]
+      (hello! phone 0)
+      (caught-up! phone)
+      (is (= {"Final substantive answer" ["Deploy it"]} (replies-shown phone)))
+      (testing "a message typed while the bridge was down drops them"
+        (turn-says! phone ["More progress"])
+        (suggest! ["Deploy it again"])
+        (close! phone)
+        (restart-bridge! #(do (user-types-in-t3! state "Hold it" "msg-desk" "run-live")
+                              (agent-says! state "Holding." "run-live")
+                              (run-is! state "completed")))
+        (let [phone (connect!)]
+          (hello! phone 0)
+          (caught-up! phone)
+          (is (= {"Final substantive answer" ["Deploy it"]} (replies-shown phone)))
+          (close! phone))))))
+
+(deftest a-pending-question-does-not-end-the-run
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (turn-says! phone ["Checking."])
+    (suggest! ["Deploy it"])
+    (ask! state "req-1" [{:id "q1" :question "Which host?" :options [{:label "dewey"} {:label "anvil"}]}])
+    (await-frame phone (typed "clarify"))
+    (is (not-any? :replies (drain phone 500)) "no replies while the question waits")
+    (answer-in-t3! state "req-1")
+    (agent-says! state "Done. Next is the deploy." "run-live")
+    (let [{:keys [id]} (await-frame phone (message-with "Done. Next is the deploy."))]
+      (run-is! state "completed")
+      (is (= ["Deploy it"] (:replies (await-frame phone (with-replies id))))))
+    (is (= {"Done. Next is the deploy." ["Deploy it"]} (replies-shown phone)))
+    (close! phone)))
+
+(deftest a-run-without-text-of-its-own-offers-nothing
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (turn-says! phone ["An earlier run's text."])
+    (end-run! phone "completed")
+    (run-event! state "run.created" "run-quiet" "msg-quiet" "running")
+    (await-frame phone (activity-is "thinking"))
+    (ask! state "req-1" [{:id "q1" :header "Color" :question "Which color?" :options [{:label "red"}]}])
+    (await-frame phone (typed "clarify"))
+    (answer-in-t3! state "req-1")
+    (await-frame phone (message-with "Color: Which color?\n\n(This question is closed.)"))
+    (is (= "Queued." (result-text (suggest! ["Show the diff"]))))
+    (run-event! state "run.updated" "run-quiet" "msg-quiet" "completed")
+    (await-frame phone (activity-is "idle"))
+    (caught-up! phone)
+    (is (empty? (replies-shown phone)) "neither the closed card nor the earlier run's text")
+    (close! phone)))
+
+(deftest a-failed-or-stopped-run-drops-the-replies
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (doseq [status ["failed" "interrupted"]]
+      (testing status
+        (turn-says! phone [(str "Deploying, then " status ".")])
+        (suggest! ["Deploy it again"])
+        (end-run! phone status)
+        (turn-says! phone [(str "The run after the " status " one.")])
+        (end-run! phone "completed")
+        (caught-up! phone)
+        (is (empty? (replies-shown phone)))))
+    (close! phone)))
+
+(deftest a-later-suggestion-in-the-run-replaces-the-earlier
   (let [phone (connect!)]
     (hello! phone 0)
     (let [{:keys [id]} (turn-says! phone ["Done. Next is the deploy."])]
@@ -1227,7 +1380,7 @@
       (is (= ["Deploy it to dewey" "Deploy it everywhere"] (:replies (await-frame phone (with-replies id))))))
     (close! phone)))
 
-(deftest suggest-replies-refuses-bad-lists
+(deftest a-refused-list-leaves-the-earlier-list
   (let [phone (connect!)]
     (hello! phone 0)
     (let [{:keys [id]} (turn-says! phone ["Done. Next is the deploy."])]
@@ -1242,10 +1395,9 @@
         (let [result (suggest! replies)]
           (is (:isError result) why)
           (is (re-find #"(?i)repl" (result-text result)) (str why ": the error says what is wrong"))))
-      (is (not (:isError (suggest! [(apply str (repeat 40 "x"))]))) "40 characters is fine")
       (run-is! (:state *env*) "completed")
-      (is (= [(apply str (repeat 40 "x"))] (:replies (await-frame phone (with-replies id))))
-          "a refused call leaves the list as it was"))
+      (is (= ["Deploy it"] (:replies (await-frame phone (with-replies id))))
+          "the refused calls left the list as it was"))
     (close! phone)))
 
 (defn- delivery-after

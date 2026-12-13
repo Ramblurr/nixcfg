@@ -125,20 +125,14 @@
   (store/after-commit! store #(doseq [ch @clients :when (not= ch except)]
                                 (dots/send! ch frame))))
 
-(defn- replies-key [chat] (str "replies:" chat))
-(defn- turn-key [chat] (str "turn-from:" chat))
-
 (defn- publish!
   "Store `event` and send it to every app except `except`, and note it for a
-  push when it is push-worthy. Return the stored event. A user message drops
-  the replies the agent suggested in its chat's turn."
+  push when it is push-worthy. Return the stored event."
   ([bridge event] (publish! bridge event nil))
   ([{:keys [store pusher] :as bridge} event except]
    (store/transaction store
                       (fn []
                         (let [stored (store/append! store event)]
-                          (when (= "user" (:role event))
-                            (store/kv-put! store (replies-key (:chat event)) nil))
                           (broadcast! bridge stored except)
                           (when-let [summary (and pusher (dots/push-summary stored))]
                             (push/note! pusher (:chat stored) summary))
@@ -163,29 +157,9 @@
   (log chat text)
   (publish! bridge (dots/agent-message chat (str "[bridge] " text) nil)))
 
-(def ^:private turn-over? #{"idle" "failed"})
-
-(defn- end-turn!
-  "End the turn of `chat`, which ended `state`. After an idle end, put the
-  replies the agent suggested on the turn's last agent text message, the newest
-  since the previous turn ended, and send it to the apps again. Drop the
-  replies either way."
-  [{:keys [store] :as bridge} chat state]
-  (store/transaction
-   store
-   (fn []
-     (let [replies (when (= "idle" state) (store/kv store (replies-key chat)))
-           message (when replies (store/latest-agent-text store chat (store/kv store (turn-key chat) 0)))]
-       (when message
-         (broadcast! bridge (store/update-event! store (:id message) assoc :replies replies) nil)))
-     (store/kv-put! store (replies-key chat) nil)
-     (store/kv-put! store (turn-key chat) (store/last-seq store)))))
-
 (defn- set-activity! [{:keys [activities] :as bridge} chat state]
   (let [[old _] (swap-vals! activities assoc chat state)]
     (when (not= state (get old chat))
-      (when (and (turn-over? state) (not (turn-over? (get old chat))))
-        (end-turn! bridge chat state))
       (broadcast! bridge (dots/activity chat state) nil))))
 
 (def ^:private audio-suffixes
@@ -195,9 +169,61 @@
   (let [ext (fs/extension file-name)]
     (if (and (seq ext) (<= (count ext) 10) (re-matches #"[A-Za-z0-9]+" ext)) (str "." ext) "")))
 
-;; T3 to phone
-
 (defn- thread-of [config chat] (get-in config [:chats chat :thread-id]))
+
+;; Suggested replies
+;;
+;; The agent offers replies for the end of the run that runs when it calls `suggest_replies`. The
+;; offer of run R is kept under `offer:R` as `{:replies}`, or `{:void true}` once a user message
+;; reached R while it ran: replies then would answer a conversation that moved on. Writing an offer
+;; and voiding it share the store lock, so either the call sees the message, or the message voids
+;; the call's offer. `last-text:<chat>` is `{:run :id}`, the agent text T3 sent the chat last, which
+;; carries the replies when its run completes.
+
+(defn- offer-key [run-id] (str "offer:" run-id))
+(defn- text-key [chat] (str "last-text:" chat))
+
+(defn- void-offer!
+  "Void the offer of run `run-id` of `chat`, which a user message reached while it ran. A run
+  that ended without an offer can get none, and is left alone."
+  [{:keys [store t3 config]} chat run-id]
+  (store/transaction
+   store
+   #(when (or (store/kv store (offer-key run-id))
+              (= run-id (t3/running-run t3 (thread-of config chat))))
+      (store/kv-put! store (offer-key run-id) {:void true}))))
+
+(defn- offer!
+  "Keep `replies` for the end of the run the main chat runs now. Throw ex-info when no run is
+  running, or a user message reached it."
+  [{:keys [store t3 config]} replies]
+  (store/transaction
+   store
+   (fn []
+     (let [run-id (or (t3/running-run t3 (thread-of config dots/main-chat))
+                      (throw (ex-info "No turn is running, so there is no turn to end with these replies." {})))]
+       (when (:void (store/kv store (offer-key run-id)))
+         (throw (ex-info (str "Casey wrote to you during this turn, so these replies were not offered: "
+                              "they would answer a conversation that has moved on.")
+                         {})))
+       (store/kv-put! store (offer-key run-id) {:replies replies})))))
+
+(defn- end-run!
+  "Close the offer of run `run`, which ended in `chat`. When it completed, put the replies on the
+  last agent text T3 sent for it and send that message to the apps again; otherwise, or when the
+  run wrote no text, drop them."
+  [{:keys [store] :as bridge} chat {:keys [run completed?]}]
+  (store/transaction
+   store
+   (fn []
+     (let [{:keys [replies]} (store/kv store (offer-key run))
+           last-text (store/kv store (text-key chat))]
+       (store/kv-put! store (offer-key run) nil)
+       (when (and completed? replies (= run (:run last-text)))
+         (when-let [event (store/update-event! store (:id last-text) assoc :replies replies)]
+           (broadcast! bridge event nil)))))))
+
+;; T3 to phone
 
 (defn- set-delivery!
   "Move phone message `id` to `delivery` and send the apps its receipt, when its delivery now is one
@@ -225,12 +251,14 @@
 (defn- import-message!
   "Turn a T3 thread message into a phone event, once per message id.
 
-  A message the phone sent is already recorded under its id, so it is not shown twice."
-  [{:keys [store] :as bridge} chat {:keys [id role text turn]}]
+  A message the phone sent is already recorded under its id, so it is not shown twice. A user
+  message voids the offer of the run it reached while that ran."
+  [{:keys [store] :as bridge} chat {:keys [id role text turn during]}]
   (store/transaction
    store
    (fn []
      (let [message-key (str "msg:" id)
+           new? (nil? (store/kv store message-key))
            event-id (or (store/kv store message-key)
                         (store/kv-put! store message-key
                                        (cond
@@ -239,6 +267,10 @@
                                          :else (:id (publish! bridge (dots/agent-message
                                                                       chat text
                                                                       (some->> turn (str "turn:") (store/kv store))))))))]
+       (when during
+         (void-offer! bridge chat during))
+       (when (and new? (= role :agent) turn (not= "none" event-id))
+         (store/kv-put! store (text-key chat) {:run turn :id event-id}))
        (when (and (= role :user) turn (not= "none" event-id))
          (store/kv-put! store (str "turn:" turn) event-id))))))
 
@@ -385,6 +417,7 @@
         :receipt (follow-receipt! bridge event)
         :questions (sync-questions! bridge chat thread-id (:pending event))
         :activity (set-activity! bridge chat (name (:state event)))
+        :run-ended (end-run! bridge chat event)
         :failed (notice! bridge chat (:message event))))
     (when cursor
       (store/kv-put! store (str "cursor:" thread-id) cursor))))
@@ -528,13 +561,15 @@
 (defn- accept!
   "Store the phone message `make-event` builds and acknowledge it, in one
   transaction with `queue!`, which puts its outbox work in the store, once per
-  `client-id` (see [[once!]]). When `make-event` throws ex-info with a `:code`,
+  `client-id` (see [[once!]]). The message voids the offer of the run it
+  reaches while that runs. When `make-event` throws ex-info with a `:code`,
   store nothing and send the app that error."
-  [{:keys [store] :as bridge} ch {:keys [chat client-id]} make-event queue!]
+  [{:keys [store t3 config] :as bridge} ch {:keys [chat client-id]} make-event queue!]
   (try
     (once! bridge ch client-id
            #(let [event (publish! bridge (assoc (make-event) :client_id client-id :delivery "sent") ch)]
               (store/kv-put! store (str "msg:" (:id event)) (:id event))
+              (some->> (t3/running-run t3 (thread-of config chat)) (void-offer! bridge chat))
               (queue! event)
               (dots/ack client-id event)))
     (enqueue! bridge chat [:drain])
@@ -727,9 +762,9 @@
          (push/note! pusher dots/main-chat (dots/reaction-summary message emoji (store/last-seq store))))
        (str "Reacted " emoji " to: " (let [text (str (:text message))] (subs text 0 (min 80 (count text)))))))))
 
-(defn- agent-suggest-replies! [{:keys [store]} replies]
-  (store/kv-put! store (replies-key dots/main-chat) replies)
-  "The phone shows these replies under your last message once this turn ends, unless Casey writes first.")
+(defn- agent-suggest-replies! [bridge replies]
+  (offer! bridge replies)
+  "Queued.")
 
 ;; Phone listener
 

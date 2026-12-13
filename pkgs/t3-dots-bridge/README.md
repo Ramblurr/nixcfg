@@ -411,13 +411,15 @@ description when it lists the tools again, and in the next result.
 
 `suggest_replies` takes `replies`, a list of 1 to 4 texts, each one line of at
 most 40 characters. It refuses any other list with a tool error that says what
-is wrong, and leaves the replies it kept before as they are. The tool's
-description tells the agent when to offer replies and how to word them.
+is wrong, and leaves the replies it kept before as they are. It returns `Queued.` The tool's description tells the agent
+when to offer replies and how to word them, and to make the call its last, with
+its substantive answer as the final message.
 
-The bridge keeps the list for the main chat's current turn, and a later call in
-the same turn replaces it. When the turn goes `idle`, the bridge adds the list
-to the newest agent text message of the turn and sends that message again, with
-the same `id` and `seq`:
+The bridge keeps the list for the T3 run that is running in the main chat when
+the agent calls the tool, and a later call in the same run replaces it. With no
+run running, the tool refuses the call. When T3 reports that run completed, the
+bridge adds the list to the last agent text message T3 sent for that run and
+sends that message again, with the same `id` and `seq`:
 
 ```json
 {"type": "message", "id": "...", "chat": "owner", "role": "agent", "seq": 812,
@@ -426,10 +428,15 @@ the same `id` and `seq`:
 ```
 
 The list stays on the message, so a phone that was away gets it in its replay,
-and a full reload has it too. The bridge drops the list instead when a user
-message arrives before the turn ends, from the phone or typed in T3, when the
-turn has no agent text message, and when the turn ends `failed`. An app taps a
-reply by sending its text as an ordinary `message` frame.
+and a full reload has it too. The bridge drops the list instead when the run
+fails or is stopped, and when the run sent no agent text of its own: a
+question card or a bridge notice never carries replies. A user message that
+reaches the run after it started, from the phone or typed in T3, drops the list
+too, and the tool refuses a call that comes after such a message. A question
+T3 asks during the run does not end it. The bridge follows the run's end in
+T3's event order, so after a restart it still puts the list on the run's last
+text, also when that text came while the bridge was down. An app taps a reply
+by sending its text as an ordinary `message` frame.
 
 ## Tests
 

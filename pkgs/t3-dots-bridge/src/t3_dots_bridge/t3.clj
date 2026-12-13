@@ -63,13 +63,14 @@
 ;; Thread model: the little T3 state the bridge needs to describe a thread.
 
 (def ^:private active-run-statuses #{"preparing" "starting" "running" "waiting"})
+(def ^:private ended-run-statuses #{"completed" "interrupted" "failed" "cancelled" "rolled_back"})
 
 ;; The turn items T3 counts as tool calls (`HIDEABLE_TOOL_CALL_ITEM_TYPES` in its work log), and the
 ;; item statuses it shows as in progress.
 (def ^:private tool-item-types #{"command_execution" "file_change" "file_search" "web_search" "dynamic_tool"})
 (def ^:private in-progress-item-statuses #{"pending" "running" "waiting"})
 
-;; `:runs` maps a run id to `{:status :started? :ordinal :completed-at}`; `:user-messages` maps a
+;; `:runs` maps a run id to `{:status :started-at :ordinal :completed-at}`; `:user-messages` maps a
 ;; user message id to the run that carries it now; `:user-items` maps it to `{:steer? :taken?}` from
 ;; its turn item; `:running-tools` maps each tool call in progress to its run.
 (def empty-model {:archived? false :runs {} :user-messages {} :user-items {} :requests {} :questions {}
@@ -81,15 +82,30 @@
    :options (mapv #(select-keys % [:label :value]) options)
    :multi-select? (boolean multiSelect)})
 
-(defn- message-event
-  "Return the bridge event for a finished conversation message, or nil."
-  [{:keys [id role text streaming runId]}]
-  (when (and (not streaming) (#{"user" "assistant"} role))
-    {:kind :message :id id :role (if (= "user" role) :user :agent) :text (or text "") :turn runId}))
+(defn- running-at
+  "Return the id of the run of `model` that ran at `instant`: it started before and had not ended,
+  or nil."
+  [{:keys [runs]} ^java.time.Instant instant]
+  (some (fn [[id {:keys [^java.time.Instant started-at completed-at]}]]
+          (when (and started-at (.isBefore started-at instant)
+                     (or (nil? completed-at) (.isBefore instant completed-at)))
+            id))
+        runs))
 
-;; T3 stamps a run's `startedAt` when the run starts running, and never clears it.
+(defn- message-event
+  "Return the bridge event for a finished conversation message of `model`, or nil."
+  [model {:keys [id role text streaming runId createdAt]}]
+  (when (and (not streaming) (#{"user" "assistant"} role))
+    (cond-> {:kind :message :id id :role (if (= "user" role) :user :agent) :text (or text "") :turn runId}
+      (= "user" role) (assoc :during (some->> createdAt java.time.Instant/parse (running-at model))))))
+
+(defn- run-ended-event [id status]
+  {:kind :run-ended :run id :completed? (= "completed" status)})
+
+;; T3 stamps a run's `startedAt` when the run starts running, and never clears it. A message T3
+;; takes before a run starts, such as the one that starts it, has an earlier `createdAt`.
 (defn- apply-run [model {:keys [id status startedAt ordinal completedAt]}]
-  (assoc-in model [:runs id] {:status status :started? (some? startedAt) :ordinal ordinal
+  (assoc-in model [:runs id] {:status status :started-at (some-> startedAt java.time.Instant/parse) :ordinal ordinal
                               :completed-at (some-> completedAt java.time.Instant/parse)}))
 
 ;; T3 puts a user message in the thread under the run that carries it, as soon as it takes the
@@ -147,7 +163,7 @@
   (into {}
         (for [[id run-id] user-messages
               :let [{:keys [steer? taken?] :as item} (get user-items id)]]
-          [id (boolean (and item (if steer? taken? (get-in runs [run-id :started?]))))])))
+          [id (boolean (and item (if steer? taken? (get-in runs [run-id :started-at]))))])))
 
 (defn- receipt-events
   "Return a receipt event for each user message whose read state differs from `before`."
@@ -170,8 +186,8 @@
   "Return the run of `runs` that ran last, as T3 picks it (`latestExecutedRun`): a run that never
   started is skipped, and a run still going counts as later than any run that ended."
   [runs]
-  (let [executed (remove (fn [{:keys [status started?]}]
-                           (or (= "queued" status) (and (= "cancelled" status) (not started?))))
+  (let [executed (remove (fn [{:keys [status started-at]}]
+                           (or (= "queued" status) (and (= "cancelled" status) (nil? started-at))))
                          (vals runs))]
     (last (sort-by (fn [{:keys [completed-at ordinal]}]
                      [(if completed-at (.toEpochMilli ^java.time.Instant completed-at) Long/MAX_VALUE) ordinal])
@@ -197,18 +213,40 @@
     [{:kind :activity :state (activity model asking)}
      {:kind :questions :pending asking}]))
 
+(defn- snapshot-ends
+  "Return a run-ended event for each run that `before` has under way and `after` has ended."
+  [before after]
+  (for [[id {:keys [status]}] (:runs after)
+        :let [old (get-in before [:runs id :status])]
+        :when (and old (not (ended-run-statuses old)) (ended-run-statuses status))]
+    (run-ended-event id status)))
+
+(defn- event-items
+  "Return the bridge events of T3 event `event` of `model`, the model after it."
+  [model {:keys [type payload]}]
+  (case type
+    "message.updated" (keep #(message-event model %) [payload])
+    ("run.created" "run.updated") (when (ended-run-statuses (:status payload))
+                                    [(run-ended-event (:id payload) (:status payload))])
+    nil))
+
 (defn- apply-stream-item
-  "Fold one subscription item into `acc` (`:model`, `:cursor`, `:events`)."
+  "Fold one subscription item into `acc` (`:model`, `:cursor`, `:events`). The events keep T3's
+  order, so a run ends after its messages."
   [{:keys [cursor] :as acc} {:keys [kind sequence event snapshotSequence projection]}]
   (case kind
-    "snapshot" {:model (projection-model projection)
-                :cursor snapshotSequence
-                :events (into (:events acc) (keep message-event) (:messages projection))}
+    "snapshot" (let [model (projection-model projection)]
+                 {:model model
+                  :cursor snapshotSequence
+                  :events (-> (:events acc)
+                              (into (keep #(message-event model %)) (:messages projection))
+                              (into (snapshot-ends (:model acc) model)))})
     "event" (if (and cursor (<= sequence cursor))
               acc
-              (cond-> (-> acc (update :model apply-event event) (assoc :cursor sequence))
-                (= "message.updated" (:type event))
-                (update :events into (keep message-event) [(:payload event)])))
+              (let [model (apply-event (:model acc) event)]
+                (-> acc
+                    (assoc :model model :cursor sequence)
+                    (update :events into (event-items model event)))))
     "unknown-event" (assoc acc :cursor (max (or cursor 0) sequence))
     acc))
 
@@ -417,10 +455,11 @@
 
   | Event | Meaning |
   |-------|---------|
-  | `{:kind :message :id :role :text :turn}` | A finished message; `:role` is `:user` or `:agent`; `:turn` is shared by a user message and the agent messages that answer it. The same message can come again. |
+  | `{:kind :message :id :role :text :turn :during}` | A finished message; `:role` is `:user` or `:agent`; `:turn` is the run that carries it, shared by a user message and the agent messages that answer it. A user message has `:during`, the run that was running when T3 took it, or nil; the run it starts began later. The same message can come again. |
   | `{:kind :receipt :id :read?}` | User message `:id` is in the thread; `:read?` once the agent has it, false while it waits in T3's queue or as a steer the agent has not taken. Sent when it changes. |
   | `{:kind :activity :state}` | What the agent does: `:thinking`, `:working` in a tool call, `:failed` after a failed run until the next run starts, or `:idle`. Sent after every batch. |
   | `{:kind :questions :pending}` | Every pending question request, each `{:id :questions}`; each question has `:id`, `:question`, `:options` (`:label`, `:value`) and `:multi-select?`. Sent after every batch. A request missing from it is resolved, expired or cancelled. |
+  | `{:kind :run-ended :run :completed?}` | Run `:run` ended, `:completed?` or else failed, interrupted or cancelled. It comes after the run's messages. It can come again, and does not come for a run that ended before the client followed it. |
   | `{:kind :failed :message}` | The client gave up on T3 for good; `cursor` is nil. |"
   [{:keys [state]} thread-id cursor on-events]
   (swap! state assoc-in [:subs thread-id] {:cursor cursor :model nil :on-events on-events}))
@@ -522,14 +561,20 @@
   (dispatch! c {:type "runtime-request.respond" :commandId (str "dots-answer:" id) :threadId thread-id
                 :requestId request-id :answers answers}))
 
+(defn- latest-run [runs]
+  (some->> (seq runs) (apply max-key (comp #(or % 0) :ordinal val)) key))
+
 (defn active-run
   "Return the id of the run thread `thread-id` runs now, as far as the client has followed the
   thread, or nil. Of several, the latest, as T3's own Stop picks."
   [{:keys [state]} thread-id]
-  (some->> (active-runs (get-in @state [:subs thread-id :model :runs]))
-           seq
-           (apply max-key (comp #(or % 0) :ordinal val))
-           key))
+  (latest-run (active-runs (get-in @state [:subs thread-id :model :runs]))))
+
+(defn running-run
+  "Return the id of the run thread `thread-id` runs now and that has started, so its agent works,
+  as far as the client has followed the thread, or nil."
+  [{:keys [state]} thread-id]
+  (latest-run (filter (comp :started-at val) (active-runs (get-in @state [:subs thread-id :model :runs])))))
 
 (defn stop!
   "Stop run `run-id` of thread `thread-id` as T3's Stop does, and no other run:
