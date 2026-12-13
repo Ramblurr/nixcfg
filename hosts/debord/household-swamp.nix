@@ -362,6 +362,7 @@ in
 
   modules.services.mootLanFronts.swamp = {
     hostname = nodes.swamp;
+    user = "moot-swamp";
     tag = "tag:moot-swamp";
     authKey = "op://home-ops-prod/moot-swamp/auth-key";
     nodeUsers = {
