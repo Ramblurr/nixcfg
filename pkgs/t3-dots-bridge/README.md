@@ -2,8 +2,9 @@
 
 A gateway for the Dots Android app that chats with a T3 Code thread. The app
 connects to it over WebSocket with the Dots gateway protocol; the bridge
-forwards what the phone sends to the thread through T3's MCP endpoint and
-shows the thread's replies, questions and activity on the phone. It also serves
+forwards what the phone sends to the thread through T3's WebSocket RPC, the
+protocol T3's own apps use, and shows the thread's replies, questions and
+activity on the phone as T3 streams them. It also serves
 T3 agents a small MCP server with tools that reach the phone.
 
 What crosses the bridge:
@@ -37,18 +38,24 @@ One EDN file:
  :chats {"owner" {:thread-id "mcp:..."}}}     ; the app's main chat
 ```
 
-The bridge mints its own T3 bearer with `t3 auth session issue --subject
-mcp-client --scope orchestration:read --scope orchestration:operate`, again
-whenever T3 refuses it, and revokes the sessions it minted when it stops. It
-must run as the user that owns T3's data directory.
+The bridge mints its own T3 bearer with `t3 auth session issue --scope
+orchestration:read --scope orchestration:operate`, again whenever T3 refuses
+it, and revokes the sessions it minted when it stops. It must run as the user
+that owns T3's data directory.
 
-A session minted this way is capped at the `approval-required` runtime mode, so
-T3 refuses sends to a thread that runs above it (`runtime_mode_escalation_denied`).
-Run the phone's thread in `approval-required` mode. The bridge cannot answer
-T3 approvals, so a turn that needs one waits until someone answers it in T3.
+It connects to `ws://<T3 host>/ws?orchestrationProtocol=2` and follows each
+chat's thread there. When the connection drops, it reconnects with backoff and
+resumes after the last thread event it saw. If T3 refuses protocol 2 (HTTP
+426), the T3 version no longer matches the bridge: the bridge refuses to start,
+or, when T3 changed under it, tells the phone and stops talking to T3. It was
+tested with T3 v0.1.15-nightly.20261206.5812.
 
-The state directory holds the whole phone history and the T3 read position, so
-a restart neither repeats nor loses messages. Keep it.
+The bridge cannot answer T3 approvals, so a turn that needs one waits until
+someone answers it in T3. Run the phone's thread full-access to avoid that.
+
+The state directory holds the whole phone history and the position in the
+thread's T3 event stream, so a restart neither repeats nor loses messages. Keep
+it.
 
 ## Run
 
@@ -79,7 +86,7 @@ loopback only and refuses browser requests. Tools:
 
 ## Tests
 
-`tests/t3-dots-bridge_test.clj` runs against a fake T3 and a real WebSocket
-client. The package runs it in its install check. To update `deps.lock.json`,
+`tests/t3-dots-bridge_test.clj` runs against a fake T3 WebSocket RPC server,
+a fake `t3` CLI and a real WebSocket client. The package runs it in its install check. To update `deps.lock.json`,
 build the package's `locker` passthru from the repository root and run it from
 this directory.

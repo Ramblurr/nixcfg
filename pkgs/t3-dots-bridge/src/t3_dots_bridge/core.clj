@@ -1,11 +1,12 @@
 (ns t3-dots-bridge.core
-  "Wiring: configuration, the phone connections, one sync worker per chat,
-  and the agent tools.
+  "Wiring: configuration, the phone connections, one worker per chat, and the
+  agent tools.
 
-  Each chat has one worker thread. It runs the T3 commands the phone queues
-  (send, upload, answer, stop) and, between them, reads new thread items into
-  the store. Only that thread talks to T3 for its chat, so a message the phone
-  sent is always mapped to its event before the read that would see it."
+  Each chat has one worker thread and one queue. The queue holds the T3
+  commands the phone asks for (send, answer, stop) and the event batches of
+  the chat's T3 thread subscription, in arrival order. Only the worker writes
+  the chat's T3 state to the store, so a message the phone sends is recorded
+  under its T3 id before T3 can report it back."
   (:require [babashka.fs :as fs]
             [clojure.edn :as edn]
             [clojure.string :as str]
@@ -21,8 +22,7 @@
    :agent-name "T3"
    :agent-id "t3"
    :agent-mcp {:port 8788}
-   :t3 {:url "http://127.0.0.1:3773" :bin "t3" :token-ttl "24h"}
-   :poll-ms 1500})
+   :t3 {:url "http://127.0.0.1:3773" :bin "t3" :token-ttl "24h"}})
 
 (defn- deep-merge [a b]
   (if (and (map? a) (map? b)) (merge-with deep-merge a b) b))
@@ -38,7 +38,6 @@
   | `:agent-name`, `:agent-id` | Name and stable id the app shows. |
   | `:agent-mcp` | `{:port}` of the loopback agent MCP server. |
   | `:t3` | `{:url :bin :token-ttl}`: T3 base URL, `t3` CLI, token lifetime. |
-  | `:poll-ms` | Pause between thread reads. |
   | `:chats` | Map of Dots chat to `{:thread-id}`; must hold `\"owner\"`. |"
   [path]
   (let [config (deep-merge defaults (edn/read-string (slurp (str path))))]
@@ -90,27 +89,29 @@
 
 ;; T3 to phone
 
-(defn- import-message!
-  "Turn one T3 thread message into a phone event, once."
-  [{:keys [store] :as bridge} chat {:keys [item-id message-id run-id role text]}]
-  (let [item-key (str "item:" item-id)]
-    (when-not (store/kv store item-key)
-      (let [from-phone (when (= role :user) (store/kv store (str "t3msg:" message-id)))
-            event-id (cond
-                       from-phone from-phone
-                       (str/blank? text) "none"
-                       (= role :user) (:id (publish! bridge (dots/user-message chat text)))
-                       :else (:id (publish! bridge (dots/agent-message chat text
-                                                                       (store/kv store (str "run:" run-id))))))]
-        (when (and (= role :user) run-id)
-          (store/kv-put! store (str "run:" run-id) event-id))
-        (store/kv-put! store item-key event-id)))))
+(defn- thread-of [config chat] (get-in config [:chats chat :thread-id]))
 
-(defn- import-questions!
-  "Show each new pending T3 question of `thread-id` as a question card, one card per question."
-  [{:keys [store t3] :as bridge} chat thread-id]
-  (doseq [{:keys [request-id questions]} (t3/pending-questions t3 thread-id)
-          :when (nil? (store/kv store (str "request:" request-id)))]
+(defn- import-message!
+  "Turn a T3 thread message into a phone event, once per message id.
+
+  A message the phone sent is already recorded under its id, so it is not shown twice."
+  [{:keys [store] :as bridge} chat {:keys [id role text turn]}]
+  (let [message-key (str "msg:" id)
+        event-id (or (store/kv store message-key)
+                     (store/kv-put! store message-key
+                                    (cond
+                                      (str/blank? text) "none"
+                                      (= role :user) (:id (publish! bridge (dots/user-message chat text)))
+                                      :else (:id (publish! bridge (dots/agent-message
+                                                                   chat text
+                                                                   (some->> turn (str "turn:") (store/kv store))))))))]
+    (when (and (= role :user) turn (not= "none" event-id))
+      (store/kv-put! store (str "turn:" turn) event-id))))
+
+(defn- import-question!
+  "Show a new pending T3 question request as question cards, one card per question."
+  [{:keys [store] :as bridge} chat thread-id {request-id :id questions :questions}]
+  (when (nil? (store/kv store (str "request:" request-id)))
     (doseq [{:keys [id question options multi-select?]} questions]
       (let [event (publish! bridge (dots/clarify chat question (map :label options)))]
         (store/kv-put! store (str "clarify:" (:id event))
@@ -121,24 +122,18 @@
     (store/kv-put! store (str "request:" request-id)
                    {:thread-id thread-id :required (mapv :id (filter :required? questions)) :answers []})))
 
-(defn- sync-chat!
-  "Read the thread of `chat` after the stored cursor into the store, then
-  update the activity and the question cards."
-  [{:keys [store t3 config] :as bridge} chat]
-  (let [thread-id (get-in config [:chats chat :thread-id])
-        cursor-key (str "cursor:" thread-id)]
-    (loop [position (store/kv store cursor-key -1)]
-      (let [{:keys [messages next-position more? running? questions?]} (t3/read-after t3 thread-id position)
-            ;; An open item is still being written; it settles once the run ends.
-            settled (take-while #(or (not (:open? %)) (not running?)) messages)
-            blocked? (< (count settled) (count messages))
-            position' (if blocked? (:position (last settled) position) (or next-position position))]
-        (doseq [message settled] (import-message! bridge chat message))
-        (store/kv-put! store cursor-key position')
-        (if (and more? (not blocked?))
-          (recur position')
-          (do (set-activity! bridge chat (if (and running? (not questions?)) "thinking" "idle"))
-              (when questions? (import-questions! bridge chat thread-id))))))))
+(defn- import-events!
+  "Apply a batch of T3 thread events to `chat`, then keep `cursor` for the next start."
+  [{:keys [store config] :as bridge} chat events cursor]
+  (let [thread-id (thread-of config chat)]
+    (doseq [{:keys [kind] :as event} events]
+      (case kind
+        :message (import-message! bridge chat event)
+        :question (import-question! bridge chat thread-id event)
+        :activity (set-activity! bridge chat (if (:busy? event) "thinking" "idle"))
+        :failed (notice! bridge chat (:message event))))
+    (when cursor
+      (store/kv-put! store (str "cursor:" thread-id) cursor))))
 
 ;; Phone to T3, run by the chat worker
 
@@ -146,21 +141,22 @@
   (let [value (or (some #(when (= response (:label %)) (or (:value %) (:label %))) options) response)]
     (if multi-select? [value] value)))
 
-(defn- mark-sent! [{:keys [store] :as bridge} event-id message-id]
-  (store/kv-put! store (str "t3msg:" message-id) event-id)
-  (broadcast! bridge (dots/read-receipt event-id) nil))
+(defn- send-message!
+  "Send phone event `event` to T3 as a message with `text` and `files`, under the event's id."
+  [{:keys [store t3 config] :as bridge} chat {:keys [id]} text files]
+  (store/kv-put! store (str "msg:" id) id)
+  (t3/send-message! t3 (thread-of config chat) {:id id :text text :files files})
+  (broadcast! bridge (dots/read-receipt id) nil))
 
-(defn- send-text! [{:keys [t3 config] :as bridge} chat event]
-  (let [{:keys [message-id]} (t3/send-text! t3 (get-in config [:chats chat :thread-id]) (:text event) (:id event))]
-    (mark-sent! bridge (:id event) message-id)))
+(defn- send-text! [bridge chat event]
+  (send-message! bridge chat event (:text event) []))
 
-(defn- send-file! [{:keys [store t3 config] :as bridge} chat event]
-  (let [voice? (= "voice" (:kind event))
-        file {:name (if voice? (str "voice-note-" (subs (:id event) 0 8) (suffix-of (:audio event))) (:name event))
-              :mime (:mime event)
-              :bytes (store/read-blob store (dots/blob-name event))}
-        {:keys [message-id]} (t3/send-files! t3 (get-in config [:chats chat :thread-id]) (:text event) [file])]
-    (mark-sent! bridge (:id event) message-id)))
+(defn- send-file! [{:keys [store] :as bridge} chat event]
+  (let [voice? (= "voice" (:kind event))]
+    (send-message! bridge chat event (:text event)
+                   [{:name (if voice? (str "voice-note-" (subs (:id event) 0 8) (suffix-of (:audio event))) (:name event))
+                     :mime (:mime event)
+                     :bytes (store/read-blob store (dots/blob-name event))}])))
 
 (defn- answer!
   "Record the phone's answer to question card `clarify-id`. Send the request's
@@ -194,30 +190,27 @@
                 (send-text! bridge chat typed-event)
                 (notice! bridge chat (str "T3 did not take the answer: " (ex-message e)))))))))))
 
-(defn- perform! [{:keys [t3 config] :as bridge} chat [op & args]]
+(defn- perform! [{:keys [t3 config running] :as bridge} chat [op & args]]
   (try
     (case op
       :send-text (send-text! bridge chat (first args))
       :send-file (send-file! bridge chat (first args))
       :answer (apply answer! bridge chat args)
-      :stop (t3/interrupt! t3 (get-in config [:chats chat :thread-id])))
+      :stop (t3/stop! t3 (thread-of config chat))
+      :t3-events (apply import-events! bridge chat args))
     (catch clojure.lang.ExceptionInfo e
-      (notice! bridge chat (str "T3 refused " (name op) ": " (ex-message e))))))
+      (if @running
+        (notice! bridge chat (str "T3 refused " (name op) ": " (ex-message e)))
+        (log chat "Stopped before" (name op) "finished:" (ex-message e))))))
 
-(defn- run-worker! [{:keys [queues running config] :as bridge} chat]
-  (let [^LinkedBlockingQueue queue (get queues chat)
-        last-error (atom nil)]
+(defn- run-worker! [{:keys [queues running] :as bridge} chat]
+  (let [^LinkedBlockingQueue queue (get queues chat)]
     (while @running
       (try
-        (when-let [command (.poll queue (:poll-ms config) TimeUnit/MILLISECONDS)]
+        (when-let [command (.poll queue 250 TimeUnit/MILLISECONDS)]
           (perform! bridge chat command))
-        (when @running
-          (sync-chat! bridge chat)
-          (reset! last-error nil))
         (catch Exception e
-          (when (not= (ex-message e) @last-error)
-            (reset! last-error (ex-message e))
-            (log chat "T3 sync failed:" (ex-message e))))))))
+          (log chat "Worker failed:" (ex-message e)))))))
 
 (defn- enqueue! [{:keys [queues]} chat command]
   (.put ^LinkedBlockingQueue (get queues chat) command))
@@ -350,14 +343,23 @@
   [config]
   (let [token (str/trim (slurp (:phone-token-file config)))
         _ (when (str/blank? token) (throw (ex-info "The phone token file is empty" {})))
+        store (store/open! (:state-dir config))
         bridge {:config config
-                :store (store/open! (:state-dir config))
+                :store store
                 :t3 (t3/client {:url (get-in config [:t3 :url]) :bin (get-in config [:t3 :bin])
-                                :ttl (get-in config [:t3 :token-ttl])})
+                                :ttl (get-in config [:t3 :token-ttl]) :log log})
                 :clients (atom #{})
                 :activities (atom {})
                 :running (atom true)
                 :queues (into {} (map (fn [chat] [chat (LinkedBlockingQueue.)])) (keys (:chats config)))}
+        _ (doseq [[chat {:keys [thread-id]}] (:chats config)]
+            (t3/subscribe! (:t3 bridge) thread-id (store/kv store (str "cursor:" thread-id))
+                           #(enqueue! bridge chat [:t3-events %1 %2])))
+        _ (try (t3/start! (:t3 bridge))
+               (catch Exception e
+                 (t3/close! (:t3 bridge))
+                 (store/close! store)
+                 (throw e)))
         stop-phone (http/run-server (dots/handler {:token token
                                                    :on-open #(swap! (:clients bridge) conj %)
                                                    :on-close #(swap! (:clients bridge) disj %)
@@ -373,12 +375,12 @@
     (assoc bridge :stop-servers [stop-phone stop-agent] :workers workers)))
 
 (defn stop!
-  "Stop `bridge`: close the servers, finish the workers, revoke its T3 sessions."
+  "Stop `bridge`: close the servers and the T3 connection, finish the workers, revoke its T3 sessions."
   [{:keys [running stop-servers workers t3 store]}]
   (reset! running false)
   (doseq [stop stop-servers] (stop :timeout 1000))
-  (doseq [worker workers] (deref worker 10000 nil))
   (t3/close! t3)
+  (doseq [worker workers] (deref worker 10000 nil))
   (store/close! store))
 
 (defn -main

@@ -1,7 +1,7 @@
 #_{:clj-kondo/ignore [:namespace-name-mismatch]}
 (ns t3-dots-bridge.bridge-test
   "The bridge as the phone and a T3 agent see it: a real WebSocket client on
-  one side, a fake T3 MCP server and a fake `t3` CLI on the other."
+  one side, a fake T3 WebSocket RPC server and a fake `t3` CLI on the other."
   (:require [babashka.fs :as fs]
             [babashka.http-client :as http-client]
             [babashka.http-client.websocket :as ws]
@@ -20,80 +20,123 @@
 (defn- b64 [^bytes bs] (.encodeToString (Base64/getEncoder) bs))
 (defn- unb64 [s] (.decode (Base64/getDecoder) (str s)))
 
-;; Fake T3: one thread, an MCP endpoint, upload URLs, and a fake CLI.
+;; Fake T3: one thread behind the WebSocket RPC, upload URLs, and a fake CLI.
 
 (def thread-id "mcp:test-thread")
 
 (defn- fake-t3-state []
-  (atom {:items [] :running false :requests {} :uploads {} :sends [] :attachment-sends []
-         :answers [] :interrupts 0 :rejected #{} :tokens-seen #{}}))
+  (atom {:events [] :sequence 100 :channels {} :uploads {} :sends [] :attachment-sends [] :dispatched #{}
+         :answers [] :stops 0 :rejected #{} :tokens-seen #{} :subscriptions [] :down? false
+         :refuse-protocol? false}))
 
-(defn- add-item! [state item]
-  (swap! state (fn [s] (update s :items conj (assoc item :position (* 2 (count (:items s))))))))
+(def ^:private fake-lock (Object.))
+
+(defn- frame! [ch message] (http/send! ch (json/generate-string message)))
+
+(defn- emit!
+  "Append a T3 domain event and stream it to every subscribed channel."
+  [state type payload]
+  (locking fake-lock
+    (let [{:keys [sequence channels]} (swap! state update :sequence inc)
+          item {:kind "event" :sequence sequence
+                :event {:id (str "event-" sequence) :threadId thread-id :type type :payload payload
+                        :occurredAt "2026-12-13T00:00:00.000Z"}}]
+      (swap! state update :events conj item)
+      (doseq [[ch request-id] channels]
+        (frame! ch {:_tag "Chunk" :requestId request-id :values [item]})))))
+
+(defn- projection
+  "Fold the event log into the parts of a thread projection the bridge reads."
+  [events]
+  (let [upsert (fn [records record] (if-let [i (first (keep-indexed #(when (= (:id record) (:id %2)) %1) records))]
+                                      (assoc records i record)
+                                      (conj records record)))
+        key-of {"message.updated" :messages "run.created" :runs "run.updated" :runs
+                "runtime-request.updated" :runtimeRequests "turn-item.updated" :turnItems}]
+    (reduce (fn [p {{:keys [type payload]} :event}]
+              (if-let [k (key-of type)] (update p k upsert payload) p))
+            {:thread {:id thread-id} :messages [] :runs [] :runtimeRequests [] :turnItems []}
+            events)))
 
 (defn agent-says! [state text]
-  (add-item! state {:itemId (str "item-" (random-uuid)) :messageId (str "msg-" (random-uuid)) :runId "run-x"
-                    :type "assistant_message" :status "completed" :text text}))
+  (emit! state "message.updated" {:id (str "msg-" (random-uuid)) :role "assistant" :runId "run-x"
+                                  :text text :streaming false :attachments []}))
 
 (defn user-types-in-t3! [state text]
-  (add-item! state {:itemId (str "item-" (random-uuid)) :messageId (str "msg-" (random-uuid)) :runId (str "run-" (random-uuid))
-                    :type "user_message" :status "completed" :text text}))
+  (emit! state "message.updated" {:id (str "msg-" (random-uuid)) :role "user" :runId (str "run-" (random-uuid))
+                                  :text text :streaming false :attachments []}))
 
-(defn- tool-result [value]
-  {:content [{:type "text" :text (json/generate-string value)}] :structuredContent value})
+(defn- run-is! [state status]
+  (emit! state "run.updated" {:id "run-live" :status status :userMessageId "msg-live"}))
 
-(defn- call-tool [state tool args]
-  (case tool
-    "t3_thread_send"
-    (let [message-id (str "message:mcp:client:thread-send:" (:clientRequestId args))
-          run-id (str "run-" (random-uuid))]
-      (when-not (some #(= message-id (:messageId %)) (:items @state))
-        (swap! state update :sends conj (:message args))
-        (add-item! state {:itemId (str "item-" (random-uuid)) :messageId message-id :runId run-id
-                          :type "user_message" :status "completed" :text (:message args)})
-        (add-item! state {:itemId (str "item-" (random-uuid)) :messageId (str "msg-" (random-uuid)) :runId run-id
-                          :type "assistant_message" :status "completed" :text (str "echo: " (:message args))}))
-      (tool-result {:threadId thread-id :messageId message-id :runId run-id :status "running"}))
+(defn- ask! [state request-id questions]
+  (emit! state "turn-item.updated" {:id (str "item-" request-id) :type "user_input_request"
+                                    :requestId request-id :questions questions})
+  (emit! state "runtime-request.updated" {:id request-id :kind "user_input" :status "pending"}))
 
-    "t3_attachment_prepare_upload"
-    (let [id (str "pending-" (random-uuid))]
-      (swap! state assoc-in [:uploads id] {:upload (:upload args)})
-      (tool-result {:attachmentId id :relativeUrl (str "/api/attachments/upload/" id) :expiresAt 0}))
+(defn- dispatch-command [state {:keys [type messageId text attachments requestId] :as command}]
+  (case type
+    "message.dispatch"
+    (when-not (contains? (:dispatched @state) messageId)
+      (let [run-id (str "run-" (random-uuid))
+            files (mapv #(assoc % :bytes (get-in @state [:uploads (:id %) :bytes])) attachments)]
+        (swap! state update :dispatched conj messageId)
+        (if (seq files)
+          (swap! state update :attachment-sends conj {:message text :files files})
+          (swap! state update :sends conj text))
+        (emit! state "run.created" {:id run-id :status "running" :userMessageId messageId})
+        (emit! state "message.updated" {:id messageId :role "user" :runId run-id :text text :streaming false
+                                        :attachments attachments})
+        (emit! state "message.updated" {:id (str "msg-" (random-uuid)) :role "assistant" :runId run-id
+                                        :text (if (seq files) (str "got " (count files) " attachment(s)") (str "echo: " text))
+                                        :streaming false :attachments []})
+        (emit! state "run.updated" {:id run-id :status "completed" :userMessageId messageId})))
 
-    "t3_thread_send_attachments"
-    (let [message-id (str "cmd-" (random-uuid))
-          files (mapv (fn [{:keys [id] :as a}] (assoc a :bytes (get-in @state [:uploads id :bytes]))) (:attachments args))]
-      (swap! state update :attachment-sends conj {:message (:message args) :files files})
-      (add-item! state {:itemId (str "item-" (random-uuid)) :messageId message-id :runId "run-a"
-                        :type "user_message" :status "completed" :text (or (:message args) "")})
-      (agent-says! state (str "got " (count files) " attachment(s)"))
-      (tool-result {:threadId thread-id :messageId message-id :runId "run-a" :status "running"}))
+    "runtime-request.respond"
+    (if (some #(and (= requestId (:id %)) (= "pending" (:status %))) (:runtimeRequests (projection (:events @state))))
+      (do (swap! state update :answers conj (:answers command))
+          (emit! state "runtime-request.updated" {:id requestId :kind "user_input" :status "resolved"}))
+      (throw (ex-info (str "Runtime request " requestId " was not found.") {})))
 
-    "t3_thread_read"
-    (let [{:keys [items running requests]} @state
-          after (filterv #(> (:position %) (:afterPosition args -1)) items)
-          page (vec (take (:limit args 100) after))]
-      (tool-result {:thread {:threadId thread-id :activeRunId (when running "run-live")
-                             :pendingRequestCount (count requests)}
-                    :items (mapv #(assoc % :textTruncated false) page)
-                    :nextPosition (:position (peek page))
-                    :hasMore (< (count page) (count after))}))
+    "thread.stop"
+    (swap! state update :stops inc))
+  {:sequence (:sequence @state)})
 
-    "t3_pending_request"
-    (case (:action args)
-      "list" (tool-result {:requestIds (vec (keys (:requests @state)))})
-      "read" (tool-result {:requestId (:requestId args) :questions (get-in @state [:requests (:requestId args)])})
-      "respond" (if (contains? (:requests @state) (:requestId args))
-                  (do (swap! state #(-> % (update :requests dissoc (:requestId args))
-                                        (update :answers conj (:answers args))))
-                      (tool-result {:sequence 1}))
-                  {:isError true :content [{:type "text" :text "No pending request"}]}))
+(defn- rpc-request [state ch {:keys [id tag payload]}]
+  (let [exit (fn [value] {:_tag "Exit" :requestId id :exit {:_tag "Success" :value value}})]
+    (try
+      (case tag
+        "orchestration.subscribeThread"
+        (locking fake-lock
+          (swap! state update :subscriptions conj payload)
+          (let [{:keys [events]} @state
+                after (:afterSequence payload)]
+            (frame! ch {:_tag "Chunk" :requestId id
+                        :values (if after
+                                  (filterv #(> (:sequence %) after) events)
+                                  [{:kind "snapshot" :snapshotSequence (:sequence @state) :projection (projection events)}])})
+            (swap! state assoc-in [:channels ch] id)))
 
-    "t3_thread_interrupt"
-    (do (swap! state update :interrupts inc) (tool-result {}))))
+        "orchestration.getThreadProjection"
+        (frame! ch (exit (projection (:events @state))))
+
+        "orchestration.dispatchCommand"
+        (frame! ch (exit (dispatch-command state payload)))
+
+        "attachments.createUploadUrl"
+        (let [upload-id (str "pending-" (random-uuid))]
+          (swap! state assoc-in [:uploads upload-id] {:upload payload})
+          (frame! ch (exit {:attachmentId upload-id :relativeUrl (str "/api/attachments/upload/" upload-id)
+                            :expiresAt 0}))))
+      (catch clojure.lang.ExceptionInfo e
+        (frame! ch {:_tag "Exit" :requestId id
+                    :exit {:_tag "Failure" :cause [{:_tag "Fail" :error {:message (ex-message e)}}]}})))))
+
+(defn- drop-sockets! [state]
+  (doseq [ch (keys (:channels @state))] (http/close ch)))
 
 (defn- fake-t3-handler [state]
-  (fn [{:keys [uri headers body]}]
+  (fn [{:keys [uri headers body query-string] :as request}]
     (let [token (some-> (get headers "authorization") (str/replace #"^Bearer " ""))]
       (cond
         (str/starts-with? uri "/api/attachments/upload/")
@@ -101,21 +144,19 @@
           (swap! state assoc-in [:uploads id :bytes] (.readAllBytes ^java.io.InputStream body))
           {:status 204})
 
-        (or (nil? token) (contains? (:rejected @state) token))
-        {:status 401 :body "unauthorized"}
+        (not= "/ws" uri) {:status 404}
+        (:down? @state) {:status 503}
+        (or (:refuse-protocol? @state) (not= "orchestrationProtocol=2" query-string)) {:status 426}
+        (or (nil? token) (contains? (:rejected @state) token)) {:status 401 :body "unauthorized"}
 
         :else
-        (let [{:keys [id method params]} (json/parse-string (slurp body) true)]
-          (swap! state update :tokens-seen conj token)
-          (case method
-            "initialize" {:status 200 :headers {"content-type" "application/json" "mcp-session-id" "session-1"}
-                          :body (json/generate-string {:jsonrpc "2.0" :id id :result {:protocolVersion "2025-06-18"}})}
-            "notifications/initialized" {:status 202}
-            "tools/call" {:status 200 :headers {"content-type" "text/event-stream"}
-                          :body (str "event: message\ndata: "
-                                     (json/generate-string {:jsonrpc "2.0" :id id
-                                                            :result (call-tool state (:name params) (:arguments params))})
-                                     "\n\n")}))))))
+        (do (swap! state update :tokens-seen conj token)
+            (http/as-channel request
+                             {:on-receive (fn [ch raw]
+                                            (let [message (json/parse-string raw true)]
+                                              (when (= "Request" (:_tag message))
+                                                (rpc-request state ch message))))
+                              :on-close (fn [ch _] (swap! state update :channels dissoc ch))}))))))
 
 (defn- fake-cli! [dir]
   (let [path (str (fs/path dir "t3"))
@@ -140,7 +181,6 @@
    :agent-name "T3 test"
    :agent-mcp {:port agent-port}
    :t3 {:url (str "http://127.0.0.1:" t3-port) :bin cli}
-   :poll-ms 50
    :chats {"owner" {:thread-id thread-id}}})
 
 (defn- with-env [f]
@@ -339,10 +379,10 @@
 (deftest t3-questions-become-cards-and-answers-go-back
   (let [phone (connect!)]
     (hello! phone 0)
-    (swap! (:state *env*) assoc-in [:requests "req-1"]
-           [{:id "color" :header "Color" :question "Which color?"
-             :options [{:label "Red" :description "" :value "red"} {:label "Blue" :description ""}]}
-            {:id "name" :header "" :question "What name?" :options []}])
+    (ask! (:state *env*) "req-1"
+          [{:id "color" :header "Color" :question "Which color?"
+            :options [{:label "Red" :description "" :value "red"} {:label "Blue" :description ""}]}
+           {:id "name" :header "" :question "What name?" :options []}])
     (let [cards [(await-frame phone (typed "clarify")) (await-frame phone (typed "clarify"))]
           by-question (into {} (map (juxt :question identity)) cards)]
       (is (= ["Red" "Blue"] (:choices (by-question "Color: Which color?"))))
@@ -379,12 +419,12 @@
 (deftest stop-interrupts-and-activity-follows-the-run
   (let [phone (connect!)]
     (hello! phone 0)
-    (swap! (:state *env*) assoc :running true)
+    (run-is! (:state *env*) "running")
     (is (= "thinking" (:state (await-frame phone (typed "activity")))))
     (send-frame! phone {:type "stop" :chat "owner"})
     (Thread/sleep 300)
-    (is (= 1 (:interrupts (t3-state))))
-    (swap! (:state *env*) assoc :running false)
+    (is (= 1 (:stops (t3-state))))
+    (run-is! (:state *env*) "completed")
     (is (= "idle" (:state (await-frame phone (typed "activity")))))
     (close! phone)))
 
@@ -403,6 +443,7 @@
     (send-frame! phone {:type "message" :client_id "c1" :text "one"})
     (await-frame phone (message-with "echo: one"))
     (swap! (:state *env*) update :rejected into (:tokens-seen (t3-state)))
+    (drop-sockets! (:state *env*))
     (send-frame! phone {:type "message" :client_id "c2" :text "two"})
     (is (some? (await-frame phone (message-with "echo: two"))))
     (close! phone)))

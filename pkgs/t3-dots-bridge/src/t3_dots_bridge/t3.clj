@@ -1,226 +1,391 @@
 (ns t3-dots-bridge.t3
   "Everything the bridge knows about T3 Code.
 
-  The bridge reaches T3 through its MCP endpoint (Streamable HTTP, `POST /mcp`)
-  with a bearer it mints itself with the `t3` CLI. It mints one at the first
-  call and again when T3 answers 401. Results come back as plain maps with
-  kebab-case keys; callers never see T3's wire shapes."
+  The bridge speaks T3's WebSocket RPC, the protocol T3's own apps use, at
+  `/ws?orchestrationProtocol=2`, with a bearer it mints with the `t3` CLI. One
+  socket carries every request and every thread subscription. When the socket
+  drops, the client reconnects with backoff and resumes each subscription
+  after the last event it saw. Callers get plain maps in the bridge's terms and
+  never see T3's wire shapes.
+
+  Tested against T3 v0.1.15-nightly.20261206.5812."
   (:require [babashka.http-client :as http]
+            [babashka.http-client.websocket :as ws]
             [babashka.process :as process]
             [cheshire.core :as json]
             [clojure.string :as str]))
 
-(def protocol-version "2025-06-18")
+(def protocol-version 2)
+(def tested-version "v0.1.15-nightly.20261206.5812")
 
 (def image-mime-types #{"image/gif" "image/jpeg" "image/png" "image/webp"})
 (def max-image-bytes (* 10 1024 1024))
 (def max-file-bytes (* 50 1024 1024))
 
+(def request-timeout-ms 60000)
+(def ping-interval-ms 15000)
+(def silence-limit-ms 45000)
+(def max-backoff-ms 30000)
+
+(defn- now [] (System/currentTimeMillis))
+
 (defn client
   "Return a T3 client for `url`, the T3 base URL, minting tokens with the `bin` CLI.
 
   `ttl` is the token lifetime in `t3` syntax, such as `\"24h\"`; `label` names
-  the minted sessions in `t3 auth session list`."
-  [{:keys [url bin ttl label]}]
-  {:url (str/replace url #"/+$" "")
-   :bin bin
-   :ttl (or ttl "24h")
-   :label (or label "t3-dots-bridge")
-   :state (atom {:token nil :session-id nil :mcp-session nil :sessions []})
-   :ids (atom 0)})
+  the minted sessions in `t3 auth session list`; `log` takes log line parts.
+  Register subscriptions with [[subscribe!]], then call [[start!]]."
+  [{:keys [url bin ttl label log]}]
+  (let [base (str/replace url #"/+$" "")]
+    {:url base
+     :ws-url (str (str/replace base #"^http" "ws") "/ws?orchestrationProtocol=" protocol-version)
+     :bin bin
+     :ttl (or ttl "24h")
+     :label (or label "t3-dots-bridge")
+     :log (or log (fn [& _]))
+     :send-lock (Object.)
+     :ids (atom 0)
+     :state (atom {:running true :token nil :sessions [] :socket nil :pending {} :streams {} :subs {}
+                   :fatal nil :heard 0})}))
+
+;; Tokens
 
 (defn- mint! [{:keys [bin ttl label state]}]
   (let [{:keys [out]} (process/shell {:out :string :err :string}
                                      bin "auth" "session" "issue"
-                                     "--subject" "mcp-client"
                                      "--scope" "orchestration:read" "--scope" "orchestration:operate"
                                      "--ttl" ttl "--label" label "--json")
         {:keys [token sessionId]} (json/parse-string out true)]
     (when (str/blank? token)
       (throw (ex-info "t3 auth session issue printed no token" {})))
-    (swap! state #(-> % (assoc :token token :session-id sessionId :mcp-session nil)
-                      (update :sessions conj sessionId)))))
+    (swap! state #(-> % (assoc :token token) (update :sessions conj sessionId)))))
+
+;; Thread model: the little T3 state the bridge needs to describe a thread.
+
+(def ^:private active-run-statuses #{"preparing" "starting" "running" "waiting"})
+
+(def empty-model {:runs {} :requests {} :questions {}})
+
+(defn- question [{:keys [id header question options multiSelect required]}]
+  {:id id
+   :question (if (str/blank? header) question (str header ": " question))
+   :options (mapv #(select-keys % [:label :value]) options)
+   :multi-select? (boolean multiSelect)
+   :required? (not= false required)})
+
+(defn- message-event
+  "Return the bridge event for a finished conversation message, or nil."
+  [{:keys [id role text streaming runId]}]
+  (when (and (not streaming) (#{"user" "assistant"} role))
+    {:kind :message :id id :role (if (= "user" role) :user :agent) :text (or text "") :turn runId}))
+
+(defn- apply-run [model {:keys [id status]}] (assoc-in model [:runs id] status))
+
+(defn- apply-request [model {:keys [id kind status]}]
+  (if (= "user_input" kind) (assoc-in model [:requests id] status) model))
+
+(defn- apply-turn-item [model {:keys [type requestId questions]}]
+  (if (= "user_input_request" type) (assoc-in model [:questions requestId] questions) model))
+
+(defn- projection-model [{:keys [runs runtimeRequests turnItems]}]
+  (as-> empty-model m
+    (reduce apply-run m runs)
+    (reduce apply-request m runtimeRequests)
+    (reduce apply-turn-item m turnItems)))
+
+(defn- apply-event [model {:keys [type payload]}]
+  (case type
+    ("run.created" "run.updated") (apply-run model payload)
+    "runtime-request.updated" (apply-request model payload)
+    "turn-item.updated" (apply-turn-item model payload)
+    model))
+
+(defn- pending-questions [{:keys [requests questions]}]
+  (for [[id status] requests
+        :when (and (= "pending" status) (seq (get questions id)))]
+    {:kind :question :id id :questions (mapv question (get questions id))}))
+
+(defn- status-events
+  "Return the activity event and the pending question events of `model`."
+  [model]
+  (let [asking (pending-questions model)]
+    (cons {:kind :activity
+           :busy? (boolean (and (empty? asking) (some active-run-statuses (vals (:runs model)))))}
+          asking)))
+
+(defn- apply-stream-item
+  "Fold one subscription item into `acc` (`:model`, `:cursor`, `:events`)."
+  [{:keys [cursor] :as acc} {:keys [kind sequence event snapshotSequence projection]}]
+  (case kind
+    "snapshot" {:model (projection-model projection)
+                :cursor snapshotSequence
+                :events (into (:events acc) (keep message-event) (:messages projection))}
+    "event" (if (and cursor (<= sequence cursor))
+              acc
+              (cond-> (-> acc (update :model apply-event event) (assoc :cursor sequence))
+                (= "message.updated" (:type event))
+                (update :events into (keep message-event) [(:payload event)])))
+    "unknown-event" (assoc acc :cursor (max (or cursor 0) sequence))
+    acc))
+
+;; Socket and RPC framing (Effect RPC, JSON)
+
+(defn- send-json!
+  "Send `message` on `socket`. Return false when the socket is gone."
+  [{:keys [send-lock]} socket message]
+  (try (locking send-lock @(ws/send! socket (json/generate-string message)) true)
+       (catch Exception _ false)))
+
+(defn- failure-message [cause]
+  (or (some (fn [{:keys [error defect]}]
+              (or (:message error) (when (string? defect) defect) (some-> defect :message)))
+            (if (sequential? cause) cause [cause]))
+      "T3 failed the request"))
+
+(defn- exit-result [{:keys [exit]}]
+  (if (= "Success" (:_tag exit))
+    {:value (:value exit)}
+    {:failure (failure-message (:cause exit))}))
+
+(defn- rpc!
+  "Call T3 RPC `method` with `payload`. Return its value.
+
+  Wait for the socket when it is down, and send the request again when the
+  socket drops before the answer; T3 commands carry ids, so a repeat is
+  harmless. Throw ex-info when T3 fails the request or stays unreachable."
+  [{:keys [state ids] :as c} method payload]
+  (let [deadline (+ (now) request-timeout-ms)]
+    (loop []
+      (let [{:keys [socket fatal]} @state
+            left (- deadline (now))]
+        (cond
+          fatal (throw (ex-info fatal {}))
+          (not (:running @state)) (throw (ex-info (str method ": the T3 client is closed") {}))
+          (neg? left) (throw (ex-info (str method ": T3 is not reachable") {}))
+          (nil? socket) (do (Thread/sleep 200) (recur))
+          :else
+          (let [id (str (swap! ids inc))
+                reply (promise)
+                _ (swap! state assoc-in [:pending id] reply)
+                sent? (send-json! c socket {:_tag "Request" :id id :tag method :payload payload :headers []})
+                result (if sent? (deref reply (max 1 left) ::timeout) ::lost)]
+            (swap! state update :pending dissoc id)
+            (cond
+              (= ::lost result) (do (Thread/sleep 200) (recur))
+              (= ::timeout result) (throw (ex-info (str method ": T3 did not answer") {}))
+              (contains? result :failure) (throw (ex-info (str method ": " (:failure result)) {}))
+              :else (:value result))))))))
+
+(defn- hang-up!
+  "Drop the current socket, if any; the connection loop then reconnects or ends."
+  [{:keys [state]}]
+  (let [{:keys [socket closed]} @state]
+    (some-> closed (deliver true))
+    (when socket (try (ws/abort! socket) (catch Exception _ nil)))))
+
+(defn- deliver-chunk! [{:keys [state]} thread-id values]
+  (let [{:keys [model cursor on-events]} (get-in @state [:subs thread-id])
+        {:keys [model cursor events]} (reduce apply-stream-item
+                                              {:model (or model empty-model) :cursor cursor :events []}
+                                              values)]
+    (swap! state update-in [:subs thread-id] assoc :model model :cursor cursor)
+    (on-events (into events (status-events model)) cursor)))
+
+(defn- on-message [{:keys [state log] :as c} socket raw]
+  (swap! state assoc :heard (now))
+  (try
+    (doseq [{:keys [requestId] :as m} (let [x (json/parse-string raw true)] (if (sequential? x) x [x]))]
+      (case (:_tag m)
+        "Chunk" (when-let [thread-id (get-in @state [:streams requestId])]
+                  (deliver-chunk! c thread-id (:values m))
+                  (send-json! c socket {:_tag "Ack" :requestId requestId}))
+        "Exit" (if-let [reply (get-in @state [:pending requestId])]
+                 (deliver reply (exit-result m))
+                 (when-let [thread-id (get-in @state [:streams requestId])]
+                   (log "T3 ended the subscription of" thread-id (str (exit-result m)) "; reconnecting")
+                   (hang-up! c)))
+        "Ping" (send-json! c socket {:_tag "Pong"})
+        "Defect" (log "T3 RPC defect:" (str (:defect m)))
+        nil))
+    (catch Exception e
+      (log "T3 message handling failed:" (ex-message e))
+      (hang-up! c))))
+
+(defn- handshake-status
+  "Return the HTTP status that refused a WebSocket handshake failure `e`, or nil."
+  [e]
+  (some #(some->> (ex-message %) (re-find #"status code (\d+)") second parse-long)
+        (take-while some? (iterate ex-cause e))))
+
+(defn- open-socket!
+  "Open the T3 socket. Return `{:socket :closed}`; `closed` is delivered when it closes.
+  Throw ex-info with `:status` when T3 refuses the handshake."
+  [{:keys [ws-url state] :as c}]
+  (let [closed (promise)
+        buffer (StringBuilder.)
+        socket (try
+                 (ws/websocket {:uri ws-url
+                                :headers {"Authorization" (str "Bearer " (:token @state))}
+                                :on-message (fn [socket data last?]
+                                              (.append buffer (str data))
+                                              (when last?
+                                                (let [raw (str buffer)]
+                                                  (.setLength buffer 0)
+                                                  (on-message c socket raw))))
+                                :on-close (fn [_ _ _] (deliver closed true))
+                                :on-error (fn [_ _] (deliver closed true))})
+                 (catch Exception e
+                   (throw (ex-info (str "T3 refused the connection: " (ex-message e))
+                                   {:status (handshake-status e)} e))))]
+    {:socket socket :closed closed}))
+
+(defn- subscribe-thread! [{:keys [state ids] :as c} socket thread-id]
+  (let [{:keys [model cursor]} (get-in @state [:subs thread-id])]
+    ;; A resume replays only events, so a new process first learns the thread's runs and questions.
+    (when (and cursor (nil? model))
+      (let [model (projection-model (rpc! c "orchestration.getThreadProjection" {:threadId thread-id}))]
+        (swap! state assoc-in [:subs thread-id :model] model)
+        ((get-in @state [:subs thread-id :on-events]) (vec (status-events model)) cursor)))
+    (let [id (str (swap! ids inc))]
+      (swap! state assoc-in [:streams id] thread-id)
+      (send-json! c socket {:_tag "Request" :id id :tag "orchestration.subscribeThread"
+                            :payload (cond-> {:threadId thread-id} cursor (assoc :afterSequence cursor))
+                            :headers []}))))
+
+(defn- connection!
+  "Hold one socket to T3 until it drops. Mint a token first when there is none.
+  Call `on-open` once the subscriptions are sent."
+  [{:keys [state] :as c} on-open]
+  (when-not (:token @state) (mint! c))
+  (let [{:keys [socket closed]} (open-socket! c)]
+    (swap! state assoc :socket socket :closed closed :heard (now) :streams {})
+    (try
+      (doseq [thread-id (keys (:subs @state))]
+        (subscribe-thread! c socket thread-id))
+      (on-open)
+      (loop []
+        (when (and (:running @state) (= ::tick (deref closed ping-interval-ms ::tick)))
+          (if (> (- (now) (:heard @state)) silence-limit-ms)
+            (hang-up! c)
+            (do (send-json! c socket {:_tag "Ping"}) (recur)))))
+      (finally
+        (let [{:keys [pending]} (swap! state assoc :socket nil :closed nil :streams {})]
+          (doseq [[_ reply] pending] (deliver reply ::lost)))
+        (try (ws/abort! socket) (catch Exception _ nil))))))
+
+(defn- protocol-refused-message []
+  (str "T3 refused orchestration protocol " protocol-version " (HTTP 426): this T3 server's version "
+       "does not match the bridge, which was built for T3 " tested-version ". Update the bridge."))
+
+(defn- supervise!
+  "Keep a socket to T3 open while the client runs. Deliver the first attempt's
+  outcome to `first-attempt`: `:connected` or the exception."
+  [{:keys [state log] :as c} first-attempt]
+  (loop [backoff 500]
+    (when (:running @state)
+      (let [outcome (try (connection! c #(deliver first-attempt :connected)) :connected
+                         (catch Exception e e))
+            status (:status (ex-data outcome))]
+        (deliver first-attempt outcome)
+        (cond
+          (not (:running @state)) nil
+          (= :connected outcome) (do (log "T3 connection closed; reconnecting") (Thread/sleep 500) (recur 500))
+          (= 426 status) (let [message (protocol-refused-message)]
+                           (log message)
+                           (swap! state assoc :fatal message)
+                           (doseq [{:keys [on-events]} (vals (:subs @state))]
+                             (on-events [{:kind :failed :message message}] nil)))
+          (= 401 status) (do (swap! state assoc :token nil) (Thread/sleep backoff) (recur (min max-backoff-ms (* 2 backoff))))
+          :else (do (log "T3 connection failed:" (ex-message outcome))
+                    (Thread/sleep backoff)
+                    (recur (min max-backoff-ms (* 2 backoff)))))))))
+
+;; Public API
+
+(defn subscribe!
+  "Follow thread `thread-id` from `cursor`, a value [[subscribe!]] handed out
+  before, or nil to start from the thread's beginning. Call before [[start!]].
+
+  `on-events` gets `[events cursor]` for each batch, in order, on the client's
+  socket thread. Persist `cursor` once the events are handled. Events:
+
+  | Event | Meaning |
+  |-------|---------|
+  | `{:kind :message :id :role :text :turn}` | A finished message; `:role` is `:user` or `:agent`; `:turn` is shared by a user message and the agent messages that answer it. The same message can come again. |
+  | `{:kind :activity :busy?}` | The agent works (or not); sent after every batch. |
+  | `{:kind :question :id :questions}` | A pending question request; each question has `:id`, `:question`, `:options` (`:label`, `:value`), `:multi-select?` and `:required?`. Sent after every batch while pending. |
+  | `{:kind :failed :message}` | The client gave up on T3 for good; `cursor` is nil. |"
+  [{:keys [state]} thread-id cursor on-events]
+  (swap! state assoc-in [:subs thread-id] {:cursor cursor :model nil :on-events on-events}))
+
+(defn start!
+  "Connect to T3 in the background and keep reconnecting. Return `c`.
+
+  Throw ex-info when T3 refuses the bridge's protocol version, which no retry fixes."
+  [{:keys [state] :as c}]
+  (let [first-attempt (promise)]
+    (swap! state assoc :supervisor (future (supervise! c first-attempt)))
+    (when (= 426 (:status (ex-data (deref first-attempt 30000 nil))))
+      (throw (ex-info (protocol-refused-message) {})))
+    c))
 
 (defn close!
-  "Revoke every T3 session this client minted. Failures are ignored."
-  [{:keys [bin state]}]
-  (doseq [id (:sessions @state) :when id]
-    ;; No shutdown hook: this runs inside the bridge's own shutdown hook.
-    (try (process/shell {:out :string :err :string :continue true :shutdown nil} bin "auth" "session" "revoke" id)
-         (catch Exception _ nil)))
-  (swap! state assoc :sessions [] :token nil :mcp-session nil))
+  "Disconnect and revoke every T3 session this client minted. Failures are ignored."
+  [{:keys [bin state] :as c}]
+  (let [{:keys [sessions supervisor]} (swap! state assoc :running false)]
+    (hang-up! c)
+    (some-> supervisor (deref 5000 nil))
+    (doseq [id sessions :when id]
+      ;; No shutdown hook: this runs inside the bridge's own shutdown hook.
+      (try (process/shell {:out :string :err :string :continue true :shutdown nil} bin "auth" "session" "revoke" id)
+           (catch Exception _ nil)))
+    (swap! state assoc :sessions [] :token nil)))
 
-(defn- rpc-message
-  "Return the JSON-RPC message with `id` from an MCP response, plain JSON or SSE."
-  [{:keys [headers body]} id]
-  (if (str/includes? (str (get headers "content-type")) "text/event-stream")
-    (->> (str/split-lines body)
-         (keep #(when (str/starts-with? % "data:") (json/parse-string (subs % 5) true)))
-         (filter #(= id (:id %)))
-         last)
-    (json/parse-string body true)))
+(defn- dispatch! [c command]
+  (rpc! c "orchestration.dispatchCommand" command))
 
-(defn- post [{:keys [url state]} message]
-  (let [{:keys [token mcp-session]} @state]
-    (http/post (str url "/mcp")
-               {:headers (cond-> {"authorization" (str "Bearer " token)
-                                  "content-type" "application/json"
-                                  "accept" "application/json, text/event-stream"}
-                           mcp-session (assoc "mcp-session-id" mcp-session
-                                              "mcp-protocol-version" protocol-version))
-                :body (json/generate-string message)
-                :timeout 60000
-                :throw false})))
-
-(defn- initialize!
-  "Open an MCP session. Return the HTTP status of the initialize request."
-  [{:keys [state ids] :as c}]
-  (let [response (post c {:jsonrpc "2.0" :id (swap! ids inc) :method "initialize"
-                          :params {:protocolVersion protocol-version :capabilities {}
-                                   :clientInfo {:name "t3-dots-bridge" :version "0.1.0"}}})]
-    (when (= 200 (:status response))
-      (swap! state assoc :mcp-session (get-in response [:headers "mcp-session-id"]))
-      (post c {:jsonrpc "2.0" :method "notifications/initialized"}))
-    (:status response)))
-
-(defn- attempt
-  "Take one step toward calling `tool`. Return `::retry` after fixing the
-  token or the MCP session, else the JSON-RPC response message."
-  [{:keys [state ids] :as c} tool args]
-  (let [{:keys [token mcp-session]} @state]
+(defn- delivery
+  "Return how a new message joins the thread, as T3's own apps choose it:
+  start a turn when idle, queue while a turn starts, else steer the running turn."
+  [{:keys [runs]}]
+  (let [statuses (set (vals runs))]
     (cond
-      (nil? token) (do (mint! c) ::retry)
-      (nil? mcp-session) (let [status (initialize! c)]
-                           (case status
-                             200 ::retry
-                             401 (do (mint! c) ::retry)
-                             (throw (ex-info (str "T3 initialize failed with HTTP " status) {:status status}))))
-      :else (let [id (swap! ids inc)
-                  response (post c {:jsonrpc "2.0" :id id :method "tools/call"
-                                    :params {:name tool :arguments args}})]
-              (case (:status response)
-                200 (rpc-message response id)
-                401 (do (mint! c) ::retry)
-                404 (do (swap! state assoc :mcp-session nil) ::retry)
-                (throw (ex-info (str tool " failed with HTTP " (:status response))
-                                {:status (:status response)})))))))
+      (some #{"preparing" "starting"} statuses) {:dispatchMode {:type "queue_after_active"}}
+      (some active-run-statuses statuses) {:dispatchMode {:type "start_immediately"} :deliveryIntent "steer"}
+      :else {:dispatchMode {:type "start_immediately"} :deliveryIntent "auto"})))
 
-(defn call!
-  "Call T3 MCP tool `tool` with `args`. Return its structured result as a map.
-
-  Mint a new token on HTTP 401 and open a new MCP session on HTTP 404, then
-  retry. Throw ex-info when T3 reports an error."
-  [c tool args]
-  (let [{:keys [result error]} (loop [tries 0]
-                                 (let [message (attempt c tool args)]
-                                   (cond
-                                     (not= ::retry message) message
-                                     (< tries 4) (recur (inc tries))
-                                     :else (throw (ex-info (str tool ": T3 keeps refusing the bridge's token") {})))))]
-    (cond
-      error (throw (ex-info (str tool ": " (:message error)) {:error error}))
-      (:isError result) (throw (ex-info (str tool ": " (str/join " " (keep :text (:content result)))) {:result result}))
-      (:structuredContent result) (:structuredContent result)
-      :else (some-> (first (keep :text (:content result))) (json/parse-string true)))))
-
-(defn send-text!
-  "Send `text` to thread `thread-id` as a new user message. Return `{:message-id}`.
-
-  `request-id` makes the send idempotent: T3 treats a repeated id as the same send."
-  [c thread-id text request-id]
-  (let [{:keys [messageId]} (call! c "t3_thread_send" {:threadId thread-id :message text :mode "auto"
-                                                       :clientRequestId request-id})]
-    {:message-id messageId}))
-
-(defn- upload! [c {:keys [name mime bytes]}]
+(defn- upload! [{:keys [url] :as c} {:keys [name mime bytes]}]
   (let [size (alength ^bytes bytes)
         kind (if (and (image-mime-types mime) (<= size max-image-bytes)) "image" "file")
         _ (when (> size max-file-bytes)
             (throw (ex-info (str name " is larger than T3 accepts") {})))
-        {:keys [attachmentId uploadUrl relativeUrl]}
-        (call! c "t3_attachment_prepare_upload" {:upload {:type kind :name name :mimeType mime :sizeBytes size}})
-        response (http/post (or uploadUrl (str (:url c) relativeUrl))
+        {:keys [attachmentId relativeUrl]}
+        (rpc! c "attachments.createUploadUrl" {:type kind :name name :mimeType mime :sizeBytes size})
+        response (http/post (str url relativeUrl)
                             {:headers {"content-type" mime} :body bytes :timeout 60000 :throw false})]
     (when-not (<= 200 (:status response) 299)
       (throw (ex-info (str "Upload of " name " failed with HTTP " (:status response)) {})))
     {:type kind :id attachmentId :name name :mimeType mime :sizeBytes size}))
 
-(defn send-files!
-  "Upload `files` (maps of `:name`, `:mime` and `:bytes`) and send them to thread
-  `thread-id` as one user message with `caption`. Return `{:message-id}`."
-  [c thread-id caption files]
-  (let [attachments (mapv #(upload! c %) files)
-        {:keys [messageId]} (call! c "t3_thread_send_attachments"
-                                   (cond-> {:threadId thread-id :attachments attachments}
-                                     (not (str/blank? caption)) (assoc :message caption)))]
-    {:message-id messageId}))
-
-(def ^:private open-item-statuses #{"idle" "pending" "running" "waiting"})
-(def ^:private item-roles {"user_message" :user "assistant_message" :agent})
-
-(defn- full-text [c thread-id {:keys [itemId text textTruncated nextTextOffset]}]
-  (loop [text (or text "") truncated? textTruncated offset nextTextOffset]
-    (if-not (and truncated? offset)
-      text
-      (let [{[item] :items} (call! c "t3_thread_read" {:threadId thread-id :itemId itemId :textOffset offset
-                                                        :maxCharsPerItem 20000})]
-        (recur (str text (:text item)) (:textTruncated item) (:nextTextOffset item))))))
-
-(defn read-after
-  "Read thread `thread-id` messages after item position `position` (-1 for the start).
-
-  Return a map:
-
-  | Key | Meaning |
-  |-----|---------|
-  | `:messages` | Messages oldest first: `:item-id`, `:message-id`, `:run-id`, `:role` (`:user` or `:agent`), `:text`, `:position`, `:open?` (still being written). |
-  | `:next-position` | Position of the last item read, or nil. |
-  | `:more?` | More items follow. |
-  | `:running?` | A run is active. |
-  | `:questions?` | The thread has pending user questions. |"
-  [c thread-id position]
-  (let [{:keys [thread items nextPosition hasMore]}
-        (call! c "t3_thread_read" {:threadId thread-id :view "messages" :afterPosition position
-                                   :limit 100 :maxCharsPerItem 20000})]
-    {:messages (vec (for [item items
-                          :let [role (item-roles (:type item))]
-                          :when role]
-                      {:item-id (:itemId item)
-                       :message-id (:messageId item)
-                       :run-id (:runId item)
-                       :role role
-                       :position (:position item)
-                       :open? (contains? open-item-statuses (:status item))
-                       :text (full-text c thread-id item)}))
-     :next-position nextPosition
-     :more? (boolean hasMore)
-     :running? (some? (:activeRunId thread))
-     :questions? (pos? (or (:pendingRequestCount thread) 0))}))
-
-(defn pending-questions
-  "Return the pending user questions of thread `thread-id`, grouped by request.
-
-  Each request is `{:request-id :questions}`; each question has `:id`,
-  `:question`, `:options` (`:label`, `:value`), `:multi-select?` and `:required?`."
-  [c thread-id]
-  (vec (for [request-id (:requestIds (call! c "t3_pending_request" {:action "list" :threadId thread-id}))
-             :let [{:keys [questions]} (call! c "t3_pending_request" {:action "read" :threadId thread-id
-                                                                      :requestId request-id})]]
-         {:request-id request-id
-          :questions (mapv (fn [{:keys [id header question options multiSelect required]}]
-                             {:id id
-                              :question (if (str/blank? header) question (str header ": " question))
-                              :options (mapv #(select-keys % [:label :value]) options)
-                              :multi-select? (boolean multiSelect)
-                              :required? (not= false required)})
-                           questions)})))
+(defn send-message!
+  "Send a user message to thread `thread-id`: `text` and `files` (maps of
+  `:name`, `:mime` and `:bytes`). `id` becomes the message's id in T3, so the
+  message comes back from [[subscribe!]] under it; a repeated `id` sends once."
+  [{:keys [state] :as c} thread-id {:keys [id text files]}]
+  (let [attachments (mapv #(upload! c %) files)]
+    (dispatch! c (merge {:type "message.dispatch" :commandId (str "dots:" id) :threadId thread-id
+                         :messageId id :text (or text "") :attachments attachments
+                         :createdBy "user" :creationSource "mobile"}
+                        (delivery (get-in @state [:subs thread-id :model] empty-model))))))
 
 (defn answer!
-  "Answer request `request-id` of thread `thread-id` with `answers`, a map of question id to answer."
+  "Answer question request `request-id` of thread `thread-id` with `answers`, a map of question id to answer."
   [c thread-id request-id answers]
-  (call! c "t3_pending_request" {:action "respond" :threadId thread-id :requestId request-id :answers answers}))
+  (dispatch! c {:type "runtime-request.respond" :commandId (str (random-uuid)) :threadId thread-id
+                :requestId request-id :answers answers}))
 
-(defn interrupt!
+(defn stop!
   "Stop the running turn of thread `thread-id`, if any."
   [c thread-id]
-  (call! c "t3_thread_interrupt" {:threadId thread-id :reason "Stopped from the phone"}))
+  (dispatch! c {:type "thread.stop" :commandId (str (random-uuid)) :threadId thread-id
+                :reason "Stopped from the phone"}))
