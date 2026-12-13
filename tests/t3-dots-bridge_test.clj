@@ -890,16 +890,34 @@
       (is (or (fs/directory? (socket-path)) (= "keep me" (slurp (socket-path)))) "the file is left alone"))
     (fs/delete-tree (socket-path))))
 
+(defn- read-listen
+  "Write the test config with `:listen` set to `listen`, or without it for `::omitted`, and return the
+  `:listen` that [[bridge/read-config]] gives back, or its error message."
+  [listen]
+  (let [path (str (fs/path (:dir *env*) "config.edn"))]
+    (spit path (pr-str (if (= ::omitted listen)
+                         (dissoc (bridge-config *env*) :listen)
+                         (assoc (bridge-config *env*) :listen listen))))
+    (try (:listen (bridge/read-config path)) (catch clojure.lang.ExceptionInfo e (ex-message e)))))
+
 (deftest config-listens-on-exactly-one-of-a-socket-or-a-port
-  (let [read (fn [listen]
-               (let [path (str (fs/path (:dir *env*) "config.edn"))]
-                 (spit path (pr-str (assoc (bridge-config *env*) :listen listen)))
-                 (try (:listen (bridge/read-config path)) (catch clojure.lang.ExceptionInfo e (ex-message e)))))]
-    (is (= {:socket "/run/dots/phone.sock"} (read {:socket "/run/dots/phone.sock"})))
-    (is (= {:ip "127.0.0.1" :port 8787} (read {:ip "127.0.0.1" :port 8787})))
-    (doseq [listen [{:socket "/run/dots/phone.sock" :ip "127.0.0.1" :port 8787} {:socket "/run/dots/phone.sock" :port 8787}
-                    {} {:ip "127.0.0.1"} nil]]
-      (is (re-find #"^Config :listen must be either" (str (read listen))) (pr-str listen)))))
+  (is (= {:socket "/run/dots/phone.sock"} (read-listen {:socket "/run/dots/phone.sock"})))
+  (is (= {:ip "0.0.0.0" :port 9000} (read-listen {:ip "0.0.0.0" :port 9000})))
+  (doseq [listen [{:socket "/run/dots/phone.sock" :ip "127.0.0.1" :port 8787} {:socket "/run/dots/phone.sock" :port 8787}
+                  {:socket "/run/dots/phone.sock" :ip "127.0.0.1"} {:ip "127.0.0.1" :port "8787"} "127.0.0.1:8787"]]
+    (is (re-find #"^Config :listen must be either" (str (read-listen listen))) (pr-str listen))))
+
+(deftest the-phone-listener-defaults-to-loopback
+  (is (= {:ip "127.0.0.1" :port 8787} (read-listen ::omitted)))
+  (is (= {:ip "0.0.0.0" :port 8787} (read-listen {:ip "0.0.0.0"})))
+  (let [running (:bridge *env*)
+        listen (read-listen {:port (:phone-port *env*)})]
+    (is (= {:ip "127.0.0.1" :port (:phone-port *env*)} listen))
+    (bridge/stop! @running)
+    (reset! running (bridge/start! (assoc (bridge-config *env*) :listen listen)))
+    (let [phone (connect!)]
+      (is (= "T3 test" (:agent (hello! phone 0))))
+      (close! phone))))
 
 (when (= *file* (System/getProperty "babashka.file"))
   (let [{:keys [fail error]} (run-tests 't3-dots-bridge.bridge-test)]

@@ -44,9 +44,11 @@ One EDN file:
  :chats {"owner" {:thread-id "mcp:..."}}}     ; the app's main chat
 ```
 
-`:listen` takes exactly one of two forms. `{:ip "127.0.0.1" :port 8787}`
-listens on TCP. `{:socket "/run/user/1000/dots/phone.sock"}` listens on a Unix
-socket instead, for a reverse proxy on the same machine:
+`:listen` takes one of two forms. `{:ip "127.0.0.1" :port 8787}` listens on
+TCP; `:ip` defaults to `127.0.0.1` and `:port` to 8787, so leaving out
+`:listen` listens on 127.0.0.1:8787. `{:socket "/run/user/1000/dots/phone.sock"}`
+listens on a Unix socket instead, for a reverse proxy on the same machine, and
+may not be combined with `:ip` or `:port`:
 
 ```clojure
 {:listen {:socket "/run/user/1000/dots/phone.sock"}}

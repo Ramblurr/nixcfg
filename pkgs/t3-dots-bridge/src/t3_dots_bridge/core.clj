@@ -25,7 +25,8 @@
            [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
 (def defaults
-  {:agent-name "T3"
+  {:listen {:ip "127.0.0.1" :port 8787}
+   :agent-name "T3"
    :agent-id "t3"
    :agent-mcp {:port 8788}
    :t3 {:url "http://127.0.0.1:3773" :bin "t3" :token-ttl "24h"}})
@@ -38,7 +39,7 @@
 
   | Key | Meaning |
   |-----|---------|
-  | `:listen` | Where the phone WebSocket server listens: `{:socket path}` for a Unix socket, or `{:ip :port}`. |
+  | `:listen` | Where the phone WebSocket server listens: `{:socket path}` for a Unix socket, or `{:ip :port}`, by default 127.0.0.1:8787. |
   | `:phone-token-file` | File holding the bearer token the app presents. |
   | `:state-dir` | Directory for the database and files. |
   | `:agent-name`, `:agent-id` | Name and stable id the app shows. |
@@ -46,7 +47,9 @@
   | `:t3` | `{:url :bin :token-ttl}`: T3 base URL, `t3` CLI, token lifetime. |
   | `:chats` | Map of Dots chat to `{:thread-id}`; must hold `\"owner\"`. |"
   [path]
-  (let [config (deep-merge defaults (edn/read-string (slurp (str path))))]
+  (let [raw (edn/read-string (slurp (str path)))
+        socket? (and (map? (:listen raw)) (contains? (:listen raw) :socket))
+        config (deep-merge (cond-> defaults socket? (dissoc :listen)) raw)]
     (doseq [[k ok? what] [[:listen #(or (and (map? %) (= [:socket] (keys %)) (string? (:socket %)))
                                         (and (map? %) (= #{:ip :port} (set (keys %))) (string? (:ip %)) (int? (:port %))))
                            "either {:socket \"/path\"} or {:ip \"127.0.0.1\" :port 8787}, not both"]
