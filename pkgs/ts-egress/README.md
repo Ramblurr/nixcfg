@@ -49,6 +49,7 @@ these:
 | `dns` | any question on port 53 | `"allow": "rules"` forwards names some other rule covers. Every other name gets REFUSED with Extended DNS Error 15 (Blocked). |
 | `tls` | TLS by SNI host and port | Relayed undecrypted. |
 | `http` | TLS by SNI, or plain HTTP by Host | Decrypted with a leaf from the egress CA, checked per request (method, path, Host equal to SNI), credentials injected, then sent upstream. |
+| `mail` | implicit-TLS IMAP or SMTP by SNI host and port | Decrypted with a leaf from the egress CA. A placeholder password in the login is swapped for the secret, then the connection is relayed as raw bytes. |
 | `tcp`, `udp` | host or CIDR, and port | Relayed as raw bytes or datagrams. A host matches only addresses the caller resolved through this egress. |
 | `deny` | CIDRs or hosts | Refused before any allow rule. |
 | `private` | RFC 1918 and ULA ranges | Blocked unless every grant sets `"block": false` or `allow` reopens a range. |
@@ -110,6 +111,50 @@ placeholders in request header values, including inside a Basic
 request), or for a credential the rule does not list refuses the request.
 No credential may be injected into a reserved header. Bodies are not
 searched.
+
+### Mail credentials
+
+A `mail` rule lets a tenant log in to a mail server with a placeholder
+password:
+
+```jsonc
+"mail": [{
+  "hosts": ["imap.example.com"], "ports": [993], "protocol": "imap",
+  "credentials": [{"name": "MAIL_ALICE", "secret": "op://LLM/mail-alice/password"}]
+}, {
+  "hosts": ["smtp.example.com"], "ports": [465], "protocol": "smtp",
+  "credentials": [{"name": "MAIL_ALICE", "secret": "op://LLM/mail-alice/password"}]
+}]
+```
+
+`protocol` is `imap` or `smtp`, and a credential has no `inject`. The
+rule matches implicit TLS (IMAPS, SMTPS) by SNI, never STARTTLS. The egress
+terminates TLS with a leaf from the egress CA, dials the host the rule
+matched by name with normal certificate verification, and relays the
+session until a login succeeds. The tenant logs in with the password
+`TS_EGRESS_PLACEHOLDER_MAIL_ALICE`, and the egress sends the server the
+same login with the secret in its place:
+
+- IMAP: `LOGIN` (atom, quoted or literal password) and `AUTHENTICATE
+  PLAIN`.
+- SMTP: `AUTH PLAIN` and `AUTH LOGIN`.
+
+The egress refuses, with the protocol's error reply and without a login to
+the server, a password that is not exactly a placeholder, a placeholder
+the rule does not list, any other mechanism, and `STARTTLS`. Before the
+login it also refuses SMTP `DATA` and `BDAT`. Three failed logins end the
+connection. After the server accepts a login the connection passes
+untouched both ways. The credential broker is never asked for mail.
+
+A `login` audit line for each login names the rule, the credential and
+the outcome (`accepted`, `rejected` by the server, or `refused` by the
+egress, with a reason). The secret is never logged. Mail matches before
+`http` and `tls`: an SNI and port that match a mail rule and an `http`
+rule, or mail rules of both protocols, are refused as
+`conflicting-rules`. Mail rules need the egress CA, as `http` rules do.
+The login handling is the
+[go-mail-auth-injector](https://git.outskirtslabs.com/ol/go-mail-auth-injector)
+library.
 
 ### Broker credentials
 
@@ -219,7 +264,7 @@ systemd did not provide stops startup.
 | `peekTimeout` | `5s` | How long to wait for a TLS ClientHello or HTTP request line. |
 | `udpIdle` | `1m` | Idle time before a UDP session closes. A DNS session on port 53 closes 150 ms after its last answer instead. |
 | `helper` | off | CONNECT helper: `listen`, `hosts`, `ports`. |
-| `ca` | off | `certCredential`, `keyCredential`: names of the CA credentials. Enables `http` rules. |
+| `ca` | off | `certCredential`, `keyCredential`: names of the CA credentials. Enables `http` and `mail` rules. |
 | `onepassword` | off | `url`, `tokenCredential`, `secretTTL`: Connect API for `op://` secrets. |
 | `brokerSocket` | off | Absolute path of the credential broker's unix socket. Needs `onepassword`. |
 
@@ -255,8 +300,12 @@ so it allows only the listed hosts and ports.
   identity and one rule set.
 - `tcp` and `udp` host rules depend on the caller resolving the name through
   the egress first. A hard-coded IP needs a CIDR rule.
-- `http` rules mean the tenant must trust the egress CA, and anything pinning
-  certificates will fail on decrypted hosts.
+- `http` and `mail` rules mean the tenant must trust the egress CA, and
+  anything pinning certificates will fail on decrypted hosts.
+- A `mail` rule with a host glob lets the tenant pick which matching host
+  gets the secret. List exact mail hosts.
+- A mail session that ends during the login phase writes its `login`
+  lines when it ends, at most a minute after it started.
 - A flow to an allowed name on a port no rule lists has its connection
   closed, which clients report as a generic connection failure.
 - One 1Password Connect token serves every caller's `op://` references, so

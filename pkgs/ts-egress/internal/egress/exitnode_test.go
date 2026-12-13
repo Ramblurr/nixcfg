@@ -41,6 +41,10 @@ const exitNodeCaps = `{
 	"http": [{"hosts": ["example.com"], "ports": [8443], "credentials": [
 		{"name": "DUMMY_TOKEN", "secret": "literal:egress-dummy-value", "inject": {"header": "X-Dummy-Token", "format": "{secret}"}}
 	]}],
+	"mail": [
+		{"hosts": ["imap.test"], "ports": [993], "protocol": "imap", "credentials": [{"name": "MAIL", "secret": "literal:real-mail-secret"}]},
+		{"hosts": ["smtp.test"], "ports": [465], "protocol": "smtp", "credentials": [{"name": "MAIL", "secret": "literal:real-mail-secret"}]}
+	],
 	"dns": {"allow": "rules"}
 }`
 
@@ -65,6 +69,11 @@ func TestExitNode(t *testing.T) {
 		"udp 198.51.100.5:7004": loopbackEcho(t, "udp"),
 		"tcp example.com:8443":  tlsSrv.Listener.Addr().String(),
 	}
+	mailLeaves, mailRoots := testCA(t)
+	imapSrv := startFakeMail(t, policy.MailIMAP, "imap.test", mailLeaves)
+	smtpSrv := startFakeMail(t, policy.MailSMTP, "smtp.test", mailLeaves)
+	internet["tcp imap.test:993"] = imapSrv.addr
+	internet["tcp smtp.test:465"] = smtpSrv.addr
 	resolver, _ := fakeResolver(t, map[string][4]byte{"svc.test.": {198, 51, 100, 5}})
 	s, ab := newServer(nil, resolver)
 	s.MaxUDPSessionsPerCaller = 16
@@ -81,6 +90,7 @@ func TestExitNode(t *testing.T) {
 	upstreamRoots := x509.NewCertPool()
 	upstreamRoots.AddCert(tlsSrv.Certificate())
 	s.Decrypter = &HTTPDecrypter{Leaves: leaves, Secrets: fakeSecrets{}, RootCAs: upstreamRoots, Audit: s.Audit}
+	s.Mail = &MailRelay{Leaves: leaves, Secrets: fakeSecrets{}, RootCAs: mailRoots, Audit: s.Audit}
 
 	egress := tsnetNode(t, control, "egress", "tag:egress")
 	if err := s.ExitNode(ctx, egress, time.Minute); err != nil {
@@ -167,6 +177,49 @@ func TestExitNode(t *testing.T) {
 		body, _ := io.ReadAll(res.Body)
 		if string(body) != "token=egress-dummy-value" {
 			t.Fatalf("upstream saw %q", body)
+		}
+	})
+	mailSession := func(t *testing.T, dst, name string) *session {
+		t.Helper()
+		raw, err := alice.Dial(ctx, "tcp", dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return newSession(t, raw, tenantRoots, name)
+	}
+	post := "a2 SELECT INBOX\r\n\x00\xff bytes after the login\r\n"
+	t.Run("mail imap swaps only a listed placeholder", func(t *testing.T) {
+		m := mailSession(t, "203.0.113.10:993", "imap.test")
+		m.expect("* OK fake IMAP")
+		m.send("a1 LOGIN casey " + policy.PlaceholderPrefix + "OTHER\r\n")
+		m.expect("a1 NO [AUTHENTICATIONFAILED]")
+		m.send("a2 LOGIN casey hunter2\r\n")
+		m.expect("a2 NO [AUTHENTICATIONFAILED]")
+		if logins, _ := imapSrv.seen(); len(logins) != 0 {
+			t.Fatalf("refused logins reached the server: %q", logins)
+		}
+		m.send("a3 LOGIN casey " + mailPlaceholder + "\r\n")
+		m.expect("a3 OK logged in")
+		m.echo(post)
+		if logins, got := imapSrv.seen(); len(logins) != 1 || logins[0] != mailSecret || got != post {
+			t.Fatalf("server saw logins %q and %q after them", logins, got)
+		}
+	})
+	t.Run("mail smtp swaps only a listed placeholder", func(t *testing.T) {
+		m := mailSession(t, "203.0.113.11:465", "smtp.test")
+		m.expect("220 fake")
+		m.send("AUTH PLAIN " + b64("\x00casey\x00hunter2") + "\r\n")
+		m.expect("535 ")
+		m.send("STARTTLS\r\n")
+		m.expect("502 ")
+		if logins, _ := smtpSrv.seen(); len(logins) != 0 {
+			t.Fatalf("refused logins reached the server: %q", logins)
+		}
+		m.send("AUTH PLAIN " + b64("\x00casey\x00"+mailPlaceholder) + "\r\n")
+		m.expect("235 ")
+		m.echo(post)
+		if logins, got := smtpSrv.seen(); len(logins) != 1 || logins[0] != mailSecret || got != post {
+			t.Fatalf("server saw logins %q and %q after them", logins, got)
 		}
 	})
 	t.Run("udp allowed", func(t *testing.T) {

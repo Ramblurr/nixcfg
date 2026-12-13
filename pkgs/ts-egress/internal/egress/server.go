@@ -38,6 +38,8 @@ type Server struct {
 	Audit       *slog.Logger
 	// Decrypter handles Decrypt verdicts. Nil denies them (108-05 fills it).
 	Decrypter Decrypter
+	// Mail handles Mail verdicts. Nil denies them.
+	Mail *MailRelay
 	// Dial opens upstream connections for a caller. Nil dials the host
 	// network, guarded by the floor and the caller's deny rules.
 	Dial func(*Caller) DialFunc
@@ -116,6 +118,13 @@ func (s *Server) handleTCP(ctx context.Context, conn net.Conn) {
 	}
 	v := s.Floor.Decide(&caller.Policy, fl)
 	rec.verdict = v
+	reauth := func(ctx context.Context) (*Caller, policy.Verdict) {
+		c := s.IDs.Lookup(ctx, fl.Src.Addr())
+		if c.Reason != "" {
+			return c, policy.Deny{Reason: c.Reason}
+		}
+		return c, s.Floor.Decide(&c.Policy, fl)
+	}
 	var target string
 	switch v := v.(type) {
 	case policy.Deny:
@@ -125,14 +134,18 @@ func (s *Server) handleTCP(ctx context.Context, conn net.Conn) {
 			rec.verdict = policy.Deny{Reason: policy.ReasonUndecrypted}
 			return
 		}
-		reauth := func(ctx context.Context) (*Caller, policy.Verdict) {
-			c := s.IDs.Lookup(ctx, fl.Src.Addr())
-			if c.Reason != "" {
-				return c, policy.Deny{Reason: c.Reason}
-			}
-			return c, s.Floor.Decide(&c.Policy, fl)
-		}
 		rec.up, rec.down, rec.err = s.Decrypter.Serve(ctx, caller, v, reauth, rec.dst, conn, pk.Bytes, s.dialer)
+		return
+	case policy.Mail:
+		if s.Mail == nil {
+			rec.verdict = policy.Deny{Reason: policy.ReasonUndecrypted}
+			return
+		}
+		var err error
+		rec.up, rec.down, err = s.Mail.Serve(ctx, caller, v, reauth, rec.dst, conn, pk.Bytes, s.dialer)
+		if err != nil {
+			rec.fail(err)
+		}
 		return
 	case policy.PassThrough:
 		target = net.JoinHostPort(v.Name, strconv.Itoa(int(rec.dst.Port())))
@@ -174,6 +187,11 @@ func (s *Server) wantsPeek(p *policy.Policy, port uint16) bool {
 		}
 	}
 	for _, r := range p.TLS {
+		if slices.Contains(r.Ports, port) {
+			return true
+		}
+	}
+	for _, r := range p.Mail {
 		if slices.Contains(r.Ports, port) {
 			return true
 		}

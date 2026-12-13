@@ -101,6 +101,7 @@ func run(ctx context.Context, c config, credDir string) error {
 			return err
 		}
 		srv.Decrypter = d
+		srv.Mail = &egress.MailRelay{Leaves: d.Leaves, Secrets: d.Secrets, Audit: audit}
 	}
 	go func() {
 		t := time.NewTicker(time.Minute)

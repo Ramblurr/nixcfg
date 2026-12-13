@@ -85,6 +85,12 @@ func describe(v policy.Verdict) (kind, rule, reason string) {
 			ids[i] = r.ID
 		}
 		return "decrypt", strings.Join(ids, ","), ""
+	case policy.Mail:
+		ids := make([]string, len(v.Rules))
+		for i, r := range v.Rules {
+			ids[i] = r.ID
+		}
+		return "mail", strings.Join(ids, ","), ""
 	}
 	return "deny", "", "undecided"
 }
