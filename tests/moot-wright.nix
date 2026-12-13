@@ -836,20 +836,16 @@ pkgs.testers.runNixOSTest {
 
     hindsight_scripts = {"SessionStart": "sessionstart-hook", "UserPromptSubmit": "hook", "Stop": "stop-hook"}
 
-    def system_codex_hooks():
-        return tomllib.loads(guest("cat /etc/codex/config.toml"))["hooks"]
-
     def hook_command(groups, event):
         [command] = [h["command"] for g in groups[event] for h in g["hooks"] if "-hindsight-" in h["command"]]
         return command
 
-    with subtest("the base wright has no Hindsight hooks, and the system Codex hooks do nothing for it"):
+    with subtest("neither the base wright, root, nor any Codex has Hindsight hooks"):
         assert "hooks" not in json.loads(guest(f"cat {home}/.config/claude/settings.json")), "the base wright has Claude hooks"
         assert "hooks" not in tomllib.loads(guest(f"cat {home}/.config/codex/config.toml")), "the base wright has Codex hooks"
+        guest("! test -e /etc/codex/config.toml")
         guest(f"! test -e {home}/.hindsight")
-        for event in hindsight_scripts:
-            assert wright(f"{hook_command(system_codex_hooks(), event)} < /dev/null") == "", event
-        guest(f"! test -e {home}/.hindsight")
+        guest("! test -e /root/.hindsight && ! grep -qs hindsight /root/.claude/settings.json /root/.config/claude/settings.json")
         assert "HINDSIGHT" not in wright("env"), "the base wright has Hindsight variables"
 
     with subtest("the base wright has neither the household server nor Codex code mode nor swamp"):
@@ -934,11 +930,12 @@ pkgs.testers.runNixOSTest {
             codex_config = tomllib.loads(guest(f"cat {home_m}/.config/codex/config.toml"))
             assert codex_config["mcp_servers"]["household"] == {"url": household}, codex_config
             assert codex_config["features"] == {"code_mode": True}, codex_config
-            for harness, groups in [("claude", json.loads(guest(f"cat {home_m}/.config/claude/settings.json"))["hooks"]), ("codex", system_codex_hooks())]:
-                assert sorted(groups) == sorted(hindsight_scripts), groups
-                for event, script in hindsight_scripts.items():
-                    hook = guest(f"cat {hook_command(groups, event)}")
-                    assert f"/dist/{harness}-{script}.js" in hook and user in hook, hook
+            groups = json.loads(guest(f"cat {home_m}/.config/claude/settings.json"))["hooks"]
+            assert sorted(groups) == sorted(hindsight_scripts), groups
+            for event, script in hindsight_scripts.items():
+                hook = guest(f"cat {hook_command(groups, event)}")
+                assert f"/dist/claude-{script}.js" in hook and f"{home_m}/mycroft/{m['id']}/.mycroft/main-thread" in hook, hook
+            assert "hooks" not in codex_config, codex_config
             agent = json.loads(guest(f"cat {home_m}/.hindsight/coding-agent.json"))
             assert agent["bankId"] == m["bank"] == f"mycroft-{m['id']}", agent
             assert agent["apiUrl"] == "https://moot-hindsight.example.ts.net" and agent["apiToken"] == "tailnet", agent
@@ -956,7 +953,7 @@ pkgs.testers.runNixOSTest {
             env = guest(f"runuser -l {user} -c 'echo $HTTPS_PROXY $MOOT_MATRIX_ID'").split()
             assert env == [f"http://{tap_host}:{m['proxyPort']}", f"@{user}:moot.land"], env
 
-    with subtest("each member's Claude Code and Codex hooks recall and retain in its own bank through its own proxy, and stay silent on delegated turns"):
+    with subtest("only the member's main Mycroft thread in Claude Code recalls and retains, in its own bank through its own proxy"):
         fixture = "/run/hindsight-test"
         member_nodes = [member_unit(m) for m in members]
         host.succeed(f"systemctl stop {' '.join(member_nodes)}")
@@ -979,15 +976,14 @@ pkgs.testers.runNixOSTest {
         def requests(m):
             return [json.loads(line) for line in host.succeed(f"cat {fixture}/{m['id']}.jsonl 2>/dev/null || true").splitlines()]
 
-        def run_hook(user, command, payload, env=""):
+        def run_hook(runner, command, payload, env):
             data = base64.b64encode(json.dumps(payload).encode()).decode()
-            return guest(as_login(user, f"echo {data} | base64 -d | {env} NODE_EXTRA_CA_CERTS=/run/hindsight-test-ca.pem {command}"))
+            return guest(runner(f"echo {data} | base64 -d | env {env} NODE_EXTRA_CA_CERTS=/run/hindsight-test-ca.pem {command}"))
 
-        def silent(m, command, payload, env):
-            before = requests(m)
-            trace = run_hook(m["name"], f"strace -f -qq -e trace=connect {command} 2>&1", payload, env)
-            assert "AF_INET" not in trace, trace
-            assert requests(m) == before, requests(m)[len(before):]
+        def silent(m, runner, command, payload, env, why):
+            trace = run_hook(runner, f"strace -f -qq -e trace=connect {command} 2>&1", payload, env)
+            assert "AF_INET" not in trace, f"{why}: {trace}"
+            assert requests(m) == [], f"{why}: the front received {requests(m)}"
 
         def write_transcript(path, lines):
             data = base64.b64encode("".join(json.dumps(line) + "\n" for line in lines).encode()).decode()
@@ -996,84 +992,94 @@ pkgs.testers.runNixOSTest {
         statement, reply, question = "My favourite pudding is rhubarb crumble.", "Noted, rhubarb crumble it is.", "What pudding do I like?"
         for m in members:
             user, home_m, bank = m["name"], f"/home/{m['name']}", m["bank"]
+            as_member = lambda cmd: as_login(user, cmd)
             fact = f"{m['id']} likes rhubarb crumble"
             settings_path = f"{home_m}/.config/claude/settings.json"
             settings = json.loads(guest(f"cat {settings_path}"))
-            stale = {"hooks": [{"type": "command", "command": "/nix/store/00000000000000000000000000000000-hindsight-claude-stop-hook"}]}
+            stale = "/nix/store/00000000000000000000000000000000-hindsight-claude-stop-hook"
+            lookalike = f"{home_m}/bin/hindsight-claude-stop-hook"
             mine = {"hooks": [{"type": "command", "command": f"{home_m}/session-start.sh"}]}
             settings["hooks"]["SessionStart"].insert(0, mine)
-            settings["hooks"]["Stop"].append(stale)
+            settings["hooks"]["Stop"].insert(0, {"matcher": "", "hooks": [{"type": "command", "command": c} for c in [f"{home_m}/stop.sh", stale, lookalike]]})
             settings["hooks"]["PreToolUse"] = [{"matcher": "Bash", "hooks": [{"type": "command", "command": f"{home_m}/pre-tool.sh"}]}]
             data = base64.b64encode(json.dumps(settings).encode()).decode()
             guest(f"echo {data} | base64 -d > {settings_path}")
             for _ in range(2):
                 guest(f"systemctl restart moot-wright-config-{user}.service")
                 groups = json.loads(guest(f"cat {settings_path}"))["hooks"]
-                commands = {event: [h["command"] for g in gs for h in g["hooks"]] for event, gs in groups.items()}
-                assert commands["SessionStart"] == [f"{home_m}/session-start.sh", hook_command(groups, "SessionStart")], commands
-                assert commands["PreToolUse"] == [f"{home_m}/pre-tool.sh"], commands
-                assert commands["Stop"] == [hook_command(groups, "Stop")] and "0000" not in commands["Stop"][0], commands
-                assert commands["UserPromptSubmit"] == [hook_command(groups, "UserPromptSubmit")], commands
+                commands = {event: [[h["command"] for h in g["hooks"]] for g in gs] for event, gs in groups.items()}
+                assert commands["SessionStart"] == [[f"{home_m}/session-start.sh"], [hook_command(groups, "SessionStart")]], commands
+                assert commands["PreToolUse"] == [[f"{home_m}/pre-tool.sh"]], commands
+                assert commands["Stop"] == [[f"{home_m}/stop.sh", lookalike], [hook_command(groups, "Stop")]], commands
+                assert groups["Stop"][0]["matcher"] == "", groups
+                assert commands["UserPromptSubmit"] == [[hook_command(groups, "UserPromptSubmit")]], commands
             claude = {event: hook_command(groups, event) for event in hindsight_scripts}
-            codex = {event: hook_command(system_codex_hooks(), event) for event in hindsight_scripts}
 
-            claude_transcript = f"/tmp/{user}-claude.jsonl"
-            write_transcript(claude_transcript, [
+            transcript = f"/tmp/{user}-claude.jsonl"
+            write_transcript(transcript, [
                 {"type": "user", "sessionId": f"claude-{m['id']}", "timestamp": "2026-12-13T10:00:00Z", "message": {"role": "user", "content": statement}},
                 {"type": "assistant", "sessionId": f"claude-{m['id']}", "timestamp": "2026-12-13T10:00:05Z", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}},
             ])
+            session = f"claude-{m['id']}"
+            common = {"session_id": session, "cwd": f"{home_m}/mycroft/{m['id']}", "transcript_path": transcript, "model": "m", "permission_mode": "default"}
+            turn = {
+                "SessionStart": common | {"hook_event_name": "SessionStart", "source": "startup"},
+                "UserPromptSubmit": common | {"hook_event_name": "UserPromptSubmit", "prompt": question},
+                "Stop": common | {"hook_event_name": "Stop", "stop_hook_active": False, "last_assistant_message": reply},
+            }
 
-            def codex_transcript(source):
-                path = f"/tmp/{user}-codex-{source}.jsonl"
-                write_transcript(path, [
-                    {"timestamp": "2026-12-13T10:00:00Z", "type": "session_meta", "payload": {"id": f"codex-{source}-{m['id']}", "session_id": f"codex-{source}-{m['id']}", "timestamp": "2026-12-13T10:00:00Z", "cwd": home_m, "originator": "t3code", "cli_version": "0.175.0", "source": "vscode", "thread_source": source}},
-                    {"timestamp": "2026-12-13T10:00:01Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": statement}]}},
-                    {"timestamp": "2026-12-13T10:00:05Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": reply}]}},
-                ])
-                return path
+            main_thread = f"{home_m}/mycroft/{m['id']}/.mycroft/main-thread"
+            main_id = f"thread-main-{m['id']}"
 
-            def turn(session, transcript):
-                common = {"session_id": session, "cwd": home_m, "transcript_path": transcript, "model": "m", "permission_mode": "default"}
-                return {
-                    "SessionStart": common | {"hook_event_name": "SessionStart", "source": "startup"},
-                    "UserPromptSubmit": common | {"hook_event_name": "UserPromptSubmit", "turn_id": "t1", "prompt": question},
-                    "Stop": common | {"hook_event_name": "Stop", "turn_id": "t1", "stop_hook_active": False, "last_assistant_message": reply},
-                }
+            def record_main(content):
+                data = base64.b64encode(content.encode()).decode()
+                guest(as_member(f"mkdir -p {home_m}/mycroft/{m['id']}/.mycroft && echo {data} | base64 -d > {main_thread}"))
 
-            delegated_claude = turn(f"claude-delegated-{m['id']}", claude_transcript)
-            delegated_codex = turn(f"codex-subagent-{m['id']}", codex_transcript("subagent"))
-            for event in hindsight_scripts:
-                silent(m, claude[event], delegated_claude[event], "T3CODE_THREAD_ID=thread:delegated-task:x")
-                silent(m, codex[event], delegated_codex[event], "")
+            delegated = "thread:delegated-task:x"
+            cases = [
+                (f"{main_id}\n", as_member, "T3CODE_THREAD_ID=thread-other", "another thread"),
+                (f"{main_id}\n", as_member, "-u T3CODE_THREAD_ID", "no thread id"),
+                (f"{delegated}\n", as_member, f"T3CODE_THREAD_ID={delegated}", "a delegated thread, even when recorded"),
+                (None, as_member, f"T3CODE_THREAD_ID={main_id}", "no main-thread file"),
+                ("", as_member, f"T3CODE_THREAD_ID={main_id}", "an empty main-thread file"),
+                (f"{main_id}\n{main_id}\n", as_member, f"T3CODE_THREAD_ID={main_id}", "a malformed main-thread file"),
+                (f"{main_id} x\n", as_member, f"T3CODE_THREAD_ID={main_id}", "a main-thread file with two words"),
+                (f"{main_id}\n", lambda cmd: as_login(name, cmd), f"T3CODE_THREAD_ID={main_id}", "the base wright"),
+                (f"{main_id}\n", lambda cmd: cmd, f"T3CODE_THREAD_ID={main_id}", "root"),
+            ]
+            for content, runner, env, why in cases:
+                guest(f"rm -f {main_thread}")
+                if content is not None:
+                    record_main(content)
+                for event in hindsight_scripts:
+                    silent(m, runner, claude[event], turn[event], env, f"{why}, {event}")
             guest(f"! test -e {home_m}/.hindsight/coding-agents-logs")
 
-            for harness, hooks, session, transcript in [
-                ("claude-code", claude, f"claude-{m['id']}", claude_transcript),
-                ("codex", codex, f"codex-user-{m['id']}", codex_transcript("user")),
-            ]:
-                own = turn(session, transcript)
-                out = run_hook(user, f"strace -f -qq -o /tmp/{user}-connect -e trace=connect {hooks['UserPromptSubmit']}", own["UserPromptSubmit"])
-                injected = json.loads(out)["hookSpecificOutput"]["additionalContext"]
-                assert fact in injected, injected
-                connects = [line for line in guest(f"cat /tmp/{user}-connect").splitlines() if "AF_INET" in line]
-                proxy = f'sin_port=htons({m["proxyPort"]}), sin_addr=inet_addr("{tap_host}")'
-                assert connects and all(proxy in line for line in connects), connects
-                before = len(requests(m))
-                run_hook(user, hooks["Stop"], own["Stop"])
-                retains = [r for r in requests(m)[before:] if r["method"] == "POST" and r["path"] == f"/v1/default/banks/{bank}/memories"]
-                assert len(retains) == 1, requests(m)[before:]
-                [item] = json.loads(retains[0]["body"])["items"]
-                assert statement in item["content"] and reply in item["content"], item
-                assert item["document_id"] == f"conversation:{session}", item
-                assert f"member:{m['id']}" in item["tags"], item
-                diag = [json.loads(line) for line in guest(f"cat {home_m}/.hindsight/coding-agents-logs/diag.jsonl").splitlines()]
-                events = {e["event"] for e in diag if e["harness"] == harness}
-                assert "inject_recall" in events and "retain_ok" in events, diag
-                assert not any(e["event"].endswith("_failed") for e in diag), diag
+            record_main(f"  {main_id}\n")
+            env = f"T3CODE_THREAD_ID={main_id}"
+            out = run_hook(as_member, f"strace -f -qq -o /tmp/{user}-connect -e trace=connect {claude['UserPromptSubmit']}", turn["UserPromptSubmit"], env)
+            injected = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+            assert fact in injected, injected
+            connects = [line for line in guest(f"cat /tmp/{user}-connect").splitlines() if "AF_INET" in line]
+            proxy = f'sin_port=htons({m["proxyPort"]}), sin_addr=inet_addr("{tap_host}")'
+            assert connects and all(proxy in line for line in connects), connects
+            before = len(requests(m))
+            run_hook(as_member, claude["Stop"], turn["Stop"], env)
+            retains = [r for r in requests(m)[before:] if r["method"] == "POST" and r["path"] == f"/v1/default/banks/{bank}/memories"]
+            assert len(retains) == 1, requests(m)[before:]
+            [item] = json.loads(retains[0]["body"])["items"]
+            assert statement in item["content"] and reply in item["content"], item
+            assert item["document_id"] == f"conversation:{session}", item
+            assert f"member:{m['id']}" in item["tags"], item
+            diag = [json.loads(line) for line in guest(f"cat {home_m}/.hindsight/coding-agents-logs/diag.jsonl").splitlines()]
+            events = {e["event"] for e in diag if e["harness"] == "claude-code"}
+            assert "inject_recall" in events and "retain_ok" in events, diag
+            assert not any(e["event"].endswith("_failed") for e in diag), diag
 
             seen = requests(m)
             assert seen and all(r["status"] == 200 and r["authorization"] == "Bearer tailnet" for r in seen), seen
             assert all(r["path"] == "/v1/version" or r["path"].startswith(f"/v1/default/banks/{bank}/") for r in seen), seen
+            guest(f"rm -rf {home_m}/mycroft/{m['id']}")
         guest("rm -f /run/hindsight-test-ca.pem /tmp/wright-*")
         host.succeed(f"systemctl stop {' '.join('hindsight-front-' + m['id'] for m in members)}")
         host.succeed(f"systemctl start {' '.join(member_nodes)}")
