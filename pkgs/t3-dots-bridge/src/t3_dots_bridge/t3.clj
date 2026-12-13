@@ -178,8 +178,8 @@
                 result (if sent? (deref reply (max 1 left) ::timeout) ::lost)]
             (swap! state update :pending dissoc id)
             (cond
-              (or (= ::lost result) (contains? result :unknown)) (do (Thread/sleep 200) (recur))
               (= ::timeout result) (throw (ex-info (str method ": T3 did not answer") {}))
+              (or (= ::lost result) (contains? result :unknown)) (do (Thread/sleep 200) (recur))
               (contains? result :failure) (throw (ex-info (str method ": " (:failure result)) {:refused true}))
               :else (:value result))))))))
 

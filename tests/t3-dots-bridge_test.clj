@@ -10,7 +10,8 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is run-tests testing use-fixtures]]
             [org.httpkit.server :as http]
-            [t3-dots-bridge.core :as bridge])
+            [t3-dots-bridge.core :as bridge]
+            [t3-dots-bridge.t3 :as t3])
   (:import [java.net ServerSocket]
            [java.util Base64]
            [java.util.concurrent LinkedBlockingQueue TimeUnit]))
@@ -29,7 +30,7 @@
   (atom {:events [] :sequence 100 :channels {} :uploads {} :commands [] :sends [] :attachment-sends []
          :dispatched #{} :answered #{} :answers [] :failing-answers 0 :stops 0 :rejected #{} :tokens-seen #{}
          :subscriptions [] :down? false :refuse-protocol? false :withhold-answer-replies? false
-         :interrupt-answer-replies 0}))
+         :interrupt-answer-replies 0 :withhold-stop-replies? false}))
 
 (def ^:private fake-lock (Object.))
 
@@ -142,6 +143,7 @@
         "orchestration.dispatchCommand"
         (let [value (dispatch-command state payload)]
           (cond
+            (and (= "thread.stop" (:type payload)) (:withhold-stop-replies? @state)) nil
             (not= "runtime-request.respond" (:type payload)) (frame! ch (exit value))
             (:withhold-answer-replies? @state) nil
             (pos? (:interrupt-answer-replies @state))
@@ -540,6 +542,15 @@
     (run-is! (:state *env*) "completed")
     (is (= "idle" (:state (await-frame phone (typed "activity")))))
     (close! phone)))
+
+(deftest a-stop-t3-never-answers-tells-the-phone
+  (with-redefs [t3/request-timeout-ms 1000]
+    (let [phone (connect!)]
+      (hello! phone 0)
+      (swap! (:state *env*) assoc :withhold-stop-replies? true)
+      (send-frame! phone {:type "stop" :chat "owner"})
+      (is (some? (await-frame phone #(str/includes? (str (:text %)) "T3 refused stop"))))
+      (close! phone))))
 
 (deftest unsupported-frames-get-an-error-and-the-connection-lives
   (let [phone (connect!)]
