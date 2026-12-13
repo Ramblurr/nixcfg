@@ -160,11 +160,31 @@ let
       echo "$release holds other commits than the ones asked for." >&2
       exit 1
     fi
+    switch_to() {
+      ln -sfn "$1" ${current}.new
+      mv -T ${current}.new ${current}
+    }
+    previous=$(readlink ${current} || true)
     systemctl stop ${unit}.service
-    ln -sfn "''${release##*/}" ${current}.new
-    mv -T ${current}.new ${current}
-    systemctl start ${unit}.service
+    switch_to "''${release##*/}"
+    if ! systemctl start ${unit}.service; then
+      echo "The server did not become ready on ''${release##*/}; switching back to ''${previous:-no pair}." >&2
+      systemctl stop ${unit}.service
+      if [ -n "$previous" ]; then
+        switch_to "$previous"
+        systemctl start ${unit}.service || echo "The server did not become ready on $previous either." >&2
+      else
+        rm ${current}
+      fi
+      exit 1
+    fi
     cat ${current}/revisions
+  '';
+
+  waitReady = pkgs.writeShellScript "${unit}-wait-ready" ''
+    until ${lib.getExe pkgs.curl} -fs -o /dev/null http://127.0.0.1:${toString port}/ready; do
+      sleep 1
+    done
   '';
 
   installPinned = pkgs.writeShellScript installUnit ''
@@ -310,6 +330,8 @@ in
     startLimitIntervalSec = 0;
     serviceConfig = {
       ExecStart = serve;
+      ExecStartPost = waitReady;
+      TimeoutStartSec = "3min";
       LoadCredential = [ "op-connect-token:${connect.tokenFile}" ];
       Restart = "always";
       RestartSec = 10;

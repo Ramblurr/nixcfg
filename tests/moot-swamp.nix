@@ -49,9 +49,23 @@ let
             self.end_headers()
             self.wfile.write(b'{"ok":true}')
 
-        do_GET = do_POST = reply
+        def do_GET(self):
+            if len(sys.argv) > 2 and self.path == "/ready":
+                with open(sys.argv[2] + "/README.md") as readme:
+                    ready = "never ready" not in readme.read()
+                self.send_response(200 if ready else 503)
+                self.send_header("content-length", "0")
+                self.end_headers()
+                return
+            self.reply()
+
+        do_POST = reply
 
     ThreadingHTTPServer(("127.0.0.1", 3414), Recorder).serve_forever()
+  '';
+  swamp = pkgs.writeShellScriptBin "swamp" ''
+    [ "$1" = serve ] || exit 64
+    exec ${pkgs.python3.interpreter} ${server} /var/lib/household-swamp/requests.jsonl "''${*: -1}"
   '';
   probe = pkgs.writeShellScript "household-swamp-probe" ''
     set -eu
@@ -84,7 +98,11 @@ pkgs.testers.runNixOSTest {
         ../modules/services/moot-lan-fronts.nix
         ../hosts/debord/household-swamp.nix
         ../hosts/debord/moot-ha.nix
-        { _module.args.inputs = inputs; }
+        {
+          _module.args.inputs = lib.recursiveUpdate inputs {
+            llm-agents.packages.${pkgs.stdenv.hostPlatform.system} = { inherit swamp; };
+          };
+        }
       ];
       options = {
         repo.secrets = stub;
@@ -119,7 +137,7 @@ pkgs.testers.runNixOSTest {
           };
           household-swamp.serviceConfig = {
             ExecStartPre = probe;
-            Restart = lib.mkForce "no";
+            TimeoutStartSec = lib.mkForce "20s";
             LoadCredential = lib.mkForce [
               "op-connect-token:${secrets}/op-connect-token"
               "swamp-api-key:${secrets}/swamp-api-key"
@@ -206,7 +224,7 @@ pkgs.testers.runNixOSTest {
 
     debord.wait_for_unit("multi-user.target")
     debord.succeed(f"touch {requests} && chmod 0666 {requests}")
-    debord.succeed(f"python3 ${server} {requests} >/dev/null 2>&1 &")
+    debord.succeed(f"systemd-run --unit=recorder python3 ${server} {requests}")
     debord.wait_for_open_port(3414, "127.0.0.1")
 
     with subtest("the proxy reads each member's token from root's files under /persist/etc/household-swamp"):
@@ -339,6 +357,8 @@ pkgs.testers.runNixOSTest {
         return debord.succeed("readlink -f /var/lib/household-swamp-releases/current").strip()
 
     with subtest("sync fetches main of both repos as its own user and names the pair to activate"):
+        debord.succeed("systemctl stop recorder")
+        debord.wait_for_closed_port(3414, "127.0.0.1")
         debord.succeed("install -d -m 0700 ${secrets}")
         debord.succeed("printf %s forgejo-secret > ${secrets}/forgejo-token")
         for f in ["op-connect-token", "swamp-api-key"]:
@@ -392,6 +412,7 @@ pkgs.testers.runNixOSTest {
         debord.fail(f"runuser -u household-swamp -- touch {release}/household/README.md")
         debord.fail(f"runuser -u nobody -- cat {release}/household/README.md")
         assert debord.succeed("find /run/household-swamp-install-input -type f -size +0 2>/dev/null | wc -l").strip() == "0"
+        assert debord.succeed("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3414/ready") == "200"
 
     with subtest("what the sync user does to its clones after a sync cannot change what activation builds"):
         rev = commit("household", "second household commit")
@@ -451,5 +472,22 @@ pkgs.testers.runNixOSTest {
         assert current() == second
         leaked = debord.succeed(f"grep -rlF --exclude-dir=credentials -e {tokens['wright-casey']} /run /var/lib || true")
         assert leaked == "", leaked
+
+    with subtest("activation switches back to the previous pair when the new one never becomes ready"):
+        git("household", "rm -q .swamp.yaml")
+        debord.succeed(
+            "echo 'swampVersion: test' > /srv/work/household/.swamp.yaml",
+            "echo 'never ready' > /srv/work/household/README.md",
+        )
+        git("household", "add .swamp.yaml README.md")
+        commit("household", "a pair whose server never becomes ready")
+        out, stuck_pair = sync()
+        assert not activate(stuck_pair)
+        refused = debord.succeed(f"journalctl -u household-swamp-activate@{stuck_pair} --no-pager -o cat")
+        assert "did not become ready" in refused, refused
+        assert current() == second
+        debord.succeed("systemctl is-active household-swamp")
+        assert debord.succeed("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3414/ready") == "200"
+        assert debord.succeed("cat /var/lib/household-swamp/probe-repo").strip() == f"{second}/household"
   '';
 }
