@@ -1,0 +1,181 @@
+(ns t3-dots-bridge.dots
+  "The Dots app's WebSocket gateway protocol (docs/protocole-gateway.md in the
+  Dots fork).
+
+  [[parse]] turns an app frame into a command map with kebab-case keys.
+  The event constructors build the conversation events the store keeps, which
+  the app also reads as frames. The other functions render reply frames.
+  This namespace knows nothing about T3."
+  (:require [cheshire.core :as json]
+            [clojure.string :as str]
+            [org.httpkit.server :as http])
+  (:import [java.util Base64]))
+
+(def main-chat "owner")
+(def initial-page 120)
+(def replay-limit 600)
+(def max-page 200)
+(def max-voice-bytes (* 6 1024 1024))
+(def max-file-bytes (* 20 1024 1024))
+(def max-text-length 100000)
+
+(defn now-ms [] (System/currentTimeMillis))
+(defn new-id [] (str (random-uuid)))
+
+(defn- decode-base64 [s]
+  (try (.decode (Base64/getDecoder) (str s)) (catch IllegalArgumentException _ nil)))
+
+(defn- chat-of [frame]
+  (let [chat (:chat frame)]
+    (if (and (string? chat) (seq chat)) chat main-chat)))
+
+(def ^:private ignored-types #{"presence" "push_token"})
+
+(defn parse
+  "Parse the raw text of an app frame. Return a command map with `:type`.
+
+  Frames the bridge does not serve return `{:type :unsupported}`; broken
+  frames return `{:type :invalid :code ...}`."
+  [raw]
+  (let [frame (try (json/parse-string raw true) (catch Exception _ nil))
+        client-id (some-> (:client_id frame) str)]
+    (if-not (map? frame)
+      {:type :invalid :code "bad_json"}
+      (case (:type frame)
+        "hello" {:type :hello :last-seq (if (number? (:last_seq frame)) (long (:last_seq frame)) 0)}
+        "history_page" {:type :history-page :chat (chat-of frame)
+                        :before-seq (let [n (:before_seq frame)] (when (and (number? n) (pos? n)) (long n)))
+                        :limit (let [n (:limit frame)] (if (number? n) (max 1 (min max-page (long n))) 80))}
+        "message" (let [text (str/trim (str (:text frame)))]
+                    (if (or (str/blank? text) (> (count text) max-text-length))
+                      {:type :invalid :code "bad_message" :client-id client-id}
+                      {:type :message :chat (chat-of frame) :client-id (or client-id (new-id)) :text text}))
+        "voice" (let [audio (decode-base64 (:audio frame))]
+                  (if (or (empty? audio) (> (alength ^bytes audio) max-voice-bytes))
+                    {:type :invalid :code "bad_voice" :client-id client-id}
+                    {:type :voice :chat (chat-of frame) :client-id (or client-id (new-id))
+                     :mime (or (:mime frame) "audio/mp4")
+                     :duration-ms (if (number? (:duration_ms frame)) (long (:duration_ms frame)) 0)
+                     :waveform (vec (take 64 (filter number? (:waveform frame))))
+                     :bytes audio}))
+        "file" (let [data (decode-base64 (:data frame))]
+                 (if (or (empty? data) (> (alength ^bytes data) max-file-bytes))
+                   {:type :invalid :code "bad_file" :client-id client-id}
+                   {:type :file :chat (chat-of frame) :client-id (or client-id (new-id))
+                    :name (let [n (last (str/split (str (:name frame)) #"[/\\]"))]
+                            (if (str/blank? n) "file" (subs n 0 (min 120 (count n)))))
+                    :mime (or (:mime frame) "application/octet-stream")
+                    :caption (str/trim (str (:caption frame)))
+                    :bytes data}))
+        "audio_get" {:type :blob-get :reply "audio" :id (str (:id frame))}
+        "file_get" {:type :blob-get :reply "file_data" :id (str (:id frame))}
+        "reaction" {:type :reaction :message-id (str (:message_id frame))
+                    :emoji (let [e (:emoji frame)] (when (and (string? e) (seq e)) e))}
+        "clarify" {:type :clarify :clarify-id (str (:clarify_id frame)) :response (str (:response frame))}
+        "stop" {:type :stop :chat (chat-of frame)}
+        (if (ignored-types (:type frame))
+          {:type :ignored}
+          {:type :unsupported :frame-type (:type frame)})))))
+
+(defn render
+  "Encode `frame` as JSON text."
+  [frame]
+  (json/generate-string frame))
+
+(defn user-message
+  "Return a text message event the phone user wrote."
+  [chat text]
+  {:type "message" :id (new-id) :chat chat :role "user" :text text :ts (now-ms) :final true})
+
+(defn agent-message
+  "Return a text message event from the agent, answering the user message `turn` (or nil)."
+  [chat text turn]
+  {:type "message" :id (new-id) :chat chat :role "agent" :turn turn :text text :ts (now-ms) :final true})
+
+(defn voice-message
+  "Return a voice note event from `role`, kept as blob `blob-name`."
+  [{:keys [id chat role turn mime duration-ms waveform blob-name]}]
+  {:type "message" :id id :chat chat :role role :turn turn :kind "voice" :text "" :ts (now-ms) :final true
+   :audio blob-name :mime mime :duration_ms (or duration-ms 0) :waveform (or waveform [])})
+
+(defn file-message
+  "Return a file event from `role`, kept as blob `blob-name`."
+  [{:keys [id chat role turn name mime size caption blob-name]}]
+  {:type "message" :id id :chat chat :role role :turn turn :kind "file" :text (or caption "") :ts (now-ms) :final true
+   :file blob-name :name name :mime mime :size size})
+
+(defn clarify
+  "Return a question card event with `choices` (strings; empty asks for a typed answer)."
+  [chat question choices]
+  (let [id (new-id)]
+    {:type "clarify" :id id :clarify_id id :chat chat :ts (now-ms) :question question :choices (vec choices)}))
+
+(defn blob-name
+  "Return the blob name a voice or file event points at, or nil."
+  [event]
+  (or (:audio event) (:file event)))
+
+(defn welcome
+  "Return the `welcome` frame for an app that last saw `last-seq`.
+
+  `events-since` returns the events after a seq, or nil when too many exist;
+  `newest-page` returns `[events has-more]` for the main chat."
+  [{:keys [agent-name agent-id seq activities]} last-seq events-since newest-page]
+  (let [replay (when (pos? last-seq) (events-since last-seq replay-limit))
+        [history has-more] (if replay [replay false] (newest-page initial-page))]
+    {:type "welcome" :agent agent-name :agent_id agent-id :seq seq
+     :activity (get activities main-chat "idle") :activities activities :speakers {}
+     :history history :reset (nil? replay) :has_more has-more :dots []}))
+
+(defn history-page [chat before-seq [events has-more]]
+  {:type "history_page" :chat chat :before_seq before-seq :events events :has_more has-more})
+
+(defn ack [client-id {:keys [id seq ts chat]}]
+  {:type "ack" :client_id client-id :id id :seq seq :ts ts :chat chat})
+
+(defn read-receipt [id] {:type "read" :id id})
+
+(defn activity [chat state] {:type "activity" :chat chat :state state})
+
+(defn reaction [message-id emoji] {:type "reaction" :message_id message-id :emoji emoji})
+
+(defn blob-reply
+  "Return the `audio` or `file_data` reply for `event` with `bytes`, or a not-found reply."
+  [reply id event bytes]
+  (if bytes
+    {:type reply :id id :mime (or (:mime event) "application/octet-stream") :name (or (:name event) "file")
+     :data (.encodeToString (Base64/getEncoder) ^bytes bytes)}
+    {:type reply :id id :error "not_found"}))
+
+(defn error
+  "Return an `error` frame."
+  ([code] (error code nil))
+  ([code client-id]
+   (cond-> {:type "error" :code code}
+     client-id (assoc :client_id client-id))))
+
+(defn handler
+  "Return a Ring handler serving the app's WebSocket at `/dots/ws`.
+
+  Reject a request without `Authorization: Bearer <token>` with HTTP 401
+  before the upgrade. Call `on-open` and `on-close` with the channel, and
+  `on-frame` with the channel and the parsed command of each text frame."
+  [{:keys [token on-open on-close on-frame]}]
+  (let [expected (str "Bearer " token)]
+    (fn [request]
+      (cond
+        (not= "/dots/ws" (:uri request)) {:status 404 :body "not found"}
+        (not (java.security.MessageDigest/isEqual
+              (.getBytes expected "UTF-8")
+              (.getBytes (str/trim (str (get-in request [:headers "authorization"]))) "UTF-8")))
+        {:status 401 :body "unauthorized"}
+        (not (:websocket? request)) {:status 426 :body "websocket upgrade required"}
+        :else (http/as-channel request
+                               {:on-open on-open
+                                :on-close (fn [ch _] (on-close ch))
+                                :on-receive (fn [ch raw] (on-frame ch (parse raw)))})))))
+
+(defn send!
+  "Send `frame` to the app on channel `ch`."
+  [ch frame]
+  (http/send! ch (render frame)))

@@ -26,6 +26,10 @@ inputs: [
       himalaya = prev.himalaya.overrideAttrs (
         import ./himalaya/package.nix { inherit (prev) fetchFromGitHub rustPlatform; }
       );
+      t3-dots-bridge = prev.callPackage ./t3-dots-bridge/package.nix {
+        clojureNixLocker = inputs.clojure-nix-locker;
+        pkgs = prev;
+      };
       kagi-search = prev.callPackage ./kagi-search/package.nix { };
       konveyor = prev.callPackage ./konveyor.nix { };
       keybr-standalone = prev.callPackage ./keybr-standalone/package.nix { };
