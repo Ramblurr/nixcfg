@@ -106,7 +106,7 @@ let
     inherit (cfg.identity) matrixId;
     homeAssistant = cfg.homeAssistant.enable;
     configService = "moot-wright-config";
-    householdSwamp = false;
+    scope = "base";
   };
   members = map (member: {
     inherit (member)
@@ -118,7 +118,7 @@ let
     matrixId = "@${member.name}:moot.land";
     homeAssistant = false;
     configService = "moot-wright-config-${member.name}";
-    householdSwamp = true;
+    scope = "members";
   }) cfg.members;
   wrights = [ base ] ++ members;
 
@@ -140,14 +140,20 @@ let
       };
       configUnit = "${user.configService}.service";
 
-      mcpServers =
-        if user.homeAssistant then cfg.mcpServers else removeAttrs cfg.mcpServers [ "home-assistant" ];
+      mcpServers = lib.mapAttrs (_: server: removeAttrs server [ "scope" ]) (
+        lib.filterAttrs (
+          _: server:
+          lib.elem server.scope [
+            "all"
+            user.scope
+          ]
+        ) cfg.mcpServers
+      );
       env =
         vm.proxyEnvFor user.proxyPort
         // caEnv
         // lib.genAttrs cfg.credentials (n: "TS_EGRESS_PLACEHOLDER_${n}")
         // lib.optionalAttrs user.homeAssistant { HASS_SERVER = fronts.ha; }
-        // lib.optionalAttrs user.householdSwamp { SWAMP_SERVE_URL = fronts.swamp; }
         // {
           NODE_USE_ENV_PROXY = "1";
           XDG_RUNTIME_DIR = "/run/user/${toString uid}";
@@ -341,7 +347,6 @@ let
           group = name;
           createHome = true;
           linger = true;
-          packages = lib.optional user.householdSwamp agents.swamp;
         };
       };
       systemd.tmpfiles.rules = [ "d ${home} 0700 ${name} ${name} -" ];
@@ -378,14 +383,11 @@ let
             "network-online.target"
             "user@${toString uid}.service"
           ];
-          path =
-            providers
-            ++ [
-              t3
-              pkgs.git
-              pkgs.bash
-            ]
-            ++ lib.optional user.householdSwamp agents.swamp;
+          path = providers ++ [
+            t3
+            pkgs.git
+            pkgs.bash
+          ];
           environment = env // {
             HOME = home;
           };
@@ -577,11 +579,20 @@ in
               type = lib.types.str;
               description = "What the server is for, shown to the agent where the harness supports it.";
             };
+            scope = lib.mkOption {
+              type = lib.types.enum [
+                "all"
+                "base"
+                "members"
+              ];
+              default = "all";
+              description = "Which wrights get the server: every one, only the base wright, or only the member wrights.";
+            };
           };
         }
       );
       default = { };
-      description = "MCP servers configured in Claude, Codex and Pi, by name.";
+      description = "MCP servers configured in Claude, Codex and Pi of the wrights in each server's scope, by name.";
     };
 
     homeAssistant = {
@@ -633,8 +644,14 @@ in
               description = "Search code across the mirrored dependency repositories.";
             };
             home-assistant = lib.mkIf cfg.homeAssistant.enable {
+              scope = "base";
               url = "${fronts.ha}/api/webhook/mcp_${name}";
               description = "Inspect and control Home Assistant. Its REST API is at ${fronts.ha}/api/ with no token needed, and `ssh ${homeAssistant.sshHost}` reaches its host as root.";
+            };
+            household = lib.mkIf (members != [ ]) {
+              scope = "members";
+              url = "${fronts.swamp}/mcp";
+              description = "The household swamp server: your own and the household's calendars, contacts, school messages, documents and shop accounts. It runs only read methods; propose any change to your person, who makes it.";
             };
           };
           mootVm = {
