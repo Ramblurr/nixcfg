@@ -705,6 +705,23 @@
   (is (= 1 (count (message-dispatches))) "T3 gets the text once")
   (is (empty? (:answers (t3-state))) "T3 takes no answer"))
 
+(deftest a-reissued-card-keeps-the-history-in-time-order
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (ask! state "req-1" [{:id "name" :header "" :question "What name?" :options []}])
+    (let [card (await-frame phone (typed "clarify"))]
+      (Thread/sleep 50)
+      (agent-says! state "meanwhile")
+      (await-frame phone (message-with "meanwhile"))
+      (Thread/sleep 50)
+      (answer-in-t3! state "req-1")
+      (await-frame phone (closed-card card))
+      (let [history (:history (hello! phone 0))]
+        (is (= ["meanwhile" (:id card)] (map #(or (#{"meanwhile"} (:text %)) (:id %)) history)))
+        (is (apply <= (map :ts history)) "the reissued card is not older than the event before it")))
+    (close! phone)))
+
 (deftest agent-sends-a-file-without-an-extension
   (let [phone (connect!)
         makefile (str (fs/path (:dir *env*) "Makefile"))]

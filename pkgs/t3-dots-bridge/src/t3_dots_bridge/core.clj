@@ -121,10 +121,11 @@
 (defn- open-key [chat] (str "open-questions:" chat))
 
 (defn- reshow-card!
-  "Send question card `clarify-id` to the apps again as `(f event)`, under a new seq."
+  "Send question card `clarify-id` to the apps again as `(f event)`, under a
+  new seq and with the time of now, so events stay in time order."
   [{:keys [store] :as bridge} clarify-id f]
   (when-let [event (store/event store clarify-id)]
-    (broadcast! bridge (store/reissue! store (f event)) nil)))
+    (broadcast! bridge (store/reissue! store (f (assoc event :ts (dots/now-ms)))) nil)))
 
 (defn- release!
   "Undo the phone's answer to `card`, which T3 did not take: its outbox entry
