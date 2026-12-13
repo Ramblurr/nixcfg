@@ -13,8 +13,25 @@ let
     done
   '';
   mailCa = pkgs.runCommand "moot-wright-mail-ca.pem" { } "cp ${mailPki}/ca.pem $out";
+  bridgeStub = pkgs.writeShellScriptBin "t3-dots-bridge" ''
+    exec ${lib.getExe pkgs.babashka} ${pkgs.writeText "t3-dots-bridge-stub.clj" ''
+      (require '[clojure.edn :as edn] '[clojure.string :as str] '[org.httpkit.server :as http])
+      (let [config (edn/read-string (slurp (first *command-line-args*)))
+            bearer (str "Bearer " (str/trim (slurp (:phone-token-file config))))]
+        (http/run-server
+         (fn [request]
+           (cond
+             (not= bearer (get-in request [:headers "authorization"])) {:status 401 :body "no token"}
+             (:websocket? request) (http/as-channel request {:on-open #(http/send! % "dots")})
+             :else {:status 200 :body (str "dots " (:uri request) " " (get-in request [:headers "x-forwarded-proto"]))}))
+         (:listen config))
+        (http/run-server (constantly {:status 200 :body "phone-mcp"})
+                         {:ip "127.0.0.1" :port (get-in config [:agent-mcp :port])})
+        @(promise))
+    ''} "$@"
+  '';
   mkGuest =
-    address:
+    address: extra:
     inputs.self.lib.nixcfg.mkGuest "workstead" {
       hostPath = ./fixtures/moot-wright;
       extraModules = [
@@ -31,14 +48,25 @@ let
               imap.host = "imap.example.org";
               smtp.host = "smtp.example.org";
             };
+            phone.package = bridgeStub;
           };
           microvm.mem = lib.mkForce 4096;
         }
+        extra
       ];
     };
-  guest = mkGuest "casey@example.org";
-  movedGuest = mkGuest "casey@example.com";
-  members = (import ../config/moot-members.nix).homestead;
+  guest = mkGuest "casey@example.org" { };
+  movedGuest = mkGuest "casey@example.com" { };
+  members = lib.imap0 (
+    slot: member: member // { phone = slot == 0; }
+  ) (import ../config/moot-members.nix).homestead;
+  viki = lib.last members;
+  guestFailures =
+    extra:
+    let
+      c = (mkGuest "casey@example.org" extra).config;
+    in
+    map (a: a.message) (lib.filter (a: !a.assertion) c.assertions);
   memberKey = member: "/run/keys/${member.name}-ts-authkey";
   cfg = guest.config;
   inherit (cfg.modules.microvm-guest.mootWright) name;
@@ -70,6 +98,7 @@ let
           hostname = member.name;
           authKeyFile = memberKey member;
           inherit (member) proxyPort t3Port;
+          ingressPort = if member.phone then member.splitterPort else member.t3Port;
         }
       ) members
     );
@@ -354,6 +383,38 @@ assert lib.assertMsg (
       OnCalendar = "*:0/5";
     }
 ) "only the member with a mailbox gets the mail sync timer, every 5 minutes of wall-clock time";
+assert lib.assertMsg
+  (
+    casey.phone
+    && !viki.phone
+    && lib.hasInfix "MOOT_T3_PORT=${toString casey.splitterPort}\n" (memberEnvFile casey)
+    && lib.hasInfix "MOOT_T3_PORT=${toString viki.t3Port}\n" (memberEnvFile viki)
+    &&
+      network.ingressPorts == [
+        3780
+        casey.splitterPort
+        viki.t3Port
+      ]
+    && lib.any (lib.hasInfix "disagrees with its guest on its members") (nodeFailures {
+      nodes.${name} = lib.recursiveUpdate record { members.${casey.id}.ingressPort = casey.t3Port; };
+    })
+  )
+  "a member node with the phone on goes to the member's splitter, and one without to T3, as the guest agrees";
+assert lib.assertMsg (
+  let
+    failures = guestFailures {
+      modules.microvm-guest.mootWright = {
+        phone.package = lib.mkForce null;
+        members = lib.mkForce [
+          casey
+          (viki // { phonePort = casey.t3Port; })
+        ];
+      };
+    };
+  in
+  lib.any (lib.hasInfix "phone bridge on, but mootWright.phone.package is null") failures
+  && lib.any (lib.hasInfix "share ports: ${toString casey.t3Port}") failures
+) "the phone bridge needs its package, and no two of a stead's ports clash";
 pkgs.testers.runNixOSTest {
   name = "moot-wright";
   node.specialArgs = { inherit inputs; };
@@ -532,6 +593,10 @@ pkgs.testers.runNixOSTest {
 
     def member_unit(m):
         return f"moot-node@{name}-{m['id']}.service"
+
+
+    def ingress(m):
+        return m["splitterPort"] if m["phone"] else m["t3Port"]
     targets = {
         "internet": ("198.51.100.10", 80),
         "lan": ("192.168.1.2", 80),
@@ -958,7 +1023,7 @@ pkgs.testers.runNixOSTest {
             cmdline = host.succeed(f"tr '\\0' ' ' < /proc/{pid}/cmdline")
             for want in [
                 f"-hostname {m['name']} ",
-                f"-https-port 443:{guest_addr}:{m['t3Port']} ",
+                f"-https-port 443:{guest_addr}:{ingress(m)} ",
                 f"-http-proxy {tap_host}:{m['proxyPort']} ",
                 "-exit-node ward ",
                 "-dns-resolver 198.51.100.10:53 ",
@@ -977,7 +1042,7 @@ pkgs.testers.runNixOSTest {
             guest(f"systemctl is-active t3-{user}.service user@{m['uid']}.service")
             assert guest(f"systemctl show -P User t3-{user}.service").strip() == user
             host.wait_until_succeeds(
-                f"{in_node} curl -s -o /dev/null -w '%{{http_code}}' http://{guest_addr}:{m['t3Port']}/ | grep -qv '^000$'",
+                f"{in_node} curl -s -o /dev/null -w '%{{http_code}}' http://{guest_addr}:{ingress(m)}/ | grep -qv '^000$'",
                 timeout=300,
             )
             assert guest(f"stat -c '%U %a' {home_m}").strip() == f"{user} 700"
@@ -1019,6 +1084,92 @@ pkgs.testers.runNixOSTest {
             assert "Persistent=yes" in timer and "OnCalendar=*-*-* 02:30:00" in timer, timer
             env = guest(f"runuser -l {user} -c 'echo $HTTPS_PROXY $MOOT_MATRIX_ID'").split()
             assert env == [f"http://{tap_host}:{m['proxyPort']}", f"@{user}:moot.land"], env
+
+    with subtest("a member with the phone on reaches T3 and its bridge through its splitter; one without keeps the direct path"):
+        ws = f"-i -N --max-time 3 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: {base64.b64encode(bytes(16)).decode()}'"
+        assert [m["phone"] for m in members].count(True) == 1, members
+        for m in members:
+            user, home_m, uid_m = m["name"], f"/home/{m['name']}", m["uid"]
+            as_member = lambda cmd: as_login(user, cmd)
+            mcp = f"http://127.0.0.1:{m['phoneMcpPort']}/mcp"
+            claude_mcp = json.loads(guest(f"cat {home_m}/.config/claude/.claude.json"))["mcpServers"]
+            codex_mcp = tomllib.loads(guest(f"cat {home_m}/.config/codex/config.toml"))["mcp_servers"]
+            pi_mcps = [json.loads(guest(f"cat {home_m}/.config/{d}/agent/mcp.json"))["mcpServers"] for d in ["pi", "pi-t3"]]
+            if not m["phone"]:
+                assert "phone" not in claude_mcp and "phone" not in codex_mcp, (claude_mcp, codex_mcp)
+                assert all("phone" not in pi for pi in pi_mcps), pi_mcps
+                guest_fail(as_member(f"systemctl --user cat phone-splitter-{m['id']}.service"))
+                guest_fail(as_member(f"systemctl --user cat phone-bridge-{m['id']}.path"))
+                for port in [m["splitterPort"], m["phonePort"], m["phoneMcpPort"]]:
+                    guest(f"! ss -Htln | grep -q ':{port} '")
+                continue
+
+            assert claude_mcp["phone"] == {"type": "http", "url": mcp}, claude_mcp
+            assert codex_mcp["phone"] == {"url": mcp}, codex_mcp
+            for pi in pi_mcps:
+                assert pi["phone"]["url"] == mcp and "Dots" in pi["phone"]["description"], pi
+            guest("! ss -Htln | grep -q ':2019 '")
+
+            main_thread = f"{home_m}/mycroft/{m['id']}/.mycroft/main-thread"
+            state_m = f"{home_m}/.local/state/t3-dots-bridge"
+            splitter = f"http://{guest_addr}:{m['splitterPort']}"
+
+            def status(path, opts=""):
+                return host.succeed(f"{in_node} curl -s -o /dev/null -w '%{{http_code}}' {opts} {splitter}{path} || true").strip()
+
+            guest(as_member(f"systemctl --user is-active phone-splitter-{m['id']}.service phone-bridge-{m['id']}.path"))
+            guest(f"! test -e {main_thread} && ! test -e {state_m}")
+            guest_fail(as_member(f"systemctl --user is-active phone-bridge-{m['id']}.service"))
+            guest(f"! ss -Htln | grep -q ':{m['phonePort']} '")
+            host.fail(f"{in_node} curl -s --connect-timeout 3 http://{guest_addr}:{m['t3Port']}/")
+            assert status("/") not in {"000", "502"}, status("/")
+            assert status("/dots/ws") == "502", "the splitter reached a bridge that should not run yet"
+            guest(f"systemctl stop t3-{user}.service")
+            assert status("/") == "502", "/ reached something other than the member's T3"
+            guest(f"systemctl start t3-{user}.service")
+            host.wait_until_succeeds(f"{in_node} curl -s -o /dev/null -w '%{{http_code}}' {splitter}/ | grep -qvE '^(000|502)$'", timeout=300)
+
+            guest(as_member(f"mkdir -p {home_m}/mycroft/{m['id']}/.mycroft && echo '  thread-main-{m['id']}' > {main_thread}"))
+            bridge_active = as_member(f"systemctl --user is-active phone-bridge-{m['id']}.service")
+            host.wait_until_succeeds(f"{ssh} {shlex.quote(bridge_active)}", timeout=60)
+            guest(f"timeout 60 sh -c 'until ss -Htln | grep -qE \"127\\.0\\.0\\.1\\]?:{m['phoneMcpPort']} \"; do sleep 1; done'")
+            config = guest(f"cat /run/user/{uid_m}/phone-bridge-{m['id']}/config.edn")
+            for want in [
+                f'{{:listen {{:ip "127.0.0.1" :port {m["phonePort"]}}}',
+                f':phone-token-file "{state_m}/phone-token"',
+                f':state-dir "{state_m}"',
+                ':agent-name "Mycroft"',
+                f':agent-mcp {{:port {m["phoneMcpPort"]}}}',
+                f':t3 {{:url "http://{guest_addr}:{m["t3Port"]}" :bin "/nix/store/',
+                f':chats {{"owner" {{:thread-id "thread-main-{m["id"]}"}}}}}}',
+            ]:
+                assert want in config, f"{want}: {config}"
+
+            assert guest(f"stat -c '%U %a %s' {state_m}/phone-token").strip() == f"{user} 600 64"
+            assert guest(f"stat -c '%U %a' {state_m}").strip() == f"{user} 700"
+            token = guest(f"cat {state_m}/phone-token").strip()
+            assert len(token) == 64 and all(c in "0123456789abcdef" for c in token), token
+            guest(f"rc=0; grep -rlFs -e {token} /nix/store /etc || rc=$?; test $rc -eq 1")
+            guest(as_member(f"systemctl --user restart phone-bridge-{m['id']}.service"))
+            assert guest(f"cat {state_m}/phone-token").strip() == token, "a restart replaced the phone token"
+            guest(f"timeout 60 sh -c 'until ss -Htln | grep -qE \"127\\.0\\.0\\.1\\]?:{m['phonePort']} \"; do sleep 1; done'")
+
+            upgrade = host.succeed(f"{in_node} curl -s {ws} -H 'Authorization: Bearer {token}' {splitter}/dots/ws || true")
+            assert upgrade.startswith("HTTP/1.1 101") and "dots" in upgrade, upgrade
+            assert status("/dots/ws", ws) == "401", "the bridge took a phone without the token"
+            echo = host.succeed(f"{in_node} curl -s -H 'Authorization: Bearer {token}' -H 'X-Forwarded-Proto: https' {splitter}/dots/echo")
+            assert echo == "dots /dots/echo https", echo
+            assert guest(as_member(f"curl -s {mcp}")) == "phone-mcp"
+
+            me = as_user(uid_m)
+            guest(f"{me} {tcp(guest_addr, m['splitterPort'])}")
+            for port in [m["phonePort"], m["phoneMcpPort"]]:
+                guest(f"{me} {tcp('127.0.0.1', port)}")
+                host.fail(f"{in_node} {tcp(guest_addr, port)}")
+            for prefix in [as_user(o["uid"]) for o in members if o is not m] + [as_wright, ""]:
+                guest_fail(f"{prefix} {tcp(guest_addr, m['splitterPort'])}")
+                for port in [m["phonePort"], m["phoneMcpPort"]]:
+                    guest_fail(f"{prefix} {tcp('127.0.0.1', port)}")
 
     with subtest("a member with a mailbox gets himalaya, Neverest, their config and the sync timer; one without gets none"):
         egress_ca = "${mailCa}"

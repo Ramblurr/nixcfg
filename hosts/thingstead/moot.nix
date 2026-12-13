@@ -58,6 +58,7 @@ in
                 hostname = member.name;
                 authKeyFile = authKeySocket;
                 inherit (member) proxyPort t3Port;
+                ingressPort = if member.phone then member.splitterPort else member.t3Port;
               }
             ) (membersOf vm)
           );

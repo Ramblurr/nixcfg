@@ -107,15 +107,13 @@ let
       timeout = 60;
     };
   };
+  mainThread = user: "/home/${user.name}/mycroft/${user.id}/.mycroft/main-thread";
   hindsightHookName = script: "hindsight-claude-${script}";
   hindsightHookCommand = "\\\\A${builtins.storeDir}/[0-9a-z]{32}-(${
     lib.concatMapStringsSep "|" (hook: hindsightHookName hook.script) (lib.attrValues hindsightScripts)
   })\\\\z";
   hindsightHooks =
     user:
-    let
-      mainThread = "/home/${user.name}/mycroft/${user.id}/.mycroft/main-thread";
-    in
     lib.mapAttrs (_: hook: [
       {
         hooks = [
@@ -126,11 +124,11 @@ let
               case "''${T3CODE_THREAD_ID:-}" in
                 "" | thread:delegated-task:*) exit 0 ;;
               esac
-              [ -f ${mainThread} ] || exit 0
-              size=$(${lib.getExe' pkgs.coreutils "stat"} -c %s -- ${mainThread} 2> /dev/null) || exit 0
+              [ -f ${mainThread user} ] || exit 0
+              size=$(${lib.getExe' pkgs.coreutils "stat"} -c %s -- ${mainThread user} 2> /dev/null) || exit 0
               [ "$size" -le 256 ] || exit 0
-              [ "$(${lib.getExe' pkgs.coreutils "tr"} -d '\000' < ${mainThread} | ${lib.getExe' pkgs.coreutils "wc"} -c)" = "$size" ] || exit 0
-              main=$(${lib.getExe' pkgs.coreutils "head"} -c 257 -- ${mainThread} 2> /dev/null && echo .) || exit 0
+              [ "$(${lib.getExe' pkgs.coreutils "tr"} -d '\000' < ${mainThread user} | ${lib.getExe' pkgs.coreutils "wc"} -c)" = "$size" ] || exit 0
+              main=$(${lib.getExe' pkgs.coreutils "head"} -c 257 -- ${mainThread user} 2> /dev/null && echo .) || exit 0
               main=''${main%.}
               [ "''${#main}" -le 256 ] || exit 0
               [[ $main =~ ^[[:space:]]*([^[:space:]]+)[[:space:]]*$ ]] || exit 0
@@ -188,6 +186,7 @@ let
     scope = "base";
     bank = null;
     mailbox = null;
+    phone = false;
   };
   members = map (member: {
     inherit (member)
@@ -197,6 +196,10 @@ let
       proxyPort
       t3Port
       bank
+      phone
+      splitterPort
+      phonePort
+      phoneMcpPort
       ;
     matrixId = "@${member.name}:moot.land";
     homeAssistant = false;
@@ -206,6 +209,78 @@ let
   }) cfg.members;
   wrights = [ base ] ++ members;
   mailMembers = lib.filter (user: user.mailbox != null) members;
+  phoneMembers = lib.filter (user: user.phone) members;
+  ingressPort = user: if user.phone then user.splitterPort else user.t3Port;
+  memberPorts = [
+    base.t3Port
+  ]
+  ++ lib.concatMap (user: [
+    user.t3Port
+    user.splitterPort
+    user.phonePort
+    user.phoneMcpPort
+  ]) members;
+  clashingPorts = lib.filter (port: lib.count (p: p == port) memberPorts > 1) (
+    lib.unique memberPorts
+  );
+
+  splitterUnit = user: "phone-splitter-${user.id}";
+  bridgeUnit = user: "phone-bridge-${user.id}";
+  bridgeState = user: "/home/${user.name}/.local/state/t3-dots-bridge";
+  phoneToken = user: "${bridgeState user}/phone-token";
+  splitterConfig =
+    user:
+    pkgs.writeText "${splitterUnit user}.caddyfile" ''
+      {
+        admin off
+        persist_config off
+        auto_https off
+        servers {
+          trusted_proxies static ${vm.network.hostAddress}/32
+        }
+      }
+
+      http://:${toString user.splitterPort} {
+        bind ${vm.network.guestAddress}
+        handle /dots/* {
+          reverse_proxy 127.0.0.1:${toString user.phonePort}
+        }
+        handle {
+          reverse_proxy ${vm.network.guestAddress}:${toString user.t3Port}
+        }
+      }
+    '';
+  bridgeStart =
+    user:
+    let
+      state = bridgeState user;
+      token = phoneToken user;
+    in
+    pkgs.writeShellScript (bridgeUnit user) ''
+      set -euo pipefail
+      umask 077
+      main=$(head -c 257 -- ${mainThread user})
+      if [ "''${#main}" -gt 256 ] || ! [[ $main =~ ^[[:space:]]*([A-Za-z0-9._:-]+)[[:space:]]*$ ]]; then
+        echo "${mainThread user} holds no thread id" >&2
+        exit 1
+      fi
+      thread=''${BASH_REMATCH[1]}
+      install -d -m 0700 ${state}
+      if [ ! -s ${token} ]; then
+        od -A n -v -t x1 -N 32 /dev/urandom | tr -d ' \n' > ${token}.new
+        mv ${token}.new ${token}
+      fi
+      cat > "$RUNTIME_DIRECTORY/config.edn" <<EOF
+      {:listen {:ip "127.0.0.1" :port ${toString user.phonePort}}
+       :phone-token-file "${token}"
+       :state-dir "${state}"
+       :agent-name "Mycroft"
+       :agent-mcp {:port ${toString user.phoneMcpPort}}
+       :t3 {:url "http://${vm.network.guestAddress}:${toString user.t3Port}" :bin "${lib.getExe' t3 "t3"}"}
+       :chats {"owner" {:thread-id "$thread"}}}
+      EOF
+      exec ${lib.getExe cfg.phone.package} "$RUNTIME_DIRECTORY/config.edn"
+    '';
 
   mailStore =
     user:
@@ -271,15 +346,22 @@ let
       };
       configUnit = "${user.configService}.service";
 
-      mcpServers = lib.mapAttrs (_: server: removeAttrs server [ "scope" ]) (
-        lib.filterAttrs (
-          _: server:
-          lib.elem server.scope [
-            "all"
-            user.scope
-          ]
-        ) cfg.mcpServers
-      );
+      mcpServers =
+        lib.mapAttrs (_: server: removeAttrs server [ "scope" ]) (
+          lib.filterAttrs (
+            _: server:
+            lib.elem server.scope [
+              "all"
+              user.scope
+            ]
+          ) cfg.mcpServers
+        )
+        // lib.optionalAttrs user.phone {
+          phone = {
+            url = "http://127.0.0.1:${toString user.phoneMcpPort}/mcp";
+            description = "Your person's phone, in the Dots app: send them a file, where an audio file arrives as a voice note, or react to the last message they sent.";
+          };
+        };
       env =
         vm.proxyEnvFor user.proxyPort
         // caEnv
@@ -569,6 +651,16 @@ let
     ) wrights
     ++ map (
       user:
+      "  oifname \"lo\" tcp dport { ${
+          lib.concatMapStringsSep ", " toString [
+            user.splitterPort
+            user.phonePort
+            user.phoneMcpPort
+          ]
+        } } meta skuid != ${toString user.uid} counter reject"
+    ) phoneMembers
+    ++ map (
+      user:
       "  ip daddr ${vm.network.hostAddress} tcp dport ${toString user.proxyPort} meta skuid != ${toString user.uid} counter reject"
     ) members
     ++ map (user: "  meta skuid ${toString user.uid} jump ${user.name}") members
@@ -632,6 +724,30 @@ in
             t3Port = lib.mkOption {
               type = lib.types.port;
               description = "Port the member's T3 listens on at the guest address.";
+            };
+            phone = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Whether the member's phone reaches Mycroft through the Dots
+                app. The member node's tailnet 443 then goes to the member's
+                splitter, which sends /dots/ to the member's bridge and the
+                rest to T3. The bridge chats with the thread recorded in
+                ~/mycroft/<id>/.mycroft/main-thread and starts once that file
+                exists. It needs mootWright.phone.package.
+              '';
+            };
+            splitterPort = lib.mkOption {
+              type = lib.types.port;
+              description = "Port the member's splitter listens on at the guest address, the member node's target when the phone bridge is on.";
+            };
+            phonePort = lib.mkOption {
+              type = lib.types.port;
+              description = "Loopback port of the member's phone bridge, the Dots WebSocket at /dots/ws.";
+            };
+            phoneMcpPort = lib.mkOption {
+              type = lib.types.port;
+              description = "Loopback port of the bridge's agent MCP server, registered as `phone` in the member's harnesses.";
             };
             bank = lib.mkOption {
               type = lib.types.strMatching "[a-z][a-z0-9-]*";
@@ -705,6 +821,13 @@ in
           };
         }
       );
+    };
+
+    phone.package = lib.mkOption {
+      type = lib.types.nullOr lib.types.package;
+      default = pkgs.t3-dots-bridge or null;
+      defaultText = lib.literalExpression "pkgs.t3-dots-bridge or null";
+      description = "The Dots phone bridge that members with `phone` run, t3-dots-bridge.";
     };
 
     egressCa = lib.mkOption {
@@ -869,6 +992,18 @@ in
             assertion = lib.all (id: lib.any (member: member.id == id) members) (lib.attrNames cfg.mailboxes);
             message = "modules.microvm-guest.mootWright.mailboxes names a member the wright does not have: ${lib.concatStringsSep ", " (lib.attrNames cfg.mailboxes)}";
           }
+          {
+            assertion = phoneMembers == [ ] || cfg.phone.package != null;
+            message = "modules.microvm-guest.mootWright: ${
+              lib.concatMapStringsSep ", " (user: user.name) phoneMembers
+            } have the phone bridge on, but mootWright.phone.package is null.";
+          }
+          {
+            assertion = clashingPorts == [ ];
+            message = "modules.microvm-guest.mootWright: the wright and its members share ports: ${
+              lib.concatMapStringsSep ", " toString clashingPorts
+            }";
+          }
         ];
         modules.motd.units = map (user: "t3-${user.name}.service") wrights;
         users = lib.mkMerge (map (user: (wright user).users) wrights);
@@ -895,7 +1030,7 @@ in
           };
           mootVm = {
             enable = true;
-            network.ingressPorts = map (user: user.t3Port) wrights;
+            network.ingressPorts = map ingressPort wrights;
           };
           mounts = [
             "var/lib"
@@ -1025,6 +1160,46 @@ in
             content = memberFirewall;
           };
         };
+      })
+
+      (lib.mkIf (phoneMembers != [ ]) {
+        systemd.user.services = lib.listToAttrs (
+          lib.concatMap (user: [
+            (lib.nameValuePair (splitterUnit user) {
+              description = "Send ${user.name}'s tailnet HTTPS at /dots/ to the phone bridge and the rest to T3";
+              wantedBy = [ "default.target" ];
+              unitConfig.ConditionUser = user.name;
+              serviceConfig = {
+                ExecStart = "${lib.getExe pkgs.caddy} run --adapter caddyfile --config ${splitterConfig user}";
+                Restart = "on-failure";
+                RestartSec = 5;
+              };
+            })
+            (lib.nameValuePair (bridgeUnit user) {
+              description = "Dots phone bridge to ${user.name}'s main Mycroft thread";
+              unitConfig.ConditionUser = user.name;
+              path = [ pkgs.coreutils ];
+              serviceConfig = {
+                EnvironmentFile = "/etc/${envFile user.name}";
+                RuntimeDirectory = bridgeUnit user;
+                ExecStart = bridgeStart user;
+                Restart = "on-failure";
+                RestartSec = 5;
+              };
+            })
+          ]) phoneMembers
+        );
+        systemd.user.paths = lib.listToAttrs (
+          map (
+            user:
+            lib.nameValuePair (bridgeUnit user) {
+              description = "Start ${user.name}'s phone bridge once Mycroft records its main thread";
+              wantedBy = [ "default.target" ];
+              unitConfig.ConditionUser = user.name;
+              pathConfig.PathExists = mainThread user;
+            }
+          ) phoneMembers
+        );
       })
 
       (lib.mkIf (mailMembers != [ ]) {
