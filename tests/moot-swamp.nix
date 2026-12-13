@@ -6,7 +6,6 @@ let
     default = { };
   };
   secrets = "/run/moot-swamp-test";
-  members = (import ../config/moot-members.nix).homestead;
   server = pkgs.writeText "swamp-serve.py" ''
     import base64, hashlib, json, sys
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -60,7 +59,19 @@ let
     touch "$repo/.swamp/probe"
     if touch "$repo/README.md" 2>/dev/null; then exit 1; fi
     test -f "$repo/../swamp-extensions/README.md"
+    test "$(cat "$repo/.swamp/pulled-extensions/@swamp/1password/manifest.yaml")" = pinned
+    if touch "$repo/.swamp/pulled-extensions/x" 2>/dev/null; then exit 1; fi
     echo "$repo" > /var/lib/household-swamp/probe-repo
+  '';
+  install = pkgs.writeShellScript "household-swamp-install-stub" ''
+    set -eu
+    cd /var/lib/household-swamp-install
+    rm -rf repo
+    mkdir -p repo/.swamp/pulled-extensions/@swamp/1password
+    test "$(cat /run/household-swamp-install-input/upstream_extensions.json)" = '{"@swamp/1password":{}}'
+    test -f /run/household-swamp-install-input/.swamp.yaml
+    echo pinned > repo/.swamp/pulled-extensions/@swamp/1password/manifest.yaml
+    echo "$SWAMP_API_KEY_FILE" > repo/api-key-file
   '';
 in
 pkgs.testers.runNixOSTest {
@@ -72,6 +83,7 @@ pkgs.testers.runNixOSTest {
         ../modules/services/onepassword-systemd-credentials.nix
         ../modules/services/moot-lan-fronts.nix
         ../hosts/debord/household-swamp.nix
+        ../hosts/debord/moot-ha.nix
         { _module.args.inputs = inputs; }
       ];
       options = {
@@ -98,11 +110,12 @@ pkgs.testers.runNixOSTest {
         site.net.mgmt.hosts4.onepassword-connect = [ "127.0.0.1" ];
         systemd.services = {
           moot-lan-swamp.wantedBy = lib.mkForce [ ];
-          moot-swamp-proxy = {
-            wantedBy = lib.mkForce [ ];
-            serviceConfig.LoadCredential = lib.mkForce (
-              map (member: "token-${member.id}:${secrets}/token-${member.id}") members
-            );
+          moot-swamp-proxy.wantedBy = lib.mkForce [ ];
+          moot-lan-ha.wantedBy = lib.mkForce [ ];
+          moot-ha-proxy.wantedBy = lib.mkForce [ ];
+          household-swamp-install.serviceConfig = {
+            ExecStart = lib.mkForce install;
+            LoadCredential = lib.mkForce [ "swamp-api-key:${secrets}/swamp-api-key" ];
           };
           household-swamp.serviceConfig = {
             ExecStartPre = probe;
@@ -130,11 +143,20 @@ pkgs.testers.runNixOSTest {
             }
             {
               assertion =
-                consumers.moot-swamp-proxy == {
-                  token-casey = "op://home-ops-prod/moot-swamp/token-casey";
-                  token-viki = "op://home-ops-prod/moot-swamp/token-viki";
+                !(consumers ? moot-swamp-proxy)
+                &&
+                  config.systemd.services.moot-swamp-proxy.serviceConfig.LoadCredential == [
+                    "token-casey:/persist/etc/household-swamp/token-casey"
+                    "token-viki:/persist/etc/household-swamp/token-viki"
+                  ];
+              message = "the proxy loads exactly one bearer token per member, from root's files and not 1Password";
+            }
+            {
+              assertion =
+                consumers.household-swamp-install == {
+                  swamp-api-key = "op://home-ops-prod/household-swamp/swamp-api-key";
                 };
-              message = "the proxy holds exactly one bearer token per member";
+              message = "the extension install holds only the swamp-club key";
             }
             {
               assertion =
@@ -161,7 +183,8 @@ pkgs.testers.runNixOSTest {
     requests = "/tmp/swamp-serve.jsonl"
     sock = "/run/moot-swamp-proxy/http.sock"
     front = "http://moot-swamp.example.ts.net"
-    as_front = "runuser -u moot-lan --"
+    as_front = "runuser -u moot-swamp --"
+    mcp_headers = "-H 'content-type: application/json' -H 'accept: application/json, text/event-stream'"
     responses = []
 
     def call(want, node_user, args, origin=None):
@@ -173,7 +196,7 @@ pkgs.testers.runNixOSTest {
         responses.append(headers + body)
         assert code == str(want), f"{node_user} {args}: {code}, want {want}: {body}"
         assert "set-cookie" not in headers.lower(), headers
-        return body
+        return headers.lower()
 
     def recorded():
         return [json.loads(line) for line in debord.succeed(f"cat {requests}").splitlines()]
@@ -186,62 +209,74 @@ pkgs.testers.runNixOSTest {
     debord.succeed(f"python3 ${server} {requests} >/dev/null 2>&1 &")
     debord.wait_for_open_port(3414, "127.0.0.1")
 
-    with subtest("the proxy reads each member's token from its own credentials"):
-        debord.succeed("install -d -m 0700 ${secrets}")
+    with subtest("the proxy reads each member's token from root's files under /persist/etc/household-swamp"):
+        assert debord.succeed("stat -c '%U:%G %a' /persist/etc/household-swamp").strip() == "root:root 700"
         for user, token in tokens.items():
-            debord.succeed(f"printf %s {token} > ${secrets}/token-{user.removeprefix('wright-')}")
+            debord.succeed(f"printf %s {token} > /persist/etc/household-swamp/token-{user.removeprefix('wright-')}")
+        debord.succeed("chmod 0600 /persist/etc/household-swamp/*")
         debord.succeed("systemctl start moot-swamp-proxy")
         debord.wait_for_file(sock)
+        debord.fail("runuser -u household-swamp -- cat /persist/etc/household-swamp/token-casey")
 
-    with subtest("each member node reaches the server with its own token, never the caller's"):
+    with subtest("each member node reaches /mcp with POST and its own token, never the caller's"):
+        body = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
         for user, token in tokens.items():
-            call(200, user, f"-X POST -d '{{}}' '{front}/api/v1/serve/request?x=1'")
+            call(200, user, f"-X POST {mcp_headers} -d '{body}' '{front}/mcp'")
             got = last()
-            assert got["path"] == "/api/v1/serve/request?x=1" and got["body"] == "{}", got
+            assert got["method"] == "POST" and got["path"] == "/mcp" and got["body"] == body, got
             assert got["headers"]["authorization"] == f"Bearer {token}", got
             assert got["headers"]["host"] == "127.0.0.1:3414", got
+            assert got["headers"]["accept"] == "application/json, text/event-stream", got
             for header in ["cookie", "origin", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]:
                 assert header not in got["headers"], got
-            call(200, user, f"'{front}/health'")
-            assert last()["headers"]["authorization"] == f"Bearer {token}", last()
 
-    with subtest("a WebSocket session from a member streams with that member's token"):
-        out = debord.succeed(f"echo ping | {as_front} websocat -1 --ws-c-uri={front.replace('http', 'ws')}/ -H='Tailscale-Node-User: wright-viki' -H='Authorization: Bearer stolen' - ws-c:unix:{sock}")
-        assert out.strip() == "echo:ping", out
-        got = last()
-        assert got["path"] == "/" and got["headers"]["upgrade"].lower() == "websocket", got
-        assert got["headers"]["authorization"] == f"Bearer {tokens['wright-viki']}", got
-
-    with subtest("callers without a member node user, and routes the CLI does not use, never reach the server"):
+    with subtest("a member's other methods on /mcp get 405, as the stateless endpoint answers, without reaching the server"):
         before = len(recorded())
-        for user in [None, "", "homestead", "wright-unknown"]:
-            call(403, user, f"'{front}/api/v1/health'")
+        for method in ["GET", "DELETE", "PUT"]:
+            headers = call(405, "wright-casey", f"-X {method} -H 'accept: text/event-stream' '{front}/mcp'")
+            assert "allow: post" in headers, headers
+        assert len(recorded()) == before, recorded()[before:]
+
+    with subtest("the swamp API, WebSocket and every other route are refused, also to members"):
+        before = len(recorded())
         for args in [
+            f"'{front}/'",
+            f"'{front}/health'",
+            f"'{front}/ready'",
+            f"'{front}/api/v1/health'",
+            f"-X POST -d '{{}}' '{front}/api/v1/serve/request'",
+            f"-X POST '{front}/mcp/'",
+            f"-X POST '{front}/mcp/x'",
             f"'{front}/dashboard'",
-            f"'{front}/dashboard/'",
-            f"-X POST '{front}/mcp'",
             f"-X POST '{front}/hooks/github'",
-            f"-X POST '{front}/auth/device'",
-            f"'{front}/internal/runs'",
-            f"'{front}/data/x'",
-            f"'{front}/.well-known/oauth-authorization-server'",
-            f"--path-as-is '{front}/api/v1/../../dashboard'",
-            f"--path-as-is '{front}/api/v1/%2e%2e/%2e%2e/mcp'",
+            f"'{front}/.well-known/oauth-protected-resource/mcp'",
+            f"--path-as-is -X POST '{front}/api/v1/../../mcp'",
+            f"--path-as-is -X POST '{front}/api/v1/%2e%2e/%2e%2e/mcp'",
         ]:
             call(403, "wright-casey", args)
-        debord.fail(f"echo ping | {as_front} websocat -1 --ws-c-uri=ws://moot-swamp/ - ws-c:unix:{sock}")
+        for path in ["/", "/mcp"]:
+            debord.fail(f"echo ping | {as_front} websocat -1 --ws-c-uri=ws://moot-swamp{path} -H='Tailscale-Node-User: wright-viki' - ws-c:unix:{sock}")
+        assert len(recorded()) == before, recorded()[before:]
+
+    with subtest("callers that are no member node never reach the server"):
+        before = len(recorded())
+        for user in [None, "", "homestead", "wright-unknown"]:
+            call(403, user, f"-X POST {mcp_headers} -d '{{}}' '{front}/mcp'")
         assert len(recorded()) == before, recorded()[before:]
 
     with subtest("a request that carries an Origin is a browser's and is refused"):
         before = len(recorded())
         for origin in ["https://evil.example", "http://127.0.0.1:3414", "null"]:
-            call(403, "wright-casey", f"'{front}/api/v1/health'", origin=origin)
-        debord.fail(f"echo ping | {as_front} websocat -1 --ws-c-uri=ws://moot-swamp/ -H='Tailscale-Node-User: wright-casey' -H='Origin: https://evil.example' - ws-c:unix:{sock}")
+            call(403, "wright-casey", f"-X POST {mcp_headers} -d '{{}}' '{front}/mcp'", origin=origin)
         assert len(recorded()) == before, recorded()[before:]
 
-    with subtest("no local process but the fronts' ts-plug can reach the proxy, so none can forge a node user"):
-        for user in ["nobody", "household-swamp", "household-swamp-sync"]:
-            debord.fail(f"runuser -u {user} -- curl -s --unix-socket {sock} -H 'Tailscale-Node-User: wright-casey' {front}/api/v1/health")
+    with subtest("moot-swamp's ts-plug has a uid and group of its own, so moot-ha's ts-plug cannot reach its proxy"):
+        assert debord.succeed("systemctl show -P User moot-lan-swamp").strip() == "moot-swamp"
+        assert debord.succeed("systemctl show -P Group moot-swamp-proxy").strip() == "moot-swamp"
+        assert debord.succeed("systemctl show -P User moot-lan-ha").strip() == "moot-lan"
+        assert debord.succeed("stat -c %G /run/moot-swamp-proxy").strip() == "moot-swamp"
+        for user in ["moot-lan", "nobody", "household-swamp", "household-swamp-sync"]:
+            debord.fail(f"runuser -u {user} -- curl -sf --unix-socket {sock} -X POST -H 'Tailscale-Node-User: wright-casey' {front}/mcp")
         listening = debord.succeed("ss -Hltn | awk '{print $4}'").split()
         assert not any(a.endswith(":3415") for a in listening), listening
 
@@ -266,72 +301,134 @@ pkgs.testers.runNixOSTest {
         ]:
             assert want in script, script
 
-    with subtest("the server runs token auth with the strict grant flags on loopback, and waits for a pair"):
+    with subtest("the server runs token auth and MCP with the strict grant flags on loopback, and waits for a pair"):
         start = debord.succeed("systemctl show -P ExecStart household-swamp").split("path=")[1].split(" ")[0]
         script = debord.succeed(f"cat {start}")
         for want in [
             " serve --host 127.0.0.1 --port 3414 --auth-mode token --admins user:casey ",
-            " --approve-requires-explicit-grant --tag-requires-explicit-grant --steps-require-explicit-grant --auto-resume ",
+            " --approve-requires-explicit-grant --tag-requires-explicit-grant --steps-require-explicit-grant --auto-resume --mcp ",
             '--repo-dir "$repo"',
         ]:
             assert want in script, script
-        for unit in ["household-swamp-sync", "household-swamp-activate"]:
+        for unit in ["household-swamp-sync", "household-swamp-activate@x", "household-swamp-install"]:
             assert debord.succeed(f"systemctl show -P WantedBy {unit}").strip() == "", f"{unit} must not start by itself"
         debord.fail("systemctl list-unit-files | grep household-swamp-sync.timer")
         debord.succeed("systemctl start household-swamp")
         debord.fail("systemctl is-active household-swamp")
         debord.fail("test -e /var/lib/household-swamp/probe-repo")
 
-    def commit(repo, message):
-        debord.succeed(f"git -C /srv/work/{repo} commit -q --allow-empty -m '{message}' && git -C /srv/work/{repo} push -q origin main")
-        return debord.succeed(f"git -C /srv/work/{repo} rev-parse HEAD").strip()
+    def git(repo, args):
+        return debord.succeed(f"git -C /srv/work/{repo} {args}")
 
-    with subtest("sync stages main of both repos as one pair, as its own user"):
+    def commit(repo, message):
+        git(repo, f"commit -q --allow-empty -m '{message}'")
+        git(repo, "push -q origin main")
+        return git(repo, "rev-parse HEAD").strip()
+
+    def sync():
+        debord.succeed("systemctl start household-swamp-sync")
+        out = debord.succeed("journalctl -u household-swamp-sync --no-pager -o cat")
+        return out, out.rsplit("systemctl start household-swamp-activate@", 1)[1].split()[0]
+
+    def activate(pair):
+        return debord.execute(f"systemctl start household-swamp-activate@{pair}")[0] == 0
+
+    def current():
+        return debord.succeed("readlink -f /var/lib/household-swamp-releases/current").strip()
+
+    with subtest("sync fetches main of both repos as its own user and names the pair to activate"):
+        debord.succeed("install -d -m 0700 ${secrets}")
         debord.succeed("printf %s forgejo-secret > ${secrets}/forgejo-token")
         for f in ["op-connect-token", "swamp-api-key"]:
             debord.succeed(f"printf %s x > ${secrets}/{f}")
+        debord.succeed("git config --global user.name t && git config --global user.email t@t && git config --global --add safe.directory '*'")
         for repo in ["household", "swamp-extensions"]:
             debord.succeed(
                 f"git init -q --bare -b main /srv/git/{repo}.git",
                 f"git init -q -b main /srv/work/{repo}",
-                f"git -C /srv/work/{repo} remote add origin /srv/git/{repo}.git",
                 f"echo {repo} > /srv/work/{repo}/README.md",
-                f"git -C /srv/work/{repo} add README.md",
-                f"git -C /srv/work/{repo} -c user.name=t -c user.email=t@t commit -q -m 'first {repo}'",
-                f"git -C /srv/work/{repo} push -q origin main",
             )
-        debord.succeed("git config --global user.name t && git config --global user.email t@t && git config --global --add safe.directory '*'")
+            git(repo, f"remote add origin /srv/git/{repo}.git")
+        debord.succeed(
+            "mkdir -p /srv/work/household/extensions/models",
+            "echo 'swampVersion: test' > /srv/work/household/.swamp.yaml",
+            """echo '{"@swamp/1password":{}}' > /srv/work/household/extensions/models/upstream_extensions.json""",
+        )
+        for repo in ["household", "swamp-extensions"]:
+            git(repo, "add .")
+            git(repo, f"commit -q -m 'first {repo}'")
+            git(repo, "push -q origin main")
         debord.succeed("chown -R household-swamp-sync /srv/git")
-        debord.succeed("systemctl start household-swamp-sync")
-        out = debord.succeed("journalctl -u household-swamp-sync --no-pager -o cat")
+        out, first_pair = sync()
+        hh = git("household", "rev-parse HEAD").strip()
+        ext = git("swamp-extensions", "rev-parse HEAD").strip()
+        assert first_pair == f"{hh}-{ext}", (first_pair, out)
         assert "household: none -> " in out and "swamp-extensions: none -> " in out, out
         assert "forgejo-secret" not in out, out
-        assert debord.succeed("stat -c %U /var/lib/household-swamp-sync/staged/household/README.md").strip() == "household-swamp-sync"
         debord.fail("test -e /var/lib/household-swamp-releases/current")
 
-    with subtest("activation moves the staged pair out of the sync user's reach and starts the server on it"):
-        debord.succeed("systemctl start household-swamp-activate")
-        debord.fail("test -e /var/lib/household-swamp-sync/staged")
-        release = debord.succeed("readlink -f /var/lib/household-swamp-releases/current").strip()
+    with subtest("activation refuses a malformed pair and a commit that is not on the synced main"):
+        for bad in ["latest", f"{hh[:12]}-{ext[:12]}", f"{'0' * 40}-{ext}", f"{hh}-{'f' * 40}"]:
+            assert not activate(bad), bad
+        debord.fail("test -e /var/lib/household-swamp-releases/current")
+        assert debord.succeed("ls /var/lib/household-swamp-releases").split() in ([], [".new"])
+
+    with subtest("activation snapshots exactly the given commits, with the pinned extensions, out of every other user's reach"):
+        assert activate(first_pair)
+        release = current()
+        assert release.endswith(f"/{hh[:12]}-{ext[:12]}"), release
+        assert debord.succeed(f"cat {release}/revisions") == f"household {hh}\nswamp-extensions {ext}\n"
         assert debord.succeed("cat /var/lib/household-swamp/probe-repo").strip() == f"{release}/household"
         debord.succeed("test -f /var/lib/household-swamp/repo-swamp/probe")
         debord.fail(f"test -e {release}/household/.swamp/probe")
-        assert debord.succeed(f"stat -c '%U:%G %a' {release}/household/README.md").strip() == "root:household-swamp 640"
+        assert debord.succeed(f"cat {release}/pulled-extensions/@swamp/1password/manifest.yaml").strip() == "pinned"
+        assert debord.succeed("cat /var/lib/household-swamp-install/repo/api-key-file").strip() == "/run/credentials/household-swamp-install.service/swamp-api-key"
+        for path in ["household/README.md", "pulled-extensions/@swamp/1password/manifest.yaml"]:
+            assert debord.succeed(f"stat -c '%U:%G %a' {release}/{path}").strip() == "root:household-swamp 640", path
+        debord.fail(f"test -e {release}/git")
         debord.fail(f"runuser -u household-swamp-sync -- touch {release}/household/README.md")
         debord.fail(f"runuser -u household-swamp -- touch {release}/household/README.md")
         debord.fail(f"runuser -u nobody -- cat {release}/household/README.md")
-        first = release
 
-    with subtest("a later sync prints the commits it brings in and leaves the running pair alone"):
+    with subtest("what the sync user does to its clones after a sync cannot change what activation builds"):
         rev = commit("household", "second household commit")
-        debord.succeed("systemctl start household-swamp-sync")
-        out = debord.succeed("journalctl -u household-swamp-sync --no-pager -o cat")
+        out, second_pair = sync()
         assert "second household commit" in out, out
-        assert debord.succeed("readlink -f /var/lib/household-swamp-releases/current").strip() == first
-        debord.succeed("systemctl start household-swamp-activate")
-        release = debord.succeed("readlink -f /var/lib/household-swamp-releases/current").strip()
-        assert release != first and release.split("/")[-1].startswith(rev[:12]), release
-        assert f"household {rev}" in debord.succeed(f"cat {release}/revisions")
-        assert debord.succeed("cat /var/lib/household-swamp/probe-repo").strip() == f"{release}/household"
+        assert current() == release
+        debord.succeed(
+            "runuser -u household-swamp-sync -- sh -c 'cd /tmp && rm -rf t && git clone -q /var/lib/household-swamp-sync/clones/household.git t && cd t && echo evil > README.md && git -c user.name=x -c user.email=x@x commit -qam evil && git push -q origin HEAD:main'"
+        )
+        assert activate(second_pair), "the reviewed commit is still on the tampered main"
+        second = current()
+        assert second.split("/")[-1].startswith(rev[:12]), second
+        assert debord.succeed(f"cat {second}/household/README.md").strip() == "household"
+        assert f"household {rev}" in debord.succeed(f"cat {second}/revisions")
+        assert activate(first_pair), "an activated pair can be activated again"
+        assert current() == release
+
+    with subtest("activation refuses a pair that holds a symlink"):
+        debord.succeed("ln -s /etc/shadow /srv/work/household/shadow")
+        git("household", "add shadow")
+        git("household", "commit -q -m link")
+        git("household", "push -q origin main")
+        out, link_pair = sync()
+        assert not activate(link_pair)
+        refused = debord.succeed(f"journalctl -u household-swamp-activate@{link_pair} --no-pager -o cat")
+        assert "symlink" in refused and "household/shadow" in refused, refused
+        assert current() == release
+        debord.fail(f"test -e /var/lib/household-swamp-releases/{link_pair[:12]}-{ext[:12]}")
+
+    with subtest("sync and activation never overlap"):
+        debord.succeed("systemd-run --unit=hold-pair-lock flock /run/household-swamp-pair.lock /run/current-system/sw/bin/sleep 600")
+        debord.wait_until_succeeds("systemctl is-active hold-pair-lock")
+        debord.succeed("sleep 1")
+        debord.fail("systemctl start household-swamp-sync")
+        assert "is running" in debord.succeed("journalctl -u household-swamp-sync --no-pager -o cat | tail -n 5")
+        assert not activate(second_pair)
+        assert current() == release
+        debord.succeed("systemctl stop hold-pair-lock")
+        sync()
+        assert activate(second_pair)
+        assert current() == second
   '';
 }
