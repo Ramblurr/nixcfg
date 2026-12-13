@@ -17,6 +17,8 @@ let
   installUnit = "${unit}-install";
   installDir = "/var/lib/${installUnit}";
   installInput = "/run/${installUnit}-input";
+  secretsDir = "/persist/etc/${unit}";
+  proxyUnit = config.modules.services.mootLanFronts.swamp.proxy.unit;
   stateDir = "/var/lib/${unit}";
   syncDir = "/var/lib/${syncUnit}";
   releasesDir = "/var/lib/${unit}-releases";
@@ -36,7 +38,7 @@ let
   };
 
   op = pkgs.writeShellScriptBin "op" ''
-    OP_CONNECT_TOKEN=$(< "''${OP_CONNECT_TOKEN_FILE:-''${CREDENTIALS_DIRECTORY:?}/op-connect-token}")
+    OP_CONNECT_TOKEN=$(< "''${CREDENTIALS_DIRECTORY:?}/op-connect-token")
     export OP_CONNECT_TOKEN
     export OP_CONNECT_HOST=${lib.escapeShellArg connect.url}
     ${lib.concatLines (
@@ -184,8 +186,9 @@ let
       echo "Run as root while ${unit}.service is running: sudo ${unit} <swamp arguments>" >&2
       exit 1
     fi
-    if token=$(OP_CONNECT_TOKEN_FILE=${connect.tokenFile} ${lib.getExe op} read op://home-ops-prod/${unit}/admin-token); then
-      export SWAMP_SERVE_URL=${serveUrl} SWAMP_SERVER_TOKEN="$token"
+    if [ -s ${secretsDir}/admin-token ]; then
+      SWAMP_SERVER_TOKEN=$(< ${secretsDir}/admin-token)
+      export SWAMP_SERVE_URL=${serveUrl} SWAMP_SERVER_TOKEN
     else
       case "''${1:-}" in
         workflow | behavior | model)
@@ -253,6 +256,7 @@ in
     }
   ];
   systemd.tmpfiles.rules = [
+    "d ${secretsDir} 0700 root root -"
     "d ${releasesDir} 0750 root ${unit} -"
     "f ${lock} 0644 root root -"
   ];
@@ -336,6 +340,10 @@ in
     // hardening;
   };
 
+  systemd.services.${proxyUnit}.serviceConfig.LoadCredential = map (
+    member: "token-${member.id}:${secretsDir}/token-${member.id}"
+  ) members;
+
   systemd.services."${unit}-activate@" = {
     description = "Switch the household swamp server to the pair %i";
     path = [
@@ -359,48 +367,37 @@ in
       tag = "tag:moot-homestead";
       names = map (member: member.name) members;
     };
-    proxy =
-      let
-        creds = onepassword.creds.${config.modules.services.mootLanFronts.swamp.proxy.unit};
-      in
-      {
-        credentials = lib.listToAttrs (
-          map (
-            member: lib.nameValuePair "token-${member.id}" "op://home-ops-prod/moot-swamp/token-${member.id}"
-          ) members
-        );
-        site = ''
-          @encoded expression `{http.request.uri}.matches('(?i)%2e|%2f|%5c|\\.\\.')`
-          @origin header Origin *
+    proxy.site = ''
+      @encoded expression `{http.request.uri}.matches('(?i)%2e|%2f|%5c|\\.\\.')`
+      @origin header Origin *
 
-          handle @encoded {
-            respond 403
+      handle @encoded {
+        respond 403
+      }
+      handle @origin {
+        respond 403
+      }
+      ${lib.concatMapStrings (member: ''
+        @${member.id} {
+          header Tailscale-Node-User ${member.name}
+          path / /health /ready /api/v1/*
+        }
+        handle @${member.id} {
+          reverse_proxy 127.0.0.1:${toString port} {
+            header_up Host {upstream_hostport}
+            header_up Authorization "Bearer {file./run/credentials/${proxyUnit}.service/token-${member.id}}"
+            header_up -Cookie
+            header_up -X-Forwarded-For
+            header_up -X-Forwarded-Proto
+            header_up -X-Forwarded-Host
+            header_down -Set-Cookie
+            flush_interval -1
           }
-          handle @origin {
-            respond 403
-          }
-          ${lib.concatMapStrings (member: ''
-            @${member.id} {
-              header Tailscale-Node-User ${member.name}
-              path / /health /ready /api/v1/*
-            }
-            handle @${member.id} {
-              reverse_proxy 127.0.0.1:${toString port} {
-                header_up Host {upstream_hostport}
-                header_up Authorization "Bearer {file.${creds."token-${member.id}"}}"
-                header_up -Cookie
-                header_up -X-Forwarded-For
-                header_up -X-Forwarded-Proto
-                header_up -X-Forwarded-Host
-                header_down -Set-Cookie
-                flush_interval -1
-              }
-            }
-          '') members}
-          handle {
-            respond 403
-          }
-        '';
-      };
+        }
+      '') members}
+      handle {
+        respond 403
+      }
+    '';
   };
 }
