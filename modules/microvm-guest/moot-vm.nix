@@ -8,7 +8,7 @@ let
   ipv4 = import ../../lib/ipv4.nix { inherit lib; };
   uplink = "uplink";
   mac = lib.my.generateMacAddress "1-moot-${config.networking.hostName}";
-  noProxy = "localhost,127.0.0.1,::1";
+  noProxy = "localhost,127.0.0.1,::1,${cfg.network.guestAddress}";
   proxyEnvFor =
     port:
     let

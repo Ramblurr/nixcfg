@@ -539,6 +539,10 @@ pkgs.testers.runNixOSTest {
             timeout=300,
         )
         guest(f"ss -Htln | grep -q '{guest_addr}:3780'")
+        # The login environment sends other HTTP through the node's proxy, where
+        # nothing listens yet, so any status from T3 shows the guest address
+        # bypasses it.
+        assert wright(f"curl -s -o /dev/null -w '%{{http_code}}' http://{guest_addr}:3780/").strip() != "000"
         host.fail(f"curl -s --connect-timeout 3 http://{guest_addr}:3780/")
         lan.fail(f"socat -T3 - TCP:{guest_addr}:3780,connect-timeout=3 </dev/null")
 
@@ -649,6 +653,7 @@ pkgs.testers.runNixOSTest {
         t3_env = guest(f"tr '\\0' '\\n' < /proc/{main_pid('t3-' + name)}/environ")
         assert "TS_EGRESS_PLACEHOLDER_GITHUB_TOKEN" in t3_env, t3_env
         assert f"HTTPS_PROXY=http://{tap_host}:1056" in t3_env, t3_env
+        assert f"NO_PROXY=localhost,127.0.0.1,::1,{guest_addr}" in t3_env, t3_env
         trace = wright("strace -f -qq -v -s 512 -e trace=execve codex --version 2>&1")
         assert "CLIPROXY_API_KEY=tailnet" in trace, trace
         trace = wright("strace -f -qq -v -s 512 -e trace=execve claude --version 2>&1")
@@ -822,6 +827,8 @@ pkgs.testers.runNixOSTest {
             t3_env = guest(f"tr '\\0' '\\n' < /proc/{main_pid('t3-' + user)}/environ")
             assert f"HTTPS_PROXY=http://{tap_host}:{m['proxyPort']}" in t3_env, t3_env
             assert "HASS_SERVER" not in t3_env, t3_env
+            assert f"NO_PROXY=localhost,127.0.0.1,::1,{guest_addr}" in t3_env, t3_env
+            assert guest(as_login(user, f"curl -s -o /dev/null -w '%{{http_code}}' http://{guest_addr}:{m['t3Port']}/")).strip() != "000"
             guest(f"! test -e {home_m}/.ssh/id_ed25519")
             claude_mcp = json.loads(guest(f"cat {home_m}/.config/claude/.claude.json"))["mcpServers"]
             assert "code-search" in claude_mcp and "home-assistant" not in claude_mcp, claude_mcp
