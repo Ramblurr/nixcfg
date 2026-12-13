@@ -82,6 +82,7 @@ pkgs.testers.runNixOSTest {
           connectHosts = [ "https://127.0.0.1:9443" ];
         };
         repo.secrets.global.domain.home = "example.test";
+        site.net.mgmt.hosts4.onepassword-connect = [ "127.0.0.1" ];
         systemd.services = {
           household-swamp.wantedBy = lib.mkForce [ ];
           moot-lan-swamp.wantedBy = lib.mkForce [ ];

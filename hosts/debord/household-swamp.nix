@@ -22,10 +22,15 @@ let
   ];
   port = 3414;
 
+  connect = {
+    tokenFile = "/persist/etc/op-connect-token-household-swamp";
+    url = tls.url (builtins.head config.site.net.mgmt.hosts4.onepassword-connect);
+  };
+
   op = pkgs.writeShellScriptBin "op" ''
     OP_CONNECT_TOKEN=$(< "''${CREDENTIALS_DIRECTORY:?}/op-connect-token")
     export OP_CONNECT_TOKEN
-    export OP_CONNECT_HOST=${lib.escapeShellArg (lib.head onepassword.connectHosts)}
+    export OP_CONNECT_HOST=${lib.escapeShellArg connect.url}
     ${lib.concatLines (
       lib.mapAttrsToList (k: v: "export ${k}=${lib.escapeShellArg v}") (
         tls.trustEnvironment pkgs onepassword.connectCertificate
@@ -151,7 +156,7 @@ in
         "--shutdown-drain-timeout"
         "5m"
       ];
-      LoadCredential = [ "op-connect-token:${onepassword.bootstrapTokenFile}" ];
+      LoadCredential = [ "op-connect-token:${connect.tokenFile}" ];
       Restart = "always";
       RestartSec = 10;
       TimeoutStopSec = "6m";
