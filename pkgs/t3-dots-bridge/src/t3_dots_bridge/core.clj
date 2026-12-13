@@ -225,7 +225,7 @@
   [{:keys [store] :as bridge} ch client-id make-event]
   (if-let [old-ack (store/kv store (str "ack:" client-id))]
     (do (dots/send! ch old-ack) nil)
-    (let [event (publish! bridge (make-event) ch)
+    (let [event (publish! bridge (assoc (make-event) :client_id client-id) ch)
           ack (dots/ack client-id event)]
       (store/kv-put! store (str "ack:" client-id) ack)
       (dots/send! ch ack)
@@ -330,7 +330,7 @@
       (str "Sent " file-name " to the phone" (when voice? " as a voice note") "."))))
 
 (defn- agent-react! [{:keys [store] :as bridge} emoji]
-  (let [message (or (store/latest-user-message store dots/main-chat)
+  (let [message (or (store/latest-phone-message store dots/main-chat)
                     (throw (ex-info "The phone has sent no message yet." {})))]
     (store/update-event! store (:id message) assoc :agent_reaction emoji)
     (broadcast! bridge (dots/reaction (:id message) emoji) nil)

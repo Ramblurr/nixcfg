@@ -479,6 +479,19 @@
     (close! phone)))
 
 
+(deftest agent-reacts-to-the-phone-not-to-the-desk
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (send-frame! phone {:type "message" :client_id "c1" :text "from the phone"})
+    (let [{:keys [id]} (await-frame phone (typed "ack"))]
+      (await-frame phone (message-with "echo: from the phone"))
+      (user-types-in-t3! (:state *env*) "typed at the desk")
+      (await-frame phone (message-with "typed at the desk"))
+      (agent-mcp-call "react" {:emoji "👍"})
+      (is (= id (:message_id (await-frame phone (typed "reaction"))))))
+    (close! phone)))
+
+
 (deftest refuses-to-start-against-another-t3-protocol
   (swap! (:state *env*) assoc :refuse-protocol? true)
   (let [config (assoc (bridge-config *env*) :state-dir (str (fs/path (:dir *env*) "other-state"))

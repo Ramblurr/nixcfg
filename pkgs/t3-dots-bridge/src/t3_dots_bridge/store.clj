@@ -84,11 +84,11 @@
     (let [rows (sqlite/query db ["SELECT data FROM events WHERE seq > ? ORDER BY seq LIMIT ?" seq (inc limit)])]
       (when (<= (count rows) limit) (mapv decode rows)))))
 
-(defn latest-user-message
-  "Return the newest message the phone user wrote in `chat`, or nil."
+(defn latest-phone-message
+  "Return the newest message the phone sent in `chat`, the newest event with a `:client_id`, or nil."
   [{:keys [db lock]} chat]
   (locking lock
-    (some-> (first (sqlite/query db ["SELECT data FROM events WHERE chat = ? AND json_extract(data, '$.type') = 'message' AND json_extract(data, '$.role') = 'user' ORDER BY seq DESC LIMIT 1" chat]))
+    (some-> (first (sqlite/query db ["SELECT data FROM events WHERE chat = ? AND json_extract(data, '$.type') = 'message' AND json_extract(data, '$.client_id') IS NOT NULL ORDER BY seq DESC LIMIT 1" chat]))
             decode)))
 
 (defn kv
