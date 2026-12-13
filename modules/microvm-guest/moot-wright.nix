@@ -107,7 +107,7 @@ let
       timeout = 60;
     };
   };
-  mainThread = user: "/home/${user.name}/mycroft/${user.id}/.mycroft/main-thread";
+  mainThread = user: "/home/${user.name}/mycroft/${user.id}/main-thread";
   hindsightHookName = script: "hindsight-claude-${script}";
   hindsightHookCommand = "\\\\A${builtins.storeDir}/[0-9a-z]{32}-(${
     lib.concatMapStringsSep "|" (hook: hindsightHookName hook.script) (lib.attrValues hindsightScripts)
@@ -731,7 +731,7 @@ in
                 app. The member node's tailnet 443 then goes to the member's
                 splitter, which sends /dots/ to the member's bridge and the
                 rest to T3. The bridge chats with the thread recorded in
-                ~/mycroft/<id>/.mycroft/main-thread and starts once that file
+                ~/mycroft/<id>/main-thread and starts once that file
                 exists. It needs mootWright.phone.package.
               '';
             };
@@ -749,7 +749,7 @@ in
                 Hindsight bank that the member's main Mycroft thread in Claude Code
                 retains into and recalls from, through the moot-hindsight front.
                 The hooks run only when T3CODE_THREAD_ID equals the id in
-                ~/mycroft/<id>/.mycroft/main-thread; every other turn, Codex, a
+                ~/mycroft/<id>/main-thread; every other turn, Codex, a
                 delegated or scheduled thread, another project, or a thread
                 that cannot be identified, neither recalls nor retains.
               '';

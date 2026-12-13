@@ -1068,7 +1068,7 @@ pkgs.testers.runNixOSTest {
             assert sorted(groups) == sorted(hindsight_scripts), groups
             for event, script in hindsight_scripts.items():
                 hook = guest(f"cat {hook_command(groups, event)}")
-                assert f"/dist/claude-{script}.js" in hook and f"{home_m}/mycroft/{m['id']}/.mycroft/main-thread" in hook, hook
+                assert f"/dist/claude-{script}.js" in hook and f"{home_m}/mycroft/{m['id']}/main-thread" in hook, hook
             assert "hooks" not in codex_config, codex_config
             agent = json.loads(guest(f"cat {home_m}/.hindsight/coding-agent.json"))
             assert agent["bankId"] == m["bank"] == f"mycroft-{m['id']}", agent
@@ -1113,7 +1113,7 @@ pkgs.testers.runNixOSTest {
                 assert pi["phone"]["url"] == mcp and "Dots" in pi["phone"]["description"], pi
             guest("! ss -Htln | grep -q ':2019 '")
 
-            main_thread = f"{home_m}/mycroft/{m['id']}/.mycroft/main-thread"
+            main_thread = f"{home_m}/mycroft/{m['id']}/main-thread"
             state_m = f"{home_m}/.local/state/t3-dots-bridge"
             splitter = f"http://{guest_addr}:{m['splitterPort']}"
             run_dir = f"/run/user/{uid_m}/phone-bridge-{m['id']}"
@@ -1137,7 +1137,7 @@ pkgs.testers.runNixOSTest {
             guest(f"systemctl start t3-{user}.service")
             host.wait_until_succeeds(f"{in_node} curl -s -o /dev/null -w '%{{http_code}}' {splitter}/ | grep -qvE '^(000|502)$'", timeout=300)
 
-            guest(as_member(f"mkdir -p {home_m}/mycroft/{m['id']}/.mycroft && echo '  thread-main-{m['id']}' > {main_thread}"))
+            guest(as_member(f"mkdir -p {home_m}/mycroft/{m['id']} && echo '  thread-main-{m['id']}' > {main_thread}"))
             bridge_active = as_member(f"systemctl --user is-active phone-bridge-{m['id']}.service")
             host.wait_until_succeeds(f"{ssh} {shlex.quote(bridge_active)}", timeout=60)
             guest(f"timeout 60 sh -c 'until ss -Htln | grep -qE \"127\\.0\\.0\\.1\\]?:{m['phoneMcpPort']} \"; do sleep 1; done'")
@@ -1367,12 +1367,12 @@ pkgs.testers.runNixOSTest {
                 "Stop": common | {"hook_event_name": "Stop", "stop_hook_active": False, "last_assistant_message": reply},
             }
 
-            main_thread = f"{home_m}/mycroft/{m['id']}/.mycroft/main-thread"
+            main_thread = f"{home_m}/mycroft/{m['id']}/main-thread"
             main_id = f"thread-main-{m['id']}"
 
             def record_main(content):
                 data = base64.b64encode(content.encode()).decode()
-                guest(as_member(f"mkdir -p {home_m}/mycroft/{m['id']}/.mycroft && echo {data} | base64 -d > {main_thread}"))
+                guest(as_member(f"mkdir -p {home_m}/mycroft/{m['id']} && echo {data} | base64 -d > {main_thread}"))
 
             delegated = "thread:delegated-task:x"
             cases = [
