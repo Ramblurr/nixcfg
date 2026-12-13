@@ -1593,7 +1593,13 @@
     (is (= "Big" (:title (await-frame phone rendered-html?))))
     (let [result (agent-mcp-call "render_html" {:html (page 11000) :title "Too big"})]
       (is (:isError result))
-      (is (str/includes? (result-text result) "256 KiB")))
+      (is (str/includes? (result-text result) "275000 bytes")))
+    (testing "a file has the same limit, and the refusal gives its exact size"
+      (let [file (str (fs/path (:dir *env*) "big.html"))]
+        (spit file (apply str (repeat (inc html/max-bytes) "x")))
+        (let [result (agent-mcp-call "render_html" {:path file :title "Too big"})]
+          (is (:isError result))
+          (is (str/includes? (result-text result) "262145 bytes")))))
     (is (not-any? rendered-html? (drain phone 300)))
     (close! phone)))
 

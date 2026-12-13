@@ -29,8 +29,9 @@
        "Preview first: call T3's html_preview at that width and appearance with the kit inlined: put the contents of "
        html/kit-path " in a <style> at the top of the HTML you pass it. Then call render_html with the HTML alone; "
        "the bridge adds the kit.\n\n"
-       "Write a fragment or a whole page, up to " (quot html/max-bytes 1024) " KiB, with inline <style> and <script>; "
-       "for a larger page, write it to a file and pass its absolute path. Scripts, network and remote images work. "
+       "Write a fragment or a whole page with inline <style> and <script>, as html or in a file whose absolute path "
+       "you pass as path. Either way it may be at most " html/max-bytes " bytes (" (quot html/max-bytes 1024)
+       " KiB). Scripts, network and remote images work. "
        "Links to http(s) open in the phone's browser. The page is as tall as its content, however tall, and sits on "
        "the chat background: leave html and body transparent with no padding, give charts a fixed pixel height, and "
        "use no vh units or height:100% on html or body.\n\n"

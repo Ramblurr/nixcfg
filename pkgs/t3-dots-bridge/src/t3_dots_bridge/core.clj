@@ -602,8 +602,9 @@
   "Return the agent's HTML: `html`, or the text of the file at `path`. Throw
   ex-info when the file is missing or the HTML is larger than the phone takes."
   [html path]
-  (let [too-large #(ex-info (str "The HTML is " (quot % 1024) " KiB; the most is " (quot html/max-bytes 1024)
-                                 " KiB. Make it smaller, for example by linking large images instead of inlining them.")
+  (let [too-large #(ex-info (str "The HTML is " % " bytes; the most is " html/max-bytes " bytes ("
+                                 (quot html/max-bytes 1024) " KiB), whether passed as html or as a file. "
+                                 "Make it smaller, for example by linking large images instead of inlining them.")
                             {})]
     (when path
       (when-not (fs/regular-file? path) (throw (ex-info (str "No such file: " path) {})))

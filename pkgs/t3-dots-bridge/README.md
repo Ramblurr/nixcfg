@@ -247,8 +247,9 @@ The server takes requests of up to 1 MiB.
 ## Rendered HTML
 
 `render_html` takes a fragment or a whole page, inline as `html` or as the
-absolute `path` of a file, up to 256 KiB, and a `title` of up to 200
-characters. It returns the message's id. Passing that id as `replace` makes the
+absolute `path` of a file, and a `title` of up to 200 characters. Either way
+the page may be at most 262144 bytes (256 KiB); a refusal gives its size in
+bytes. It returns the message's id. Passing that id as `replace` makes the
 new HTML the next revision of that message, in its place.
 
 The bridge puts the charset, a viewport meta tag and the kit,
