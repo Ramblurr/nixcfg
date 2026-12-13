@@ -34,11 +34,12 @@
 
 (defn- fake-t3-state []
   (atom {:events [] :sequence 100 :channels {} :uploads {} :commands [] :sends [] :attachment-sends []
-         :archived? false :dispatched #{} :queued [] :dropped-steers [] :drops-steers? false :untaken-steers []
-         :in-tool-call? false :answered #{} :answers [] :failing-answers 0 :stops 0 :stopping? false :rejected #{}
+         :archived? false :receipts #{} :queued [] :dropped-steers [] :drops-steers? false :untaken-steers []
+         :in-tool-call? false :answers [] :failing-answers 0 :interrupted [] :stopping? false :rejected #{}
          :tokens-seen #{}
          :subscriptions [] :down? false :refuse-protocol? false :withhold-answer-replies? false
-         :interrupt-answer-replies 0 :withhold-stop-replies? false :withhold-dispatch-replies 0}))
+         :interrupt-answer-replies 0 :withhold-stop-replies? false :withhold-dispatch-replies 0
+         :hold-dispatch-replies? false :held-replies []}))
 
 (def ^:private fake-lock (Object.))
 
@@ -212,8 +213,16 @@
     :else (do (provider-gets! state command)
               (steer-is! state messageId "completed"))))
 
-(defn- live-run-status [state]
-  (some #(when (= "run-live" (:id %)) (:status %)) (:runs (projection (:events @state)))))
+(defn- run-status [state run-id]
+  (some #(when (= run-id (:id %)) (:status %)) (:runs (projection (:events @state)))))
+
+(defn- live-run-status [state] (run-status state "run-live"))
+
+(defn- interrupt!
+  "Interrupt run `run-id`. Once Stop reaches the live run, T3 queues what comes next."
+  [state run-id]
+  (swap! state #(cond-> (update % :interrupted conj run-id)
+                  (= "run-live" run-id) (assoc :stopping? true))))
 
 (defn- delivery
   "Return how T3 takes a message sent with deliveryIntent `auto`, the only way the bridge sends: it
@@ -228,42 +237,52 @@
       (or (:stopping? @state) (#{"preparing" "starting"} status)) :queue
       :else :steer)))
 
-(defn- dispatch-command [state {:keys [type messageId requestId commandId] :as command}]
+(def ^:private active-statuses #{"preparing" "starting" "running" "waiting"})
+
+(defn- dispatch-command [state {:keys [type requestId commandId runId] :as command}]
   (swap! state update :commands conj command)
-  (case type
-    "message.dispatch"
-    (when-not (contains? (:dispatched @state) messageId)
-      (swap! state update :dispatched conj messageId)
+  ;; T3 keeps a receipt per command it took and replays it for a repeated commandId
+  ;; (orchestration-v2/Orchestrator.ts:17712 in v0.1.15-nightly.20261206.5812).
+  (when-not (contains? (:receipts @state) commandId)
+    (case type
+      "message.dispatch"
       (case (delivery state command)
         :queue (queue-turn! state command)
         :steer (steer! state command)
-        :start (start-turn! state command)))
+        :start (start-turn! state command))
 
-    "runtime-request.respond"
-    (cond
-      ;; T3 keeps a receipt per commandId and replays it for a repeat.
-      (contains? (:answered @state) commandId)
-      nil
+      "runtime-request.respond"
+      (cond
+        (pos? (:failing-answers @state))
+        (do (swap! state update :failing-answers dec)
+            (throw (ex-info "T3 is busy" {})))
 
-      (pos? (:failing-answers @state))
-      (do (swap! state update :failing-answers dec)
-          (throw (ex-info "T3 is busy" {})))
+        (some #(and (= requestId (:id %)) (= "pending" (:status %))) (:runtimeRequests (projection (:events @state))))
+        (do (swap! state update :answers conj (:answers command))
+            (emit! state "runtime-request.updated" {:id requestId :kind "user_input" :status "resolved"}))
 
-      (some #(and (= requestId (:id %)) (= "pending" (:status %))) (:runtimeRequests (projection (:events @state))))
-      (do (swap! state #(-> % (update :answers conj (:answers command)) (update :answered conj commandId)))
-          (emit! state "runtime-request.updated" {:id requestId :kind "user_input" :status "resolved"}))
+        :else
+        (throw (ex-info (str "Runtime request " requestId " was not found.") {})))
 
-      :else
-      (throw (ex-info (str "Runtime request " requestId " was not found.") {})))
+      ;; T3 stops the latest run that is preparing, starting or running when the stop arrives
+      ;; (Orchestrator.ts:15726).
+      "thread.stop"
+      (some->> (:runs (projection (:events @state)))
+               (filter (comp #{"preparing" "starting" "running"} :status))
+               last :id (interrupt! state))
 
-    "thread.stop"
-    (swap! state #(-> % (update :stops inc) (assoc :stopping? true)))
+      ;; T3 interrupts the run named, and refuses one that has ended (Orchestrator.ts:15375).
+      "run.interrupt"
+      (if (active-statuses (run-status state runId))
+        (interrupt! state runId)
+        (throw (ex-info (str "Run " runId " is not interruptible.") {})))
 
-    "thread.unarchive"
-    (if (:archived? @state)
-      (do (swap! state assoc :archived? false)
-          (emit! state "thread.unarchived" {:id thread-id :archivedAt nil}))
-      (throw (ex-info (str "Thread " thread-id " is not archived.") {}))))
+      "thread.unarchive"
+      (if (:archived? @state)
+        (do (swap! state assoc :archived? false)
+            (emit! state "thread.unarchived" {:id thread-id :archivedAt nil}))
+        (throw (ex-info (str "Thread " thread-id " is not archived.") {}))))
+    (swap! state update :receipts conj commandId))
   {:sequence (:sequence @state)})
 
 (defn- rpc-request [state ch {:keys [id tag payload]}]
@@ -289,9 +308,11 @@
         "orchestration.dispatchCommand"
         (let [value (dispatch-command state payload)]
           (cond
-            (and (= "thread.stop" (:type payload)) (:withhold-stop-replies? @state)) nil
+            (and (#{"thread.stop" "run.interrupt"} (:type payload)) (:withhold-stop-replies? @state)) nil
             (and (= "message.dispatch" (:type payload)) (pos? (:withhold-dispatch-replies @state)))
             (swap! state update :withhold-dispatch-replies dec)
+            (and (= "message.dispatch" (:type payload)) (:hold-dispatch-replies? @state))
+            (swap! state update :held-replies conj #(frame! ch (exit value)))
             (not= "runtime-request.respond" (:type payload)) (frame! ch (exit value))
             (:withhold-answer-replies? @state) nil
             (pos? (:interrupt-answer-replies @state))
@@ -313,6 +334,12 @@
       (catch clojure.lang.ExceptionInfo e
         (frame! ch {:_tag "Exit" :requestId id
                     :exit {:_tag "Failure" :cause [{:_tag "Fail" :error {:message (ex-message e)}}]}})))))
+
+(defn- release-replies!
+  "Send the message replies the fake held, and answer the next ones at once."
+  [state]
+  (let [[{:keys [held-replies]}] (swap-vals! state assoc :hold-dispatch-replies? false :held-replies [])]
+    (run! #(%) held-replies)))
 
 (defn- drop-sockets! [state]
   (doseq [ch (keys (:channels @state))] (http/close ch)))
@@ -1067,8 +1094,7 @@
     (run-is! (:state *env*) "running")
     (is (= "thinking" (:state (await-frame phone (typed "activity")))))
     (send-frame! phone {:type "stop" :chat "owner"})
-    (Thread/sleep 300)
-    (is (= 1 (:stops (t3-state))))
+    (is (eventually #(= ["run-live"] (:interrupted (t3-state)))))
     (run-is! (:state *env*) "completed")
     (is (= "idle" (:state (await-frame phone (typed "activity")))))
     (close! phone)))
@@ -1126,19 +1152,30 @@
   (send-frame! phone {:type "message" :client_id (str "c-" text) :text text})
   (await-frame phone (typed "ack")))
 
+(defn- receipt-of [id] #(and (receipt? %) (= id (:id %))))
+
 (deftest a-message-sent-right-after-stop-is-answered
   (let [state (:state *env*)
         phone (connect!)]
     (hello! phone 0)
     (run-is! state "running")
     (await-frame phone (typed "activity"))
+    ;; The worker waits for T3 to take this steer until Stop and the message after it are both in.
+    (swap! state assoc :hold-dispatch-replies? true)
+    (send-frame! phone {:type "message" :client_id "c0" :text "and also"})
+    (is (eventually #(= 1 (count (message-dispatches)))))
     (send-frame! phone {:type "stop" :chat "owner"})
     (send-frame! phone {:type "message" :client_id "c1" :text "no, do this instead"})
-    (let [{:keys [id]} (await-frame phone (typed "ack"))]
-      (is (= {:type "delivered" :id id} (await-frame phone receipt?)) "T3 queued it behind the stopping run")
-      (is (= 1 (:stops (t3-state))))
+    (let [{:keys [id]} (await-frame phone #(and (= "ack" (:type %)) (= "c1" (:client_id %))))]
+      (release-replies! state)
+      (is (= {:type "delivered" :id id} (await-frame phone (receipt-of id))) "T3 queued it behind the stopping run")
+      (is (= ["and also" :stop "no, do this instead"]
+             (map #(if (= "message.dispatch" (:type %)) (:text %) :stop) (:commands (t3-state))))
+          "T3 got them in the order the phone sent them")
+      (is (= ["run-live"] (:interrupted (t3-state))))
       (run-is! state "interrupted")
-      (is (= {:type "read" :id id} (await-frame phone (typed "read"))) "its own turn starts once the run stops")
+      (is (= {:type "read" :id id} (await-frame phone #(and (= "read" (:type %)) (= id (:id %)))))
+          "its own turn starts once the run stops")
       (is (some? (await-frame phone (message-with "echo: no, do this instead")))))
     (close! phone)))
 
@@ -1301,6 +1338,8 @@
   (with-redefs [t3/request-timeout-ms 1000]
     (let [phone (connect!)]
       (hello! phone 0)
+      (run-is! (:state *env*) "running")
+      (await-frame phone (typed "activity"))
       (swap! (:state *env*) assoc :withhold-stop-replies? true)
       (send-frame! phone {:type "stop" :chat "owner"})
       (is (some? (await-frame phone #(str/includes? (str (:text %)) "T3 refused stop"))))
