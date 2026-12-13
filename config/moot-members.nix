@@ -8,6 +8,7 @@ let
   member = id: slot: {
     inherit id;
     name = "wright-${id}";
+    bank = "mycroft-${id}";
     uid = 2101 + slot;
     proxyPort = 1057 + slot;
     t3Port = 3781 + slot;

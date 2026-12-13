@@ -178,7 +178,7 @@ in
     // lib.listToAttrs (
       map (
         member:
-        lib.nameValuePair "mycroft-${member.id}" {
+        lib.nameValuePair member.bank {
           config = import ./hindsight-mycroft-bank.nix { inherit lib member; };
         }
       ) (import ../../config/moot-members.nix).homestead
