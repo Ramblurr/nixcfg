@@ -6,7 +6,10 @@ let
     };
   };
   phones = {
-    homestead = [ ];
+    homestead = [
+      "casey"
+      "viki"
+    ];
   };
   member = stead: id: slot: {
     inherit id;
