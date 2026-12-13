@@ -42,14 +42,14 @@
     (let [data (decode-base64 (get frame field))]
       (when (and (seq data) (<= (alength ^bytes data) max-bytes)) {:bytes data}))))
 
-(defn parse
-  "Parse the raw text of an app frame. Return a command map with `:type`.
+(def ^:private batch-types
+  "The frames a `batch` may carry: the ones the app queues while offline."
+  #{"message" "file" "voice" "clarify"})
 
-  Frames the bridge does not serve return `{:type :unsupported}`; broken
-  frames return `{:type :invalid :code ...}`."
-  [raw]
-  (let [frame (try (json/parse-string raw true) (catch Exception _ nil))
-        client-id (some-> (:client_id frame) str)]
+(defn- command
+  "Return the command map of the decoded app `frame`."
+  [frame]
+  (let [client-id (some-> (:client_id frame) str)]
     (if-not (map? frame)
       {:type :invalid :code "bad_json"}
       (case (:type frame)
@@ -82,14 +82,31 @@
                     :emoji (let [e (:emoji frame)] (when (and (string? e) (seq e)) e))}
         "clarify" (let [response (str (:response frame))
                         responses (:responses frame)]
-                    {:type :clarify :clarify-id (str (:clarify_id frame)) :response response
+                    {:type :clarify :client-id client-id :clarify-id (str (:clarify_id frame)) :response response
                      :responses (if (and (sequential? responses) (seq responses) (every? string? responses))
                                   (vec responses)
                                   [response])})
         "stop" {:type :stop :chat (chat-of frame)}
+        "batch" (let [items (:items frame)]
+                  (if (sequential? items)
+                    {:type :batch
+                     :items (mapv #(if (and (map? %) (batch-types (:type %)))
+                                     (command %)
+                                     {:type :invalid :code "bad_batch_item" :client-id (when (map? %) (some-> (:client_id %) str))})
+                                  items)}
+                    {:type :invalid :code "bad_batch"}))
         (if (ignored-types (:type frame))
           {:type :ignored}
           {:type :unsupported :frame-type (:type frame)})))))
+
+(defn parse
+  "Parse the raw text of an app frame. Return a command map with `:type`.
+
+  Frames the bridge does not serve return `{:type :unsupported}`; broken
+  frames return `{:type :invalid :code ...}`. A `batch` returns
+  `{:type :batch :items [...]}`, a command per item."
+  [raw]
+  (command (try (json/parse-string raw true) (catch Exception _ nil))))
 
 (defn render
   "Encode `frame` as JSON text."
@@ -156,8 +173,12 @@
 (defn history-page [chat before-seq [events has-more]]
   {:type "history_page" :chat chat :before_seq before-seq :events events :has_more has-more})
 
-(defn ack [client-id {:keys [id seq ts chat]}]
-  {:type "ack" :client_id client-id :id id :seq seq :ts ts :chat chat})
+(defn ack
+  "Return the ack of the app's `client-id`: the event it became, or for a tap
+  the card's `:id` and `:chat`."
+  [client-id {:keys [id seq ts chat]}]
+  (cond-> {:type "ack" :client_id client-id :id id :chat chat}
+    seq (assoc :seq seq :ts ts)))
 
 (defn receipt
   "Return the receipt frame saying phone message `id` reached `delivery`, `\"delivered\"` or `\"read\"`."

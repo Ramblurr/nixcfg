@@ -206,6 +206,26 @@ nothing is stored; upload the file, then send the frame again. The upstream
 frames with the file inline as base64 (`data` for a file, `audio` for a voice
 note) still work, up to 20 MiB for a file and 6 MiB for a voice note.
 
+## Sending a queue at once
+
+What the phone queued while offline it can send as one frame:
+
+```json
+{"type": "batch", "items": [<message, file, voice or clarify frame>, ...]}
+```
+
+The bridge handles the items in order, each exactly as if it came alone: a
+`client_id` it has acked before gets its old ack again, and each item reaches
+T3 once and in order. Every item is answered by its `client_id`, in order: an
+`ack`, or an `error` for an item the bridge refuses, such as `upload_missing`
+or `bad_batch_item` for a frame a batch may not carry. A refused item does not
+undo or stop the others.
+
+A `clarify` frame, alone or in a batch, may carry a `client_id`; the bridge
+then acks the tap with `{"type": "ack", "client_id", "id": <clarify_id>,
+"chat"}` once it has it, also when the card was answered or closed before, and
+answers an unknown card with `unknown_clarify` and that `client_id`.
+
 ## Agent tools
 
 Register the agent MCP server in T3 as a Streamable HTTP server at

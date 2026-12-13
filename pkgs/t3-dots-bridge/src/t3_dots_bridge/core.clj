@@ -536,9 +536,15 @@
         (broadcast! bridge (dots/reaction (:message-id command) (:emoji command)) ch))
 
       :clarify
-      (if-let [card-chat (tap! bridge (:clarify-id command) (:response command) (:responses command))]
-        (enqueue! bridge card-chat [:drain])
-        (dots/send! ch (dots/error "unknown_clarify")))
+      (let [{:keys [client-id clarify-id]} command]
+        (if-let [card-chat (tap! bridge clarify-id (:response command) (:responses command))]
+          (do (when client-id (dots/send! ch (dots/ack client-id {:id clarify-id :chat card-chat})))
+              (enqueue! bridge card-chat [:drain]))
+          (dots/send! ch (dots/error "unknown_clarify" client-id))))
+
+      :batch
+      (doseq [item (:items command)]
+        (on-frame bridge ch item))
 
       :stop
       (enqueue! bridge chat [:stop])

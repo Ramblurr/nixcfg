@@ -815,6 +815,38 @@
       (is (= 1 (count (answer-commands))) "the answers go in one command"))
     (close! phone)))
 
+(deftest a-batch-of-queued-items-is-acked-in-order-and-delivered-once
+  (let [state (:state *env*)
+        phone (connect!)
+        pdf (.getBytes "%PDF-1.4 queued" "UTF-8")]
+    (hello! phone 0)
+    (ask! state "req-1" (take 1 color-and-size))
+    (let [card (await-frame phone (typed "clarify"))
+          batch {:type "batch"
+                 :items [{:type "message" :client_id "c1" :text "queued text"}
+                         {:type "file" :client_id "f1" :upload_id "u1" :name "notes.pdf" :mime "application/pdf"}
+                         {:type "clarify" :client_id "t1" :clarify_id (:clarify_id card) :response "Red"}]}
+          acks #(mapv (fn [_] (:client_id (await-frame phone (typed "ack")))) (range 3))]
+      (put-upload! "u1" pdf)
+      (send-frame! phone batch)
+      (is (= ["c1" "f1" "t1"] (acks)))
+      (is (eventually #(and (= [{:color "red"}] (:answers (t3-state)))
+                            (= ["queued text"] (:sends (t3-state)))
+                            (= [["notes.pdf" "application/pdf" (seq pdf)]] (attachments-sent)))))
+      (testing "the batch again, after lost acks, is acked again and sends nothing more"
+        (send-frame! phone batch)
+        (is (= ["c1" "f1" "t1"] (acks)))
+        (Thread/sleep 500)
+        (is (= [2 1] [(count (message-dispatches)) (count (answer-commands))])))
+      (testing "an item the bridge refuses is answered by its client id, and the rest still go"
+        (send-frame! phone {:type "batch" :items [{:type "file" :client_id "f2" :upload_id "gone" :name "x" :mime "text/plain"}
+                                                  {:type "hello"}
+                                                  {:type "message" :client_id "c2" :text "after"}]})
+        (is (= {:type "error" :code "upload_missing" :client_id "f2"} (await-frame phone (typed "error"))))
+        (is (= "bad_batch_item" (:code (await-frame phone (typed "error")))))
+        (is (= "c2" (:client_id (await-frame phone (typed "ack")))))))
+    (close! phone)))
+
 (deftest a-multi-select-question-takes-several-choices
   (let [state (:state *env*)
         phone (connect!)]
