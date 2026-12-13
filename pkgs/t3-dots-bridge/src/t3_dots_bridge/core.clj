@@ -336,7 +336,7 @@
         :message (import-message! bridge chat event)
         :receipt (follow-receipt! bridge event)
         :questions (sync-questions! bridge chat thread-id (:pending event))
-        :activity (set-activity! bridge chat (if (:busy? event) "thinking" "idle"))
+        :activity (set-activity! bridge chat (name (:state event)))
         :failed (notice! bridge chat (:message event))))
     (when cursor
       (store/kv-put! store (str "cursor:" thread-id) cursor))))

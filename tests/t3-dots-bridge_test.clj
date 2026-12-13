@@ -80,12 +80,18 @@
   (emit! state "message.updated" {:id (str "msg-" (random-uuid)) :role "user" :runId (str "run-" (random-uuid))
                                   :text text :streaming false :attachments []}))
 
+(declare clock)
+
 (defn- run-event!
-  "Emit run `run-id`, which carries user message `message-id`, in `status`. Like T3, stamp
-  `startedAt` once the run has started running."
+  "Emit run `run-id`, which carries user message `message-id`, in `status`. Like T3, number runs in
+  the order they are created, stamp `startedAt` once the run has started running, and `completedAt`
+  once it has ended."
   [state type run-id message-id status]
-  (emit! state type {:id run-id :status status :userMessageId message-id
-                     :startedAt (when-not (#{"queued" "preparing" "starting"} status) "2026-12-13T00:00:01.000Z")}))
+  (let [ordinal (get-in (swap! state update-in [:ordinals run-id] #(or % (inc (count (:ordinals @state)))))
+                        [:ordinals run-id])]
+    (emit! state type {:id run-id :ordinal ordinal :status status :userMessageId message-id
+                       :startedAt (when-not (#{"queued" "preparing" "starting"} status) "2026-12-13T00:00:01.000Z")
+                       :completedAt (when (#{"completed" "interrupted" "failed" "cancelled"} status) (clock state))})))
 
 (declare queue-turn! run-turn!)
 
@@ -151,6 +157,12 @@
         at (clock state)]
     (emit! state "turn-item.updated" (assoc item :status status :updatedAt at
                                             :completedAt (when (= "completed" status) at)))))
+
+(defn- tool-call-is!
+  "Report the live run's shell command `item-id` in `status`, as T3 reports a tool call."
+  [state item-id status]
+  (emit! state "turn-item.updated" {:id item-id :type "command_execution" :runId "run-live" :input "ls"
+                                    :status status :startedAt (clock state) :updatedAt (clock state)}))
 
 (defn agent-takes-steers!
   "The agent, done with its tool call, takes the steers that waited for it."
@@ -1059,6 +1071,41 @@
     (is (= 1 (:stops (t3-state))))
     (run-is! (:state *env*) "completed")
     (is (= "idle" (:state (await-frame phone (typed "activity")))))
+    (close! phone)))
+
+(defn- activity-is [state] #(= {:type "activity" :chat "owner" :state state} %))
+
+(deftest a-tool-call-shows-working-until-the-agent-goes-back-to-thinking
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (run-is! state "running")
+    (is (some? (await-frame phone (activity-is "thinking"))))
+    (tool-call-is! state "item-cmd" "running")
+    (is (some? (await-frame phone (activity-is "working"))))
+    (tool-call-is! state "item-cmd" "completed")
+    (is (some? (await-frame phone (activity-is "thinking"))) "the agent writes its reply")
+    (tool-call-is! state "item-cmd2" "pending")
+    (is (some? (await-frame phone (activity-is "working"))) "a tool call waiting to run counts too")
+    (run-is! state "interrupted")
+    (is (some? (await-frame phone (activity-is "idle"))) "a stopped run is idle, not failed")
+    (close! phone)))
+
+(deftest a-failed-run-shows-failed-until-the-next-run-starts
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (run-is! state "running")
+    (tool-call-is! state "item-cmd" "running")
+    (is (some? (await-frame phone (activity-is "working"))))
+    (run-is! state "failed")
+    (is (some? (await-frame phone (activity-is "failed"))))
+    (let [tablet (connect!)]
+      (is (= "failed" (get-in (hello! tablet 0) [:activities :owner])) "a phone that connects now sees it")
+      (close! tablet))
+    (send-frame! phone {:type "message" :client_id "c1" :text "try again"})
+    (is (some? (await-frame phone (activity-is "thinking"))) "the next run starts")
+    (is (some? (await-frame phone (activity-is "idle"))) "and ends well")
     (close! phone)))
 
 (defn- delivery-after

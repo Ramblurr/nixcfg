@@ -64,9 +64,16 @@
 
 (def ^:private active-run-statuses #{"preparing" "starting" "running" "waiting"})
 
-;; `:runs` maps a run id to `{:status :started?}`; `:user-messages` maps a user message id to the
-;; run that carries it now; `:user-items` maps it to `{:steer? :taken?}` from its turn item.
-(def empty-model {:archived? false :runs {} :user-messages {} :user-items {} :requests {} :questions {}})
+;; The turn items T3 counts as tool calls (`HIDEABLE_TOOL_CALL_ITEM_TYPES` in its work log), and the
+;; item statuses it shows as in progress.
+(def ^:private tool-item-types #{"command_execution" "file_change" "file_search" "web_search" "dynamic_tool"})
+(def ^:private in-progress-item-statuses #{"pending" "running" "waiting"})
+
+;; `:runs` maps a run id to `{:status :started? :ordinal :completed-at}`; `:user-messages` maps a
+;; user message id to the run that carries it now; `:user-items` maps it to `{:steer? :taken?}` from
+;; its turn item; `:running-tools` maps each tool call in progress to its run.
+(def empty-model {:archived? false :runs {} :user-messages {} :user-items {} :requests {} :questions {}
+                  :running-tools {}})
 
 (defn- question [{:keys [id header question options multiSelect]}]
   {:id id
@@ -81,8 +88,9 @@
     {:kind :message :id id :role (if (= "user" role) :user :agent) :text (or text "") :turn runId}))
 
 ;; T3 stamps a run's `startedAt` when the run starts running, and never clears it.
-(defn- apply-run [model {:keys [id status startedAt]}]
-  (assoc-in model [:runs id] {:status status :started? (some? startedAt)}))
+(defn- apply-run [model {:keys [id status startedAt ordinal completedAt]}]
+  (assoc-in model [:runs id] {:status status :started? (some? startedAt) :ordinal ordinal
+                              :completed-at (some-> completedAt java.time.Instant/parse)}))
 
 ;; T3 puts a user message in the thread under the run that carries it, as soon as it takes the
 ;; message: a queued message under its queued run, a steer under the running run. A steer the
@@ -104,12 +112,17 @@
        (some? completedAt)
        (.isAfter (java.time.Instant/parse completedAt) (java.time.Instant/parse startedAt))))
 
+(defn- apply-tool-item [model {:keys [id status runId]}]
+  (if (in-progress-item-statuses status)
+    (assoc-in model [:running-tools id] runId)
+    (update model :running-tools dissoc id)))
+
 (defn- apply-turn-item [model {:keys [type requestId questions messageId inputIntent] :as item}]
   (case type
     "user_input_request" (assoc-in model [:questions requestId] questions)
     "user_message" (assoc-in model [:user-items messageId] {:steer? (contains? steer-intents inputIntent)
                                                             :taken? (steer-taken? item)})
-    model))
+    (if (tool-item-types type) (apply-tool-item model item) model)))
 
 (defn- projection-model [{:keys [thread runs messages runtimeRequests turnItems]}]
   (as-> (assoc empty-model :archived? (some? (:archivedAt thread))) m
@@ -148,12 +161,35 @@
              :when (and (= "pending" status) (seq (get questions id)))]
          {:id id :questions (mapv question (get questions id))})))
 
+(defn- latest-executed-run
+  "Return the run of `runs` that ran last, as T3 picks it (`latestExecutedRun`): a run that never
+  started is skipped, and a run still going counts as later than any run that ended."
+  [runs]
+  (let [executed (remove (fn [{:keys [status started?]}]
+                           (or (= "queued" status) (and (= "cancelled" status) (not started?))))
+                         (vals runs))]
+    (last (sort-by (fn [{:keys [completed-at ordinal]}]
+                     [(if completed-at (.toEpochMilli ^java.time.Instant completed-at) Long/MAX_VALUE) ordinal])
+                   executed))))
+
+(defn- activity
+  "Return what the agent does in `model` while `asking` questions are pending: `:working` in a
+  tool call of a running run, `:thinking` otherwise in a running run, `:failed` when the run that ran
+  last failed, else `:idle`. A pending question leaves the turn to the user, so it reads `:idle`."
+  [{:keys [runs running-tools]} asking]
+  (let [running (set (for [[id {:keys [status]}] runs :when (active-run-statuses status)] id))]
+    (cond
+      (seq asking) :idle
+      (some running (vals running-tools)) :working
+      (seq running) :thinking
+      (= "failed" (:status (latest-executed-run runs))) :failed
+      :else :idle)))
+
 (defn- status-events
   "Return the activity event and the questions event of `model`."
   [model]
   (let [asking (pending-questions model)]
-    [{:kind :activity
-      :busy? (boolean (and (empty? asking) (some (comp active-run-statuses :status) (vals (:runs model)))))}
+    [{:kind :activity :state (activity model asking)}
      {:kind :questions :pending asking}]))
 
 (defn- apply-stream-item
@@ -378,7 +414,7 @@
   |-------|---------|
   | `{:kind :message :id :role :text :turn}` | A finished message; `:role` is `:user` or `:agent`; `:turn` is shared by a user message and the agent messages that answer it. The same message can come again. |
   | `{:kind :receipt :id :read?}` | User message `:id` is in the thread; `:read?` once the agent has it, false while it waits in T3's queue or as a steer the agent has not taken. Sent when it changes. |
-  | `{:kind :activity :busy?}` | The agent works (or not); sent after every batch. |
+  | `{:kind :activity :state}` | What the agent does: `:thinking`, `:working` in a tool call, `:failed` after a failed run until the next run starts, or `:idle`. Sent after every batch. |
   | `{:kind :questions :pending}` | Every pending question request, each `{:id :questions}`; each question has `:id`, `:question`, `:options` (`:label`, `:value`) and `:multi-select?`. Sent after every batch. A request missing from it is resolved, expired or cancelled. |
   | `{:kind :failed :message}` | The client gave up on T3 for good; `cursor` is nil. |"
   [{:keys [state]} thread-id cursor on-events]
