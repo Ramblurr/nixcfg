@@ -17,11 +17,15 @@ inputs: [
       footswitch-right = prev.callPackage ./footswitch-right/package.nix { };
       motd = prev.callPackage ./motd/package.nix { };
       neogrok = prev.callPackage ./neogrok/package.nix { };
+      neverest = prev.callPackage ./neverest/package.nix { };
       code-search-mcp = prev.callPackage ./code-search-mcp/package.nix {
         clojureNixLocker = inputs.clojure-nix-locker;
         pkgs = prev;
       };
       goqlprinter = prev.callPackage ./goqlprinter/package.nix { };
+      himalaya = prev.himalaya.overrideAttrs (
+        import ./himalaya/package.nix { inherit (prev) fetchFromGitHub rustPlatform; }
+      );
       kagi-search = prev.callPackage ./kagi-search/package.nix { };
       konveyor = prev.callPackage ./konveyor.nix { };
       keybr-standalone = prev.callPackage ./keybr-standalone/package.nix { };
