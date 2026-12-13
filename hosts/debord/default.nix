@@ -17,6 +17,7 @@ in
     ./microvm-host.nix
     ./moot-ha.nix
     ./household-swamp.nix
+    ./moot-hindsight.nix
     ./prometheus.nix
     #./grafana
     ../../config

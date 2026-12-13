@@ -7,5 +7,6 @@
     ha = "moot-ha";
     homeGit = "moot-home-git";
     swamp = "moot-swamp";
+    hindsight = "moot-hindsight";
   };
 }
