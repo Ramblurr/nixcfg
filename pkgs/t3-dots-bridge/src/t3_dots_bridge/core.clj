@@ -73,7 +73,7 @@
   | `:agent-mcp` | `{:port}` of the loopback agent MCP server. |
   | `:t3` | `{:url :bin :token-ttl}`: T3 base URL, `t3` CLI, token lifetime. |
   | `:chats` | Map of Dots chat to `{:thread-id}`; must hold `\"owner\"`. |
-  | `:push` | Optional `{:subject}`: the VAPID contact, a `mailto:` or `https:` URI. Web Push is off without it. |"
+  | `:push` | Optional `{:subject}`: the VAPID contact, a `mailto:` or `https:` URI. Web Push is off without it, or with `{}`. |"
   [path]
   (let [raw (edn/read-string (slurp (str path)))
         socket? (or (= :socket (:listen raw)) (and (map? (:listen raw)) (contains? (:listen raw) :socket)))
@@ -88,7 +88,7 @@
                           [:chats #(and (map? %) (every? (comp string? :thread-id) (vals %))
                                         (contains? % dots/main-chat))
                            "a map of chat to {:thread-id ...} with an \"owner\" chat"]
-                          [:push #(or (nil? %)
+                          [:push #(or (nil? %) (= {} %)
                                       (and (map? %) (string? (:subject %))
                                            (re-matches #"(mailto:|https://)\S+" (:subject %))))
                            "{:subject \"mailto:...\"} or {:subject \"https://...\"}"]]]
@@ -556,7 +556,9 @@
             (not (push/register! pusher (:subscription command))) (dots/send! ch (dots/error "invalid_push")))
 
       :push-unregister
-      (when pusher (push/unregister! pusher (:endpoint command)))
+      (if pusher
+        (push/unregister! pusher (:endpoint command))
+        (dots/send! ch (dots/error "push_disabled")))
 
       :history-page
       (dots/send! ch (dots/history-page chat (:before-seq command)

@@ -1908,6 +1908,8 @@
       (is (not (contains? (hello! phone 0) :push)))
       (send-frame! phone {:type "push_register" :endpoint "https://push.example.invalid/x" :p256dh "x" :auth "x"})
       (is (= "push_disabled" (:code (await-frame phone (typed "error")))))
+      (send-frame! phone {:type "push_unregister" :endpoint "https://push.example.invalid/x"})
+      (is (= "push_disabled" (:code (await-frame phone (typed "error")))) "push_unregister is refused too")
       (close! phone)))
   (with-push-server []
     (fn [server]
@@ -1934,6 +1936,18 @@
             (is (= "/sub/1" (:path push)))
             (is (= "after the restart" (:body (json/parse-string (decrypt keys (:body push)) true)))))
           (close! phone))))))
+
+(deftest an-empty-push-config-turns-push-off
+  (let [path (str (fs/path (:dir *env*) "config.edn"))
+        running (:bridge *env*)]
+    (spit path (pr-str (assoc (bridge-config *env*) :push {})))
+    (bridge/stop! @running)
+    (reset! running (bridge/start! (bridge/read-config path)))
+    (let [phone (connect!)]
+      (is (not (contains? (hello! phone 0) :push)))
+      (send-frame! phone {:type "push_register" :endpoint "https://push.example.invalid/x" :p256dh "x" :auth "x"})
+      (is (= "push_disabled" (:code (await-frame phone (typed "error")))))
+      (close! phone))))
 
 (deftest a-message-while-no-phone-is-present-is-pushed-once
   (with-push-server []
