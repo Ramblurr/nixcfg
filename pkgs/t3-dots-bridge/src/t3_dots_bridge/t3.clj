@@ -66,7 +66,7 @@
 
 ;; `:runs` maps a run id to `{:status :started?}`; `:user-messages` maps a user message id to the
 ;; run that carries it now; `:user-items` maps it to `{:steer? :taken?}` from its turn item.
-(def empty-model {:runs {} :user-messages {} :user-items {} :requests {} :questions {}})
+(def empty-model {:archived? false :runs {} :user-messages {} :user-items {} :requests {} :questions {}})
 
 (defn- question [{:keys [id header question options multiSelect]}]
   {:id id
@@ -111,8 +111,8 @@
                                                             :taken? (steer-taken? item)})
     model))
 
-(defn- projection-model [{:keys [runs messages runtimeRequests turnItems]}]
-  (as-> empty-model m
+(defn- projection-model [{:keys [thread runs messages runtimeRequests turnItems]}]
+  (as-> (assoc empty-model :archived? (some? (:archivedAt thread))) m
     (reduce apply-run m runs)
     (reduce apply-message m messages)
     (reduce apply-request m runtimeRequests)
@@ -120,6 +120,7 @@
 
 (defn- apply-event [model {:keys [type payload]}]
   (case type
+    ("thread.archived" "thread.unarchived") (assoc model :archived? (some? (:archivedAt payload)))
     ("run.created" "run.updated") (apply-run model payload)
     "message.updated" (apply-message model payload)
     "runtime-request.updated" (apply-request model payload)
@@ -421,14 +422,26 @@
                       {:refused (< (:status response) 500)})))
     {:type kind :id attachmentId :name name :mimeType mime :sizeBytes size}))
 
+(defn- unarchive!
+  "Unarchive thread `thread-id`. T3 starts no queued run of an archived thread,
+  so a message queued there would never reach the agent. A refusal means the
+  thread is no longer archived."
+  [c thread-id id]
+  (try (dispatch! c {:type "thread.unarchive" :commandId (str "dots-unarchive:" id) :threadId thread-id})
+       (catch clojure.lang.ExceptionInfo e
+         (when-not (:refused (ex-data e)) (throw e)))))
+
 (defn send-message!
   "Send a user message to thread `thread-id`: `text` and `files` (maps of
   `:name`, `:mime` and `:bytes`). `id` becomes the message's id in T3, so the
   message comes back from [[subscribe!]] under it; a repeated `id` sends once.
-  Throw ex-info, with `:refused true` when T3 refused the message rather than
-  could not be reached."
+  An archived thread is unarchived first, as T3's own apps only send to live
+  threads. Throw ex-info, with `:refused true` when T3 refused the message
+  rather than could not be reached."
   [{:keys [state] :as c} thread-id {:keys [id text files]}]
   (let [attachments (mapv #(upload! c %) files)]
+    (when (get-in @state [:subs thread-id :model :archived?])
+      (unarchive! c thread-id id))
     (dispatch! c (merge {:type "message.dispatch" :commandId (str "dots:" id) :threadId thread-id
                          :messageId id :text (or text "") :attachments attachments
                          :createdBy "user" :creationSource "mobile"}

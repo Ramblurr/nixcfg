@@ -10,7 +10,8 @@ T3 agents a small MCP server with tools that reach the phone.
 What crosses the bridge:
 
 - Markdown messages, both ways. A message typed in T3's own UI also shows on
-  the phone.
+  the phone. A message from the phone unarchives an archived thread, since
+  T3 never runs a message queued on an archived thread.
 - Delivery receipts for what the phone sends: sent once the bridge stores it,
   delivered once T3 takes it, also while it waits in T3's queue, and read once
   the agent has it: its turn has started, or, for a message steered into the
