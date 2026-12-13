@@ -412,9 +412,10 @@ description when it lists the tools again, and in the next result.
 `suggest_replies` takes `replies`, a list of 1 to 4 texts, each one line of at
 most 40 characters, counted as Unicode code points. It refuses any other list
 with a tool error that says what is wrong, and leaves the replies it kept
-before as they are. It returns `Queued.` The tool's description tells the agent
-when to offer replies and how to word them, and to make the call its last, with
-its substantive answer as the final message.
+before as they are. It returns `Queued.` with a reminder to write the answer
+next, without mentioning the replies. The tool's description tells the agent
+when to offer replies and how to word them, and to make the call its last tool
+call, with its substantive answer after it as the final message.
 
 The bridge keeps the list for the T3 run that is running in the main chat when
 the agent calls the tool, and a later call in the same run replaces it. With no

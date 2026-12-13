@@ -1195,7 +1195,7 @@
   (let [phone (connect!)]
     (hello! phone 0)
     (let [{:keys [id]} (turn-says! phone ["Checking the build." "The build is green. Next is the deploy."])]
-      (is (= "Queued." (result-text (suggest! ["Deploy it to dewey" "Show me the diff"]))))
+      (is (str/starts-with? (result-text (suggest! ["Deploy it to dewey" "Show me the diff"])) "Queued."))
       (is (not-any? :replies (drain phone 300)) "nothing shows before the run ends")
       (run-is! (:state *env*) "completed")
       (let [resent (await-frame phone (with-replies id))]
@@ -1289,7 +1289,7 @@
       (await-frame phone (activity-is "thinking"))
       (agent-says! state "Deployed. Next is the cleanup." "run-desk")
       (let [{:keys [id]} (await-frame phone (message-with "Deployed. Next is the cleanup."))]
-        (is (= "Queued." (result-text (suggest! ["Clean up now"]))))
+        (is (str/starts-with? (result-text (suggest! ["Clean up now"])) "Queued."))
         (run-event! state "run.updated" "run-desk" "msg-start" "completed")
         (is (= ["Clean up now"] (:replies (await-frame phone (with-replies id)))))))
     (close! phone)))
@@ -1349,7 +1349,7 @@
     (await-frame phone (typed "clarify"))
     (answer-in-t3! state "req-1")
     (await-frame phone (message-with "Color: Which color?\n\n(This question is closed.)"))
-    (is (= "Queued." (result-text (suggest! ["Show the diff"]))))
+    (is (str/starts-with? (result-text (suggest! ["Show the diff"])) "Queued."))
     (run-event! state "run.updated" "run-quiet" "msg-quiet" "completed")
     (await-frame phone (activity-is "idle"))
     (caught-up! phone)
@@ -1406,7 +1406,7 @@
     (is (= 40 (.codePointCount forty 0 (count forty))))
     (hello! phone 0)
     (let [{:keys [id]} (turn-says! phone ["Drafted the update."])]
-      (is (= "Queued." (result-text (suggest! [forty]))) "40 characters, an emoji among them")
+      (is (str/starts-with? (result-text (suggest! [forty])) "Queued.") "40 characters, an emoji among them")
       (let [result (suggest! [(str "x" forty)])]
         (is (:isError result))
         (is (str/includes? (result-text result) "is 41 characters")))

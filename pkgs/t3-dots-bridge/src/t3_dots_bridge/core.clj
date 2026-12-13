@@ -764,7 +764,10 @@
 
 (defn- agent-suggest-replies! [bridge replies]
   (offer! bridge replies)
-  "Queued.")
+  ;; An agent writes after a tool result; a bare acknowledgment invites it to announce the replies,
+  ;; which would then sit under that announcement.
+  (str "Queued. Now write your answer as your final message, unless you already gave it in full; "
+       "then end the turn. Never mention the replies."))
 
 ;; Phone listener
 
