@@ -448,6 +448,33 @@
     (is (some? (await-frame phone (message-with "echo: two"))))
     (close! phone)))
 
+(deftest resumes-after-a-dropped-t3-socket
+  (let [phone (connect!)
+        state (:state *env*)]
+    (hello! phone 0)
+    (send-frame! phone {:type "message" :client_id "c1" :text "before the drop"})
+    (await-frame phone (message-with "echo: before the drop"))
+    (swap! state assoc :down? true)
+    (drop-sockets! state)
+    (agent-says! state "while the socket was down")
+    (Thread/sleep 300)
+    (swap! state assoc :down? false)
+    (let [frames (drain phone 2500)]
+      (is (= 1 (count (filter (message-with "while the socket was down") frames))))
+      (is (not-any? (message-with "echo: before the drop") frames)))
+    (is (some? (:afterSequence (last (:subscriptions (t3-state))))) "the bridge resumes, not restarts, the subscription")
+    (send-frame! phone {:type "message" :client_id "c2" :text "after the drop"})
+    (is (some? (await-frame phone (message-with "echo: after the drop"))))
+    (is (= ["before the drop" "after the drop"] (:sends (t3-state))))
+    (close! phone)))
+
+(deftest refuses-to-start-against-another-t3-protocol
+  (swap! (:state *env*) assoc :refuse-protocol? true)
+  (let [config (assoc (bridge-config *env*) :state-dir (str (fs/path (:dir *env*) "other-state"))
+                      :listen {:ip "127.0.0.1" :port (free-port)} :agent-mcp {:port (free-port)})
+        error (try (bridge/start! config) nil (catch clojure.lang.ExceptionInfo e e))]
+    (is (re-find #"HTTP 426.*version" (str (ex-message error))))))
+
 (when (= *file* (System/getProperty "babashka.file"))
   (let [{:keys [fail error]} (run-tests 't3-dots-bridge.bridge-test)]
     (System/exit (if (zero? (+ fail error)) 0 1))))
