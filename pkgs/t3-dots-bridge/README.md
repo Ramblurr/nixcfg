@@ -31,6 +31,8 @@ What crosses the bridge:
   cards.
 - Stop, which interrupts the running turn.
 - Thinking and idle activity.
+- HTML the agent renders with the `render_html` tool, shown inline in the
+  chat and updatable in place.
 - Reactions: the phone's are kept and shown on its other devices; the agent
   reacts with the `react` tool. Both are kept on the message, so a phone that
   was offline gets them when it reconnects.
@@ -236,7 +238,59 @@ loopback only and refuses browser requests. Tools:
 
 - `send_file {path, caption?}`: send a file from the bridge's machine to the
   phone. An audio file arrives as a voice note.
+- `render_html {html | path, title, replace?}`: show HTML in the main chat.
+  See below.
 - `react {emoji}`: react to the latest message the phone sent.
+
+The server takes requests of up to 1 MiB.
+
+## Rendered HTML
+
+`render_html` takes a fragment or a whole page, inline as `html` or as the
+absolute `path` of a file, up to 256 KiB, and a `title` of up to 200
+characters. It returns the message's id. Passing that id as `replace` makes the
+new HTML the next revision of that message, in its place.
+
+The bridge puts the charset, a viewport meta tag and the kit,
+[`tokens.css`](src/t3_dots_bridge/tokens.css), first in the page's head, and
+stores the page in the state directory. The kit is the app's design tokens as
+CSS variables and a few component classes; the tool's description lists them
+and names the kit's path, so an agent can preview the page at the phone's width
+with T3's `html_preview` before it sends it. Every page carries the kit, so the
+page the app fetches is whole, and an old page keeps the kit it was made with.
+
+The page reaches the phone as a message:
+
+```json
+{"type": "message", "kind": "html", "id": "...", "chat": "owner", "role": "agent",
+ "ts": 1765660000000, "final": true, "text": "Backups this week", "title": "Backups this week",
+ "html": "<blob name>", "mime": "text/html", "size": 18321, "rev": 1}
+```
+
+The app fetches the page with `{"type": "file_get", "id": <message id>}` and
+gets it in a `file_data` reply. A replaced page arrives as the same message,
+same `id` and `seq`, with the next `rev`; a phone that was away gets it in its
+replay. An app that does not know `kind: html` shows `text`, the title.
+
+### The phone's viewport
+
+The app reports its viewport in its `hello` frame:
+
+```json
+{"type": "hello", "last_seq": 0,
+ "viewport": {"width": 383, "height": 780, "density": 2.75, "appearance": "dark"}}
+```
+
+`width` is the width in CSS px the app gives rendered HTML, `height` the height
+in CSS px of the chat's visible area, `density` device pixels per CSS px, and
+`appearance` `light` or `dark`. The bridge keeps the latest valid viewport, also
+across restarts, and puts it in the `render_html` description and in every
+`render_html` result. A `hello` without a viewport, or with a broken one,
+keeps the last.
+
+The server is stateless and keeps no stream open to a client, so it cannot
+send `notifications/tools/list_changed`: a client sees a new viewport in the
+description when it lists the tools again, and in the next result.
 
 ## Tests
 
