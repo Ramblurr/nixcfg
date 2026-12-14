@@ -196,6 +196,56 @@
           (map subagent-record subagents)
           (keep #(usage-record model %) providerTurns)))
 
+;; Scheduled tasks, in the bridge's terms.
+
+(def ^:private weekday-names ["Sun" "Mon" "Tue" "Wed" "Thu" "Fri" "Sat"])
+
+(defn- every [n unit]
+  (if (= 1 n) (str "every " unit) (str "every " n " " unit "s")))
+
+(defn- interval-text [ms]
+  (let [minutes (quot ms 60000)]
+    (cond (zero? minutes) (every (quot ms 1000) "second")
+          (zero? (mod minutes 1440)) (every (quot minutes 1440) "day")
+          (zero? (mod minutes 60)) (every (quot minutes 60) "hour")
+          :else (every minutes "minute"))))
+
+(defn- days-text
+  "Return the days a fixed-time schedule runs on, `weekdays` with 0 for Sunday, or every day when nil."
+  [weekdays]
+  (let [days (set weekdays)]
+    (cond (or (empty? days) (= 7 (count days))) "every day"
+          (= #{1 2 3 4 5} days) "weekdays"
+          (= #{0 6} days) "weekends"
+          :else (str/join ", " (map weekday-names (sort-by #(mod (+ % 6) 7) days))))))
+
+(defn- schedule-text
+  "Return schedule `schedule` as the phone shows it, such as \"every day at 06:00\". A fixed time is
+  in T3's time zone."
+  [{:keys [type everyMs timeOfDay weekdays]}]
+  (case type
+    "interval" (interval-text everyMs)
+    "fixed_time" (str (days-text weekdays) " at " timeOfDay)
+    "once" "once"
+    "webhook" "on each webhook request"))
+
+(defn- task-state
+  "Return `completed` for a one-time task that has run and will not run again, `paused` for a
+  disabled task, else `active`."
+  [{:keys [enabled schedule nextRunAt runCount]}]
+  (cond (and (= "once" (:type schedule)) (nil? nextRunAt) (pos? runCount)) "completed"
+        (not enabled) "paused"
+        :else "active"))
+
+(defn- task-record [{:keys [id title prompt enabled schedule threadId threadMode modelSelection runtimeMode
+                            nextRunAt lastRunAt lastRunStatus lastRunError runCount] :as task}]
+  {:id id :title title :prompt prompt :kind (:type schedule) :schedule (schedule-text schedule)
+   :state (task-state task) :enabled? enabled :thread threadId
+   :next-run-at (epoch-ms nextRunAt) :last-run-at (epoch-ms lastRunAt) :last-status lastRunStatus
+   :last-error lastRunError :run-count runCount
+   :model (:model modelSelection) :runtime-mode runtimeMode
+   :thread-mode (or threadMode (if threadId "continue" "new_thread"))})
+
 (defn- question [{:keys [id header question options multiSelect]}]
   {:id id
    :question (if (str/blank? header) question (str header ": " question))
@@ -484,8 +534,8 @@
 
   Wait for the socket when it is down, and send the request again when the
   socket drops before the answer; T3 commands carry ids, so a repeat is
-  harmless. Throw ex-info when T3 fails the request, with `:refused true`, or
-  stays unreachable."
+  harmless. Throw ex-info when T3 fails the request, with `:refused true` and
+  T3's `:message`, or stays unreachable."
   [{:keys [state ids] :as c} method payload]
   (let [deadline (+ (now) request-timeout-ms)]
     (loop []
@@ -499,7 +549,8 @@
         (cond
           (= ::timeout result) (throw (ex-info (str method ": T3 did not answer") {}))
           (or (= ::lost result) (contains? result :unknown)) (do (Thread/sleep 200) (recur))
-          (contains? result :failure) (throw (ex-info (str method ": " (:failure result)) {:refused true}))
+          (contains? result :failure) (throw (ex-info (str method ": " (:failure result))
+                                                      {:refused true :message (:failure result)}))
           :else (:value result))))))
 
 (defn- hang-up!
@@ -537,6 +588,9 @@
                   (cond
                     (string? stream) (do (deliver-chunk! c stream (:values m))
                                          (send-json! c socket {:_tag "Ack" :requestId requestId}))
+                    ;; Each value is T3's whole list of tasks; the last is the current one.
+                    (= ::tasks stream) (do ((:on-tasks @state) (mapv task-record (:tasks (last (:values m)))))
+                                           (send-json! c socket {:_tag "Ack" :requestId requestId}))
                     ;; A one-time read needs only the first chunk, which holds the snapshot.
                     (map? stream) (do (swap! state update :streams dissoc requestId)
                                       (deliver (:once stream) (:values m))
@@ -546,8 +600,10 @@
                    (get-in @state [:pending requestId]) (deliver (get-in @state [:pending requestId]) (exit-result m))
                    (map? stream) (do (swap! state update :streams dissoc requestId)
                                      (deliver (:once stream) (exit-result m)))
-                   (string? stream) (do (log "T3 ended the subscription of" stream (str (exit-result m)) "; reconnecting")
-                                        (hang-up! c))))
+                   (or (string? stream) (= ::tasks stream))
+                   (do (log "T3 ended the subscription of" (if (string? stream) stream "the scheduled tasks")
+                            (str (exit-result m)) "; reconnecting")
+                       (hang-up! c))))
         "Ping" (send-json! c socket {:_tag "Pong"})
         "Defect" (log "T3 RPC defect:" (str (:defect m)))
         nil))
@@ -603,13 +659,17 @@
 (defn- connection!
   "Hold one socket to T3 until it drops. Mint a token first when there is none.
   Call `on-open` once the subscriptions are sent."
-  [{:keys [state] :as c} on-open]
+  [{:keys [state ids] :as c} on-open]
   (when-not (:token @state) (mint! c))
   (let [{:keys [socket closed]} (open-socket! c)]
     (swap! state assoc :socket socket :closed closed :heard (now) :streams {} :synced #{})
     (try
       (doseq [thread-id (keys (:subs @state))]
         (subscribe-thread! c socket thread-id))
+      (when (:on-tasks @state)
+        (let [id (str (swap! ids inc))]
+          (swap! state assoc-in [:streams id] ::tasks)
+          (send-json! c socket {:_tag "Request" :id id :tag "scheduledTasks.subscribe" :payload {} :headers []})))
       (on-open)
       (loop []
         (when (and (:running @state) (= ::tick (deref closed ping-interval-ms ::tick)))
@@ -682,6 +742,29 @@
   | `{:kind :usage :run :turn :input :output :cached :partial?}` | The tokens of one provider turn: new input (cache writes count as new), output and cache reads. |"
   [{:keys [state]} thread-id cursor on-events]
   (swap! state assoc-in [:subs thread-id] {:cursor cursor :model nil :on-events on-events}))
+
+(defn watch-tasks!
+  "Call `on-tasks` with every scheduled task T3 has, as a list of task records, on each connect and
+  whenever one changes, on the client's socket thread. Call before [[start!]]. A task record:
+
+  `{:id :title :prompt :kind :schedule :state :enabled? :thread :next-run-at :last-run-at :last-status
+  :last-error :run-count :model :runtime-mode :thread-mode}`. `:kind` is `interval`, `fixed_time`,
+  `once` or `webhook`; `:schedule` says when it runs, such as \"every day at 06:00\"; `:state` is
+  `active`, `paused` or `completed` (a one-time task that ran); `:thread` is the thread it runs in,
+  or nil; times are epoch ms; `:last-status` is `never`, `running`, `succeeded` or `failed`."
+  [{:keys [state]} on-tasks]
+  (swap! state assoc :on-tasks on-tasks))
+
+(defn task-action!
+  "Act on scheduled task `id`: `:run` it now, `:pause` or `:resume` it, or `:delete` it. Return its
+  task record as T3 has it after, or nil once deleted. Throw ex-info, with `:refused true` and T3's
+  `:message` when T3 refuses."
+  [c id action]
+  (case action
+    :run (task-record (:task (rpc! c "scheduledTasks.runNow" {:id id})))
+    :pause (task-record (:task (rpc! c "scheduledTasks.setEnabled" {:id id :enabled false})))
+    :resume (task-record (:task (rpc! c "scheduledTasks.setEnabled" {:id id :enabled true})))
+    :delete (do (rpc! c "scheduledTasks.delete" {:id id}) nil)))
 
 (defn follow!
   "Follow thread `thread-id` from its beginning while the client runs, like [[subscribe!]] but at any

@@ -42,8 +42,9 @@ What crosses the bridge:
   failed, and `idle` otherwise. See [Activity](#activity).
 - Answers for the app's Activity screen: the agent's activity, the main
   thread's runs with titles and summaries a model writes, each run's steps
-  grouped by subagent, live while a sheet is open, an empty usage window and no
-  scheduled tasks. See [Activity screen](#activity-screen) and
+  grouped by subagent, live while a sheet is open, the main thread's scheduled
+  tasks, which the phone runs, pauses, resumes and deletes, and the thread's
+  token usage by hour and source. See [Activity screen](#activity-screen) and
   [Runs](#runs).
 - HTML the agent renders with the `render_html` tool, shown inline in the
   chat and updatable in place.
@@ -56,8 +57,8 @@ What crosses the bridge:
 - Push notifications through UnifiedPush, when the app is not in the
   foreground. See [Push notifications](#push-notifications).
 
-Approvals, tool badges, the browser view, scheduled tasks, sub-dots and web
-pairing are not supported. The app gets an `error` frame for those.
+Approvals, tool badges, the browser view, sub-dots and web pairing are not
+supported. The app gets an `error` frame for those.
 
 ## Errors
 
@@ -90,7 +91,9 @@ The codes:
 | `bad_run`          | a `run_get` or `run_watch` without a valid `run`                  | `client_id`, `run`                               |
 | `bad_cursor`       | a `runs_get` or `run_get` with a cursor the bridge did not give   | `client_id`, `run`                               |
 | `unknown_run`      | a `run_get` naming a run the bridge does not have                 | `client_id`, `run`                               |
-| `cron_unsupported` | a `cron_action`: the bridge has no scheduled tasks                | `client_id`, `id`                                |
+| `bad_cron`         | a `cron_action` without an `id` or a known `action`               | `client_id`, `id`                                |
+| `unknown_cron`     | a `cron_action` naming a task the main chat does not have         | `client_id`, `id`                                |
+| `cron_refused`     | a `cron_action` T3 refused or did not answer; `message` says why  | `client_id`, `id`                                |
 | `unknown_chat`     | a frame naming a chat the bridge does not serve                   | `client_id`; `upload_id` for a `file` or `voice` |
 | `bad_batch_item`   | a batch item of a type a batch may not carry                      | the item's ids                                   |
 | `invalid_push`     | a push frame with a bad endpoint or keys                          | `client_id`, `endpoint`                          |
@@ -260,36 +263,109 @@ and the last run is the one T3's client shows the outcome of.
 
 ## Activity screen
 
-The app's Activity screen asks for the agent's state, its usage and its
-scheduled tasks here, and for its runs as [Runs](#runs) describes. The bridge
-has no scheduled tasks and counts no usage yet.
+The app's Activity screen asks for the agent's state, its scheduled tasks and
+its usage here, and for its runs as [Runs](#runs) describes.
 
 `{"type": "activity_get"}` gets the main chat's snapshot:
 
 ```json
-{"type": "activity_snapshot", "crons": [], "turn": "<event id>", "state": "thinking", "label": null, "needs": null, "browser": null}
+{"type": "activity_snapshot", "crons": [<cron>, ...], "turn": "<event id>", "state": "thinking", "label": null, "needs": null, "browser": null}
 ```
 
 `state`, `label` and `needs` are the main chat's [activity](#activity). While it is `thinking` or
 `working`, `turn` is the id of the phone event of the user message the running
 run answers; otherwise, or when the run answers no message the bridge has,
-`turn` is `null`. `crons` is always empty and `browser` always `null`.
+`turn` is `null`. `browser` is always `null`.
 
-`{"type": "usage_get", "from": <ms>, "to": <ms>}` gets the usage of a window,
-in ms since the epoch:
+### Scheduled tasks
+
+`crons` holds the T3 scheduled tasks that run in the main chat's thread, the
+tasks an agent there schedules with T3's `schedule_task`. A task that starts a
+thread of its own, or runs in another thread, is not the chat's. The bridge
+follows T3's list of tasks and pushes a new `activity_snapshot` to every app
+whenever one of the chat's tasks changes, such as when it runs or is edited in
+T3.
+
+A cron:
 
 ```json
-{"type": "usage", "from": 1763068000000, "to": 1765660000000, "hours": []}
+{"id": "<task id>", "title": "Morning digest", "prompt": "Summarize the overnight alerts",
+ "kind": "fixed_time", "schedule": "weekdays at 06:00", "state": "active", "enabled": true,
+ "next_run_at": 1765774800000, "last_run_at": 1765688400000, "last_status": "succeeded", "last_error": null,
+ "run_count": 12, "runs_as": {"model": "claude-opus-5-5", "runtime_mode": "full-access", "thread_mode": "continue"}}
 ```
 
-The reply carries the window it covers, and `hours` is always empty. A window
-longer than 40 days keeps its last 40 days: `from` moves up to 40 days before
-`to`. A `usage_get` whose `from` or `to` is not a number, or whose `from` is
-after its `to`, gets `bad_usage`.
+- `kind` is `interval`, `fixed_time`, `once` or `webhook`.
+- `schedule` says when the task runs: `every 30 minutes`, `every hour`,
+  `every day at 06:00`, `weekdays at 06:00`, `weekends at 09:00`,
+  `Mon, Thu at 18:30`, `once` or `on each webhook request`. A time of day is
+  in the time zone of the machine T3 runs on.
+- `state` is `active`, `paused` (disabled) or `completed` (a one-time task
+  that has run).
+- `next_run_at` and `last_run_at` are ms since the epoch, or `null`.
+- `last_status` is `never`, `running`, `succeeded` or `failed`, and
+  `last_error` is T3's message for the last failure, or `null`.
+- `prompt` is at most 2,000 characters.
+- `runs_as` is how T3 runs the task: its model, its runtime mode, and its
+  thread mode, `continue` (the conversation goes on) or `fresh_session` (a new
+  provider session in the same thread).
 
-`{"type": "cron_action", "id": "<cron id>", "action": "run"}` gets
-`{"type": "error", "code": "cron_unsupported", "id": "<cron id>"}`, with the
-frame's `client_id` when it carried one: the bridge serves no scheduled tasks.
+`{"type": "cron_action", "id": "<task id>", "action": "run"}` acts on one of
+the chat's tasks: `run` runs it now, `pause` and `resume` turn it off and on,
+and `delete` deletes it. Once T3 has done it, the bridge answers with an
+`activity_snapshot` and sends the others one when the list changed. A task
+the chat does not have gets `unknown_cron`, a frame without an `id` or with
+another action gets `bad_cron`, and an action T3 refuses or does not answer
+gets `cron_refused` with T3's reason:
+
+```json
+{"type": "error", "code": "cron_refused", "id": "<task id>", "message": "Webhook tasks run when their URL receives a request."}
+```
+
+### Usage
+
+`{"type": "usage_get", "from": <ms>, "to": <ms>}` gets the main thread's token
+usage in a window, in ms since the epoch:
+
+```json
+{"type": "usage", "from": 1763068000000, "to": 1765660000000,
+ "hours": [[490461, 1160, 325, 1000, 3, 1485], ...],
+ "totals": {"in": 1360, "out": 625, "cached": 2000, "cache_hit": 0.595, "partial": false},
+ "sources": {"you": {"in": 200, "out": 300, "cached": 1000, "cache_hit": 0.833, "partial": false},
+             "scheduled": {...}, "subagents": {...}, "wakes": {...}},
+ "top_runs": [<run>, ...]}
+```
+
+Tokens are counted as on a run (see [Runs](#runs)): `in` is new input,
+`out` is output, `cached` is cache reads, `cache_hit` is `cached` over all
+input, or `null` without input, and `partial` is true when T3 counted some
+turn only in part or the bridge does not have a delegated task's counts yet.
+The bridge counts no cost.
+
+- `hours` holds each hour with tokens or runs, oldest first:
+  `[hour, in, out, cached, messages, background]`. `hour` counts hours since
+  the epoch, so the app can sum them into days of its own time zone.
+  `messages` counts the runs that started in the hour, one per message that
+  started a turn. `background` is the new input and output of every source
+  but `you`.
+- `sources` splits the window's tokens by who caused them. `you` and
+  `scheduled` are the runs started by your messages and by scheduled tasks;
+  `wakes` are the runs T3 started to wake the agent, such as for a finished
+  delegated task or a monitor, and those another agent or thread started;
+  `subagents` are T3 delegated tasks, the turns of their own threads.
+- `totals` sums the sources.
+- `top_runs` holds the 5 runs of the window that spent the most new input and
+  output, their delegated tasks included, as [Runs](#runs) shows a run.
+
+A run's own tokens count in the hour it started, and a delegated task's in the
+hour it was launched, so a run counts in the window it started in. A native
+subagent, such as one from Claude Code's `Agent` tool, has no tokens of its
+own, and the work Claude reports in its separate `otherUsage` count is left
+out.
+
+A window longer than 40 days keeps its last 40 days: `from` moves up to 40
+days before `to`. A `usage_get` whose `from` or `to` is not a number, or whose
+`from` is after its `to`, gets `bad_usage`.
 
 ## Runs
 
@@ -772,7 +848,9 @@ app taps a reply by sending its text as an ordinary `message` frame.
 ## Tests
 
 `tests/t3-dots-bridge_test.clj` runs against a fake T3 WebSocket RPC server
-that serves the main thread and subagents' threads, a fake `t3` CLI, a fake
-`pi` that titles runs from their prompt, and a real WebSocket client, over TCP and over a Unix socket. The package runs it in its install check. To update `deps.lock.json`,
+that serves the main thread, subagents' threads and scheduled tasks, a fake
+`t3` CLI, a fake `pi` that titles runs from their prompt, and a real WebSocket
+client, over TCP and over a Unix socket. The package runs it in its install
+check. To update `deps.lock.json`,
 build the package's `locker` passthru from the repository root and run it from
 this directory.

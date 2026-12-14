@@ -97,15 +97,19 @@
 
 ;; Token counts
 
-(defn- tokens
+(defn- shown-tokens
   "Return token counts `usage` as the app shows them, T3's way: new input, output, cache reads and the
-  cache hit rate, or nil when there were no counted turns."
-  [{:keys [input output cached partial? turns]}]
-  (when (pos? turns)
-    (let [all-input (+ input cached)]
-      {:in input :out output :cached cached
-       :cache_hit (when (pos? all-input) (double (/ (Math/round (* 1000.0 (/ cached all-input))) 1000)))
-       :partial partial?})))
+  cache hit rate."
+  [{:keys [input output cached partial?]}]
+  (let [all-input (+ input cached)]
+    {:in input :out output :cached cached
+     :cache_hit (when (pos? all-input) (double (/ (Math/round (* 1000.0 (/ cached all-input))) 1000)))
+     :partial partial?}))
+
+(defn- tokens
+  "Return token counts `usage` as [[shown-tokens]] does, or nil when there were no counted turns."
+  [{:keys [turns] :as usage}]
+  (when (pos? turns) (shown-tokens usage)))
 
 (defn- delegated? [{:keys [origin child-thread]}]
   (and (= "delegated" origin) (some? child-thread)))
@@ -127,14 +131,20 @@
       [:task child-thread id (= id (:id (first (store/subagents-in store child-thread))))]
       [:thread child-thread])))
 
+(defn- delegate-usage
+  "Return the summed token counts of delegated task `subagent`'s runs, partial until the bridge has
+  read its thread after it ended."
+  [store subagent]
+  (cond-> (store/usage-sum store (scope store subagent))
+    (not (tokens-in? subagent)) (assoc :partial? true)))
+
 (defn- subagent-tokens
   "Return the token counts of `subagent`: its runs' for a delegated task, its workflow's total for a
   workflow, else nil."
   [store {:keys [workflow-tokens] :as subagent}]
   (cond
     workflow-tokens {:total workflow-tokens}
-    (delegated? subagent) (some-> (tokens (store/usage-sum store (scope store subagent)))
-                                  (cond-> (not (tokens-in? subagent)) (assoc :partial true)))))
+    (delegated? subagent) (tokens (delegate-usage store subagent))))
 
 (defn summary
   "Return the summary the app shows of stored run `run`."
@@ -543,3 +553,52 @@
                (< k (count more)) (assoc :more_groups_omitted (- (count more) k))))
            (concat (for [n [steps-page-size 30 20 10 5 2 1]] [n (count more)])
                    (for [k (rest (halves (count more)))] [1 k]))))))
+
+;; Usage
+
+(def top-runs-count
+  "How many runs a `usage` reply names as the ones that spent the most tokens."
+  5)
+(def ^:private hour-ms (* 3600 1000))
+(def ^:private no-usage {:input 0 :output 0 :cached 0 :partial? false :turns 0})
+
+(defn- add-usage [a b]
+  {:input (+ (:input a) (:input b)) :output (+ (:output a) (:output b)) :cached (+ (:cached a) (:cached b))
+   :partial? (or (:partial? a) (:partial? b)) :turns (+ (:turns a) (:turns b))})
+
+(def ^:private sources
+  "Where a run's own tokens count, by the origin of the message that started it. T3 waking the agent
+  and another agent writing to it both count as wakes."
+  {"you" :you "scheduled" :scheduled "wake" :wakes "agent" :wakes})
+
+(defn- spent [{:keys [input output]}] (+ input output))
+
+(defn usage
+  "Return the `usage` reply for the main thread from `from` to `to`, ms since the epoch. A run's own
+  tokens count in the hour it started, under the source of its message, and each delegated task's in
+  the hour it was launched, under subagents. An hour is `[hour new-input output cache-reads messages
+  background]`: `hour` counts hours since the epoch, `messages` the runs that started in it, and
+  `background` the new input and output of every source but the user's."
+  [{:keys [store thread]} from to]
+  (let [runs (store/runs-between store thread from to)
+        entries (concat (for [{:keys [id origin started-at requested-at]} runs]
+                          {:run id :at (or started-at requested-at) :source (sources origin :you) :message? true
+                           :usage (store/usage-sum store [:run id])})
+                        (for [sa (store/delegates-between store thread from to)]
+                          {:run (:run sa) :at (:at sa) :source :subagents :usage (delegate-usage store sa)}))
+        sum #(reduce add-usage no-usage (map :usage %))
+        by-run (update-vals (group-by :run entries) #(spent (sum %)))]
+    {:type "usage" :from from :to to
+     :hours (vec (for [[hour in-hour] (sort-by key (group-by #(quot (:at %) hour-ms) entries))
+                       :let [{:keys [input output cached turns]} (sum in-hour)
+                             messages (count (filter :message? in-hour))]
+                       :when (or (pos? turns) (pos? messages))]
+                   [hour input output cached messages (spent (sum (remove #(= :you (:source %)) in-hour)))]))
+     :totals (shown-tokens (sum entries))
+     :sources (into {} (for [source [:you :scheduled :subagents :wakes]]
+                         [source (shown-tokens (sum (filter #(= source (:source %)) entries)))]))
+     :top_runs (->> runs
+                    (filter #(pos? (by-run (:id %) 0)))
+                    (sort-by (juxt #(- (by-run (:id %))) #(- (:ordinal %))))
+                    (take top-runs-count)
+                    (mapv #(summary store %)))}))

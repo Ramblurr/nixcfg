@@ -29,6 +29,10 @@
 (def max-usage-window-ms
   "The longest usage window the app may ask for: 40 days."
   (* 40 24 3600 1000))
+(def max-cron-prompt
+  "The most characters of a scheduled task's prompt the phone gets."
+  2000)
+(def ^:private cron-actions #{"run" "pause" "resume" "delete"})
 
 (defn now-ms [] (System/currentTimeMillis))
 (defn new-id [] (str (random-uuid)))
@@ -164,7 +168,10 @@
                        (if (and (number? from) (number? to) (<= from to))
                          {:type :usage-get :from (max (long from) (- (long to) max-usage-window-ms)) :to (long to)}
                          {:type :invalid :code "bad_usage"}))
-         "cron_action" {:type :invalid :code "cron_unsupported"}
+         "cron_action" (let [{:keys [id action]} frame]
+                         (if (and (string? id) (seq id) (cron-actions action))
+                           {:type :cron-action :id id :action (keyword action)}
+                           {:type :invalid :code "bad_cron"}))
          "batch" (let [items (:items frame)]
                    (if (sequential? items)
                      {:type :batch
@@ -321,18 +328,22 @@
   [chat {:keys [state label needs]}]
   {:type "activity" :chat chat :state state :label label :needs needs})
 
+(defn- cron
+  "Return the phone's view of scheduled task `task`, a task record of [[t3-dots-bridge.t3/watch-tasks!]]."
+  [{:keys [id title prompt kind schedule state enabled? next-run-at last-run-at last-status last-error run-count
+           model runtime-mode thread-mode]}]
+  {:id id :title title :prompt (cut prompt max-cron-prompt) :kind kind :schedule schedule :state state
+   :enabled enabled? :next_run_at next-run-at :last_run_at last-run-at :last_status last-status
+   :last_error last-error :run_count run-count
+   :runs_as {:model model :runtime_mode runtime-mode :thread_mode thread-mode}})
+
 (defn activity-snapshot
   "Return the Activity screen's `activity_snapshot` of the main chat in
-  `activity` (see [[activity]]), busy with the turn of phone event `turn` (or nil).
-  The bridge serves no scheduled tasks and no browser."
-  [{:keys [state label needs]} turn]
-  {:type "activity_snapshot" :crons [] :turn turn :state state :label label :needs needs :browser nil})
-
-(defn usage
-  "Return the `usage` reply for the window `from` to `to`, in ms since the
-  epoch. The bridge counts no usage, so no hour is active."
-  [from to]
-  {:type "usage" :from from :to to :hours []})
+  `activity` (see [[activity]]), busy with the turn of phone event `turn` (or nil),
+  with its scheduled tasks `tasks`. The bridge serves no browser."
+  [{:keys [state label needs]} turn tasks]
+  {:type "activity_snapshot" :crons (mapv cron tasks) :turn turn :state state :label label :needs needs
+   :browser nil})
 
 (defn reaction [message-id emoji] {:type "reaction" :message_id message-id :emoji emoji})
 

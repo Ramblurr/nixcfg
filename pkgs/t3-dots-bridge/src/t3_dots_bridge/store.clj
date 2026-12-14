@@ -289,6 +289,29 @@
     (mapv decode (sqlite/query db ["SELECT data FROM runs WHERE thread = ? AND ordinal < ? ORDER BY ordinal DESC LIMIT ?"
                                    thread (or before Long/MAX_VALUE) limit]))))
 
+(def ^:private run-at-sql
+  "When a run started, or was asked for when it never started, in ms since the epoch."
+  "COALESCE(json_extract(data, '$.started-at'), json_extract(data, '$.requested-at'))")
+
+(defn runs-between
+  "Return the runs of `thread` that started, or were asked for when they never started, at or after
+  `from` and before `to`, in ms since the epoch."
+  [{:keys [db lock]} thread from to]
+  (locking lock
+    (mapv decode (sqlite/query db [(str "SELECT data FROM runs WHERE thread = ? AND " run-at-sql " >= ? AND " run-at-sql " < ?")
+                                   thread from to]))))
+
+(defn delegates-between
+  "Return the delegated tasks of the runs of `thread` launched at or after `from` and before `to`, in
+  ms since the epoch."
+  [{:keys [db lock]} thread from to]
+  (locking lock
+    (mapv decode (sqlite/query db ["SELECT s.data FROM subagents s JOIN runs r ON r.id = s.run
+                                    WHERE r.thread = ? AND s.thread IS NOT NULL
+                                    AND json_extract(s.data, '$.origin') = 'delegated'
+                                    AND json_extract(s.data, '$.at') >= ? AND json_extract(s.data, '$.at') < ?"
+                                   thread from to]))))
+
 (defn untitled-runs
   "Return the runs of `thread` that ended after `since`, in ms since the epoch, and have no title
   from the model, newest first."

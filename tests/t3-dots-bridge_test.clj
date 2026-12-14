@@ -52,7 +52,8 @@
          :subscriptions [] :down? false :refuse-protocol? false :withhold-answer-replies? false
          :interrupt-answer-replies 0 :withhold-stop-replies? false :withhold-dispatch-replies 0
          :hold-dispatch-replies? false :held-replies []
-         :hold-reads-of #{} :held-reads {} :refuse-reads-of #{} :projection-window nil}))
+         :hold-reads-of #{} :held-reads {} :refuse-reads-of #{} :projection-window nil
+         :tasks [] :task-streams #{} :task-calls []}))
 
 (def ^:private fake-lock (Object.))
 
@@ -395,6 +396,53 @@
           (update :attempts (partial filterv (comp kept :runId)))
           (update :providerTurns (partial filterv (comp kept-attempts :runAttemptId)))))))
 
+;; T3's scheduled tasks (scheduledTasks/ScheduledTaskService.ts): `scheduledTasks.subscribe` sends the
+;; whole list, then the whole list again after each change.
+
+(defn- publish-tasks! [state]
+  (locking fake-lock
+    (doseq [[ch id] (:task-streams @state)]
+      (frame! ch {:_tag "Chunk" :requestId id :values [{:tasks (:tasks @state) :timeZone "Europe/Vienna"}]}))))
+
+(defn- change-tasks!
+  "Apply `f` to T3's list of tasks and send the new list to every subscription."
+  [state f]
+  (swap! state update :tasks #(vec (f %)))
+  (publish-tasks! state))
+
+(defn- task
+  "Return a scheduled task as T3 sends it: bound to the main thread, daily at 06:00, never run."
+  [id title fields]
+  (merge {:id id :title title :prompt (str "Do " title) :enabled true
+          :schedule {:type "fixed_time" :timeOfDay "06:00"}
+          :projectId "project-1" :threadId thread-id :threadMode "continue"
+          :workspaceStrategy {:type "local"} :modelSelection {:instanceId "claudeAgent" :model "claude-opus-5-5"}
+          :runtimeMode "full-access" :interactionMode "default" :createdBy "agent" :creationSource "mcp"
+          :createdAt "2026-12-13T00:00:00.000Z" :updatedAt "2026-12-13T00:00:00.000Z"
+          :nextRunAt "2026-12-15T05:00:00.000Z" :lastRunAt nil :lastRunStatus "never" :lastRunError nil :runCount 0}
+         fields))
+
+(defn- schedule-in-t3!
+  "Create or replace task `t` in T3."
+  [state t]
+  (change-tasks! state (fn [tasks] (conj (filterv #(not= (:id t) (:id %)) tasks) t))))
+
+(defn- task-call
+  "Answer the scheduled-task RPC `tag` with `payload` as T3 does. Return its value; throw ex-info with
+  T3's message when it refuses."
+  [state tag {:keys [id enabled]}]
+  (swap! state update :task-calls conj [tag id])
+  (let [t (or (some #(when (= id (:id %)) %) (:tasks @state))
+              (when-not (= "scheduledTasks.delete" tag) (throw (ex-info "Schedule task not found." {}))))
+        update! (fn [f] (let [new (f t)] (change-tasks! state (partial mapv #(if (= id (:id %)) new %))) {:task new}))]
+    (case tag
+      "scheduledTasks.runNow"
+      (if (= "webhook" (get-in t [:schedule :type]))
+        (throw (ex-info "Webhook tasks run when their URL receives a request." {}))
+        (update! #(assoc % :lastRunStatus "running" :lastRunAt (clock state) :runCount (inc (:runCount %)))))
+      "scheduledTasks.setEnabled" (update! #(assoc % :enabled enabled))
+      "scheduledTasks.delete" (do (change-tasks! state (partial remove #(= id (:id %)))) {:id id}))))
+
 (defn- release-reads!
   "Send the snapshots of the reads the fake held, as T3 does when it answers late."
   [state]
@@ -434,6 +482,14 @@
 
         "orchestration.getThreadProjection"
         (frame! ch (exit (windowed (projection (:threadId payload) (:events @state)) (:projection-window @state))))
+
+        "scheduledTasks.subscribe"
+        (locking fake-lock
+          (swap! state update :task-streams conj [ch id])
+          (frame! ch {:_tag "Chunk" :requestId id :values [{:tasks (:tasks @state) :timeZone "Europe/Vienna"}]}))
+
+        ("scheduledTasks.runNow" "scheduledTasks.setEnabled" "scheduledTasks.delete")
+        (frame! ch (exit (task-call state tag payload)))
 
         "orchestration.dispatchCommand"
         (let [value (dispatch-command state payload)]
@@ -503,7 +559,8 @@
                                                               (frame! ch {:_tag "Exit" :requestId (:requestId message)
                                                                           :exit {:_tag "Failure" :cause [{:_tag "Interrupt"}]}}))
                                                 nil)))
-                              :on-close (fn [ch _] (swap! state update :channels dissoc ch))}))))))
+                              :on-close (fn [ch _] (swap! state #(-> % (update :channels dissoc ch)
+                                                                     (update :task-streams (fn [s] (into #{} (remove (comp #{ch} first)) s))))))}))))))
 
 (defn- fake-pi!
   "Write a stand-in for `pi` that answers as the model would: the user's message, the second line of
@@ -1982,7 +2039,7 @@
     (is (= {:type "error" :code "unknown_type" :client_id "s9"} (await-frame phone (typed "error"))))
     (close! phone)))
 
-;; The Activity screen: a snapshot of the main chat, an empty usage window, no scheduled tasks.
+;; The Activity screen: a snapshot of the main chat with its scheduled tasks, and usage windows.
 
 (defn- snapshot! [phone]
   (send-frame! phone {:type "activity_get"})
@@ -2009,14 +2066,14 @@
 
 (def ^:private day-ms (* 24 3600 1000))
 
-(deftest usage-get-answers-an-empty-window-of-at-most-40-days
+(deftest a-usage-window-keeps-its-last-40-days
   (let [phone (connect!)
         to 1765660000000]
     (send-frame! phone {:type "usage_get" :from (- to (* 30 day-ms)) :to to})
-    (is (= {:type "usage" :from (- to (* 30 day-ms)) :to to :hours []} (await-frame phone (typed "usage"))))
+    (is (= {:type "usage" :from (- to (* 30 day-ms)) :to to :hours [] :top_runs []}
+           (select-keys (await-frame phone (typed "usage")) [:type :from :to :hours :top_runs])))
     (send-frame! phone {:type "usage_get" :from (- to (* 90 day-ms)) :to to})
-    (is (= {:type "usage" :from (- to (* 40 day-ms)) :to to :hours []} (await-frame phone (typed "usage")))
-        "a longer window keeps its last 40 days")
+    (is (= {:from (- to (* 40 day-ms)) :to to} (select-keys (await-frame phone (typed "usage")) [:from :to])))
     (close! phone)))
 
 (deftest a-broken-usage-window-is-refused
@@ -2026,13 +2083,100 @@
       (is (= {:type "error" :code "bad_usage" :client_id "u1"} (await-frame phone (typed "error"))) (pr-str frame)))
     (close! phone)))
 
-(deftest a-cron-action-is-refused-by-its-cron
-  (let [phone (connect!)]
-    (send-frame! phone {:type "cron_action" :client_id "k1" :id "job-1" :action "run"})
-    (is (= {:type "error" :code "cron_unsupported" :client_id "k1" :id "job-1"} (await-frame phone (typed "error"))))
-    (testing "as the app sends it, without a client_id"
-      (send-frame! phone {:type "cron_action" :id "job-1" :action "pause"})
-      (is (= {:type "error" :code "cron_unsupported" :id "job-1"} (await-frame phone (typed "error")))))
+;; Scheduled tasks: the main thread's, from T3's scheduled-task stream.
+
+(defn- crons-by-id [snapshot]
+  (into {} (map (juxt :id identity)) (:crons snapshot)))
+
+(defn- epoch [iso] (.toEpochMilli (java.time.Instant/parse iso)))
+
+(deftest the-snapshot-carries-the-scheduled-tasks-of-the-chats-thread
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (schedule-in-t3! state (task "task-a" "Morning digest" {:schedule {:type "fixed_time" :timeOfDay "06:00"
+                                                                       :weekdays [5 1 2 3 4]}}))
+    (schedule-in-t3! state (task "task-b" "Poll the queue" {:schedule {:type "interval" :everyMs 1800000}
+                                                             :enabled false :nextRunAt nil}))
+    (schedule-in-t3! state (task "task-c" "Remind me" {:schedule {:type "once" :runAt "2026-12-13T09:00:00+01:00"}
+                                                        :nextRunAt nil :lastRunAt "2026-12-13T08:00:00.000Z"
+                                                        :lastRunStatus "succeeded" :runCount 1}))
+    (schedule-in-t3! state (task "task-other" "Another chat's" {:threadId "mcp:other-thread"}))
+    (schedule-in-t3! state (task "task-new" "Starts its own thread" {:threadId nil :threadMode "new_thread"}))
+    (is (eventually #(= 3 (count (:crons (snapshot! phone))))))
+    (let [crons (crons-by-id (snapshot! phone))]
+      (is (= #{"task-a" "task-b" "task-c"} (set (keys crons))) "only the tasks that run in the chat's thread")
+      (is (= {:id "task-a" :title "Morning digest" :prompt "Do Morning digest" :kind "fixed_time"
+              :schedule "weekdays at 06:00" :state "active" :enabled true
+              :next_run_at (epoch "2026-12-15T05:00:00.000Z") :last_run_at nil :last_status "never" :last_error nil
+              :run_count 0 :runs_as {:model "claude-opus-5-5" :runtime_mode "full-access" :thread_mode "continue"}}
+             (crons "task-a")))
+      (is (= {:schedule "every 30 minutes" :state "paused" :enabled false :next_run_at nil}
+             (select-keys (crons "task-b") [:schedule :state :enabled :next_run_at])))
+      (is (= {:schedule "once" :state "completed" :last_status "succeeded" :run_count 1
+              :last_run_at (epoch "2026-12-13T08:00:00.000Z")}
+             (select-keys (crons "task-c") [:schedule :state :last_status :run_count :last_run_at]))
+          "a one-time task that ran is done"))
+    (testing "a change in T3 reaches every app as a new snapshot"
+      (change-tasks! state (partial mapv #(cond-> % (= "task-a" (:id %)) (assoc :lastRunStatus "failed" :lastRunError "provider down"))))
+      (is (= {:last_status "failed" :last_error "provider down"}
+             (-> (await-frame phone #(= "failed" (get-in (crons-by-id %) ["task-a" :last_status])))
+                 crons-by-id (get "task-a") (select-keys [:last_status :last_error])))))
+    (testing "a task created while the bridge was down shows after a restart"
+      (close! phone)
+      (restart-bridge! #(schedule-in-t3! state (task "task-d" "Weekly report" {:schedule {:type "fixed_time" :timeOfDay "18:30" :weekdays [5]}})))
+      (let [phone (connect!)]
+        (is (eventually #(= "Fri at 18:30" (get-in (crons-by-id (snapshot! phone)) ["task-d" :schedule]))))
+        (close! phone)))))
+
+(defn- cron-action!
+  "Send `action` on task `id` and return the answer, dropping the snapshots that came before it."
+  [phone id action]
+  (drain phone 200)
+  (send-frame! phone {:type "cron_action" :id id :action action})
+  (await-frame phone #(#{"activity_snapshot" "error"} (:type %))))
+
+(deftest the-phone-runs-pauses-resumes-and-deletes-a-task
+  (let [state (:state *env*)
+        phone (connect!)
+        desk (connect!)]
+    (hello! phone 0)
+    (hello! desk 0)
+    (schedule-in-t3! state (task "task-a" "Morning digest" {}))
+    (is (eventually #(seq (:crons (snapshot! phone)))))
+    (drain desk 300)
+    (is (= {:last_status "running" :run_count 1}
+           (select-keys (first (:crons (cron-action! phone "task-a" "run"))) [:last_status :run_count])))
+    (is (= {:state "paused" :enabled false} (select-keys (first (:crons (cron-action! phone "task-a" "pause"))) [:state :enabled])))
+    (is (= {:state "active" :enabled true} (select-keys (first (:crons (cron-action! phone "task-a" "resume"))) [:state :enabled])))
+    (is (= [] (:crons (cron-action! phone "task-a" "delete"))))
+    (is (= [["scheduledTasks.runNow" "task-a"] ["scheduledTasks.setEnabled" "task-a"] ["scheduledTasks.setEnabled" "task-a"]
+            ["scheduledTasks.delete" "task-a"]]
+           (:task-calls (t3-state))))
+    (is (= [] (:crons (await-frame desk #(and (= "activity_snapshot" (:type %)) (empty? (:crons %))))))
+        "the other app sees the task go")
+    (close! phone)
+    (close! desk)))
+
+(deftest a-cron-action-t3-refuses-says-why
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (schedule-in-t3! state (task "task-w" "On push" {:schedule {:type "webhook" :signature nil} :nextRunAt nil}))
+    (schedule-in-t3! state (task "task-other" "Another chat's" {:threadId "mcp:other-thread"}))
+    (is (eventually #(seq (:crons (snapshot! phone)))))
+    (send-frame! phone {:type "cron_action" :client_id "k1" :id "task-w" :action "run"})
+    (is (= {:type "error" :code "cron_refused" :client_id "k1" :id "task-w"
+            :message "Webhook tasks run when their URL receives a request."}
+           (await-frame phone (typed "error"))))
+    (testing "a task of another thread, or none, is not this chat's"
+      (doseq [id ["task-other" "task-gone"]]
+        (is (= {:type "error" :code "unknown_cron" :id id} (cron-action! phone id "delete"))))
+      (is (= [["scheduledTasks.runNow" "task-w"]] (:task-calls (t3-state)))))
+    (testing "a broken frame"
+      (doseq [frame [{:id "task-w" :action "explode"} {:action "run"} {:id "" :action "run"}]]
+        (send-frame! phone (assoc frame :type "cron_action" :client_id "k2"))
+        (is (= "bad_cron" (:code (await-frame phone (typed "error")))) (pr-str frame))))
     (close! phone)))
 
 ;; The Activity tab: the main thread's runs, a run's steps as MAIN and per subagent, titles from the
@@ -2099,6 +2243,78 @@
   (mapv #(str/split-lines (slurp (str %))) (fs/glob (fs/path (:dir *env*) "pi-calls") "*.args")))
 
 (defn- step-view [step] (select-keys step [:title :status :detail :kind]))
+
+;; Usage: the main thread's tokens per hour, by source.
+
+(def ^:private hour-ms (* 3600 1000))
+
+(defn- run-from!
+  "Run `run-id`, started at `at` (epoch ms) by a message with the extra fields `message`, which spends
+  `tokens` in one provider turn and does `during`."
+  [state run-id at message tokens during]
+  (let [message-id (str "msg-" run-id)
+        started (str (java.time.Instant/ofEpochMilli at))]
+    (emit! state "message.updated" (merge {:id message-id :role "user" :runId run-id :text (str "start " run-id)
+                                           :streaming false :attachments [] :createdAt started}
+                                          message))
+    (run-event! state "run.created" run-id message-id "starting" {:requestedAt started})
+    (run-event! state "run.updated" run-id message-id "running" {:requestedAt started :startedAt started})
+    (during)
+    (usage! state thread-id run-id (str "turn-" run-id) tokens)
+    (agent-says! state "Done." run-id)
+    (run-event! state "run.updated" run-id message-id "completed" {:requestedAt started :startedAt started})))
+
+(defn- usage-of! [phone from to]
+  (send-frame! phone {:type "usage_get" :from from :to to})
+  (await-frame phone (typed "usage")))
+
+(deftest usage-counts-new-input-and-output-per-hour-by-source
+  (let [state (:state *env*)
+        phone (connect!)
+        h (quot t3-epoch hour-ms)
+        at (fn [hour minute] (+ (* hour hour-ms) (* minute 60000)))]
+    (hello! phone 0)
+    (run-from! state "run-you" (at (- h 2) 1) {}
+               {:inputTokens 1200 :cachedInputTokens 1000 :outputTokens 300 :otherUsage {:inputTokens 90000 :outputTokens 9}}
+               #(do (subagent! state "run-you" {:id "sub-d" :origin "app_owned" :childThreadId "child-d" :title "Check mali"
+                                                :status "completed" :startedAt (str (java.time.Instant/ofEpochMilli (at (- h 1) 30)))})
+                    (usage! state "child-d" "child-run-d" "turn-d" {:inputTokens 1500 :cachedInputTokens 1000 :outputTokens 200})
+                    (subagent! state "run-you" {:id "sub-n" :childThreadId "child-n" :status "completed"})))
+    (run-from! state "run-sched" (at (- h 1) 5) {:scheduledTaskId "task-a" :createdBy "system"}
+               {:inputTokens 600 :outputTokens 100} #())
+    (run-from! state "run-wake" (at (- h 1) 10) {:delegatedCompletion {:taskId "sub-d"} :createdBy "system"}
+               {:inputTokens 50 :outputTokens 20} #())
+    (run-from! state "run-agent" (at (- h 1) 20) {:senderThreadId "mcp:other-thread" :createdBy "agent"}
+               {:inputTokens 10 :outputTokens 5} #())
+    (await-frame phone (run-update "run-agent" #(= "completed" (:status %))))
+    (let [from (* (- h 3) hour-ms)
+          to (+ t3-epoch hour-ms)
+          ;; The bridge reads the ended delegated task's thread in the background.
+          _ (is (eventually #(false? (get-in (usage-of! phone from to) [:sources :subagents :partial]))))
+          {:keys [hours totals sources top_runs] :as reply} (usage-of! phone from to)]
+      (is (= {:from from :to to} (select-keys reply [:from :to])))
+      (is (= [[(- h 2) 200 300 1000 1 0]
+              [(- h 1) 1160 325 1000 3 1485]]
+             hours)
+          "an hour holds new input, output, cache reads, the runs started and the tokens not yours; a delegated task counts when it was launched")
+      (is (= {:in 1360 :out 625 :cached 2000 :cache_hit 0.595 :partial false} totals)
+          "a native subagent's otherUsage counts nowhere")
+      (is (= {:you {:in 200 :out 300 :cached 1000 :cache_hit 0.833 :partial false}
+              :scheduled {:in 600 :out 100 :cached 0 :cache_hit 0.0 :partial false}
+              :subagents {:in 500 :out 200 :cached 1000 :cache_hit 0.667 :partial false}
+              :wakes {:in 60 :out 25 :cached 0 :cache_hit 0.0 :partial false}}
+             sources)
+          "a wake and another agent's message both count as wakes")
+      (is (= ["run-you" "run-sched" "run-wake" "run-agent"] (mapv :id top_runs))
+          "the runs that spent the most, their delegated tasks included")
+      (is (= {:in 200 :out 300 :subagents 700} (select-keys (:tokens (first top_runs)) [:in :out :subagents]))))
+    (testing "a window counts what started in it"
+      (let [{:keys [hours sources top_runs]} (usage-of! phone (* (- h 1) hour-ms) (+ t3-epoch hour-ms))]
+        (is (= [(- h 1)] (mapv first hours)))
+        (is (= {:in 0 :out 0} (select-keys (:you sources) [:in :out])))
+        (is (= 700 (+ (get-in sources [:subagents :in]) (get-in sources [:subagents :out]))))
+        (is (= ["run-sched" "run-wake" "run-agent"] (mapv :id top_runs)))))
+    (close! phone)))
 
 (deftest runs-come-newest-first-with-titles-the-model-wrote
   (let [state (:state *env*)

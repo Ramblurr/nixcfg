@@ -672,7 +672,25 @@
            (dots/send! ch (dots/error code (:frame-ids command)))
            (throw e)))))
 
-(defn- on-frame [{:keys [store t3 config activities clients pusher runs] :as bridge} ch {:keys [type chat] :as command}]
+(defn- activity-snapshot
+  "Return the main chat's `activity_snapshot`: its activity, the phone event of the message its
+  running run answers while it thinks or works, and its scheduled tasks."
+  [{:keys [store t3 config activities tasks]}]
+  (let [{:keys [state] :as activity} (get @activities dots/main-chat {:state "idle"})
+        turn (when (#{"thinking" "working"} state)
+               (some->> (t3/active-run t3 (thread-of config dots/main-chat)) (str "turn:") (store/kv store)))]
+    (dots/activity-snapshot activity turn @tasks)))
+
+(defn- set-tasks!
+  "Keep `(f tasks)`, of the scheduled tasks the main chat has, those that run in its thread, and send
+  every app but `except` the new snapshot when they changed."
+  [{:keys [config tasks] :as bridge} f except]
+  (let [thread (thread-of config dots/main-chat)
+        [old new] (swap-vals! tasks #(filterv (comp #{thread} :thread) (f %)))]
+    (when (not= old new)
+      (broadcast! bridge (activity-snapshot bridge) except))))
+
+(defn- on-frame [{:keys [store t3 config activities clients pusher runs tasks] :as bridge} ch {:keys [type chat] :as command}]
   (if (and chat (not (contains? (:chats config) chat)))
     (dots/send! ch (dots/error "unknown_chat" (:frame-ids command)))
     (case type
@@ -755,10 +773,21 @@
         (notice! bridge chat "Nothing to stop: no turn is running."))
 
       :activity-get
-      (let [{:keys [state] :as activity} (get @activities dots/main-chat {:state "idle"})
-            turn (when (#{"thinking" "working"} state)
-                   (some->> (t3/active-run t3 (thread-of config dots/main-chat)) (str "turn:") (store/kv store)))]
-        (dots/send! ch (dots/activity-snapshot activity turn)))
+      (dots/send! ch (activity-snapshot bridge))
+
+      ;; T3 answers an action after it took it, so the action waits off the socket's thread.
+      :cron-action
+      (future
+        (let [{:keys [id action frame-ids]} command]
+          (if-not (some #(= id (:id %)) @tasks)
+            (dots/send! ch (dots/error "unknown_cron" frame-ids))
+            (try
+              (let [task (t3/task-action! t3 id action)]
+                (set-tasks! bridge (fn [old] (keep #(if (= id (:id %)) task %) old)) ch)
+                (dots/send! ch (activity-snapshot bridge)))
+              (catch clojure.lang.ExceptionInfo e
+                (dots/send! ch (dots/error "cron_refused"
+                                           (assoc frame-ids :message (or (:message (ex-data e)) (ex-message e))))))))))
 
       :runs-get
       (refusing ch command #(dots/send! ch (runs/runs-page runs (:before command) (:limit command))))
@@ -774,7 +803,7 @@
       (runs/watch! runs ch (:run command))
 
       :usage-get
-      (dots/send! ch (dots/usage (:from command) (:to command)))
+      (dots/send! ch (runs/usage runs (:from command) (:to command)))
 
       :unsupported
       (dots/send! ch (dots/error "unknown_type" (:frame-ids command)))
@@ -1018,6 +1047,7 @@
                  :clients clients
                  :foreground foreground
                  :activities (atom {})
+                 :tasks (atom [])
                  :running (atom true)
                  :queues queues
                  :pusher (when-let [subject (get-in config [:push :subject])]
@@ -1028,6 +1058,7 @@
          _ (doseq [[chat {:keys [thread-id]}] (:chats config)]
              (t3/subscribe! (:t3 bridge) thread-id (store/kv store (str "cursor:" thread-id))
                             #(enqueue! bridge chat [:t3-events %1 %2])))
+         _ (t3/watch-tasks! (:t3 bridge) #(set-tasks! bridge (constantly %) nil))
          stop-phone (try (t3/start! (:t3 bridge))
                          (serve-phone! (dots/handler {:token token
                                                       :on-close #(do (swap! (:clients bridge) disj %)
