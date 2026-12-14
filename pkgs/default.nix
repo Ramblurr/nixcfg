@@ -30,6 +30,12 @@ inputs: [
         clojureNixLocker = inputs.clojure-nix-locker;
         pkgs = prev;
       };
+      mycroft-server = prev.callPackage ./mycroft/server.nix {
+        clojureNixLocker = inputs.clojure-nix-locker;
+        inherit (inputs.nixpkgs.legacyPackages.${prev.stdenv.hostPlatform.system}) jdk27;
+        pkgs = prev;
+      };
+      mycroft-mcp = prev.callPackage ./mycroft/mcp.nix { };
       kagi-search = prev.callPackage ./kagi-search/package.nix { };
       konveyor = prev.callPackage ./konveyor.nix { };
       keybr-standalone = prev.callPackage ./keybr-standalone/package.nix { };
