@@ -459,6 +459,8 @@
 
 (def ^:private activity-kinds #{:run :run-text :step :subagent :usage})
 
+(declare set-settings! take-tasks!)
+
 (defn- import-events!
   "Apply a batch of T3 thread events to `chat`, then keep `cursor` for the next start. The main
   chat's activity records go to its runs."
@@ -477,6 +479,7 @@
                 :questions (sync-questions! bridge chat thread-id (:pending event))
                 :activity (set-activity! bridge chat event)
                 :queue (follow-queue! bridge chat event)
+                :settings (when (= dots/main-chat chat) (set-settings! bridge event))
                 :run-ended (end-run! bridge chat event)
                 :synchronized (do (drop-ended-offers! bridge chat (:runs event))
                                   (when (= dots/main-chat chat) (runs/synchronized! runs now)))
@@ -588,7 +591,8 @@
     (case op
       :drain nil
       :t3-events (apply import-events! bridge chat args)
-      :child-events (apply import-child-events! bridge args))
+      :child-events (apply import-child-events! bridge args)
+      :tasks (take-tasks! bridge))
     (catch clojure.lang.ExceptionInfo e
       (if @running
         (notice! bridge chat (str "T3 refused " (name op) ": " (ex-message e)))
@@ -674,12 +678,13 @@
 
 (defn- activity-snapshot
   "Return the main chat's `activity_snapshot`: its activity, the phone event of the message its
-  running run answers while it thinks or works, and its scheduled tasks."
-  [{:keys [store t3 config activities tasks]}]
+  running run answers while it thinks or works, and its scheduled tasks, which run with its thread's
+  current settings."
+  [{:keys [store t3 config activities tasks settings]}]
   (let [{:keys [state] :as activity} (get @activities dots/main-chat {:state "idle"})
         turn (when (#{"thinking" "working"} state)
                (some->> (t3/active-run t3 (thread-of config dots/main-chat)) (str "turn:") (store/kv store)))]
-    (dots/activity-snapshot activity turn @tasks)))
+    (dots/activity-snapshot activity turn @tasks @settings)))
 
 (defn- set-tasks!
   "Keep `(f tasks)`, of the scheduled tasks the main chat has, those that run in its thread, and send
@@ -689,6 +694,27 @@
         [old new] (swap-vals! tasks #(filterv (comp #{thread} :thread) (f %)))]
     (when (not= old new)
       (broadcast! bridge (activity-snapshot bridge) except))))
+
+(defn- tasks-arrived!
+  "Hand T3's list of scheduled tasks `tasks` to the main chat's worker, off T3's socket. A list that
+  arrives before the worker took the last replaces it."
+  [{:keys [incoming-tasks] :as bridge} tasks]
+  (when (nil? (first (reset-vals! incoming-tasks tasks)))
+    (enqueue! bridge dots/main-chat [:tasks])))
+
+(defn- take-tasks!
+  "Keep the newest list of scheduled tasks T3 sent, see [[tasks-arrived!]]."
+  [{:keys [incoming-tasks] :as bridge}]
+  (when-some [tasks (first (reset-vals! incoming-tasks nil))]
+    (set-tasks! bridge (constantly tasks) nil)))
+
+(defn- set-settings!
+  "Keep the model and runtime mode the main chat's thread runs with, which its scheduled tasks run
+  with, and send every app the new snapshot when they changed."
+  [{:keys [settings] :as bridge} {:keys [model runtime-mode]}]
+  (let [[old new] (swap-vals! settings (constantly {:model model :runtime-mode runtime-mode}))]
+    (when (not= old new)
+      (broadcast! bridge (activity-snapshot bridge) nil))))
 
 (defn- on-frame [{:keys [store t3 config activities clients pusher runs tasks] :as bridge} ch {:keys [type chat] :as command}]
   (if (and chat (not (contains? (:chats config) chat)))
@@ -1048,6 +1074,8 @@
                  :foreground foreground
                  :activities (atom {})
                  :tasks (atom [])
+                 :incoming-tasks (atom nil)
+                 :settings (atom {:model nil :runtime-mode nil})
                  :running (atom true)
                  :queues queues
                  :pusher (when-let [subject (get-in config [:push :subject])]
@@ -1058,7 +1086,7 @@
          _ (doseq [[chat {:keys [thread-id]}] (:chats config)]
              (t3/subscribe! (:t3 bridge) thread-id (store/kv store (str "cursor:" thread-id))
                             #(enqueue! bridge chat [:t3-events %1 %2])))
-         _ (t3/watch-tasks! (:t3 bridge) #(set-tasks! bridge (constantly %) nil))
+         _ (t3/watch-tasks! (:t3 bridge) #(tasks-arrived! bridge %))
          stop-phone (try (t3/start! (:t3 bridge))
                          (serve-phone! (dots/handler {:token token
                                                       :on-close #(do (swap! (:clients bridge) disj %)

@@ -15,6 +15,15 @@
   (:import [java.io InputStream]
            [java.security MessageDigest]))
 
+(def ^:private run-at-sql
+  "When a run started, or was asked for when it never started, in ms since the epoch."
+  "COALESCE(json_extract(data, '$.started-at'), json_extract(data, '$.requested-at'))")
+
+(def ^:private unread-delegate-sql
+  "The condition on table `subagents` of a delegated task whose child thread the bridge has not read
+  since it ended."
+  "thread IS NOT NULL AND json_extract(data, '$.origin') = 'delegated' AND json_extract(data, '$.\"read?\"') IS NOT 1")
+
 (defn open!
   "Open or create the store in `state-dir`, creating missing directories with mode 0700. Return a store handle.
 
@@ -43,9 +52,12 @@
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS subagents_thread ON subagents(thread)")
     (sqlite/execute! db "CREATE TABLE IF NOT EXISTS child_runs (run TEXT PRIMARY KEY, thread TEXT NOT NULL, task TEXT)")
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS child_runs_task ON child_runs(task)")
-    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS turn_usage (turn TEXT PRIMARY KEY, thread TEXT NOT NULL, run TEXT NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL, cached INTEGER NOT NULL, partial INTEGER NOT NULL)")
-    (sqlite/execute! db "CREATE INDEX IF NOT EXISTS turn_usage_run ON turn_usage(run)")
-    (sqlite/execute! db "CREATE INDEX IF NOT EXISTS turn_usage_thread ON turn_usage(thread)")
+    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS provider_turns (turn TEXT PRIMARY KEY, thread TEXT NOT NULL, run TEXT NOT NULL, at INTEGER, input INTEGER NOT NULL, output INTEGER NOT NULL, cached INTEGER NOT NULL, partial INTEGER NOT NULL)")
+    (sqlite/execute! db "CREATE INDEX IF NOT EXISTS provider_turns_run ON provider_turns(run)")
+    (sqlite/execute! db "CREATE INDEX IF NOT EXISTS provider_turns_thread ON provider_turns(thread, at)")
+    (sqlite/execute! db "CREATE INDEX IF NOT EXISTS provider_turns_at ON provider_turns(at)")
+    (sqlite/execute! db (str "CREATE INDEX IF NOT EXISTS runs_at ON runs(thread, " run-at-sql ")"))
+    (sqlite/execute! db (str "CREATE INDEX IF NOT EXISTS subagents_unread ON subagents(json_extract(data, '$.at')) WHERE " unread-delegate-sql))
     {:db db :lock (Object.) :after-commit (atom nil) :blob-dir (fs/path state-dir "blobs")}))
 
 (defn close!
@@ -258,7 +270,7 @@
 ;; to none for a run of the thread's original task, which is `original?`.
 
 (defn- scope-sql
-  "Return `[where params]`, the SQL condition on table `steps` or `turn_usage` of `scope`."
+  "Return `[where params]`, the SQL condition on table `steps` or `provider_turns` of `scope`."
   [[kind a b original?]]
   (case kind
     :run ["run = ?" [a]]
@@ -270,8 +282,7 @@
 (defn run
   "Return run `id`, or nil."
   [{:keys [db lock]} id]
-  (locking lock
-    (some-> (first (sqlite/query db ["SELECT data FROM runs WHERE id = ?" id])) decode)))
+  (some-> (locking lock (first (sqlite/query db ["SELECT data FROM runs WHERE id = ?" id]))) decode))
 
 (defn put-run!
   "Store `run`, a map with `:id`, `:thread` and `:ordinal`, in place of run `(:id run)`. Return it."
@@ -288,29 +299,6 @@
   (locking lock
     (mapv decode (sqlite/query db ["SELECT data FROM runs WHERE thread = ? AND ordinal < ? ORDER BY ordinal DESC LIMIT ?"
                                    thread (or before Long/MAX_VALUE) limit]))))
-
-(def ^:private run-at-sql
-  "When a run started, or was asked for when it never started, in ms since the epoch."
-  "COALESCE(json_extract(data, '$.started-at'), json_extract(data, '$.requested-at'))")
-
-(defn runs-between
-  "Return the runs of `thread` that started, or were asked for when they never started, at or after
-  `from` and before `to`, in ms since the epoch."
-  [{:keys [db lock]} thread from to]
-  (locking lock
-    (mapv decode (sqlite/query db [(str "SELECT data FROM runs WHERE thread = ? AND " run-at-sql " >= ? AND " run-at-sql " < ?")
-                                   thread from to]))))
-
-(defn delegates-between
-  "Return the delegated tasks of the runs of `thread` launched at or after `from` and before `to`, in
-  ms since the epoch."
-  [{:keys [db lock]} thread from to]
-  (locking lock
-    (mapv decode (sqlite/query db ["SELECT s.data FROM subagents s JOIN runs r ON r.id = s.run
-                                    WHERE r.thread = ? AND s.thread IS NOT NULL
-                                    AND json_extract(s.data, '$.origin') = 'delegated'
-                                    AND json_extract(s.data, '$.at') >= ? AND json_extract(s.data, '$.at') < ?"
-                                   thread from to]))))
 
 (defn untitled-runs
   "Return the runs of `thread` that ended after `since`, in ms since the epoch, and have no title
@@ -369,14 +357,12 @@
 (defn subagent
   "Return subagent `id`, or nil."
   [{:keys [db lock]} id]
-  (locking lock
-    (some-> (first (sqlite/query db ["SELECT data FROM subagents WHERE id = ?" id])) decode)))
+  (some-> (locking lock (first (sqlite/query db ["SELECT data FROM subagents WHERE id = ?" id]))) decode))
 
 (defn subagents-of
   "Return the subagents of run `run`, the first launched first."
   [{:keys [db lock]} run]
-  (locking lock
-    (mapv decode (sqlite/query db ["SELECT data FROM subagents WHERE run = ? ORDER BY json_extract(data, '$.at'), id" run]))))
+  (mapv decode (locking lock (sqlite/query db ["SELECT data FROM subagents WHERE run = ? ORDER BY json_extract(data, '$.at'), id" run]))))
 
 (defn subagents-in
   "Return the subagents whose child thread is `thread`, the first launched first: a delegated task,
@@ -390,11 +376,10 @@
   the bridge has not read since they ended."
   [{:keys [db lock]} since]
   (locking lock
-    (mapv decode (sqlite/query db ["SELECT data FROM subagents WHERE thread IS NOT NULL
-                                    AND json_extract(data, '$.origin') = 'delegated'
-                                    AND json_extract(data, '$.status') IN ('completed', 'failed', 'stopped')
-                                    AND json_extract(data, '$.\"read?\"') IS NOT 1
-                                    AND json_extract(data, '$.at') > ?" since]))))
+    (mapv decode (sqlite/query db [(str "SELECT data FROM subagents WHERE " unread-delegate-sql
+                                        " AND json_extract(data, '$.at') > ?
+                                        AND json_extract(data, '$.status') IN ('completed', 'failed', 'stopped')")
+                                   since]))))
 
 (defn put-child-run!
   "Keep that run `run` of child thread `thread` works on delegated task `task`, or on the thread's
@@ -413,22 +398,87 @@
     (:task (first (sqlite/query db ["SELECT task FROM child_runs WHERE run = ?" run])))))
 
 (defn put-turn-usage!
-  "Store the token counts of provider turn `turn` of `run` in `thread`."
-  [{:keys [db lock]} {:keys [turn thread run input output cached partial?]}]
+  "Store the token counts of provider turn `turn` of `run` in `thread`, which started at `at`, in ms
+  since the epoch."
+  [{:keys [db lock]} {:keys [turn thread run at input output cached partial?]}]
   (locking lock
-    (sqlite/execute! db ["INSERT INTO turn_usage (turn, thread, run, input, output, cached, partial) VALUES (?, ?, ?, ?, ?, ?, ?)
-                          ON CONFLICT(turn) DO UPDATE SET thread = excluded.thread, run = excluded.run, input = excluded.input,
-                          output = excluded.output, cached = excluded.cached, partial = excluded.partial"
-                         turn thread run input output cached (if partial? 1 0)])))
+    (sqlite/execute! db ["INSERT INTO provider_turns (turn, thread, run, at, input, output, cached, partial) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                          ON CONFLICT(turn) DO UPDATE SET thread = excluded.thread, run = excluded.run, at = excluded.at,
+                          input = excluded.input, output = excluded.output, cached = excluded.cached, partial = excluded.partial"
+                         turn thread run at input output cached (if partial? 1 0)])))
+
+(def ^:private usage-columns
+  "SUM(input) AS input, SUM(output) AS output, SUM(cached) AS cached, MAX(partial) AS partial, COUNT(*) AS turns")
+
+(defn- usage-row [{:keys [partial] :as row}]
+  (-> row (dissoc :partial) (assoc :partial? (= 1 partial))))
 
 (defn usage-sum
   "Return `{:input :output :cached :partial? :turns}` summed over the turns of `scope`."
   [{:keys [db lock]} scope]
-  (locking lock
-    (let [[where params] (scope-sql scope)
-          {:keys [input output cached partial turns]}
-          (first (sqlite/query db (into [(str "SELECT COALESCE(SUM(input), 0) AS input, COALESCE(SUM(output), 0) AS output,
-                                               COALESCE(SUM(cached), 0) AS cached, COALESCE(MAX(partial), 0) AS partial,
-                                               COUNT(*) AS turns FROM turn_usage WHERE " where)]
-                                        params)))]
-      {:input input :output output :cached cached :partial? (= 1 partial) :turns turns})))
+  (let [[where params] (scope-sql scope)
+        row (locking lock
+              (first (sqlite/query db (into [(str "SELECT COALESCE(SUM(input), 0) AS input, COALESCE(SUM(output), 0) AS output,
+                                                   COALESCE(SUM(cached), 0) AS cached, COALESCE(MAX(partial), 0) AS partial,
+                                                   COUNT(*) AS turns FROM provider_turns WHERE " where)]
+                                            params))))]
+    (usage-row row)))
+
+;; Usage windows: the turns of a thread and of its delegated tasks that started in a window, summed
+;; per hour since the epoch and run, and the runs that started in it. Each read walks the window
+;; through an index on its timestamp, so it costs what the window holds, not the thread's lifetime.
+
+(def ^:private window-sql
+  {:turns
+   (str "SELECT g.hour, g.run, r.ordinal, json_extract(r.data, '$.origin') AS origin,
+                g.input, g.output, g.cached, g.partial, g.turns
+         FROM (SELECT at / 3600000 AS hour, run, " usage-columns "
+               FROM provider_turns WHERE thread = ? AND at >= ? AND at < ? GROUP BY hour, run) g
+         LEFT JOIN runs r ON r.id = g.run")
+   ;; A child run works on the task `child_runs` names, else on the thread's original task, the first.
+   :delegate-turns
+   (str "SELECT d.hour, s.run, r.ordinal, " usage-columns "
+         FROM (SELECT p.at / 3600000 AS hour, p.input, p.output, p.cached, p.partial,
+                      COALESCE((SELECT c.task FROM child_runs c WHERE c.run = p.run AND c.task IS NOT NULL),
+                               (SELECT o.id FROM subagents o WHERE o.thread = p.thread
+                                ORDER BY json_extract(o.data, '$.at'), o.id LIMIT 1)) AS task
+               FROM provider_turns p WHERE p.at >= ? AND p.at < ? AND p.thread != ?) d
+         JOIN subagents s ON s.id = d.task
+         JOIN runs r ON r.id = s.run
+         WHERE r.thread = ? AND json_extract(s.data, '$.origin') = 'delegated'
+         GROUP BY d.hour, s.run")
+   :runs-started
+   (str "SELECT " run-at-sql " / 3600000 AS hour, COUNT(*) AS runs FROM runs
+         WHERE thread = ? AND " run-at-sql " >= ? AND " run-at-sql " < ? GROUP BY hour")
+   ;; A delegated task launched before the window's end that is unread may have turns in it: it still
+   ;; runs, or it changed during the window. The store keeps the subagents of the main thread only.
+   :unread-delegate
+   (str "SELECT 1 AS unread FROM subagents WHERE " unread-delegate-sql " AND json_extract(data, '$.at') < ?
+         AND (json_extract(data, '$.status') NOT IN ('completed', 'failed', 'stopped') OR json_extract(data, '$.updated') >= ?)
+         LIMIT 1")})
+
+(defn usage-window
+  "Return the usage of thread `thread` from `from` to `to`, in ms since the epoch:
+
+  - `:turns`, the thread's own turns that started in the window, summed per hour and run, each
+    `{:hour :run :ordinal :origin :input :output :cached :partial? :turns}`, `:origin` that of the
+    message that started the run;
+  - `:delegate-turns`, the same of the turns of its runs' delegated tasks, per hour and the run
+    that launched the task, without `:origin`;
+  - `:runs-started`, a map of hour to how many of its runs started, or were asked for when they
+    never started, in that hour;
+  - `:unread-delegate?`, whether a delegated task that may have turns in the window has not been
+    read since it ended.
+
+  An hour counts hours since the epoch."
+  [{:keys [db lock]} thread from to]
+  (let [{:keys [turns delegate-turns runs-started unread-delegate]}
+        (locking lock
+          {:turns (sqlite/query db [(:turns window-sql) thread from to])
+           :delegate-turns (sqlite/query db [(:delegate-turns window-sql) from to thread thread])
+           :runs-started (sqlite/query db [(:runs-started window-sql) thread from to])
+           :unread-delegate (sqlite/query db [(:unread-delegate window-sql) to from])})]
+    {:turns (mapv usage-row turns)
+     :delegate-turns (mapv usage-row delegate-turns)
+     :runs-started (into {} (map (juxt :hour :runs)) runs-started)
+     :unread-delegate? (boolean (seq unread-delegate))}))

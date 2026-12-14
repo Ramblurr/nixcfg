@@ -402,41 +402,60 @@
 
 ;; History
 
-(defn- history-key [thread] (str "history:" thread))
+(defn- covered-key
+  "The key of when the bridge's history of `thread` starts, in ms since the epoch: it holds every run
+  of the thread since. Missing until the bridge has read the thread's history."
+  [thread]
+  (str "covered:" thread))
+
+(defn- run-at [{:keys [started-at requested-at]}] (or started-at requested-at))
 
 (defn- import-runs!
   "Store the runs among activity records `records` of the main thread of the last [[title-window-ms]]
   before `now`, at most [[max-history-runs]], newest first, each with its texts, steps, subagents and
   token counts in one transaction. With `fill?`, a run the store has keeps its record and is only
-  filled in."
+  filled in. Return when the runs stored start: the oldest stored run's start when the limit left
+  runs out, else the window's."
   [{:keys [store thread] :as ctx} records now fill?]
   (let [by-run (group-by :run (remove #(= :run (:kind %)) records))
         ;; A message T3 moved to another run, as a queued message it made a steer, still starts its own.
-        prompts (into {} (keep #(when (= :user (:role %)) [(:message-id %) %])) records)]
-    (doseq [{:keys [id message-id] :as run} (->> records
-                                      (filter #(and (= :run (:kind %))
-                                                    (> (or (:ended-at %) (:requested-at %) 0) (- now title-window-ms))))
-                                      (sort-by :ordinal >)
-                                      (take max-history-runs))]
+        prompts (into {} (keep #(when (= :user (:role %)) [(:message-id %) %])) records)
+        recent (->> records
+                    (filter #(and (= :run (:kind %))
+                                  (> (or (:ended-at %) (:requested-at %) 0) (- now title-window-ms))))
+                    (sort-by :ordinal >))
+        kept (take max-history-runs recent)]
+    (doseq [{:keys [id message-id] :as run} kept]
       (store/transaction store
                          #(doseq [record (cond->> (distinct (concat (by-run id) (some-> (prompts message-id) (assoc :run id) list)))
                                            (not (and fill? (store/run store id))) (cons run))]
-                            (import! ctx thread record))))))
+                            (import! ctx thread record))))
+    (if (> (count recent) max-history-runs)
+      (or (run-at (last kept)) now)
+      (- now title-window-ms))))
+
+(defn- covered!
+  "Keep that the store holds every run of the main thread since `since`, in ms since the epoch, as
+  well as since any earlier start it held before."
+  [{:keys [store thread]} since]
+  (let [k (covered-key thread)]
+    (store/transaction store #(store/kv-put! store k (min since (store/kv store k since))))))
 
 (defn import-snapshot!
   "Store T3's snapshot of the main thread, activity records `records`, as [[import-runs!]] does, and
   tell the apps what changed. Call it in order with the thread's other events. A `whole?` snapshot
   holds the thread's history, so the bridge reads it from T3 no more."
-  [{:keys [store thread] :as ctx} records whole? now]
-  (import-runs! ctx records now false)
-  (when whole? (store/kv-put! store (history-key thread) true)))
+  [ctx records whole? now]
+  (let [since (import-runs! ctx records now false)]
+    (when whole? (covered! ctx since))))
 
 (defn- read-history!
-  "Read the main thread from T3 and store its runs, as [[import-runs!]] does. T3's history pages hold
-  turn items only, so the bridge reads its whole snapshot, the thread's runs and token counts with
-  them. The read runs beside the live events, so a run the store has keeps its record, which those
-  events keep current; its texts, steps, subagents and token counts are filled in, since T3's window
-  can carry a run without them. The apps are not told: they read the runs when they show them."
+  "Read the main thread from T3 and store its runs, as [[import-runs!]] does, and return when they
+  start. T3's history pages hold turn items only, so the bridge reads its whole snapshot, the
+  thread's runs and token counts with them. The read runs beside the live events, so a run the store
+  has keeps its record, which those events keep current; its texts, steps, subagents and token counts
+  are filled in, since T3's window can carry a run without them. The apps are not told: they read the
+  runs when they show them."
   [{:keys [t3 thread] :as ctx} now]
   (import-runs! (assoc ctx :broadcast! (fn [_])) (t3/thread-records t3 thread t3/request-timeout-ms) now true))
 
@@ -444,14 +463,13 @@
   "Read the main thread's history on the reader once, see [[read-history!]], then title its runs and
   count its delegated tasks. A failed read is tried again after a minute."
   [{:keys [store thread reader log] :as ctx}]
-  (let [k (history-key thread)]
+  (let [k (covered-key thread)]
     (when-not (store/kv store k)
       (later! ctx [:history]
               #(let [now (System/currentTimeMillis)]
                  (try
                    (when-not (store/kv store k)
-                     (read-history! ctx now))
-                   (store/kv-put! store k true)
+                     (covered! ctx (read-history! ctx now)))
                    (flush-titles! ctx now)
                    (doseq [{:keys [id]} (store/unread-delegates store (- now title-window-ms))]
                      (read-later! ctx id))
@@ -559,7 +577,6 @@
 (def top-runs-count
   "How many runs a `usage` reply names as the ones that spent the most tokens."
   5)
-(def ^:private hour-ms (* 3600 1000))
 (def ^:private no-usage {:input 0 :output 0 :cached 0 :partial? false :turns 0})
 
 (defn- add-usage [a b]
@@ -573,32 +590,52 @@
 
 (defn- spent [{:keys [input output]}] (+ input output))
 
+(defn- top-run
+  "Return the summary of run `run` as a `usage` reply names it: its tokens are those it spent in the
+  window, its own `entries` and its delegated tasks', instead of its lifetime's."
+  [store run entries]
+  (let [{subagents true own false} (group-by #(= :subagents (:source %)) entries)
+        own (reduce add-usage no-usage own)
+        delegated (reduce add-usage no-usage subagents)]
+    (assoc (summary store run)
+           :tokens (cond-> (shown-tokens own)
+                     (pos? (spent delegated)) (assoc :subagents (spent delegated))
+                     (:partial? delegated) (assoc :partial true)))))
+
 (defn usage
-  "Return the `usage` reply for the main thread from `from` to `to`, ms since the epoch. A run's own
-  tokens count in the hour it started, under the source of its message, and each delegated task's in
-  the hour it was launched, under subagents. An hour is `[hour new-input output cache-reads messages
+  "Return the `usage` reply for the main thread from `from` to `to`, ms since the epoch. Each
+  provider turn counts in the hour it started: a run's own turns under the source of its message, a
+  delegated task's turns under subagents. An hour is `[hour new-input output cache-reads messages
   background]`: `hour` counts hours since the epoch, `messages` the runs that started in it, and
-  `background` the new input and output of every source but the user's."
+  `background` the new input and output of every source but the user's. The window is partial when
+  a turn's counts are, when a delegated task's are not all in yet, or when it starts before the
+  bridge's history of the thread."
   [{:keys [store thread]} from to]
-  (let [runs (store/runs-between store thread from to)
-        entries (concat (for [{:keys [id origin started-at requested-at]} runs]
-                          {:run id :at (or started-at requested-at) :source (sources origin :you) :message? true
-                           :usage (store/usage-sum store [:run id])})
-                        (for [sa (store/delegates-between store thread from to)]
-                          {:run (:run sa) :at (:at sa) :source :subagents :usage (delegate-usage store sa)}))
-        sum #(reduce add-usage no-usage (map :usage %))
-        by-run (update-vals (group-by :run entries) #(spent (sum %)))]
+  (let [{:keys [turns delegate-turns runs-started unread-delegate?]} (store/usage-window store thread from to)
+        covered (store/kv store (covered-key thread))
+        before-history? (or (nil? covered) (< from covered))
+        ;; Each entry is a run's turns of an hour, with where they count.
+        entries (concat (map #(assoc % :source (sources (:origin %) :you)) turns)
+                        (map #(assoc % :source :subagents) delegate-turns))
+        total #(reduce add-usage no-usage %)
+        sum (fn [entries partial?]
+              (shown-tokens (cond-> (total entries) partial? (assoc :partial? true))))
+        by-hour (group-by :hour entries)
+        by-run (group-by :run entries)]
     {:type "usage" :from from :to to
-     :hours (vec (for [[hour in-hour] (sort-by key (group-by #(quot (:at %) hour-ms) entries))
-                       :let [{:keys [input output cached turns]} (sum in-hour)
-                             messages (count (filter :message? in-hour))]
-                       :when (or (pos? turns) (pos? messages))]
-                   [hour input output cached messages (spent (sum (remove #(= :you (:source %)) in-hour)))]))
-     :totals (shown-tokens (sum entries))
+     :hours (vec (for [hour (sort (distinct (concat (keys by-hour) (keys runs-started))))
+                       :let [in-hour (by-hour hour)
+                             {:keys [input output cached]} (total in-hour)]]
+                   [hour input output cached (runs-started hour 0) (spent (total (remove #(= :you (:source %)) in-hour)))]))
+     :totals (sum entries (or before-history? unread-delegate?))
      :sources (into {} (for [source [:you :scheduled :subagents :wakes]]
-                         [source (shown-tokens (sum (filter #(= source (:source %)) entries)))]))
-     :top_runs (->> runs
-                    (filter #(pos? (by-run (:id %) 0)))
-                    (sort-by (juxt #(- (by-run (:id %))) #(- (:ordinal %))))
+                         [source (sum (filter #(= source (:source %)) entries)
+                                      (or before-history? (and unread-delegate? (= :subagents source))))]))
+     :top_runs (->> (for [[id es] by-run
+                          :let [n (spent (total es))]
+                          :when (pos? n)]
+                      [id es n])
+                    (sort-by (fn [[_ es n]] [(- n) (- (or (:ordinal (first es)) 0))]))
+                    (keep (fn [[id es]] (when-let [run (store/run store id)] (top-run store run es))))
                     (take top-runs-count)
-                    (mapv #(summary store %)))}))
+                    vec)}))

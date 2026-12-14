@@ -306,9 +306,12 @@ A cron:
 - `last_status` is `never`, `running`, `succeeded` or `failed`, and
   `last_error` is T3's message for the last failure, or `null`.
 - `prompt` is at most 2,000 characters.
-- `runs_as` is how T3 runs the task: its model, its runtime mode, and its
-  thread mode, `continue` (the conversation goes on) or `fresh_session` (a new
-  provider session in the same thread).
+- `runs_as` is how T3 runs the task: the model and runtime mode the chat's
+  thread has now, since T3 runs a task in the thread with those and not with
+  the ones the task was created with, and its thread mode, `continue` (the conversation goes on)
+  or `fresh_session` (a new provider session in the same thread). The model and
+  runtime mode are `null` until the bridge has the thread from T3, and a change
+  to them in T3 pushes a new `activity_snapshot`.
 
 `{"type": "cron_action", "id": "<task id>", "action": "run"}` acts on one of
 the chat's tasks: `run` runs it now, `pause` and `resume` turn it off and on,
@@ -339,8 +342,11 @@ usage in a window, in ms since the epoch:
 Tokens are counted as on a run (see [Runs](#runs)): `in` is new input,
 `out` is output, `cached` is cache reads, `cache_hit` is `cached` over all
 input, or `null` without input, and `partial` is true when T3 counted some
-turn only in part or the bridge does not have a delegated task's counts yet.
-The bridge counts no cost.
+turn only in part or not at all, or the bridge does not have a delegated
+task's counts yet. A window that starts before the bridge's history of the
+thread, the runs of the 30 days before it first read the thread, at most 500
+(see [Runs](#runs)), is `partial` in its totals and every source. The bridge
+counts no cost.
 
 - `hours` holds each hour with tokens or runs, oldest first:
   `[hour, in, out, cached, messages, background]`. `hour` counts hours since
@@ -354,11 +360,15 @@ The bridge counts no cost.
   delegated task or a monitor, and those another agent or thread started;
   `subagents` are T3 delegated tasks, the turns of their own threads.
 - `totals` sums the sources.
-- `top_runs` holds the 5 runs of the window that spent the most new input and
-  output, their delegated tasks included, as [Runs](#runs) shows a run.
+- `top_runs` holds the 5 runs that spent the most new input and output in the
+  window, their delegated tasks included, as [Runs](#runs) shows a run, but
+  with `tokens` counting only the turns in the window. The run sheet keeps the
+  run's totals.
 
-A run's own tokens count in the hour it started, and a delegated task's in the
-hour it was launched, so a run counts in the window it started in. A native
+Each provider turn counts in the hour it started: a run's own turns, and those
+of each delegated task it launched. A run that goes on past midnight counts
+its later turns on the next day, and a run that started before the window
+counts its turns in it. A native
 subagent, such as one from Claude Code's `Agent` tool, has no tokens of its
 own, and the work Claude reports in its separate `otherUsage` count is left
 out.
@@ -419,7 +429,8 @@ A run:
   all input, as T3 shows it. `subagents` is there when a delegated task or a
   workflow counted its own tokens: their new input plus output, over all the
   run's subagents. `partial` is true when T3 counted some turn of the run or
-  of a delegated task only in part, or when the bridge does not have a
+  of a delegated task only in part, or not at all, such as a turn T3 cancelled
+  after it started, or when the bridge does not have a
   delegated task's counts yet: while it runs, and until the bridge has read its
   thread after it ended, which it does in the background as each task ends. A
   read that fails is tried again after 5 seconds, then after twice as long

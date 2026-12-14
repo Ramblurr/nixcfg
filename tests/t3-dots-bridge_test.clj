@@ -53,7 +53,7 @@
          :interrupt-answer-replies 0 :withhold-stop-replies? false :withhold-dispatch-replies 0
          :hold-dispatch-replies? false :held-replies []
          :hold-reads-of #{} :held-reads {} :refuse-reads-of #{} :projection-window nil
-         :tasks [] :task-streams #{} :task-calls []}))
+         :tasks [] :task-streams #{} :task-calls [] :acks []}))
 
 (def ^:private fake-lock (Object.))
 
@@ -95,9 +95,11 @@
      (reduce (fn [p {{:keys [type payload]} :event}]
                (cond
                  (key-of type) (update p (key-of type) upsert payload)
-                 (#{"thread.archived" "thread.unarchived"} type) (assoc-in p [:thread :archivedAt] (:archivedAt payload))
+                 (str/starts-with? type "thread.") (update p :thread merge payload)
                  :else p))
-             {:thread {:id thread :archivedAt nil} :messages [] :runs [] :runtimeRequests [] :turnItems []
+             {:thread {:id thread :archivedAt nil :modelSelection {:instanceId "claudeAgent" :model "claude-opus-5-5"}
+                       :runtimeMode "full-access"}
+              :messages [] :runs [] :runtimeRequests [] :turnItems []
               :subagents [] :providerTurns [] :attempts []}
              (of-thread thread events)))))
 
@@ -551,6 +553,7 @@
                                             (let [message (json/parse-string raw true)]
                                               (case (:_tag message)
                                                 "Request" (rpc-request state ch message)
+                                                "Ack" (swap! state update :acks conj (:requestId message))
                                                 ;; Like Effect RPC, end the stream and say so.
                                                 "Interrupt" (let [thread (or (get-in @state [:channels ch (:requestId message)])
                                                                              (get-in @state [:held-reads (:requestId message) :thread]))]
@@ -2192,15 +2195,25 @@
                      :startedAt (clock state) :completedAt (clock state) :updatedAt (clock state)}
                     item))))
 
-(defn- usage!
-  "Record provider turn `turn` of run `run-id` in thread `thread` with token counts `usage`, through
-  the run attempt it belongs to, as T3 does."
-  [state thread run-id turn usage]
+(defn- provider-turn!
+  "Record provider turn `turn` of run `run-id` in thread `thread`, with the provider turn fields
+  `fields`, through the run attempt it belongs to, as T3 does. It started now unless `fields` say
+  otherwise."
+  [state thread run-id turn fields]
   (let [attempt (str "attempt-" turn)]
     (emit-in! state thread "run-attempt.created" {:id attempt :runId run-id :attemptOrdinal 1 :status "running"})
     (emit-in! state thread "provider-turn.updated"
-              {:id turn :runAttemptId attempt :ordinal 1 :status "completed"
-               :turnTokenUsage (merge {:usageScope "main_agent" :hasSubagents false :usageStatus "complete"} usage)})))
+              (merge {:id turn :runAttemptId attempt :ordinal 1 :status "completed" :startedAt (clock state)}
+                     fields))))
+
+(defn- usage!
+  "Record provider turn `turn` of run `run-id` in thread `thread` with token counts `usage`, which
+  started at `at` (epoch ms), by default now."
+  ([state thread run-id turn usage] (usage! state thread run-id turn usage nil))
+  ([state thread run-id turn usage at]
+   (provider-turn! state thread run-id turn
+                   (cond-> {:turnTokenUsage (merge {:usageScope "main_agent" :hasSubagents false :usageStatus "complete"} usage)}
+                     at (assoc :startedAt (str (java.time.Instant/ofEpochMilli at)))))))
 
 (defn- subagent!
   "Report subagent `subagent` of run `run-id` in the main thread, by default a native one that runs."
@@ -2260,7 +2273,7 @@
     (run-event! state "run.created" run-id message-id "starting" {:requestedAt started})
     (run-event! state "run.updated" run-id message-id "running" {:requestedAt started :startedAt started})
     (during)
-    (usage! state thread-id run-id (str "turn-" run-id) tokens)
+    (usage! state thread-id run-id (str "turn-" run-id) tokens at)
     (agent-says! state "Done." run-id)
     (run-event! state "run.updated" run-id message-id "completed" {:requestedAt started :startedAt started})))
 
@@ -2278,7 +2291,8 @@
                {:inputTokens 1200 :cachedInputTokens 1000 :outputTokens 300 :otherUsage {:inputTokens 90000 :outputTokens 9}}
                #(do (subagent! state "run-you" {:id "sub-d" :origin "app_owned" :childThreadId "child-d" :title "Check mali"
                                                 :status "completed" :startedAt (str (java.time.Instant/ofEpochMilli (at (- h 1) 30)))})
-                    (usage! state "child-d" "child-run-d" "turn-d" {:inputTokens 1500 :cachedInputTokens 1000 :outputTokens 200})
+                    (usage! state "child-d" "child-run-d" "turn-d" {:inputTokens 1500 :cachedInputTokens 1000 :outputTokens 200}
+                            (at (- h 1) 30))
                     (subagent! state "run-you" {:id "sub-n" :childThreadId "child-n" :status "completed"})))
     (run-from! state "run-sched" (at (- h 1) 5) {:scheduledTaskId "task-a" :createdBy "system"}
                {:inputTokens 600 :outputTokens 100} #())
@@ -2308,13 +2322,179 @@
       (is (= ["run-you" "run-sched" "run-wake" "run-agent"] (mapv :id top_runs))
           "the runs that spent the most, their delegated tasks included")
       (is (= {:in 200 :out 300 :subagents 700} (select-keys (:tokens (first top_runs)) [:in :out :subagents]))))
-    (testing "a window counts what started in it"
+    (testing "a window counts the turns that started in it"
       (let [{:keys [hours sources top_runs]} (usage-of! phone (* (- h 1) hour-ms) (+ t3-epoch hour-ms))]
         (is (= [(- h 1)] (mapv first hours)))
         (is (= {:in 0 :out 0} (select-keys (:you sources) [:in :out])))
         (is (= 700 (+ (get-in sources [:subagents :in]) (get-in sources [:subagents :out]))))
-        (is (= ["run-sched" "run-wake" "run-agent"] (mapv :id top_runs)))))
+        (is (= ["run-sched" "run-you" "run-wake" "run-agent"] (mapv :id top_runs))
+            "a run that started before the window counts by its delegated task's turns in it")
+        (is (= {:in 0 :out 0 :subagents 700} (select-keys (:tokens (second top_runs)) [:in :out :subagents])))))
     (close! phone)))
+
+;; Scheduled tasks and usage, review round 1: turns counted when each started, the window's own
+;; top runs, partial windows, usage reads bounded by the window, task lists off T3's socket, and the
+;; settings a task runs with.
+
+(defn- iso [ms] (str (java.time.Instant/ofEpochMilli ms)))
+
+(def ^:private minute-ms 60000)
+
+(defn- yesterday-midnight
+  "Return when yesterday started in the local time zone, in ms since the epoch."
+  []
+  (let [zone (java.time.ZoneId/systemDefault)]
+    (-> (java.time.LocalDate/now zone) (.minusDays 1) (.atStartOfDay zone) .toInstant .toEpochMilli)))
+
+(deftest a-turn-counts-in-the-hour-it-started
+  (let [state (:state *env*)
+        phone (connect!)
+        midnight (yesterday-midnight)
+        late (- midnight (* 5 minute-ms))]
+    (hello! phone 0)
+    (run-from! state "run-late" late {} {:inputTokens 500 :outputTokens 50}
+               #(do (usage! state thread-id "run-late" "turn-late-2" {:inputTokens 300 :outputTokens 30}
+                            (+ midnight (* 10 minute-ms)))
+                    (subagent! state "run-late" {:id "sub-late" :origin "app_owned" :childThreadId "child-late"
+                                                 :title "Overnight" :status "completed"
+                                                 :startedAt (iso (- midnight (* 2 minute-ms)))})
+                    (usage! state "child-late" "child-run-late" "turn-late-d1" {:inputTokens 40 :outputTokens 4}
+                            (- midnight minute-ms))
+                    (usage! state "child-late" "child-run-late" "turn-late-d2" {:inputTokens 70 :outputTokens 7}
+                            (+ midnight (* 20 minute-ms)))))
+    (await-frame phone (run-update "run-late" #(= "completed" (:status %))))
+    (let [day-before (- midnight day-ms)
+          day-after (+ midnight day-ms)]
+      (is (eventually #(false? (get-in (usage-of! phone day-before midnight) [:sources :subagents :partial]))))
+      (let [before (usage-of! phone day-before midnight)
+            after (usage-of! phone midnight day-after)]
+        (is (= [[(quot late hour-ms) 540 54 0 1 44]] (:hours before))
+            "the run's first turn and its delegate's first turn count before midnight")
+        (is (= [[(quot midnight hour-ms) 370 37 0 0 77]] (:hours after))
+            "the turns that started after midnight count after it, though the run started before")
+        (is (= {:you {:in 300 :out 30} :subagents {:in 70 :out 7}}
+               (update-vals (select-keys (:sources after) [:you :subagents]) #(select-keys % [:in :out]))))))
+    (close! phone)))
+
+(deftest top-runs-rank-what-each-run-spent-in-the-window
+  (let [state (:state *env*)
+        phone (connect!)
+        w (- (quot t3-epoch hour-ms) 10)
+        at #(* % hour-ms)]
+    (hello! phone 0)
+    (run-from! state "run-p" (at (- w 20)) {} {:inputTokens 1000 :outputTokens 100}
+               #(do (subagent! state "run-p" {:id "sub-p" :origin "app_owned" :childThreadId "child-p" :title "Long job"
+                                              :status "completed" :startedAt (iso (at (- w 19)))})
+                    (usage! state "child-p" "child-run-p" "turn-p" {:inputTokens 600 :outputTokens 60} (at (+ w 1)))))
+    (run-from! state "run-q" (at (+ w 2)) {} {:inputTokens 200 :outputTokens 20}
+               #(do (subagent! state "run-q" {:id "sub-q" :origin "app_owned" :childThreadId "child-q" :title "Later job"
+                                              :status "completed" :startedAt (iso (at (+ w 3)))})
+                    (usage! state "child-q" "child-run-q" "turn-q" {:inputTokens 5000 :outputTokens 500} (at (+ w 5)))))
+    (await-frame phone (run-update "run-q" #(= "completed" (:status %))))
+    (is (eventually #(false? (get-in (usage-of! phone (at w) (at (+ w 4))) [:sources :subagents :partial]))))
+    (let [{:keys [top_runs]} (usage-of! phone (at w) (at (+ w 4)))]
+      (is (= ["run-p" "run-q"] (mapv :id top_runs))
+          "a run that started before the window ranks by its delegated task's turns in it")
+      (is (= [{:in 0 :out 0 :subagents 660} {:in 200 :out 20}]
+             (mapv #(select-keys (:tokens %) [:in :out :subagents]) top_runs))
+          "each run shows what it spent in the window"))
+    (is (= {:in 200 :out 20 :subagents 5500}
+           (select-keys (get-in (sheet! phone {:run "run-q"}) [:run :tokens]) [:in :out :subagents]))
+        "the run sheet keeps the run's lifetime totals")
+    (close! phone)))
+
+(deftest a-turn-that-ended-without-counts-leaves-the-window-partial
+  (let [state (:state *env*)
+        phone (connect!)
+        start (* (dec (quot t3-epoch hour-ms)) hour-ms)]
+    (hello! phone 0)
+    (run-from! state "run-c" start {} {:inputTokens 100 :outputTokens 10}
+               ;; T3's recovery cancels a turn that started, before the provider counted it.
+               #(provider-turn! state thread-id "run-c" "turn-c-lost" {:status "cancelled" :startedAt (iso (+ start 1000))
+                                                                       :completedAt (iso (+ start 2000))}))
+    (await-frame phone (run-update "run-c" #(= "completed" (:status %))))
+    (let [{:keys [totals sources]} (usage-of! phone (- start hour-ms) (+ t3-epoch hour-ms))]
+      (is (= {:in 100 :out 10 :partial true} (select-keys totals [:in :out :partial])))
+      (is (= {:you true :scheduled false} (update-vals (select-keys sources [:you :scheduled]) :partial))))
+    (is (true? (get-in (runs! phone {}) [:runs 0 :tokens :partial])) "the run's own total is partial too")
+    (close! phone)))
+
+(deftest a-window-before-the-bridges-history-is-partial
+  (let [phone (connect!)
+        now (System/currentTimeMillis)]
+    (hello! phone 0)
+    (is (eventually #(false? (get-in (usage-of! phone (- now (* 10 day-ms)) now) [:totals :partial])))
+        "the bridge holds the thread's runs of the last 30 days")
+    (let [{:keys [totals sources]} (usage-of! phone (- now (* 35 day-ms)) now)]
+      (is (true? (:partial totals)) "it does not hold the runs before")
+      (is (every? :partial (vals sources))))
+    (close! phone)))
+
+(defn- query-plan
+  "Return the lines of SQLite's plan for `sql` in the bridge's database, as `EXPLAIN QUERY PLAN`
+  prints them."
+  [sql]
+  (let [db (sqlite/open (str (fs/path (:dir *env*) "state" "bridge.sqlite")) {})
+        params (count (re-seq #"\?" (str/replace sql #"'[^']*'" "")))]
+    (try (mapv :detail (sqlite/query db (into [(str "EXPLAIN QUERY PLAN " sql)] (repeat params 1))))
+         (finally (sqlite/close! db)))))
+
+(deftest a-usage-read-walks-only-its-window
+  (let [statements (some-> (resolve 't3-dots-bridge.store/window-sql) deref)]
+    (is (= #{:turns :delegate-turns :runs-started :unread-delegate} (set (keys statements))))
+    (doseq [[k sql] statements
+            :let [plan (query-plan sql)
+                  subqueries (set (keep #(second (re-find #"^(?:CO-ROUTINE|MATERIALIZE) (\w+)" %)) plan))]]
+      (is (re-find #"[<>]\?" (first (filter #(re-find #"^(SEARCH|SCAN) " %) plan)))
+          (str k " starts from a range of the window's timestamps: " plan))
+      (is (every? #(subqueries (second (re-find #"^SCAN (\w+)" %))) (filter #(str/starts-with? % "SCAN ") plan))
+          (str k " scans no table: " plan)))))
+
+(deftest a-task-list-never-holds-up-t3s-socket
+  (let [state (:state *env*)
+        store-lock (:lock (:store @(:bridge *env*)))
+        phone (connect!)]
+    (hello! phone 0)
+    (schedule-in-t3! state (task "task-a" "Morning digest" {}))
+    (is (eventually #(seq (:crons (snapshot! phone)))))
+    (let [busy (promise)
+          done (promise)
+          holder (future (locking store-lock (deliver busy true) @done))
+          acks (count (:acks (t3-state)))]
+      @busy
+      (try
+        (schedule-in-t3! state (task "task-b" "Poll the queue" {}))
+        (schedule-in-t3! state (task "task-c" "Weekly report" {}))
+        (is (eventually #(<= (+ acks 2) (count (:acks (t3-state)))))
+            "T3's task lists are acknowledged while the store is busy")
+        (finally (deliver done true) @holder)))
+    (is (eventually #(= #{"task-a" "task-b" "task-c"} (set (map :id (:crons (snapshot! phone)))))))
+    (close! phone)))
+
+(defn- thread-settings-in-t3!
+  "Change the thread's model and runtime mode at the desk; T3 sends the whole thread with the event."
+  [state model runtime-mode]
+  (emit! state "thread.model-selection-updated" {:id thread-id :archivedAt nil :runtimeMode runtime-mode
+                                                 :modelSelection {:instanceId "pi" :model model}}))
+
+(deftest a-task-runs-as-its-chat-runs-now
+  (let [state (:state *env*)
+        phone (connect!)
+        runs-as #(get-in (crons-by-id %) ["task-a" :runs_as])]
+    (hello! phone 0)
+    (schedule-in-t3! state (task "task-a" "Morning digest" {:modelSelection {:instanceId "claudeAgent" :model "claude-sonnet-5-5"}
+                                                             :runtimeMode "approval-required"}))
+    (is (eventually #(= {:model "claude-opus-5-5" :runtime_mode "full-access" :thread_mode "continue"} (runs-as (snapshot! phone))))
+        "T3 runs a task bound to the chat with the thread's model and mode, not the task's")
+    (thread-settings-in-t3! state "gpt-6.2-astra" "approval-required")
+    (is (= {:model "gpt-6.2-astra" :runtime_mode "approval-required" :thread_mode "continue"}
+           (runs-as (await-frame phone #(= "gpt-6.2-astra" (:model (runs-as %))))))
+        "a change at the desk reaches the app")
+    (close! phone)
+    (restart-bridge!)
+    (let [phone (connect!)]
+      (is (eventually #(= "gpt-6.2-astra" (:model (runs-as (snapshot! phone))))) "and holds after a restart")
+      (close! phone))))
 
 (deftest runs-come-newest-first-with-titles-the-model-wrote
   (let [state (:state *env*)

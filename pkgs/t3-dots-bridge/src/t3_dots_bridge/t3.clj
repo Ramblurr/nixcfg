@@ -74,7 +74,8 @@
 ;; user message id to the run that carries it now; `:user-items` maps it to `{:steer? :taken?}` from
 ;; its turn item; `:requests` maps each runtime request to `{:kind :status}`; `:asks` holds the secret,
 ;; link, handoff and feedback request items that wait for the user; `:running-tools` maps each tool call
-;; in progress to `{:run :title :at}`; `:attempts` maps each run attempt to its run.
+;; in progress to `{:run :title :at}`; `:attempts` maps each run attempt to its run; `:settings` is the
+;; thread's current `{:model :runtime-mode}`.
 (def empty-model {:archived? false :runs {} :user-messages {} :user-items {} :requests {} :questions {}
                   :asks #{} :running-tools {} :attempts {}})
 
@@ -178,12 +179,16 @@
    :updated (or (epoch-ms updatedAt) 0)
    :workflow-tokens (:totalTokens workflow)})
 
+(def ^:private ended-turn-statuses #{"completed" "interrupted" "failed" "cancelled"})
+
 ;; T3 counts cache reads and writes in `inputTokens`. New input is what the provider did not read from
-;; its cache, so a cache write counts as new, as T3's own cache hit rate does.
-(defn- usage-record [{:keys [attempts]} {:keys [id runAttemptId turnTokenUsage]}]
-  (when-let [run (and turnTokenUsage (get attempts runAttemptId))]
+;; its cache, so a cache write counts as new, as T3's own cache hit rate does. A turn that started and
+;; ended without counts, such as one T3's recovery cancelled, spent tokens no one counted.
+(defn- usage-record [{:keys [attempts]} {:keys [id runAttemptId status startedAt completedAt turnTokenUsage]}]
+  (when-let [run (and (or turnTokenUsage (and startedAt (ended-turn-statuses status)))
+                      (get attempts runAttemptId))]
     (let [{:keys [inputTokens outputTokens cachedInputTokens usageStatus]} turnTokenUsage]
-      {:kind :usage :run run :turn id
+      {:kind :usage :run run :turn id :at (epoch-ms (or startedAt completedAt))
        :input (max 0 (- (or inputTokens 0) (or cachedInputTokens 0)))
        :output (or outputTokens 0) :cached (or cachedInputTokens 0) :partial? (not= "complete" usageStatus)})))
 
@@ -237,13 +242,14 @@
         (not enabled) "paused"
         :else "active"))
 
-(defn- task-record [{:keys [id title prompt enabled schedule threadId threadMode modelSelection runtimeMode
+;; A task's own model and runtime mode only seed the thread it starts; a task bound to a thread runs
+;; with the thread's current ones (ScheduledTaskService.ts, `sendBound`), so the record leaves them out.
+(defn- task-record [{:keys [id title prompt enabled schedule threadId threadMode
                             nextRunAt lastRunAt lastRunStatus lastRunError runCount] :as task}]
   {:id id :title title :prompt prompt :kind (:type schedule) :schedule (schedule-text schedule)
    :state (task-state task) :enabled? enabled :thread threadId
    :next-run-at (epoch-ms nextRunAt) :last-run-at (epoch-ms lastRunAt) :last-status lastRunStatus
    :last-error lastRunError :run-count runCount
-   :model (:model modelSelection) :runtime-mode runtimeMode
    :thread-mode (or threadMode (if threadId "continue" "new_thread"))})
 
 (defn- question [{:keys [id header question options multiSelect]}]
@@ -322,8 +328,13 @@
 (defn- apply-attempt [model {:keys [id runId]}]
   (assoc-in model [:attempts id] runId))
 
+;; T3 sends the whole thread with each thread event.
+(defn- apply-thread [model {:keys [modelSelection runtimeMode]}]
+  (cond-> model
+    modelSelection (assoc :settings {:model (:model modelSelection) :runtime-mode runtimeMode})))
+
 (defn- projection-model [{:keys [thread runs attempts messages runtimeRequests turnItems]}]
-  (as-> (assoc empty-model :archived? (some? (:archivedAt thread))) m
+  (as-> (-> empty-model (assoc :archived? (some? (:archivedAt thread))) (apply-thread thread)) m
     (reduce apply-run m runs)
     (reduce apply-attempt m attempts)
     (reduce apply-message m messages)
@@ -333,6 +344,7 @@
 (defn- apply-event [model {:keys [type payload]}]
   (case type
     ("thread.archived" "thread.unarchived") (assoc model :archived? (some? (:archivedAt payload)))
+    ("thread.model-selection-updated" "thread.runtime-mode-updated" "thread.provider-switched") (apply-thread model payload)
     ("run.created" "run.updated") (apply-run model payload)
     ("run-attempt.created" "run-attempt.updated") (apply-attempt model payload)
     "message.updated" (apply-message model payload)
@@ -425,12 +437,13 @@
    :failed? (= "failed" (:status (latest-executed-run runs)))})
 
 (defn- status-events
-  "Return the activity event, the questions event and the queue event of `model`."
+  "Return the activity event, the questions event, the queue event and the settings event of `model`."
   [model]
   (let [asking (pending-questions model)]
     [(activity-event model asking)
      {:kind :questions :pending asking}
-     (queue-event model)]))
+     (queue-event model)
+     (assoc (:settings model) :kind :settings)]))
 
 (defn- snapshot-ends
   "Return a run-ended event for each run that `before` has under way and `after` has ended."
@@ -725,6 +738,7 @@
   | `{:kind :activity :state :label :needs}` | What the agent does: `:thinking`, `:working` in a tool call, `:failed` after a failed run until the next run starts, or `:idle`. `:label` is the title of the tool call that started last while `:working`; `:needs` is `\"approval\"` while an approval or a secret, link, handoff or feedback request waits, `\"answer\"` while a question waits, else nil. Sent after every batch. |
   | `{:kind :questions :pending}` | Every pending question request, each `{:id :questions}`; each question has `:id`, `:question`, `:options` (`:label`, `:value`) and `:multi-select?`. Sent after every batch. A request missing from it is resolved, expired or cancelled. |
   | `{:kind :queue :held? :failed?}` | Whether T3 holds queued runs until the user sends a message, and whether the run that ran last failed. Sent after every batch. |
+  | `{:kind :settings :model :runtime-mode}` | The model and runtime mode the thread runs its next turn with, nil until known. Sent after every batch. |
   | `{:kind :run-ended :run :completed?}` | Run `:run` ended, `:completed?` or else failed, interrupted or cancelled. It comes after the run's messages. It can come again, and does not come for a run that ended before the client followed it, or while a snapshot replaced the events it missed. |
   | `{:kind :snapshot :whole? :records}` | T3's snapshot of the thread: the whole thread when `:whole?`, else the window T3 shows of it on a resume. `:records` is a delay of its activity records, below; dereference it off the socket's thread. |
   | `{:kind :synchronized :runs}` | The client caught the thread up with T3, as of the events before it, once after each connect. `:runs` maps each run of the thread to whether it has ended. |
@@ -739,7 +753,7 @@
   | `{:kind :run-text :run :message-id :role :text :at :origin}` | A finished user or agent message of run `:run`. A user message has `:origin`: `you`, `scheduled`, `wake` (T3 or a finished task woke the agent) or `agent`. |
   | `{:kind :step :run :id :ordinal :updated :step}` | A tool call, as T3 last updated it at `:updated`. `:step` is `{:id :kind :status :title :detail :at}`; `:kind` is `command`, `edit`, `search`, `web`, `tool` or `subagent`; `:status` as for a run, but `running` while in progress; `:title` has at most [[max-title]] characters. `:run` is nil in a native subagent's thread. |
   | `{:kind :subagent :run :id :origin :child-thread :title :model :status :at :updated :workflow-tokens}` | A subagent of run `:run`, as T3 last updated it at `:updated`: `:origin` `native` or `delegated`; `:status` as for a run; its steps are the steps of `:child-thread`, for a delegated task those of the runs that work on it. |
-  | `{:kind :usage :run :turn :input :output :cached :partial?}` | The tokens of one provider turn: new input (cache writes count as new), output and cache reads. |"
+  | `{:kind :usage :run :turn :at :input :output :cached :partial?}` | The tokens of one provider turn that started at `:at`: new input (cache writes count as new), output and cache reads. A turn that ended without counts comes with none, `:partial?`. |"
   [{:keys [state]} thread-id cursor on-events]
   (swap! state assoc-in [:subs thread-id] {:cursor cursor :model nil :on-events on-events}))
 
@@ -748,7 +762,7 @@
   whenever one changes, on the client's socket thread. Call before [[start!]]. A task record:
 
   `{:id :title :prompt :kind :schedule :state :enabled? :thread :next-run-at :last-run-at :last-status
-  :last-error :run-count :model :runtime-mode :thread-mode}`. `:kind` is `interval`, `fixed_time`,
+  :last-error :run-count :thread-mode}`. `:kind` is `interval`, `fixed_time`,
   `once` or `webhook`; `:schedule` says when it runs, such as \"every day at 06:00\"; `:state` is
   `active`, `paused` or `completed` (a one-time task that ran); `:thread` is the thread it runs in,
   or nil; times are epoch ms; `:last-status` is `never`, `running`, `succeeded` or `failed`."

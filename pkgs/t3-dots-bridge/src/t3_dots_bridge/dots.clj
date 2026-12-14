@@ -329,9 +329,10 @@
   {:type "activity" :chat chat :state state :label label :needs needs})
 
 (defn- cron
-  "Return the phone's view of scheduled task `task`, a task record of [[t3-dots-bridge.t3/watch-tasks!]]."
-  [{:keys [id title prompt kind schedule state enabled? next-run-at last-run-at last-status last-error run-count
-           model runtime-mode thread-mode]}]
+  "Return the phone's view of scheduled task `task`, a task record of [[t3-dots-bridge.t3/watch-tasks!]]
+  that runs in a thread with `settings`, its current `{:model :runtime-mode}`."
+  [{:keys [model runtime-mode]} {:keys [id title prompt kind schedule state enabled? next-run-at last-run-at
+                                        last-status last-error run-count thread-mode]}]
   {:id id :title title :prompt (cut prompt max-cron-prompt) :kind kind :schedule schedule :state state
    :enabled enabled? :next_run_at next-run-at :last_run_at last-run-at :last_status last-status
    :last_error last-error :run_count run-count
@@ -340,9 +341,10 @@
 (defn activity-snapshot
   "Return the Activity screen's `activity_snapshot` of the main chat in
   `activity` (see [[activity]]), busy with the turn of phone event `turn` (or nil),
-  with its scheduled tasks `tasks`. The bridge serves no browser."
-  [{:keys [state label needs]} turn tasks]
-  {:type "activity_snapshot" :crons (mapv cron tasks) :turn turn :state state :label label :needs needs
+  with its scheduled tasks `tasks`, which run with its thread's current `settings`
+  (see [[cron]]). The bridge serves no browser."
+  [{:keys [state label needs]} turn tasks settings]
+  {:type "activity_snapshot" :crons (mapv (partial cron settings) tasks) :turn turn :state state :label label :needs needs
    :browser nil})
 
 (defn reaction [message-id emoji] {:type "reaction" :message_id message-id :emoji emoji})
