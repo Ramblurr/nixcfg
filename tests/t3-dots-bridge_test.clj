@@ -2575,6 +2575,37 @@
                           (select-keys (:tokens (first (:runs (runs! phone {})))) [:subagents :partial]))))
       (close! phone))))
 
+;; Review round 3: one read schedule per delegate, titles from the run's current message, and
+;; snapshot prompts by message.
+
+(defn- reads-of
+  "Return how many times the bridge read thread `thread` whole from T3."
+  [thread]
+  (count (filter #(and (= thread (:threadId %)) (nil? (:afterSequence %))) (:subscriptions (t3-state)))))
+
+(deftest a-reconnect-tries-a-waiting-delegate-read-at-once-instead-of-later
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (swap! state update :refuse-reads-of conj "child-b")
+    (run-in-t3! state "run-b" "delegate it" "Done."
+                #(do (usage! state thread-id "run-b" "turn-b" {:inputTokens 100 :outputTokens 1})
+                     (usage! state "child-b" "cr-b" "turn-cb" {:inputTokens 6 :outputTokens 4})
+                     (subagent! state "run-b" {:id "sub-b" :origin "app_owned" :childThreadId "child-b"
+                                               :title "Work" :status "completed"})))
+    (is (eventually #(= 1 (reads-of "child-b"))) "T3 refused the first read")
+    (Thread/sleep 300)
+    (drop-sockets! state)
+    (is (eventually #(= 2 (reads-of "child-b"))) "the reconnect tries the waiting read at once")
+    (Thread/sleep 7000)
+    (is (= 2 (reads-of "child-b")) "the wait it replaced, of 5 s, tries nothing")
+    (swap! state assoc :refuse-reads-of #{})
+    (is (eventually #(= {:subagents 10 :partial false}
+                        (select-keys (:tokens (first (:runs (runs! phone {})))) [:subagents :partial])))
+        "the read is tried again after twice the wait")
+    (is (= 3 (reads-of "child-b")))
+    (close! phone)))
+
 (deftest a-fresh-bridge-keeps-the-newest-recent-runs-of-t3s-snapshot
   (with-redefs [runs/max-history-runs 3]
     (let [state (:state *env*)

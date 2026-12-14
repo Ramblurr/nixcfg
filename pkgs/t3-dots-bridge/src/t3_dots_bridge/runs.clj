@@ -74,13 +74,13 @@
   (let [queue (LinkedBlockingQueue.)
         pending (atom #{})
         running (atom true)]
-    {:queue queue :pending pending :running running
+    {:queue queue :pending pending :running running :retries (atom {})
      :thread (future
                (while @running
                  (when-let [[k job] (.poll queue 250 TimeUnit/MILLISECONDS)]
-                   (swap! pending disj k)
                    (try (job)
-                        (catch Exception e (log "Reading" (pr-str k) "from T3 failed:" (ex-message e)))))))}))
+                        (catch Exception e (log "Reading" (pr-str k) "from T3 failed:" (ex-message e)))
+                        (finally (swap! pending disj k))))))}))
 
 (defn stop-reader!
   "Stop the reader once its current job ends."
@@ -89,7 +89,7 @@
   (deref thread 5000 nil))
 
 (defn- later!
-  "Run `job` on the reader, unless a job under key `k` waits there already."
+  "Run `job` on the reader, unless a job under key `k` waits or runs there already."
   [{{:keys [queue pending]} :reader} k job]
   (let [[old] (swap-vals! pending conj k)]
     (when-not (contains? old k)
@@ -314,19 +314,26 @@
 
 (defn- read-later!
   "Read on the reader the child thread of ended delegated task `id` for its token counts, and tell
-  the apps its run's new totals. A failed read is tried again after [[read-retry-ms]], then twice as
-  long, `failures` counting the failed reads so far; [[synchronized!]] tries once T3 is back."
-  ([ctx id] (read-later! ctx id 0))
-  ([{:keys [store reader] :as ctx} id failures]
+  the apps its run's new totals. A task has one read at most, queued, running or waiting to be tried
+  again: a call while one is queued or runs does nothing, and a call while one waits tries it now,
+  as [[synchronized!]] does once T3 is back. A failed read is tried again after [[read-retry-ms]],
+  then twice as long, up to [[max-read-retries]] tries; `retry` is the wait that tries it, which a
+  sooner try replaces."
+  ([ctx id] (read-later! ctx id nil))
+  ([{:keys [store] {:keys [retries running]} :reader :as ctx} id retry]
    (later! ctx [:task id]
-           #(let [sa (store/subagent store id)]
-              (when (and sa (ended-states (:status sa)) (not (tokens-in? sa)))
+           #(let [current? (fn [waiting] (or (nil? retry) (identical? retry waiting)))
+                  [old] (swap-vals! retries (fn [m] (cond-> m (current? (m id)) (dissoc id))))
+                  failures (get-in old [id :failures] 0)
+                  sa (store/subagent store id)]
+              (when (and (current? (old id)) sa (ended-states (:status sa)) (not (tokens-in? sa)))
                 (if (nil? (read-child! ctx sa t3/request-timeout-ms))
                   (some->> (store/run store (:run sa)) (run-update! ctx))
                   (when (< (inc failures) max-read-retries)
-                    (let [wait (* read-retry-ms (bit-shift-left 1 failures))]
-                      (future (Thread/sleep wait)
-                              (when @(:running reader) (read-later! ctx id (inc failures))))))))))))
+                    (let [retry {:failures (inc failures)}]
+                      (swap! retries assoc id retry)
+                      (future (Thread/sleep (* read-retry-ms (bit-shift-left 1 failures)))
+                              (when @running (read-later! ctx id retry)))))))))))
 
 (defn- read-children!
   "Read in parallel each child thread of `subagents` not read yet, each within the sheet's wait.
