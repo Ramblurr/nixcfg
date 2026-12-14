@@ -712,6 +712,15 @@
             (enqueue! bridge chat [:drain]))
         (notice! bridge chat "Nothing to stop: no turn is running."))
 
+      :activity-get
+      (let [state (get @activities dots/main-chat "idle")
+            turn (when (#{"thinking" "working"} state)
+                   (some->> (t3/active-run t3 (thread-of config dots/main-chat)) (str "turn:") (store/kv store)))]
+        (dots/send! ch (dots/activity-snapshot state turn)))
+
+      :usage-get
+      (dots/send! ch (dots/usage (:from command) (:to command)))
+
       :ignored nil
 
       :unsupported

@@ -25,6 +25,9 @@
 (def max-reply-length
   "The most characters of a suggested reply, which fits one row of the phone."
   40)
+(def max-usage-window-ms
+  "The longest usage window the app may ask for: 40 days."
+  (* 40 24 3600 1000))
 
 (defn now-ms [] (System/currentTimeMillis))
 (defn new-id [] (str (random-uuid)))
@@ -87,7 +90,7 @@
 (def ^:private subject-id
   "By frame type, the key of the id a phone frame names its subject by."
   {"clarify" :clarify_id "file" :upload_id "voice" :upload_id
-   "push_register" :endpoint "push_unregister" :endpoint})
+   "push_register" :endpoint "push_unregister" :endpoint "cron_action" :id})
 
 (defn- frame-ids
   "The ids of `frame` an error answering it carries: its `client_id` and its
@@ -151,6 +154,12 @@
                                    (vec responses)
                                    [response])})
          "stop" {:type :stop :chat (chat-of frame)}
+         "activity_get" {:type :activity-get}
+         "usage_get" (let [{:keys [from to]} frame]
+                       (if (and (number? from) (number? to) (<= from to))
+                         {:type :usage-get :from (max (long from) (- (long to) max-usage-window-ms)) :to (long to)}
+                         {:type :invalid :code "bad_usage"}))
+         "cron_action" {:type :invalid :code "cron_unsupported"}
          "batch" (let [items (:items frame)]
                    (if (sequential? items)
                      {:type :batch
@@ -303,6 +312,19 @@
   {:type delivery :id id})
 
 (defn activity [chat state] {:type "activity" :chat chat :state state})
+
+(defn activity-snapshot
+  "Return the Activity screen's `activity_snapshot` of the main chat in
+  activity `state`, busy with the turn of phone event `turn` (or nil). The
+  bridge serves no scheduled tasks and no browser."
+  [state turn]
+  {:type "activity_snapshot" :crons [] :turn turn :state state :browser nil})
+
+(defn usage
+  "Return the `usage` reply for the window `from` to `to`, in ms since the
+  epoch. The bridge counts no usage, so no hour is active."
+  [from to]
+  {:type "usage" :from from :to to :hours []})
 
 (defn reaction [message-id emoji] {:type "reaction" :message_id message-id :emoji emoji})
 

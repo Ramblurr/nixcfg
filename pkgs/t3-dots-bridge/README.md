@@ -40,6 +40,8 @@ What crosses the bridge:
 - The agent's activity, as `activity` frames: `thinking` while a run is
   under way, `working` while it runs a tool call, `failed` once a run has
   failed, and `idle` otherwise. See [Activity](#activity).
+- Answers for the app's Activity screen: the agent's activity, an empty
+  usage window and no scheduled tasks. See [Activity screen](#activity-screen).
 - HTML the agent renders with the `render_html` tool, shown inline in the
   chat and updatable in place.
 - Reactions: the phone's are kept and shown on its other devices; the agent
@@ -51,8 +53,8 @@ What crosses the bridge:
 - Push notifications through UnifiedPush, when the app is not in the
   foreground. See [Push notifications](#push-notifications).
 
-Approvals, tool badges, the browser view, sub-dots and web pairing are not
-supported. The app gets an `error` frame for those.
+Approvals, tool badges, the browser view, scheduled tasks, sub-dots and web
+pairing are not supported. The app gets an `error` frame for those.
 
 ## Errors
 
@@ -67,23 +69,26 @@ frame's ids, those the frame carried:
 - `clarify_id`, from a `clarify` frame.
 - `upload_id`, from a `file` or `voice` frame.
 - `endpoint`, from a `push_register` or `push_unregister` frame.
+- `id`, from a `cron_action` frame.
 
 The codes:
 
-| Code              | Answers                                         | Ids                                              |
-|-------------------|-------------------------------------------------|--------------------------------------------------|
-| `unknown_clarify` | a tap on a card the bridge does not have        | `client_id`, `clarify_id`                        |
-| `upload_missing`  | a `file` or `voice` naming a missing upload     | `client_id`, `upload_id`                         |
-| `bad_file`        | a `file` with no valid upload or inline data    | `client_id`, `upload_id`                         |
-| `bad_voice`       | a `voice` with no valid upload or inline audio  | `client_id`, `upload_id`                         |
-| `bad_message`     | a `message` with blank or overlong text         | `client_id`                                      |
-| `unknown_chat`    | a frame naming a chat the bridge does not serve | `client_id`; `upload_id` for a `file` or `voice` |
-| `bad_batch_item`  | a batch item of a type a batch may not carry    | the item's ids                                   |
-| `invalid_push`    | a push frame with a bad endpoint or keys        | `client_id`, `endpoint`                          |
-| `push_disabled`   | a push frame while push is off                  | `client_id`, `endpoint`                          |
-| `unknown_type`    | a frame type the bridge does not serve          | `client_id`                                      |
-| `bad_batch`       | a `batch` without an `items` list               | `client_id`                                      |
-| `bad_json`        | text that is not a JSON object                  | none                                             |
+| Code               | Answers                                            | Ids                                              |
+|--------------------|----------------------------------------------------|--------------------------------------------------|
+| `unknown_clarify`  | a tap on a card the bridge does not have           | `client_id`, `clarify_id`                        |
+| `upload_missing`   | a `file` or `voice` naming a missing upload        | `client_id`, `upload_id`                         |
+| `bad_file`         | a `file` with no valid upload or inline data       | `client_id`, `upload_id`                         |
+| `bad_voice`        | a `voice` with no valid upload or inline audio     | `client_id`, `upload_id`                         |
+| `bad_message`      | a `message` with blank or overlong text            | `client_id`                                      |
+| `bad_usage`        | a `usage_get` without a valid window               | `client_id`                                      |
+| `cron_unsupported` | a `cron_action`: the bridge has no scheduled tasks | `client_id`, `id`                                |
+| `unknown_chat`     | a frame naming a chat the bridge does not serve    | `client_id`; `upload_id` for a `file` or `voice` |
+| `bad_batch_item`   | a batch item of a type a batch may not carry       | the item's ids                                   |
+| `invalid_push`     | a push frame with a bad endpoint or keys           | `client_id`, `endpoint`                          |
+| `push_disabled`    | a push frame while push is off                     | `client_id`, `endpoint`                          |
+| `unknown_type`     | a frame type the bridge does not serve             | `client_id`                                      |
+| `bad_batch`        | a `batch` without an `items` list                  | `client_id`                                      |
+| `bad_json`         | text that is not a JSON object                     | none                                             |
 
 An error answering a batch item names that item, not the batch.
 
@@ -228,6 +233,38 @@ The states follow T3's own reading of a thread: a tool call is a
 `command_execution`, `file_change`, `file_search`, `web_search` or
 `dynamic_tool` turn item whose status is `pending`, `running` or `waiting`,
 and the last run is the one T3's client shows the outcome of.
+
+## Activity screen
+
+The app's Activity screen asks for three things. The bridge answers each with
+the shape the app parses, but has no scheduled tasks and counts no usage yet.
+
+`{"type": "activity_get"}` gets the main chat's snapshot:
+
+```json
+{"type": "activity_snapshot", "crons": [], "turn": "<event id>", "state": "thinking", "browser": null}
+```
+
+`state` is the main chat's [activity](#activity). While it is `thinking` or
+`working`, `turn` is the id of the phone event of the user message the running
+run answers; otherwise, or when the run answers no message the bridge has,
+`turn` is `null`. `crons` is always empty and `browser` always `null`.
+
+`{"type": "usage_get", "from": <ms>, "to": <ms>}` gets the usage of a window,
+in ms since the epoch:
+
+```json
+{"type": "usage", "from": 1763068000000, "to": 1765660000000, "hours": []}
+```
+
+The reply carries the window it covers, and `hours` is always empty. A window
+longer than 40 days keeps its last 40 days: `from` moves up to 40 days before
+`to`. A `usage_get` whose `from` or `to` is not a number, or whose `from` is
+after its `to`, gets `bad_usage`.
+
+`{"type": "cron_action", "id": "<cron id>", "action": "run"}` gets
+`{"type": "error", "code": "cron_unsupported", "id": "<cron id>"}`, with the
+frame's `client_id` when it carried one: the bridge serves no scheduled tasks.
 
 ## Push notifications
 

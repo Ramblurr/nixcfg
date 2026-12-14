@@ -1900,6 +1900,59 @@
     (is (= {:type "error" :code "unknown_type" :client_id "s9"} (await-frame phone (typed "error"))))
     (close! phone)))
 
+;; The Activity screen: a snapshot of the main chat, an empty usage window, no scheduled tasks.
+
+(defn- snapshot! [phone]
+  (send-frame! phone {:type "activity_get"})
+  (await-frame phone (typed "activity_snapshot")))
+
+(deftest activity-get-answers-with-the-main-chats-activity
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (is (= {:type "activity_snapshot" :crons [] :turn nil :state "idle" :browser nil} (snapshot! phone)))
+    (user-types-in-t3! state "deploy dewey" "msg-live" "run-live")
+    (let [{:keys [id]} (await-frame phone (message-with "deploy dewey"))]
+      (run-is! state "running")
+      (await-frame phone (activity-is "thinking"))
+      (is (= {:type "activity_snapshot" :crons [] :turn id :state "thinking" :browser nil} (snapshot! phone))
+          "the turn is the phone event of the message the run answers")
+      (tool-call-is! state "item-cmd" "running")
+      (await-frame phone (activity-is "working"))
+      (is (= {:turn id :state "working"} (select-keys (snapshot! phone) [:turn :state]))))
+    (run-fails! state nil)
+    (await-frame phone (activity-is "failed"))
+    (is (= {:turn nil :state "failed"} (select-keys (snapshot! phone) [:turn :state])))
+    (close! phone)))
+
+(def ^:private day-ms (* 24 3600 1000))
+
+(deftest usage-get-answers-an-empty-window-of-at-most-40-days
+  (let [phone (connect!)
+        to 1765660000000]
+    (send-frame! phone {:type "usage_get" :from (- to (* 30 day-ms)) :to to})
+    (is (= {:type "usage" :from (- to (* 30 day-ms)) :to to :hours []} (await-frame phone (typed "usage"))))
+    (send-frame! phone {:type "usage_get" :from (- to (* 90 day-ms)) :to to})
+    (is (= {:type "usage" :from (- to (* 40 day-ms)) :to to :hours []} (await-frame phone (typed "usage")))
+        "a longer window keeps its last 40 days")
+    (close! phone)))
+
+(deftest a-broken-usage-window-is-refused
+  (let [phone (connect!)]
+    (doseq [frame [{:client_id "u1"} {:client_id "u1" :from 5 :to "later"} {:client_id "u1" :from 9 :to 5}]]
+      (send-frame! phone (assoc frame :type "usage_get"))
+      (is (= {:type "error" :code "bad_usage" :client_id "u1"} (await-frame phone (typed "error"))) (pr-str frame)))
+    (close! phone)))
+
+(deftest a-cron-action-is-refused-by-its-cron
+  (let [phone (connect!)]
+    (send-frame! phone {:type "cron_action" :client_id "k1" :id "job-1" :action "run"})
+    (is (= {:type "error" :code "cron_unsupported" :client_id "k1" :id "job-1"} (await-frame phone (typed "error"))))
+    (testing "as the app sends it, without a client_id"
+      (send-frame! phone {:type "cron_action" :id "job-1" :action "pause"})
+      (is (= {:type "error" :code "cron_unsupported" :id "job-1"} (await-frame phone (typed "error")))))
+    (close! phone)))
+
 (deftest expired-t3-token-is-replaced
   (let [phone (connect!)]
     (hello! phone 0)
