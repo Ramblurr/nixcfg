@@ -58,6 +58,8 @@
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS provider_turns_at ON provider_turns(at)")
     (sqlite/execute! db (str "CREATE INDEX IF NOT EXISTS runs_at ON runs(thread, " run-at-sql ")"))
     (sqlite/execute! db (str "CREATE INDEX IF NOT EXISTS subagents_unread ON subagents(json_extract(data, '$.at')) WHERE " unread-delegate-sql))
+    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY, thread TEXT NOT NULL, created INTEGER NOT NULL, pending INTEGER NOT NULL, data TEXT NOT NULL)")
+    (sqlite/execute! db "CREATE INDEX IF NOT EXISTS approvals_thread ON approvals(thread, pending, created, id)")
     {:db db :lock (Object.) :after-commit (atom nil) :blob-dir (fs/path state-dir "blobs")}))
 
 (defn close!
@@ -481,3 +483,33 @@
      :delegate-turns (mapv usage-row delegate-turns)
      :runs-started (into {} (map (juxt :hour :runs)) runs-started)
      :unread-runs (set (map :run unread-delegate))}))
+
+;; Approvals: the requests for the user's approval in each followed T3 thread, as
+;; `t3-dots-bridge.approvals` keeps them, a JSON map each, sorted by when T3 made them.
+
+(defn approval
+  "Return approval `id`, or nil."
+  [{:keys [db lock]} id]
+  (locking lock
+    (some-> (first (sqlite/query db ["SELECT data FROM approvals WHERE id = ?" id])) decode)))
+
+(defn put-approval!
+  "Store `approval`, a map with `:id`, `:status` and `:created-at`, of `thread` in place of approval
+  `(:id approval)`."
+  [{:keys [db lock]} thread {:keys [id status created-at] :as approval}]
+  (locking lock
+    (sqlite/execute! db ["INSERT INTO approvals (id, thread, created, pending, data) VALUES (?, ?, ?, ?, ?)
+                          ON CONFLICT(id) DO UPDATE SET thread = excluded.thread, created = excluded.created,
+                          pending = excluded.pending, data = excluded.data"
+                         id thread (or created-at 0) (if (= "pending" status) 1 0) (json/generate-string approval)])))
+
+(defn approvals
+  "Return up to `limit` approvals of `thread`, pending or not as `pending?` says, that sort before
+  `before` (`[created id]`, nil for none), newest first. Each has its sort key as `::key`."
+  [{:keys [db lock]} thread pending? before limit]
+  (locking lock
+    (let [[created id] (or before [Long/MAX_VALUE ""])]
+      (mapv #(assoc (decode %) ::key [(:created %) (:id %)])
+            (sqlite/query db ["SELECT data, created, id FROM approvals WHERE thread = ? AND pending = ? AND (created, id) < (?, ?)
+                               ORDER BY created DESC, id DESC LIMIT ?"
+                              thread (if pending? 1 0) created id limit])))))

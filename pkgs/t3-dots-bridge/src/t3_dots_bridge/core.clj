@@ -18,6 +18,7 @@
             [ol.dirs :as dirs]
             [org.httpkit.server :as http]
             [t3-dots-bridge.agent-mcp :as agent-mcp]
+            [t3-dots-bridge.approvals :as approvals]
             [t3-dots-bridge.dots :as dots]
             [t3-dots-bridge.html :as html]
             [t3-dots-bridge.mcp-stdio :as mcp-stdio]
@@ -461,10 +462,21 @@
 
 (declare set-settings! take-tasks!)
 
+(defn- batch-approvals
+  "Return the approval records of the batch of T3 thread events `events`, the last of each request,
+  in the order of their last record."
+  [events]
+  (let [records (filterv (comp #{:approval} :kind)
+                         (mapcat #(if (= :snapshot (:kind %)) @(:records %) [%]) events))
+        last-of (into {} (map-indexed (fn [i {:keys [id]}] [id i])) records)]
+    (keep-indexed (fn [i {:keys [id] :as record}] (when (= i (last-of id)) record)) records)))
+
 (defn- import-events!
   "Apply a batch of T3 thread events to `chat`, then keep `cursor` for the next start. The main
-  chat's activity records go to its runs."
-  [{:keys [store config runs] :as bridge} chat events cursor]
+  chat's activity records go to its runs, and its approval records to its approvals: each request
+  as the batch leaves it, so one that came and went within it, as in the events T3 replays on a
+  resume, never shows as pending."
+  [{:keys [store config runs approvals] :as bridge} chat events cursor]
   (let [thread-id (thread-of config chat)
         now (System/currentTimeMillis)]
     (doseq [{:keys [kind] :as event} events]
@@ -486,6 +498,7 @@
                 :failed (notice! bridge chat (:message event))
                 nil)))
     (when (= dots/main-chat chat)
+      (run! #(approvals/import! approvals %) (batch-approvals events))
       (runs/flush-titles! runs now))
     (when cursor
       (store/kv-put! store (str "cursor:" thread-id) cursor))))
@@ -668,13 +681,16 @@
   (store/outbox-put! store chat {:op "send" :event-id id}))
 
 (defn- refusing
-  "Call `f`, which answers frame `command` on `ch`; when it throws ex-info with a `:code`, answer that error."
+  "Call `f`, which answers frame `command` on `ch`; when it throws ex-info with a `:code`, answer that
+  error, with the `:message` it carries, if any."
   [ch command f]
   (try (f)
        (catch clojure.lang.ExceptionInfo e
-         (if-let [code (:code (ex-data e))]
-           (dots/send! ch (dots/error code (:frame-ids command)))
-           (throw e)))))
+         (let [{:keys [code message]} (ex-data e)]
+           (cond
+             message (dots/send! ch (dots/error code (:frame-ids command) message))
+             code (dots/send! ch (dots/error code (:frame-ids command)))
+             :else (throw e))))))
 
 (defn- activity-snapshot
   "Return the main chat's `activity_snapshot`: its activity, the phone event of the message its
@@ -716,7 +732,7 @@
     (when (not= old new)
       (broadcast! bridge (activity-snapshot bridge) nil))))
 
-(defn- on-frame [{:keys [store t3 config activities clients pusher runs tasks] :as bridge} ch {:keys [type chat] :as command}]
+(defn- on-frame [{:keys [store t3 config activities clients pusher runs tasks approvals] :as bridge} ch {:keys [type chat] :as command}]
   (if (and chat (not (contains? (:chats config) chat)))
     (dots/send! ch (dots/error "unknown_chat" (:frame-ids command)))
     (case type
@@ -827,6 +843,13 @@
 
       :run-watch
       (runs/watch! runs ch (:run command))
+
+      :approvals-get
+      (refusing ch command #(dots/send! ch (approvals/page approvals (:before command))))
+
+      ;; Answering waits for T3, so it runs off the socket's thread.
+      :approval
+      (future (refusing ch command #(approvals/answer! approvals (:approval-id command) (:choice command))))
 
       :usage-get
       (dots/send! ch (runs/usage runs (:from command) (:to command)))
@@ -1083,6 +1106,9 @@
                                          :chats (keys (:chats config)) :now now :log log
                                          :present? #(present? {:clients clients :foreground foreground})
                                          :payload #(dots/push-payload config %1 %2)}))}
+         bridge (assoc bridge :approvals {:store store :t3 t3-client :thread (thread-of config dots/main-chat)
+                                          :publish! #(publish! bridge %)
+                                          :broadcast! #(broadcast! bridge % nil)})
          _ (doseq [[chat {:keys [thread-id]}] (:chats config)]
              (t3/subscribe! (:t3 bridge) thread-id (store/kv store (str "cursor:" thread-id))
                             #(enqueue! bridge chat [:t3-events %1 %2])))

@@ -56,7 +56,9 @@
 
 ;; Cursors are opaque to the app: base64url of JSON.
 
-(defn- encode-cursor [v]
+(defn encode-cursor
+  "Return the cursor of value `v`, which [[decode-cursor]] reads back."
+  [v]
   (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) (.getBytes ^String (json/generate-string v) "UTF-8")))
 
 (defn decode-cursor
@@ -498,7 +500,7 @@
 
 ;; Pages
 
-(defn- fit
+(defn fit
   "Return the first of the frames `(make x)` makes for each `x` of `xs` that fits in
   [[max-frame-bytes]], else the last."
   [make xs]

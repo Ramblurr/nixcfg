@@ -244,7 +244,7 @@
       (swap! state update :due dissoc chat)
       (when-let [{:keys [latest] :as pending} (and (not (present?)) (owed store chat))]
         (let [slot {:chat chat :seq (:seq latest) :plaintext (utf8 (payload chat pending))
-                    :urgency (if (= "clarify" (:kind latest)) "high" "normal")
+                    :urgency (if (#{"clarify" "approval"} (:kind latest)) "high" "normal")
                     :retry-at t :attempt 0 :expires (+ t (* 1000 ttl-s))}]
           (swap! state #(-> %
                             (assoc-in [:last chat] t)

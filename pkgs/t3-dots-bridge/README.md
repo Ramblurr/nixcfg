@@ -46,6 +46,9 @@ What crosses the bridge:
   tasks, which the phone runs, pauses, resumes and deletes, and the thread's
   token usage by hour and source. See [Activity screen](#activity-screen) and
   [Runs](#runs).
+- The main thread's approval requests, pending and past. The phone allows or
+  denies commands, push hooks, MCP confirmations and file changes; the other
+  requests are answered in T3. See [Approvals](#approvals).
 - HTML the agent renders with the `render_html` tool, shown inline in the
   chat and updatable in place.
 - Reactions: the phone's are kept and shown on its other devices; the agent
@@ -57,8 +60,8 @@ What crosses the bridge:
 - Push notifications through UnifiedPush, when the app is not in the
   foreground. See [Push notifications](#push-notifications).
 
-Approvals, tool badges, the browser view, sub-dots and web pairing are not
-supported. The app gets an `error` frame for those.
+Tool badges, the browser view, sub-dots and web pairing are not supported. The
+app gets an `error` frame for those.
 
 ## Errors
 
@@ -75,6 +78,9 @@ frame's ids, those the frame carried:
 - `endpoint`, from a `push_register` or `push_unregister` frame.
 - `id`, from a `cron_action` frame.
 - `run`, from a `run_get` or `run_watch` frame.
+- `approval_id`, from an `approval` frame.
+
+An `approval_refused` error also carries `message`, T3's reason.
 
 The codes:
 
@@ -89,11 +95,17 @@ The codes:
 | `bad_usage`        | a `usage_get` without a valid window                              | `client_id`                                      |
 | `bad_runs`         | a `runs_get` whose `before` or `limit` is broken                  | `client_id`                                      |
 | `bad_run`          | a `run_get` or `run_watch` without a valid `run`                  | `client_id`, `run`                               |
-| `bad_cursor`       | a `runs_get` or `run_get` with a cursor the bridge did not give   | `client_id`, `run`                               |
+| `bad_cursor`       | a `runs_get`, `run_get` or `approvals_get` with a cursor the bridge did not give | `client_id`, `run`                |
 | `unknown_run`      | a `run_get` naming a run the bridge does not have                 | `client_id`, `run`                               |
 | `bad_cron`         | a `cron_action` without an `id` or a known `action`               | `client_id`, `id`                                |
 | `unknown_cron`     | a `cron_action` naming a task the main chat does not have         | `client_id`, `id`                                |
 | `cron_refused`     | a `cron_action` T3 refused or did not answer; `message` says why  | `client_id`, `id`                                |
+| `bad_approval`     | an `approval` without an `approval_id` or a valid `choice`        | `client_id`, `approval_id`                       |
+| `unknown_approval` | an `approval` naming a request the bridge does not have           | `client_id`, `approval_id`                       |
+| `approval_in_t3`   | an `approval` for a request only T3 answers                       | `client_id`, `approval_id`                       |
+| `approval_closed`  | an `approval` for a request no longer pending                     | `client_id`, `approval_id`                       |
+| `bad_choice`       | an `approval` with a choice T3 does not offer for the request     | `client_id`, `approval_id`                       |
+| `approval_refused` | an `approval` T3 refused or did not take                          | `client_id`, `approval_id`                       |
 | `unknown_chat`     | a frame naming a chat the bridge does not serve                   | `client_id`; `upload_id` for a `file` or `voice` |
 | `bad_batch_item`   | a batch item of a type a batch may not carry                      | the item's ids                                   |
 | `invalid_push`     | a push frame with a bad endpoint or keys                          | `client_id`, `endpoint`                          |
@@ -174,9 +186,6 @@ resumes after the last thread event it saw. If T3 refuses protocol 2 (HTTP
 426), the T3 version no longer matches the bridge: the bridge refuses to start,
 or, when T3 changed under it, tells the phone and stops talking to T3. It was
 tested with T3 v0.1.15-nightly.20261206.5812.
-
-The bridge cannot answer T3 approvals, so a turn that needs one waits until
-someone answers it in T3. Run the phone's thread full-access to avoid that.
 
 The state directory holds the whole phone history and the position in the
 thread's T3 event stream, so a restart neither repeats nor loses messages. Keep
@@ -551,6 +560,89 @@ keeps that title with the same summary. The bridge asks the model again for
 those runs when it next starts. The model titles only runs that ended in the last 30
 days. Run the bridge as a user whose pi can reach the provider.
 
+## Approvals
+
+The Approvals tab lists the requests the main thread's agent made for the
+user's approval: those that wait, and those answered, newest first. The
+bridge keeps them in its state directory, so the history survives restarts.
+It takes them from T3 as T3 sends them, and from T3's snapshot of the thread
+when it starts.
+
+An approval:
+
+```json
+{"approval_id": "...", "kind": "push_hooks", "title": "Run the push hooks for feat-x?",
+ "explanation": null,
+ "details": [["Branch", "feat-x"], ["Hook file", ".githooks/pre-push"], ["Configured hook", "lint: nix run .#lint"]],
+ "why": "provider_check", "run": "run:...", "status": "pending", "choice": null,
+ "created_at": 1765660000000, "decided_at": null, "answerable": true,
+ "choices": [{"choice": "once", "label": "Approve"}, {"choice": "deny", "label": "Decline"}]}
+```
+
+- `kind` is `command`, `push_hooks` (T3 asks before it runs a repository's
+  push hooks), `mcp` (an MCP server asks to confirm an action), `edit` (a file
+  change), `read` (a file read), `permission`, `secret`, `link`, `handoff` or
+  `feedback`.
+- `title` is one line, at most 120 characters, such as `Run nix build?`.
+  `explanation` is the agent's or the provider's reason, at most 240
+  characters, or `null`. `details` are label and value pairs, each value at
+  most 240 characters: the command, the branch and hooks of a push, the app
+  and its request, or the address a secret or link names.
+- `why` is `ask_rule` when one of the agent's own ask rules matched, and
+  `provider_check` when the provider asks despite full access, else `null`.
+- `run` is the run that asked, as the Activity tab names it.
+- `status` is `pending`, `allowed`, `denied`, `cancelled` or `expired`; a
+  secret, link, handoff or feedback request ends `saved`, `linked`,
+  `accepted`, `sent`, `denied`, `cancelled` or `failed`. `choice` is the
+  choice that allowed or denied it, from the phone or in T3, else `null`.
+- `created_at` and `decided_at` are ms since the epoch; `decided_at` is `null`
+  while it is pending.
+- `answerable` is true for a command, push hooks, an MCP confirmation or a file
+  change while T3 can pass the answer on. The rest are answered in T3 only, so
+  a secret never crosses the bridge. `choices` lists what T3 offers for an
+  answerable request, out of `once`, `session` (allow for the session),
+  `always` and `deny`, each with T3's label, and is empty otherwise.
+
+`{"type": "approvals_get", "before": <cursor>}` gets the pending approvals
+and a page of the others. Leave out `before` for the newest page:
+
+```json
+{"type": "approvals", "pending": [<approval>, ...], "history": [<approval>, ...], "before": "<cursor>"}
+```
+
+`pending` holds up to 30, and `history` 30, fewer when the reply would pass
+64 KiB. `before` is an opaque cursor for the next, older page, or `null` at
+the end.
+
+A request that the bridge sees pending is also an event of the main chat, in
+the history and replay like a message, with the approval's fields and:
+
+```json
+{"type": "approval", "id": "<approval_id>", "chat": "owner", "seq": 812, "ts": 1765660000000, ...}
+```
+
+It is pushed like a question; see [Push notifications](#push-notifications).
+A request that the bridge first sees once it has ended, such as one answered
+while the bridge was down, goes to the history only. When the request changes
+while it waits, the apps get the event again under the same `id` and `seq`.
+When it is answered or closed, from the phone or in T3, the event changes and
+every app gets:
+
+```json
+{"type": "approval_resolved", "approval_id": "...", "status": "allowed", "choice": "once", "decided_at": 1765660100000}
+```
+
+The phone answers with:
+
+```json
+{"type": "approval", "approval_id": "...", "choice": "once"}
+```
+
+`choice` is one of the approval's `choices`. The bridge passes it to T3 and
+sends nothing until T3 reports the outcome as `approval_resolved`. An answer
+it cannot pass on gets an `error` naming the `approval_id`; see
+[Errors](#errors). An answer sent again with the same choice reaches T3 once.
+
 ## Push notifications
 
 The bridge sends the phone a Web Push (RFC 8291 encryption, RFC 8292 VAPID)
@@ -588,15 +680,15 @@ The app reports whether it is in the foreground as `foreground` in `hello`
 and in `{"type": "presence", "foreground": false}`; only `true` counts as the
 foreground. The phone is away while
 none of its connections is in the foreground, even when one is still open.
-Then each agent message, bridge notices included, each question card and each
-agent reaction is noted for a push:
+Then each agent message, bridge notices included, each question card, each
+approval and each agent reaction is noted for a push:
 
 - The first waits 3 s, so a turn's message and its question go out as one push.
 - After that a chat gets at most one push a minute, carrying its newest event
   and how many there were since the phone last looked.
 - Each push has `Topic: <chat>`, so the push server replaces one it has not
-  delivered yet, `TTL: 43200`, and `Urgency: high` for a question, else
-  `normal`.
+  delivered yet, `TTL: 43200`, and `Urgency: high` for a question or an
+  approval, else `normal`.
 - When the app comes to the foreground, everything is seen and no push waits.
 
 The decrypted payload is flat JSON, at most 1024 bytes:
@@ -606,9 +698,9 @@ The decrypted payload is flat JSON, at most 1024 bytes:
  "name": "T3", "seq": 4182, "count": 3, "body": "Deployed dewey; two checks still failing on..."}
 ```
 
-`kind` is `message`, `clarify` or `reaction`, `title` is empty for the main
-chat, and `body` is the message text, the question, or `Reacted <emoji> to:
-<text>`, cut to 240 characters with a trailing ellipsis, and shorter still
+`kind` is `message`, `clarify`, `approval` or `reaction`, `title` is empty for
+the main chat, and `body` is the message text, the question, the approval's
+title, or `Reacted <emoji> to: <text>`, cut to 240 characters with a trailing ellipsis, and shorter still
 when the whole payload would exceed 1024 bytes.
 
 The state directory keeps the highest event the phone has seen, the last

@@ -87,7 +87,7 @@
   "By frame type, the key of the id a phone frame names its subject by."
   {"clarify" :clarify_id "file" :upload_id "voice" :upload_id
    "push_register" :endpoint "push_unregister" :endpoint "cron_action" :id
-   "run_get" :run "run_watch" :run})
+   "run_get" :run "run_watch" :run "approval" :approval_id})
 
 (defn- frame-ids
   "The ids of `frame` an error answering it carries: its `client_id` and its
@@ -168,6 +168,14 @@
                        (if (and (number? from) (number? to) (<= from to))
                          {:type :usage-get :from (max (long from) (- (long to) max-usage-window-ms)) :to (long to)}
                          {:type :invalid :code "bad_usage"}))
+         "approvals_get" (let [{:keys [before]} frame]
+                           (if (or (nil? before) (string? before))
+                             {:type :approvals-get :before before}
+                             {:type :invalid :code "bad_cursor"}))
+         "approval" (let [{:keys [approval_id choice]} frame]
+                      (if (and (string? approval_id) (#{"once" "session" "always" "deny"} choice))
+                        {:type :approval :approval-id approval_id :choice choice}
+                        {:type :invalid :code "bad_approval"}))
          "cron_action" (let [{:keys [id action]} frame]
                          (if (and (string? id) (seq id) (cron-actions action))
                            {:type :cron-action :id id :action (keyword action)}
@@ -274,12 +282,13 @@
 
 (defn push-summary
   "What a push says about stored `event`, `{:kind :id :seq :body}`, when it is
-  push-worthy: an agent message, bridge notices included, or a question card.
-  Else nil."
+  push-worthy: an agent message, bridge notices included, a question card, or a
+  request for the user's approval. Else nil."
   [{:keys [type role id seq kind text name title question]}]
   (let [summary (fn [kind body] {:kind kind :id id :seq seq :body (cut (str body) preview-length)})]
     (cond
       (= "clarify" type) (summary "clarify" question)
+      (= "approval" type) (summary "approval" title)
       (and (= "message" type) (= "agent" role))
       (summary "message" (cond (not (str/blank? text)) text
                                (= "voice" kind) "Voice note"
@@ -363,7 +372,8 @@
   "Return an `error` frame with code `code`, carrying the `frame-ids` of the
   phone frame it answers."
   ([code] (error code {}))
-  ([code frame-ids] (merge {:type "error" :code code} frame-ids)))
+  ([code frame-ids] (merge {:type "error" :code code} frame-ids))
+  ([code frame-ids message] (assoc (error code frame-ids) :message message)))
 
 (defn- json-response [status body]
   {:status status :headers {"content-type" "application/json"} :body (render body)})
