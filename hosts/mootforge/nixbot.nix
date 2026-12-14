@@ -98,6 +98,15 @@ in
 
   services.nixbot = {
     enable = true;
+    packages.nixbot =
+      (config.services.nixbot.packages.python.pkgs.callPackage "${self.inputs.nixbot}/packages/nixbot.nix"
+        {
+          inherit (config.services.nixbot.packages) nix-eval-jobs;
+        }
+      ).overridePythonAttrs
+        (old: {
+          patches = (old.patches or [ ]) ++ [ ./nixbot-eval-cache.patch ];
+        });
     domain = "ci.${workDomain}";
     port = nixbotPort;
     # TLS is terminated by dewey's ingress; generate https:// URLs.

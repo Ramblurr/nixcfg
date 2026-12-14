@@ -1,0 +1,62 @@
+diff -ruN a/nixbot/build_run.py b/nixbot/build_run.py
+--- a/nixbot/build_run.py	2026-12-14 20:38:16.947681237 +0100
++++ b/nixbot/build_run.py	2026-12-14 20:38:16.947681237 +0100
+@@ -206,6 +206,7 @@
+         netrc_file = credentials.netrc_file
+     return EvalSettings(
+         gc_roots_dir=o.gcroots_dir(build),
++        cache_dir=o.config.state_dir / "cache" / "eval" / str(build.project_id),
+         timeout=o.config.eval_timeout,
+         worker_count=worker_count,
+         max_memory_size_mib=eval_max_memory,
+diff -ruN a/nixbot/nix_eval.py b/nixbot/nix_eval.py
+--- a/nixbot/nix_eval.py	2026-12-14 20:38:16.947681237 +0100
++++ b/nixbot/nix_eval.py	2026-12-14 20:38:16.947681237 +0100
+@@ -89,6 +89,10 @@
+     systemd_scope: bool = True
+     # Repo-scoped credential file mounted as $HOME/.netrc in the sandbox.
+     netrc_file: Path | None = None
++    # Persistent per-project NIX_CACHE_HOME (fetcher/tarball cache) mounted
++    # read-write into the sandbox so builtins.fetchTree does not re-download
++    # every eval-time source on every build.
++    cache_dir: Path | None = None
+     nix_daemon_socket: Path = Path("/nix/var/nix/daemon-socket/socket")
+     extra_ro_paths: list[Path] = field(default_factory=list)
+     # Extra nix-eval-jobs arguments, e.g. --option overrides.
+@@ -299,6 +303,15 @@
+     for path in (*map(Path, SANDBOX_ETC_PATHS), *settings.extra_ro_paths):
+         if path.exists():
+             cmd += ["--ro-bind", str(path), str(path)]
++    if settings.cache_dir is not None:
++        cmd += [
++            "--bind",
++            str(settings.cache_dir),
++            str(settings.cache_dir),
++            "--setenv",
++            "NIX_CACHE_HOME",
++            str(settings.cache_dir),
++        ]
+     if settings.netrc_file is not None:
+         cmd += ["--ro-bind", str(settings.netrc_file), "/tmp/.netrc"]  # noqa: S108
+     return cmd
+@@ -578,6 +591,8 @@
+         on_stderr_line: StderrLineCallback | None = None,
+     ) -> EvalResult:
+         settings.gc_roots_dir.mkdir(parents=True, exist_ok=True)
++        if settings.cache_dir is not None:
++            settings.cache_dir.mkdir(parents=True, exist_ok=True)
+ 
+         # Prefer the delegated cgroup over a systemd-run scope: same
+         # kernel-enforced tree-wide limit without needing polkit.
+@@ -647,6 +662,11 @@
+                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                 # Fallback to /tmp when no `bwrap`
+                 "HOME": os.environ.get("HOME", "/tmp"),  # noqa: S108
++                **(
++                    {"NIX_CACHE_HOME": str(settings.cache_dir)}
++                    if settings.cache_dir is not None
++                    else {}
++                ),
+             },
+         )
+         assert proc.stdout is not None  # noqa: S101
