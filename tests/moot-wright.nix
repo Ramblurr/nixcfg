@@ -1107,10 +1107,11 @@ pkgs.testers.runNixOSTest {
                     guest(f"! ss -Htln | grep -q ':{port} '")
                 continue
 
-            assert claude_mcp["phone"] == {"type": "http", "url": mcp}, claude_mcp
-            assert codex_mcp["phone"] == {"url": mcp}, codex_mcp
+            phone_mcp = {"command": "${lib.getExe bridgeStub}", "args": ["mcp", "--port", str(m["phoneMcpPort"])]}
+            assert claude_mcp["phone"] == {"type": "stdio", **phone_mcp}, claude_mcp
+            assert codex_mcp["phone"] == phone_mcp, codex_mcp
             for pi in pi_mcps:
-                assert pi["phone"]["url"] == mcp and "Dots" in pi["phone"]["description"], pi
+                assert {k: pi["phone"][k] for k in phone_mcp} == phone_mcp and "Dots" in pi["phone"]["description"], pi
             guest("! ss -Htln | grep -q ':2019 '")
 
             main_thread = f"{home_m}/mycroft/{m['id']}/main-thread"

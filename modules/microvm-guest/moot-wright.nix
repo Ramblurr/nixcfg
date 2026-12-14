@@ -357,8 +357,13 @@ let
         )
         // lib.optionalAttrs user.phone {
           phone = {
-            url = "http://127.0.0.1:${toString user.phoneMcpPort}/mcp";
-            description = "Your person's phone, in the Dots app: send them a file, where an audio file arrives as a voice note, or react to the last message they sent.";
+            command = lib.getExe cfg.phone.package;
+            args = [
+              "mcp"
+              "--port"
+              (toString user.phoneMcpPort)
+            ];
+            description = "Your person's phone, in the Dots app: send them a file, where an audio file arrives as a voice note, or react to the last message they sent. Only the main Mycroft thread can use it.";
           };
         };
       env =
@@ -382,10 +387,19 @@ let
           DO_NOT_TRACK = "1";
         };
 
-      claudeState.mcpServers = lib.mapAttrs (_: server: {
-        type = "http";
-        inherit (server) url;
-      }) mcpServers;
+      claudeState.mcpServers = lib.mapAttrs (
+        _: server:
+        if server ? command then
+          {
+            type = "stdio";
+            inherit (server) command args;
+          }
+        else
+          {
+            type = "http";
+            inherit (server) url;
+          }
+      ) mcpServers;
       codexSettings = {
         model = models.defaults.codex;
         model_provider = "cliproxy";
@@ -396,7 +410,7 @@ let
           requires_openai_auth = false;
           env_key = "CLIPROXY_API_KEY";
         };
-        mcp_servers = lib.mapAttrs (_: server: { inherit (server) url; }) mcpServers;
+        mcp_servers = lib.mapAttrs (_: server: removeAttrs server [ "description" ]) mcpServers;
       }
       // lib.optionalAttrs (user.scope == "members") { features.code_mode = true; };
       piPackages = profile: {
@@ -456,6 +470,7 @@ let
       '';
 
       rel = lib.removePrefix "${home}/";
+      ownServers = key: ".${key} += ($managed[0].${key} // {})";
       mergeJson =
         absolute:
         {
@@ -485,7 +500,7 @@ let
           install -d -m 0700 "$(dirname ${path})"
           [ -s ${path} ] || : > ${path}
           ${remarshal} -if toml -of json < ${path} \
-            | ${jq} --slurpfile static ${json.generate "config.json" settings} '. * $static[0]' \
+            | ${jq} --slurpfile managed ${json.generate "config.json" settings} ${lib.escapeShellArg ". * $managed[0] | ${ownServers "mcp_servers"}"} \
             | ${remarshal} -if json -of toml > ${path}.new
           mv ${path}.new ${path}
         '';
@@ -514,7 +529,10 @@ let
                 )
             '';
         }}
-        ${mergeJson "${dirs.claude}/.claude.json" { managed = claudeState; }}
+        ${mergeJson "${dirs.claude}/.claude.json" {
+          managed = claudeState;
+          filter = ownServers "mcpServers";
+        }}
         ${mergeToml "${dirs.codex}/config.toml" codexSettings}
         ${mergeJson "${t3Home}/userdata/settings.json" {
           managed = t3Settings;
@@ -532,7 +550,10 @@ let
               managed = piModels;
               filter = ".providers.cliproxy = $managed[0].providers.cliproxy";
             }
-            + mergeJson "${dir}/mcp.json" { managed = piMcp; }
+            + mergeJson "${dir}/mcp.json" {
+              managed = piMcp;
+              filter = ownServers "mcpServers";
+            }
           )
           [
             {
