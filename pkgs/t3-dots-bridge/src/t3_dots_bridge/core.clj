@@ -601,7 +601,7 @@
   `client-id` (see [[once!]]). The message voids the offer of the run it
   reaches while that runs. When `make-event` throws ex-info with a `:code`,
   store nothing and send the app that error."
-  [{:keys [store t3 config] :as bridge} ch {:keys [chat client-id]} make-event queue!]
+  [{:keys [store t3 config] :as bridge} ch {:keys [chat client-id frame-ids]} make-event queue!]
   (try
     (once! bridge ch client-id
            #(let [event (publish! bridge (assoc (make-event) :client_id client-id :delivery "sent") ch)]
@@ -612,7 +612,7 @@
     (enqueue! bridge chat [:drain])
     (catch clojure.lang.ExceptionInfo e
       (if-let [code (:code (ex-data e))]
-        (dots/send! ch (dots/error code client-id))
+        (dots/send! ch (dots/error code frame-ids))
         (throw e)))))
 
 (defn- phone-upload
@@ -630,7 +630,7 @@
 
 (defn- on-frame [{:keys [store t3 config activities clients pusher] :as bridge} ch {:keys [type chat] :as command}]
   (if (and chat (not (contains? (:chats config) chat)))
-    (dots/send! ch (dots/error "unknown_chat" (:client-id command)))
+    (dots/send! ch (dots/error "unknown_chat" (:frame-ids command)))
     (case type
       :hello
       (store/transaction
@@ -650,13 +650,13 @@
       (set-foreground! bridge ch (:foreground command))
 
       :push-register
-      (cond (nil? pusher) (dots/send! ch (dots/error "push_disabled"))
-            (not (push/register! pusher (:subscription command))) (dots/send! ch (dots/error "invalid_push")))
+      (cond (nil? pusher) (dots/send! ch (dots/error "push_disabled" (:frame-ids command)))
+            (not (push/register! pusher (:subscription command))) (dots/send! ch (dots/error "invalid_push" (:frame-ids command))))
 
       :push-unregister
       (if pusher
         (push/unregister! pusher (:endpoint command))
-        (dots/send! ch (dots/error "push_disabled")))
+        (dots/send! ch (dots/error "push_disabled" (:frame-ids command))))
 
       :history-page
       (dots/send! ch (dots/history-page chat (:before-seq command)
@@ -699,7 +699,7 @@
                           (dots/ack client-id))]
         (if-let [{card-chat :chat} (if client-id (once! bridge ch client-id tap) (tap))]
           (enqueue! bridge card-chat [:drain])
-          (dots/send! ch (dots/error "unknown_clarify" client-id))))
+          (dots/send! ch (dots/error "unknown_clarify" (:frame-ids command)))))
 
       :batch
       (doseq [item (:items command)]
@@ -714,10 +714,10 @@
       :ignored nil
 
       :unsupported
-      (dots/send! ch (dots/error "unknown_type"))
+      (dots/send! ch (dots/error "unknown_type" (:frame-ids command)))
 
       :invalid
-      (dots/send! ch (dots/error (:code command) (:client-id command))))))
+      (dots/send! ch (dots/error (:code command) (:frame-ids command))))))
 
 ;; Agent tools
 

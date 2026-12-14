@@ -84,67 +84,85 @@
   "The frames a `batch` may carry: the ones the app queues while offline."
   #{"message" "file" "voice" "clarify"})
 
+(def ^:private subject-id
+  "By frame type, the key of the id a phone frame names its subject by."
+  {"clarify" :clarify_id "file" :upload_id "voice" :upload_id
+   "push_register" :endpoint "push_unregister" :endpoint})
+
+(defn- frame-ids
+  "The ids of `frame` an error answering it carries: its `client_id` and its
+  [[subject-id]], those it has."
+  [frame]
+  (let [k (subject-id (:type frame))
+        v (get frame k)]
+    (cond-> {}
+      (some? (:client_id frame)) (assoc :client_id (str (:client_id frame)))
+      (string? v) (assoc k v))))
+
 (defn- command
-  "Return the command map of the decoded app `frame`."
+  "Return the command map of the decoded app `frame`, with the `:frame-ids`
+  an error answering it carries."
   [frame]
   (let [client-id (some-> (:client_id frame) str)]
     (if-not (map? frame)
-      {:type :invalid :code "bad_json"}
-      (case (:type frame)
-        "hello" {:type :hello :last-seq (if (number? (:last_seq frame)) (long (:last_seq frame)) 0)
-                 :viewport (viewport (:viewport frame)) :foreground (foreground frame)}
-        "presence" {:type :presence :foreground (foreground frame)}
-        "push_register" (let [{:keys [p256dh auth]} frame]
-                          (if-let [endpoint (and (string? p256dh) (string? auth) (push-endpoint (:endpoint frame)))]
-                            {:type :push-register :subscription {:endpoint endpoint :p256dh p256dh :auth auth}}
-                            {:type :invalid :code "invalid_push"}))
-        "push_unregister" (if (string? (:endpoint frame))
-                            {:type :push-unregister :endpoint (:endpoint frame)}
-                            {:type :invalid :code "invalid_push"})
-        "history_page" {:type :history-page :chat (chat-of frame)
-                        :before-seq (let [n (:before_seq frame)] (when (and (number? n) (pos? n)) (long n)))
-                        :limit (let [n (:limit frame)] (if (number? n) (max 1 (min max-page (long n))) 80))}
-        "message" (let [text (str/trim (str (:text frame)))]
-                    (if (or (str/blank? text) (> (count text) max-text-length))
-                      {:type :invalid :code "bad_message" :client-id client-id}
-                      {:type :message :chat (chat-of frame) :client-id (or client-id (new-id)) :text text}))
-        "voice" (if-let [audio (attached frame :audio max-voice-bytes)]
-                  (merge {:type :voice :chat (chat-of frame) :client-id (or client-id (new-id))
-                          :mime (or (:mime frame) "audio/mp4")
-                          :duration-ms (if (number? (:duration_ms frame)) (long (:duration_ms frame)) 0)
-                          :waveform (vec (take 64 (filter number? (:waveform frame))))}
-                         audio)
-                  {:type :invalid :code "bad_voice" :client-id client-id})
-        "file" (if-let [data (attached frame :data max-file-bytes)]
-                 (merge {:type :file :chat (chat-of frame) :client-id (or client-id (new-id))
-                         :name (let [n (last (str/split (str (:name frame)) #"[/\\]"))]
-                                 (if (str/blank? n) "file" (subs n 0 (min 120 (count n)))))
-                         :mime (or (:mime frame) "application/octet-stream")
-                         :caption (str/trim (str (:caption frame)))}
-                        data)
-                 {:type :invalid :code "bad_file" :client-id client-id})
-        "audio_get" {:type :blob-get :reply "audio" :id (str (:id frame))}
-        "file_get" {:type :blob-get :reply "file_data" :id (str (:id frame))}
-        "reaction" {:type :reaction :message-id (str (:message_id frame))
-                    :emoji (let [e (:emoji frame)] (when (and (string? e) (seq e)) e))}
-        "clarify" (let [response (str (:response frame))
-                        responses (:responses frame)]
-                    {:type :clarify :client-id client-id :clarify-id (str (:clarify_id frame)) :response response
-                     :responses (if (and (sequential? responses) (seq responses) (every? string? responses))
-                                  (vec responses)
-                                  [response])})
-        "stop" {:type :stop :chat (chat-of frame)}
-        "batch" (let [items (:items frame)]
-                  (if (sequential? items)
-                    {:type :batch
-                     :items (mapv #(if (and (map? %) (batch-types (:type %)))
-                                     (command %)
-                                     {:type :invalid :code "bad_batch_item" :client-id (when (map? %) (some-> (:client_id %) str))})
-                                  items)}
-                    {:type :invalid :code "bad_batch"}))
-        (if (ignored-types (:type frame))
-          {:type :ignored}
-          {:type :unsupported :frame-type (:type frame)})))))
+      {:type :invalid :code "bad_json" :frame-ids {}}
+      (assoc
+       (case (:type frame)
+         "hello" {:type :hello :last-seq (if (number? (:last_seq frame)) (long (:last_seq frame)) 0)
+                  :viewport (viewport (:viewport frame)) :foreground (foreground frame)}
+         "presence" {:type :presence :foreground (foreground frame)}
+         "push_register" (let [{:keys [p256dh auth]} frame]
+                           (if-let [endpoint (and (string? p256dh) (string? auth) (push-endpoint (:endpoint frame)))]
+                             {:type :push-register :subscription {:endpoint endpoint :p256dh p256dh :auth auth}}
+                             {:type :invalid :code "invalid_push"}))
+         "push_unregister" (if (string? (:endpoint frame))
+                             {:type :push-unregister :endpoint (:endpoint frame)}
+                             {:type :invalid :code "invalid_push"})
+         "history_page" {:type :history-page :chat (chat-of frame)
+                         :before-seq (let [n (:before_seq frame)] (when (and (number? n) (pos? n)) (long n)))
+                         :limit (let [n (:limit frame)] (if (number? n) (max 1 (min max-page (long n))) 80))}
+         "message" (let [text (str/trim (str (:text frame)))]
+                     (if (or (str/blank? text) (> (count text) max-text-length))
+                       {:type :invalid :code "bad_message"}
+                       {:type :message :chat (chat-of frame) :client-id (or client-id (new-id)) :text text}))
+         "voice" (if-let [audio (attached frame :audio max-voice-bytes)]
+                   (merge {:type :voice :chat (chat-of frame) :client-id (or client-id (new-id))
+                           :mime (or (:mime frame) "audio/mp4")
+                           :duration-ms (if (number? (:duration_ms frame)) (long (:duration_ms frame)) 0)
+                           :waveform (vec (take 64 (filter number? (:waveform frame))))}
+                          audio)
+                   {:type :invalid :code "bad_voice"})
+         "file" (if-let [data (attached frame :data max-file-bytes)]
+                  (merge {:type :file :chat (chat-of frame) :client-id (or client-id (new-id))
+                          :name (let [n (last (str/split (str (:name frame)) #"[/\\]"))]
+                                  (if (str/blank? n) "file" (subs n 0 (min 120 (count n)))))
+                          :mime (or (:mime frame) "application/octet-stream")
+                          :caption (str/trim (str (:caption frame)))}
+                         data)
+                  {:type :invalid :code "bad_file"})
+         "audio_get" {:type :blob-get :reply "audio" :id (str (:id frame))}
+         "file_get" {:type :blob-get :reply "file_data" :id (str (:id frame))}
+         "reaction" {:type :reaction :message-id (str (:message_id frame))
+                     :emoji (let [e (:emoji frame)] (when (and (string? e) (seq e)) e))}
+         "clarify" (let [response (str (:response frame))
+                         responses (:responses frame)]
+                     {:type :clarify :client-id client-id :clarify-id (str (:clarify_id frame)) :response response
+                      :responses (if (and (sequential? responses) (seq responses) (every? string? responses))
+                                   (vec responses)
+                                   [response])})
+         "stop" {:type :stop :chat (chat-of frame)}
+         "batch" (let [items (:items frame)]
+                   (if (sequential? items)
+                     {:type :batch
+                      :items (mapv #(if (and (map? %) (batch-types (:type %)))
+                                      (command %)
+                                      {:type :invalid :code "bad_batch_item" :frame-ids (if (map? %) (frame-ids %) {})})
+                                   items)}
+                     {:type :invalid :code "bad_batch"}))
+         (if (ignored-types (:type frame))
+           {:type :ignored}
+           {:type :unsupported :frame-type (:type frame)}))
+       :frame-ids (frame-ids frame)))))
 
 (defn parse
   "Parse the raw text of an app frame. Return a command map with `:type`.
@@ -299,11 +317,10 @@
     {:type reply :id id :error "not_found"}))
 
 (defn error
-  "Return an `error` frame."
-  ([code] (error code nil))
-  ([code client-id]
-   (cond-> {:type "error" :code code}
-     client-id (assoc :client_id client-id))))
+  "Return an `error` frame with code `code`, carrying the `frame-ids` of the
+  phone frame it answers."
+  ([code] (error code {}))
+  ([code frame-ids] (merge {:type "error" :code code} frame-ids)))
 
 (defn- json-response [status body]
   {:status status :headers {"content-type" "application/json"} :body (render body)})

@@ -826,7 +826,7 @@
         (is (= ["audio/mp4" (seq audio)] [mime bytes]))))
     (testing "a frame naming an upload the bridge does not have is refused, and nothing is stored"
       (send-frame! phone {:type "file" :client_id "f2" :upload_id "nope" :name "x.pdf" :mime "application/pdf"})
-      (is (= {:type "error" :code "upload_missing" :client_id "f2"} (await-frame phone (typed "error"))))
+      (is (= {:type "error" :code "upload_missing" :client_id "f2" :upload_id "nope"} (await-frame phone (typed "error"))))
       (put-upload! "nope" pdf)
       (send-frame! phone {:type "file" :client_id "f2" :upload_id "nope" :name "x.pdf" :mime "application/pdf"})
       (is (= "f2" (:client_id (await-frame phone (typed "ack")))) "once uploaded, the same client id is accepted"))
@@ -968,7 +968,7 @@
         (send-frame! phone {:type "batch" :items [{:type "file" :client_id "f2" :upload_id "gone" :name "x" :mime "text/plain"}
                                                   {:type "hello"}
                                                   {:type "message" :client_id "c2" :text "after"}]})
-        (is (= {:type "error" :code "upload_missing" :client_id "f2"} (await-frame phone (typed "error"))))
+        (is (= {:type "error" :code "upload_missing" :client_id "f2" :upload_id "gone"} (await-frame phone (typed "error"))))
         (is (= "bad_batch_item" (:code (await-frame phone (typed "error")))))
         (is (= "c2" (:client_id (await-frame phone (typed "ack")))))))
     (close! phone)))
@@ -1852,6 +1852,46 @@
     (is (some? (hello! phone 0)))
     (close! phone)))
 
+;; An error that answers a phone frame names it: its client_id, and its own id.
+
+(deftest a-tap-on-an-unknown-card-names-the-card-and-the-tap
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (send-frame! phone {:type "clarify" :client_id "t9" :clarify_id "no-such-card" :response "Red"})
+    (is (= {:type "error" :code "unknown_clarify" :client_id "t9" :clarify_id "no-such-card"}
+           (await-frame phone (typed "error"))))
+    (close! phone)))
+
+(deftest a-frame-naming-a-missing-upload-is-refused-by-its-upload
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (send-frame! phone {:type "voice" :client_id "v9" :upload_id "nope" :mime "audio/mp4"})
+    (is (= {:type "error" :code "upload_missing" :client_id "v9" :upload_id "nope"} (await-frame phone (typed "error"))))
+    (testing "a frame without a client_id gets none back"
+      (send-frame! phone {:type "file" :upload_id "nope" :name "x.pdf"})
+      (is (= {:type "error" :code "upload_missing" :upload_id "nope"} (await-frame phone (typed "error")))))
+    (close! phone)))
+
+(deftest a-broken-file-or-voice-frame-names-its-upload
+  (let [phone (connect!)]
+    (send-frame! phone {:type "file" :client_id "f9" :upload_id "not an id" :name "x.pdf"})
+    (is (= {:type "error" :code "bad_file" :client_id "f9" :upload_id "not an id"} (await-frame phone (typed "error"))))
+    (send-frame! phone {:type "voice" :client_id "v9" :upload_id "not an id"})
+    (is (= {:type "error" :code "bad_voice" :client_id "v9" :upload_id "not an id"} (await-frame phone (typed "error"))))
+    (close! phone)))
+
+(deftest a-frame-for-an-unknown-chat-names-its-upload
+  (let [phone (connect!)]
+    (send-frame! phone {:type "file" :chat "nobody" :client_id "f9" :upload_id "u9" :name "x.pdf"})
+    (is (= {:type "error" :code "unknown_chat" :client_id "f9" :upload_id "u9"} (await-frame phone (typed "error"))))
+    (close! phone)))
+
+(deftest an-unsupported-frame-names-its-client-id
+  (let [phone (connect!)]
+    (send-frame! phone {:type "screen_watch" :client_id "s9"})
+    (is (= {:type "error" :code "unknown_type" :client_id "s9"} (await-frame phone (typed "error"))))
+    (close! phone)))
+
 (deftest expired-t3-token-is-replaced
   (let [phone (connect!)]
     (hello! phone 0)
@@ -2394,6 +2434,26 @@
       (send-frame! phone {:type "push_register" :endpoint "https://push.example.invalid/x" :p256dh "x" :auth "x"})
       (is (= "push_disabled" (:code (await-frame phone (typed "error")))))
       (close! phone))))
+
+(deftest a-refused-push-frame-names-its-endpoint
+  (let [endpoint "https://push.example.invalid/x"]
+    (testing "without push"
+      (let [phone (connect!)]
+        (send-frame! phone {:type "push_register" :client_id "p9" :endpoint endpoint :p256dh "x" :auth "x"})
+        (is (= {:type "error" :code "push_disabled" :client_id "p9" :endpoint endpoint} (await-frame phone (typed "error"))))
+        (send-frame! phone {:type "push_unregister" :endpoint endpoint})
+        (is (= {:type "error" :code "push_disabled" :endpoint endpoint} (await-frame phone (typed "error"))))
+        (send-frame! phone {:type "push_register" :endpoint "http://push.example.invalid/x" :p256dh "x" :auth "x"})
+        (is (= {:type "error" :code "invalid_push" :endpoint "http://push.example.invalid/x"} (await-frame phone (typed "error"))))
+        (close! phone)))
+    (with-push-server []
+      (fn [_]
+        (testing "with push, broken keys"
+          (let [phone (connect!)]
+            (hello! phone 0)
+            (send-frame! phone {:type "push_register" :client_id "p9" :endpoint endpoint :p256dh "x" :auth "x"})
+            (is (= {:type "error" :code "invalid_push" :client_id "p9" :endpoint endpoint} (await-frame phone (typed "error"))))
+            (close! phone)))))))
 
 (deftest a-message-while-no-phone-is-present-is-pushed-once
   (with-push-server []

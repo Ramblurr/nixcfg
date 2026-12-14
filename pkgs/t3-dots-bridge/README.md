@@ -54,6 +54,39 @@ What crosses the bridge:
 Approvals, tool badges, the browser view, sub-dots and web pairing are not
 supported. The app gets an `error` frame for those.
 
+## Errors
+
+An `error` frame answers the phone frame it refuses, and names it with that
+frame's ids, those the frame carried:
+
+```json
+{"type": "error", "code": "unknown_clarify", "client_id": "t-42", "clarify_id": "3f6e2b1c-8d4a-4f0e-9b7a-2c5d1e8f4a90"}
+```
+
+- `client_id`, from any frame that carried one.
+- `clarify_id`, from a `clarify` frame.
+- `upload_id`, from a `file` or `voice` frame.
+- `endpoint`, from a `push_register` or `push_unregister` frame.
+
+The codes:
+
+| Code              | Answers                                         | Ids                                              |
+|-------------------|-------------------------------------------------|--------------------------------------------------|
+| `unknown_clarify` | a tap on a card the bridge does not have        | `client_id`, `clarify_id`                        |
+| `upload_missing`  | a `file` or `voice` naming a missing upload     | `client_id`, `upload_id`                         |
+| `bad_file`        | a `file` with no valid upload or inline data    | `client_id`, `upload_id`                         |
+| `bad_voice`       | a `voice` with no valid upload or inline audio  | `client_id`, `upload_id`                         |
+| `bad_message`     | a `message` with blank or overlong text         | `client_id`                                      |
+| `unknown_chat`    | a frame naming a chat the bridge does not serve | `client_id`; `upload_id` for a `file` or `voice` |
+| `bad_batch_item`  | a batch item of a type a batch may not carry    | the item's ids                                   |
+| `invalid_push`    | a push frame with a bad endpoint or keys        | `client_id`, `endpoint`                          |
+| `push_disabled`   | a push frame while push is off                  | `client_id`, `endpoint`                          |
+| `unknown_type`    | a frame type the bridge does not serve          | `client_id`                                      |
+| `bad_batch`       | a `batch` without an `items` list               | `client_id`                                      |
+| `bad_json`        | text that is not a JSON object                  | none                                             |
+
+An error answering a batch item names that item, not the batch.
+
 ## Configuration
 
 One EDN file:
@@ -223,7 +256,7 @@ The app hands over its endpoint, and takes it back, with:
 The bridge does not answer them. It keeps up to 4 endpoints, replacing one
 registered again and dropping the oldest beyond 4, and forgets an unregistered
 one. An endpoint that is not `https`, or broken keys, get `{"type": "error",
-"code": "invalid_push"}`; an `http` endpoint is taken only on a loopback host,
+"code": "invalid_push", "endpoint": "..."}`; an `http` endpoint is taken only on a loopback host,
 for a local push server. Without `:push` both frames get `push_disabled`.
 
 The app reports whether it is in the foreground as `foreground` in `hello`
@@ -310,7 +343,7 @@ The frames that send an upload:
 ```
 
 The bridge acks them like any message. A frame naming an upload it does not
-have gets `{"type": "error", "code": "upload_missing", "client_id": "..."}` and
+have gets `{"type": "error", "code": "upload_missing", "client_id": "...", "upload_id": "..."}` and
 nothing is stored; upload the file, then send the frame again. The upstream
 frames with the file inline as base64 (`data` for a file, `audio` for a voice
 note) still work, up to 20 MiB for a file and 6 MiB for a voice note.
@@ -326,14 +359,15 @@ What the phone queued while offline it can send as one frame:
 The bridge handles the items in order, each exactly as if it came alone: a
 `client_id` it has acked before gets its old ack again, and each item reaches
 T3 once and in order. Every item is answered by its `client_id`, in order: an
-`ack`, or an `error` for an item the bridge refuses, such as `upload_missing`
+`ack`, or an `error` naming the item (see [Errors](#errors)) for an item the bridge refuses, such as `upload_missing`
 or `bad_batch_item` for a frame a batch may not carry. A refused item does not
 undo or stop the others.
 
 A `clarify` frame, alone or in a batch, may carry a `client_id`; the bridge
 then acks the tap with `{"type": "ack", "client_id", "id": <clarify_id>,
 "chat"}` once it has it, also when the card was answered or closed before, and
-answers an unknown card with `unknown_clarify` and that `client_id`. A tap sent
+answers an unknown card with `unknown_clarify`, that `client_id` and the
+`clarify_id`. A tap sent
 again under that `client_id` gets the same ack and does nothing more, whatever
 became of the card since.
 
