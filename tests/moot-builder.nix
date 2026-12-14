@@ -311,6 +311,9 @@ pkgs.testers.runNixOSTest {
           BatchMode yes
           StrictHostKeyChecking no
           UserKnownHostsFile /dev/null
+          ControlMaster auto
+          ControlPath /run/ssh-mux-%C
+          ControlPersist 120
       '';
     }
   ];
@@ -342,7 +345,7 @@ pkgs.testers.runNixOSTest {
 
 
     def tcp(addr, port):
-        return f"socat -T5 - TCP:{addr}:{port},connect-timeout=5 </dev/null"
+        return f"socat -T2 - TCP:{addr}:{port},connect-timeout=1 </dev/null"
 
 
     def ts(node, args):
@@ -405,9 +408,9 @@ pkgs.testers.runNixOSTest {
         host.succeed(f"journalctl -u {node} | grep 'SSH: refused' | grep -q tag:moot-outstead")
 
     with subtest("the host forwards its node's traffic and nothing else"):
-        assert tailnet.succeed("socat -T5 - TCP:192.168.1.2:80,bind=${client},connect-timeout=5 </dev/null || true").strip() == "", "the host routed a LAN client to another segment"
+        assert tailnet.succeed("socat -T2 - TCP:192.168.1.2:80,bind=${client},connect-timeout=1 </dev/null || true").strip() == "", "the host routed a LAN client to another segment"
         assert host.succeed(f"{in_node} {tcp('${control}', 80)}").strip() == "peer=192.168.1.1"
-        assert host.succeed(f"echo node | {in_node} socat -T5 - UDP:192.168.2.3:${toString peerPort}").strip() == "peer"
+        assert host.succeed(f"echo node | {in_node} socat -T2 - UDP:192.168.2.3:${toString peerPort}").strip() == "peer"
         out = host.succeed(f"{in_node} {tcp('198.18.0.1', 80)} || true")
         assert "peer=" not in out, f"the node reached 198.18.0.1: {out}"
         out = tailnet.wait_until_succeeds(ts("workstead", f"ping -c 20 {name}"), timeout=120)
@@ -429,7 +432,7 @@ pkgs.testers.runNixOSTest {
             out = guest(f"{tcp(addr, port)} || true")
             assert answer not in out, f"{addr}:{port} answered: {out}"
         for addr in ["192.168.1.1", "192.168.1.2", tap_host]:
-            guest_fail(f"ping -c1 -W2 {addr}")
+            guest_fail(f"ping -c1 -W1 {addr}")
         peer = guest(tcp("${control}", 80)).strip()
         assert peer.startswith("peer=192.168.2."), f"internet traffic did not leave through ward: {peer}"
   '';

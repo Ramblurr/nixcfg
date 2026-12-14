@@ -16,6 +16,7 @@ diskoTestLib.makeDiskoTest {
   disko-config = diskConfig;
   extraInstallerConfig = {
     networking.hostId = "8ab491d2";
+    virtualisation.cores = 4;
     virtualisation.memorySize = 2048;
     virtualisation.emptyDiskImages = lib.mkForce [
       8192
@@ -73,6 +74,7 @@ diskoTestLib.makeDiskoTest {
       pkgs.coreutils
     ];
     networking.hostId = "8ab491d2";
+    systemd.settings.Manager.DefaultDeviceTimeoutSec = lib.mkForce 5;
     boot.loader.systemd-boot.enable = lib.mkForce false;
     boot.loader.grub.devices = lib.mkForce [ ];
     boot.zfs.requestEncryptionCredentials = true;

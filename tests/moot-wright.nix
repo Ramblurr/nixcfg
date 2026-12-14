@@ -537,6 +537,9 @@ pkgs.testers.runNixOSTest {
         BatchMode yes
         StrictHostKeyChecking no
         UserKnownHostsFile /dev/null
+        ControlMaster auto
+        ControlPath /run/ssh-mux-%C
+        ControlPersist 120
     '';
   };
 

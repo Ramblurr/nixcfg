@@ -141,7 +141,7 @@ pkgs.testers.runNixOSTest {
           };
           household-swamp.serviceConfig = {
             ExecStartPre = probe;
-            TimeoutStartSec = lib.mkForce "20s";
+            TimeoutStartSec = lib.mkForce "5s";
             LoadCredential = lib.mkForce [
               "op-connect-token:${secrets}/op-connect-token"
               "swamp-api-key:${secrets}/swamp-api-key"

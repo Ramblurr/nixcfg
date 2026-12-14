@@ -69,7 +69,7 @@ pkgs.testers.runNixOSTest {
     services.openssh.enable = true;
     users.users.root.openssh.authorizedKeys.keys = [ sshKeys.snakeOilEd25519PublicKey ];
     virtualisation = {
-      cores = 2;
+      cores = 4;
       memorySize = 3072;
       emptyDiskImages = [ 4096 ];
       # cloud-hypervisor needs KVM inside the test VM.

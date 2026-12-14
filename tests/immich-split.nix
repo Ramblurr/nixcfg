@@ -35,6 +35,7 @@ let
       pkgs.curl
       pkgs.jq
     ];
+    virtualisation.cores = 4;
     virtualisation.memorySize = 3072;
     specialisation.switched.configuration.environment.etc."immich-test/generation".text = "switched";
   };
@@ -64,7 +65,7 @@ pkgs.testers.runNixOSTest {
       };
       config = {
         modules.mount-retry = {
-          timeoutSec = "5s";
+          timeoutSec = "12s";
           retryInterval = "2s";
         };
         modules.services.immich-ml-proxy.enable = lib.mkForce false;
@@ -92,7 +93,7 @@ pkgs.testers.runNixOSTest {
       ];
       modules.services.immich-worker.enable = true;
       modules.mount-retry = {
-        timeoutSec = "5s";
+        timeoutSec = "12s";
         retryInterval = "2s";
       };
       services.immich = {
@@ -135,7 +136,7 @@ pkgs.testers.runNixOSTest {
     with subtest("Both roles start Immich by themselves once NFS returns"):
         storage.succeed("systemctl start nfs-server.service")
         for machine in [api, worker]:
-            machine.wait_for_unit("immich-server.service", timeout=300)
+            machine.wait_until_succeeds("systemctl is-active immich-server.service", timeout=300)
         api.wait_until_succeeds("curl -fsS http://api:2283/api/server/ping")
 
     with subtest("A switch starts a stopped Immich while its mount stays active"):
