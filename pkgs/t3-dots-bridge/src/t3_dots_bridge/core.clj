@@ -194,13 +194,16 @@
       (store/kv-put! store (offer-key run-id) {:void true}))))
 
 (defn- offer!
-  "Keep `replies` for the end of the run the main chat runs now. Throw ex-info when no run is
-  running, or a user message reached it."
+  "Keep `replies` for the end of the run the main chat runs now. Throw ex-info while the bridge
+  is not caught up with T3, when no run is running, or when a user message reached it."
   [{:keys [store t3 config]} replies]
   (store/transaction
    store
    (fn []
-     (let [run-id (or (t3/running-run t3 (thread-of config dots/main-chat))
+     (let [thread-id (thread-of config dots/main-chat)
+           _ (when-not (t3/following? t3 thread-id)
+               (throw (ex-info "The bridge is reconnecting to T3, so it cannot tell which turn is running. Try again in a moment." {})))
+           run-id (or (t3/running-run t3 thread-id)
                       (throw (ex-info "No turn is running, so there is no turn to end with these replies." {})))]
        (when (:void (store/kv store (offer-key run-id)))
          (throw (ex-info (str "Casey wrote to you during this turn, so these replies were not offered: "

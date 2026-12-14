@@ -1414,6 +1414,24 @@
       (is (= [forty] (:replies (await-frame phone (with-replies id))))))
     (close! phone)))
 
+(deftest a-call-while-t3-is-out-of-reach-is-refused
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (let [{:keys [id]} (turn-says! phone ["Ready to deploy."])]
+      (suggest! ["Deploy it"])
+      (swap! state assoc :down? true)
+      (drop-sockets! state)
+      (is (eventually #(:isError (suggest! ["Deploy it"])))
+          "without T3 the bridge cannot tell which turn the call ends")
+      (is (str/includes? (result-text (suggest! ["Show me the diff"])) "reconnecting"))
+      (swap! state assoc :down? false)
+      (is (eventually #(not (:isError (suggest! ["Deploy it"])))) "the bridge takes calls again once caught up")
+      (run-is! state "completed")
+      (is (= ["Deploy it"] (:replies (await-frame phone (with-replies id))))
+          "the refused call changed nothing"))
+    (close! phone)))
+
 (defn- delivery-after
   "The `delivery` of phone message `id` as a phone reconnecting after `last-seq` sees it."
   [id last-seq]

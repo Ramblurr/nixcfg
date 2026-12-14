@@ -419,8 +419,10 @@ call, with its substantive answer after it as the final message.
 
 The bridge keeps the list for the T3 run that is running in the main chat when
 the agent calls the tool, and a later call in the same run replaces it. With no
-run running, the tool refuses the call. When T3 reports that run completed, the
-bridge adds the list to the last agent text message T3 sent for that run and
+run running, the tool refuses the call, and so it does while the bridge
+reconnects to T3 or catches up, when it cannot tell which run is running. When
+T3 reports that run completed, the bridge adds the list to the last agent text
+message T3 sent for that run and
 sends that message again, with the same `id` and `seq`:
 
 ```json

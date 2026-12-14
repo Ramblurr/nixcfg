@@ -570,6 +570,13 @@
   [{:keys [state]} thread-id]
   (latest-run (active-runs (get-in @state [:subs thread-id :model :runs]))))
 
+(defn following?
+  "Return true when the client follows thread `thread-id` live: its socket is up and has caught the
+  thread up with T3. While not, the thread's runs are as the client last saw them."
+  [{:keys [state]} thread-id]
+  (let [{:keys [socket synced]} @state]
+    (boolean (and socket (contains? synced thread-id)))))
+
 (defn running-run
   "Return the id of the run thread `thread-id` runs now and that has started, so its agent works,
   as far as the client has followed the thread, or nil."
