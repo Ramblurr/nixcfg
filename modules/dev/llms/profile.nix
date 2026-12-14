@@ -273,6 +273,7 @@ in
         PLANNOTATOR_DATA_DIR = "$XDG_CONFIG_HOME/plannotator";
         PLANNOTATOR_GLIMPSE = "0";
         PLANNOTATOR_INBOX_TOOL = "0";
+        PLANNOTATOR_INBOX_NOTES = "0";
         PLANNOTATOR_SHARE = "disabled";
         UCP_HOME = "$XDG_STATE_HOME/ucp";
         SPEL_CONFIG = "$XDG_CONFIG_HOME/spel/config.json";
