@@ -62,11 +62,19 @@
       usePlymouth = false;
     };
     zfs.datasets.enable = true;
-    nix.pruneAgedGcroots.enable = true;
-    nix.buildLimits = {
-      enable = true;
-      cpuWeight = 20;
-      memoryHigh = "16G";
+    nix = {
+      gc.keepDays = 14;
+      pruneAgedGcroots = {
+        enable = true;
+        maxAgeDays = 14;
+        dates = "*-*-* 02:30:00";
+        heartbeatInterval = "36h";
+      };
+      buildLimits = {
+        enable = true;
+        cpuWeight = 20;
+        memoryHigh = "16G";
+      };
     };
     microvm-host = {
       enable = true;
@@ -80,8 +88,8 @@
   };
 
   nix.settings = {
-    min-free = lib.mkForce (32 * 1024 * 1024 * 1024);
-    max-free = lib.mkForce (64 * 1024 * 1024 * 1024);
+    min-free = lib.mkForce (16 * 1024 * 1024 * 1024);
+    max-free = lib.mkForce (36 * 1024 * 1024 * 1024);
     extra-substituters = [ "https://cache.nixos-cuda.org" ];
     extra-trusted-public-keys = [
       "cache.nixos-cuda.org:74DUi4Ye579gUqzH4ziL9IyiJBlDpMRn9MBN8oNan9M="
