@@ -296,13 +296,16 @@ frame's `client_id` when it carried one: the bridge serves no scheduled tasks.
 The Activity tab lists the runs of the main chat's thread: one per turn the
 agent took, whoever sent the message that started it. The bridge keeps them,
 their steps and their token counts in its state directory, so the list
-survives restarts. On its first start, also on the state of a bridge from
-before the Activity tab, the bridge reads the thread's history from T3 once,
-in the background: the runs of the last 30 days, at most 500, newest first.
-T3's history pages carry turn items without runs or token counts, so the
-bridge reads T3's whole snapshot of the thread for this. A read that fails is
-tried again a minute later; one cut short by a stop is redone on the next
-start, keeping the runs it stored.
+survives restarts. The bridge takes the thread's history from T3 once: the
+runs of the last 30 days, at most 500, newest first. On a first start, T3's
+whole snapshot of the thread opens the bridge's subscription, and the bridge
+keeps those runs from it. A bridge from before the Activity tab resumes its
+subscription instead, so it reads T3's whole snapshot of the thread once, in
+the background: T3's history pages carry turn items without runs or token
+counts. A read that fails is tried again a minute later; one cut short by a
+stop is redone on the next start, keeping the runs it stored. Every snapshot
+T3 sends later, such as when the bridge fell too far behind, keeps to the same
+30 days and 500 runs.
 
 `{"type": "runs_get", "before": <cursor>, "limit": <n>}` gets a page of runs,
 newest first: `limit` runs, at most 30 and 30 when left out. Leave out
@@ -339,10 +342,13 @@ A run:
   `out` is output, `cached` is cache reads, and `cache_hit` is `cached` over
   all input, as T3 shows it. `subagents` is there when a delegated task or a
   workflow counted its own tokens: their new input plus output, over all the
-  run's subagents. `partial` is true when T3 counted some turn only in part,
-  or when the bridge does not have a delegated task's counts yet: while it
-  runs, and until the bridge has read its thread after it ended, which it does
-  in the background as each task ends. `tokens` is `null` before T3 counts any
+  run's subagents. `partial` is true when T3 counted some turn of the run or
+  of a delegated task only in part, or when the bridge does not have a
+  delegated task's counts yet: while it runs, and until the bridge has read its
+  thread after it ended, which it does in the background as each task ends. A
+  read that fails is tried again after 5 seconds, then after twice as long
+  each time, six reads in all, and again each time the bridge reconnects to
+  T3. `tokens` is `null` before T3 counts any
   turn. The bridge counts no cost.
 - `message_id` is the phone event of the message that started the run, for
   the app's Show in chat, or `null`.
@@ -377,8 +383,11 @@ leaves out.
 
 A subagent group's `tokens` has the shape of a run's for a delegated task,
 which T3 runs in a thread of its own; it is `{"total": n}` for a workflow, as
-the workflow counts it, and `null` for a native subagent, whose tokens T3
-counts only together with its parent's.
+the workflow counts it, and `null` for a native subagent. A native subagent,
+such as one from Claude Code's `Agent` tool, has its group and steps like any
+other, but no tokens of its own: the run's `tokens` count the main agent, and
+Claude may report the subagent's work in a separate `otherUsage` count, which
+the bridge leaves out of every total.
 
 The bridge reads a subagent's thread from T3 when a sheet first shows it, and
 waits up to `:read-timeout-seconds` of the `:t3` config for it. When T3 fails
@@ -434,8 +443,8 @@ earlier read of it.
 
 ### Titles
 
-When a run has ended and the bridge has its message, and the agent's answer
-when it completed, the bridge asks a model for its title and a one-line
+When a run has ended and the bridge has the message that started it, never a
+message sent later in the run, and the agent's answer when it completed, the bridge asks a model for its title and a one-line
 summary with a headless `pi` call, and keeps them with the run:
 
 ```sh
@@ -658,8 +667,10 @@ The server takes requests of up to 1 MiB.
 The server's instructions tell every agent that uses the tools never to start
 native subagents (Claude Code's `Agent` or `Task` tool, Codex workers) and to
 use T3's `delegate_task` instead. A delegate runs in a T3 thread of its own,
-with its own title and token count, so it shows in the phone's Activity
-screen; a native subagent does not.
+with its own title and token count, both of which the phone's Activity screen
+shows. A native subagent's group and steps show there too, but its tokens are
+not split out, and work Claude reports in `otherUsage` is left out of the
+totals; see [Runs](#runs).
 
 ## Rendered HTML
 
