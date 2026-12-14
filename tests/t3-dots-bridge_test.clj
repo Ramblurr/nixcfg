@@ -2430,6 +2430,29 @@
       (is (every? :partial (vals sources))))
     (close! phone)))
 
+(deftest a-top-run-is-partial-while-its-delegate-read-is-pending
+  (let [state (:state *env*)
+        phone (connect!)
+        start (* (dec (quot t3-epoch hour-ms)) hour-ms)
+        window [(- start hour-ms) (+ t3-epoch hour-ms)]]
+    (hello! phone 0)
+    (swap! state update :hold-reads-of conj "child-h")
+    (run-from! state "run-h" start {} {:inputTokens 100 :outputTokens 10}
+               #(do (usage! state "child-h" "cr-h" "turn-h" {:inputTokens 60 :outputTokens 6} (+ start 1000))
+                    (subagent! state "run-h" {:id "sub-h" :origin "app_owned" :childThreadId "child-h"
+                                              :title "Held" :status "completed"})))
+    (await-frame phone (run-update "run-h" #(= "completed" (:status %))))
+    (is (eventually #(seq (:held-reads (t3-state)))) "T3 holds the delegate's read")
+    (let [{:keys [sources top_runs]} (apply usage-of! phone window)]
+      (is (true? (get-in sources [:subagents :partial])))
+      (is (= [["run-h" true]] (mapv (juxt :id (comp :partial :tokens)) top_runs))
+          "the run whose delegate is unread is partial"))
+    (release-reads! state)
+    (is (eventually #(= [["run-h" false 66]]
+                        (mapv (juxt :id (comp :partial :tokens) (comp :subagents :tokens))
+                              (:top_runs (apply usage-of! phone window))))))
+    (close! phone)))
+
 (defn- query-plan
   "Return the lines of SQLite's plan for `sql` in the bridge's database, as `EXPLAIN QUERY PLAN`
   prints them."

@@ -592,15 +592,16 @@
 
 (defn- top-run
   "Return the summary of run `run` as a `usage` reply names it: its tokens are those it spent in the
-  window, its own `entries` and its delegated tasks', instead of its lifetime's."
-  [store run entries]
+  window, its own `entries` and its delegated tasks', instead of its lifetime's, partial too when
+  `unread?`, a delegated task of it is not read yet."
+  [store run entries unread?]
   (let [{subagents true own false} (group-by #(= :subagents (:source %)) entries)
         own (reduce add-usage no-usage own)
         delegated (reduce add-usage no-usage subagents)]
     (assoc (summary store run)
            :tokens (cond-> (shown-tokens own)
                      (pos? (spent delegated)) (assoc :subagents (spent delegated))
-                     (:partial? delegated) (assoc :partial true)))))
+                     (or (:partial? delegated) unread?) (assoc :partial true)))))
 
 (defn usage
   "Return the `usage` reply for the main thread from `from` to `to`, ms since the epoch. Each
@@ -611,7 +612,8 @@
   a turn's counts are, when a delegated task's are not all in yet, or when it starts before the
   bridge's history of the thread."
   [{:keys [store thread]} from to]
-  (let [{:keys [turns delegate-turns runs-started unread-delegate?]} (store/usage-window store thread from to)
+  (let [{:keys [turns delegate-turns runs-started unread-runs]} (store/usage-window store thread from to)
+        unread-delegate? (boolean (seq unread-runs))
         covered (store/kv store (covered-key thread))
         before-history? (or (nil? covered) (< from covered))
         ;; Each entry is a run's turns of an hour, with where they count.
@@ -636,6 +638,6 @@
                           :when (pos? n)]
                       [id es n])
                     (sort-by (fn [[_ es n]] [(- n) (- (or (:ordinal (first es)) 0))]))
-                    (keep (fn [[id es]] (when-let [run (store/run store id)] (top-run store run es))))
+                    (keep (fn [[id es]] (when-let [run (store/run store id)] (top-run store run es (contains? unread-runs id)))))
                     (take top-runs-count)
                     vec)}))

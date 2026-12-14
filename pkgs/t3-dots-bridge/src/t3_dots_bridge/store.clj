@@ -453,9 +453,8 @@
    ;; A delegated task launched before the window's end that is unread may have turns in it: it still
    ;; runs, or it changed during the window. The store keeps the subagents of the main thread only.
    :unread-delegate
-   (str "SELECT 1 AS unread FROM subagents WHERE " unread-delegate-sql " AND json_extract(data, '$.at') < ?
-         AND (json_extract(data, '$.status') NOT IN ('completed', 'failed', 'stopped') OR json_extract(data, '$.updated') >= ?)
-         LIMIT 1")})
+   (str "SELECT DISTINCT run FROM subagents WHERE " unread-delegate-sql " AND json_extract(data, '$.at') < ?
+         AND (json_extract(data, '$.status') NOT IN ('completed', 'failed', 'stopped') OR json_extract(data, '$.updated') >= ?)")})
 
 (defn usage-window
   "Return the usage of thread `thread` from `from` to `to`, in ms since the epoch:
@@ -467,8 +466,8 @@
     that launched the task, without `:origin`;
   - `:runs-started`, a map of hour to how many of its runs started, or were asked for when they
     never started, in that hour;
-  - `:unread-delegate?`, whether a delegated task that may have turns in the window has not been
-    read since it ended.
+  - `:unread-runs`, the set of runs with a delegated task that may have turns in the window and has
+    not been read since it ended.
 
   An hour counts hours since the epoch."
   [{:keys [db lock]} thread from to]
@@ -481,4 +480,4 @@
     {:turns (mapv usage-row turns)
      :delegate-turns (mapv usage-row delegate-turns)
      :runs-started (into {} (map (juxt :hour :runs)) runs-started)
-     :unread-delegate? (boolean (seq unread-delegate))}))
+     :unread-runs (set (map :run unread-delegate))}))
