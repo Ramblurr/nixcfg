@@ -10,6 +10,14 @@ let
   models = import ./models.nix;
   packages = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system};
   agentConfigHome = "${config.modules.users.primaryUser.homeDirectory}/.config";
+  plannotatorEnv = {
+    PLANNOTATOR_DATA_DIR = "${agentConfigHome}/plannotator";
+    PLANNOTATOR_GLIMPSE = "0";
+    PLANNOTATOR_INBOX_CONNECT = "0";
+    PLANNOTATOR_INBOX_NOTES = "0";
+    PLANNOTATOR_INBOX_TOOL = "0";
+    PLANNOTATOR_SHARE = "disabled";
+  };
   antigravityHooks = (pkgs.formats.json { }).generate "antigravity-hooks.json" cfg.antigravity.hooks;
   antigravityMcpServers =
     (pkgs.formats.json { }).generate "antigravity-mcp-servers.json"
@@ -266,15 +274,25 @@ in
       # restarts T3, and the agents it starts never run without the opt-out.
       systemd.user.sessionVariables.DISABLE_TELEMETRY = "1";
       systemd.user.services.t3code.Service.Environment = [ "DISABLE_TELEMETRY=1" ];
-      home.sessionVariables = {
+      systemd.user.services.plannotator-inbox = {
+        Unit = {
+          Description = "Plannotator Inbox";
+          After = [ "network.target" ];
+        };
+        Service = {
+          ExecStart = "${lib.getExe' packages.plannotator "plannotator"} inbox --no-open";
+          Environment = lib.mapAttrsToList (name: value: "${name}=${value}") plannotatorEnv ++ [
+            "PATH=/run/wrappers/bin:/etc/profiles/per-user/${config.modules.users.primaryUser.username}/bin:/run/current-system/sw/bin"
+          ];
+          Restart = "on-failure";
+          RestartSec = 5;
+        };
+        Install.WantedBy = [ "default.target" ];
+      };
+      home.sessionVariables = plannotatorEnv // {
         DISABLE_TELEMETRY = "1";
         HINDSIGHT_CONFIG_DIR = "$XDG_CONFIG_HOME/hindsight";
         PI_CODING_AGENT_DIR = "$XDG_CONFIG_HOME/pi/agent";
-        PLANNOTATOR_DATA_DIR = "$XDG_CONFIG_HOME/plannotator";
-        PLANNOTATOR_GLIMPSE = "0";
-        PLANNOTATOR_INBOX_TOOL = "0";
-        PLANNOTATOR_INBOX_NOTES = "0";
-        PLANNOTATOR_SHARE = "disabled";
         UCP_HOME = "$XDG_STATE_HOME/ucp";
         SPEL_CONFIG = "$XDG_CONFIG_HOME/spel/config.json";
         SPEL_PROFILE = "$XDG_STATE_HOME/spel/profile";
