@@ -167,6 +167,9 @@ t3-dots-bridge /path/to/config.edn
 The config path may also come from `T3_DOTS_BRIDGE_CONFIG`. Without either, the
 bridge reads `$XDG_CONFIG_HOME/t3-dots-bridge/config.edn`, and so does `pair`.
 
+`t3-dots-bridge mcp --port <agent-mcp port>` serves the agent tools over
+stdio instead; see [Agent tools](#agent-tools).
+
 ## Pair a phone
 
 The app pairs with one string that holds the gateway URL and the phone token:
@@ -373,9 +376,32 @@ became of the card since.
 
 ## Agent tools
 
-Register the agent MCP server in T3 as a Streamable HTTP server at
-`http://127.0.0.1:<agent-mcp port>/mcp`, with no authentication. It listens on
-loopback only and refuses browser requests. Tools:
+The tools act only for the agent of the main chat's thread. Register them
+in the agent's harness, or in T3, as a stdio MCP server:
+
+```sh
+t3-dots-bridge mcp --port <agent-mcp port>
+```
+
+It forwards each request to the bridge's Streamable HTTP server at
+`http://127.0.0.1:<agent-mcp port>/mcp` and names the calling T3 thread in a
+`t3-thread-id` header. It takes the thread from `T3CODE_THREAD_ID`, which T3
+sets for every agent it runs. Claude Code and pi-mcp-adapter pass it on to the
+stdio servers they start. Codex runs one process for many threads, so T3 sets
+it per thread on the stdio servers in Codex's own `config.toml`; register the
+server there for Codex, since one registered in T3's settings gets no thread
+in Codex. A Claude Code subagent runs inside its thread's agent, so it counts
+as that thread. A thread T3 starts for a delegated task is a thread of its own.
+
+The bridge refuses a tool call from any other thread with a tool error:
+"These phone tools belong to the main conversation; this thread cannot use
+them." It refuses a call that names no thread too, such as one from an agent
+outside T3 or one registered straight at the HTTP URL. Listing the tools works
+for every caller. The header is not a credential: the HTTP server listens on
+loopback only, with no authentication, and refuses browser requests, so any
+local process can still reach it.
+
+Tools:
 
 - `send_file {path, caption?}`: send a file from the bridge's machine to the
   phone. An audio file arrives as a voice note.

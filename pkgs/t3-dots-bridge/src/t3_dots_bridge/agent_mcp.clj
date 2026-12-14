@@ -162,7 +162,7 @@
                           {:jsonrpc "2.0" :method "notifications/initialized"}))
     session))
 
-(defn- dispatch [request session message]
+(defn- dispatch [request session message refusal]
   (http/as-channel
    request
    {:on-open
@@ -174,26 +174,45 @@
                                             (json/generate-string outbound {:key-fn protocol/encode-key})
                                             "\n\n")
                                        false))
-            pending (if (#{"initialize" "ping" "tools/list" "tools/call"} (:method message))
+            pending (cond
+                      refusal
+                      (p/resolved (send-message {:jsonrpc "2.0" :id (:id message) :result (tool-error refusal)}))
+                      (#{"initialize" "ping" "tools/list" "tools/call"} (:method message))
                       (rpc/handle-message {:session session :send-message send-message} message)
-                      (p/resolved (send-message (rpc/method-not-found-response (:id message)))))]
+                      :else (p/resolved (send-message (rpc/method-not-found-response (:id message)))))]
         (p/handle pending (fn [_ _] (http/close channel)))))}))
 
 (defn- text-response [status body]
   {:status status :headers {"content-type" "text/plain; charset=utf-8"} :body body})
 
-(defn- post-message [request tools]
+(def thread-header
+  "The request header that names the calling agent's T3 thread. `t3-dots-bridge mcp` sets it."
+  "t3-thread-id")
+
+(defn- refusal
+  "Why a call from the thread `caller` names may not use the tools, or nil when it is the main thread."
+  [main-thread caller]
+  (cond
+    (str/blank? caller)
+    (str "These phone tools belong to the main conversation, and this caller did not say which T3 thread it is. "
+         "Reach them through `t3-dots-bridge mcp`, which does.")
+    (not= main-thread caller)
+    "These phone tools belong to the main conversation; this thread cannot use them."))
+
+(defn- post-message [request tools main-thread]
   (let [message (try (json/parse-string (slurp (:body request)) protocol/decode-key)
                      (catch Exception _ ::invalid))
         version (get-in request [:headers "mcp-protocol-version"])]
     (cond
       (or (= ::invalid message) (not (map? message)) (not= "2.0" (:jsonrpc message)) (not (string? (:method message))))
       (text-response 400 "Expected one JSON-RPC request or notification")
-      (= "initialize" (:method message)) (dispatch request (request-session tools nil) message)
+      (= "initialize" (:method message)) (dispatch request (request-session tools nil) message nil)
       (not (some #{version} protocol-versions))
       (text-response 400 (str "MCP-Protocol-Version must be one of " (str/join ", " protocol-versions)))
       (not (contains? message :id)) (text-response 202 "")
-      :else (dispatch request (request-session tools version) message))))
+      :else (dispatch request (request-session tools version) message
+                      (when (= "tools/call" (:method message))
+                        (refusal main-thread (get-in request [:headers thread-header])))))))
 
 (defn handler
   "Return a Ring handler serving the tools `(tools)` returns at `/mcp` on
@@ -201,8 +220,10 @@
   can follow the phone.
 
   Requests from browsers (with an `Origin` header) and with a foreign `Host`
-  are refused, so a web page cannot reach the tools."
-  [tools port]
+  are refused, so a web page cannot reach the tools. A tool call whose
+  [[thread-header]] does not name `main-thread` gets a tool error, so only the
+  main thread's agent reaches the phone."
+  [tools port main-thread]
   (let [hosts #{(str "127.0.0.1:" port) (str "localhost:" port)}]
     (fn [{:keys [uri request-method headers] :as request}]
       (cond
@@ -210,10 +231,11 @@
         (get headers "origin") (text-response 403 "Forbidden Origin")
         (not= "/mcp" uri) (text-response 404 "Not found")
         (not= :post request-method) (assoc-in (text-response 405 "Use POST") [:headers "allow"] "POST")
-        :else (post-message request (tools))))))
+        :else (post-message request (tools) main-thread)))))
 
 (defn start!
-  "Serve the agent tools on 127.0.0.1:`port`. Return a stop function."
-  [port callbacks]
-  (http/run-server (handler #(tools callbacks) port)
+  "Serve the agent tools on 127.0.0.1:`port` to the agent of the T3 thread
+  `main-thread`. Return a stop function."
+  [port main-thread callbacks]
+  (http/run-server (handler #(tools callbacks) port main-thread)
                    {:ip "127.0.0.1" :port port :max-body max-request-bytes}))

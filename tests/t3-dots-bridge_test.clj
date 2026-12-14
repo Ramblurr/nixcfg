@@ -643,17 +643,25 @@
 (defn- typed [type] #(= type (:type %)))
 (defn- message-with [text] #(and (= "message" (:type %)) (= text (:text %))))
 
-(defn- agent-mcp
-  "Make the JSON-RPC request `method` with `params` to the agent MCP server. Return its result, or nil."
-  [method params]
+(defn- agent-mcp-as
+  "Make the JSON-RPC request `method` with `params` to the agent MCP server as
+  the agent of the T3 thread `caller`, nil for a request that names none.
+  Return its result, or nil."
+  [caller method params]
   (let [response (http-client/post (str "http://127.0.0.1:" (:agent-port *env*) "/mcp")
-                                   {:headers {"content-type" "application/json"
-                                              "accept" "application/json, text/event-stream"
-                                              "mcp-protocol-version" "2025-06-18"}
+                                   {:headers (cond-> {"content-type" "application/json"
+                                                      "accept" "application/json, text/event-stream"
+                                                      "mcp-protocol-version" "2025-06-18"}
+                                               caller (assoc "t3-thread-id" caller))
                                     :throw false
                                     :body (json/generate-string {:jsonrpc "2.0" :id 1 :method method :params params})})
         data (some #(when (str/starts-with? % "data: ") (subs % 6)) (str/split-lines (str (:body response))))]
     (:result (json/parse-string data true))))
+
+(defn- agent-mcp
+  "Make the JSON-RPC request `method` with `params` as the main thread's agent."
+  [method params]
+  (agent-mcp-as thread-id method params))
 
 (defn- agent-mcp-call [tool args]
   (agent-mcp "tools/call" {:name tool :arguments args}))
@@ -2067,6 +2075,82 @@
     (is (= ["Makefile" "application/octet-stream"]
            ((juxt :name :mime) (await-frame phone #(= "file" (:kind %))))))
     (close! phone)))
+
+(def ^:private other-thread "Another T3 thread on the same account, such as a delegated subagent's."
+  "mcp:other-thread")
+
+(deftest only-the-main-threads-agent-reaches-the-phone
+  (let [phone (connect!)
+        file (str (fs/path (:dir *env*) "notes.txt"))
+        send-as #(agent-mcp-as % "tools/call" {:name "send_file" :arguments {:path file :caption %2}})]
+    (hello! phone 0)
+    (spit file "notes")
+    (let [result (send-as other-thread "from another thread")]
+      (is (:isError result))
+      (is (= "These phone tools belong to the main conversation; this thread cannot use them."
+             (result-text result))))
+    (let [result (send-as nil "from no thread")]
+      (is (:isError result))
+      (is (str/includes? (result-text result) "did not say which T3 thread it is")))
+    (is (seq (:tools (agent-mcp-as other-thread "tools/list" {})))
+        "another thread still lists the tools, so it learns why a call fails")
+    (is (not (:isError (send-as thread-id "from the main thread"))))
+    (is (= "from the main thread" (:text (await-frame phone #(= "file" (:kind %)))))
+        "the refused calls sent the phone nothing")
+    (close! phone)))
+
+(defn- stdio-session
+  "Run `t3-dots-bridge mcp` for the agent MCP server with `T3CODE_THREAD_ID` set
+  to `caller`, or unset when nil, send it `messages`, close its stdin, and
+  return the replies it wrote."
+  [caller messages]
+  (let [proc (process/process [(System/getenv "T3_DOTS_BRIDGE_BIN") "mcp" "--port" (str (:agent-port *env*))]
+                              {:env (cond-> {"PATH" (System/getenv "PATH")
+                                             "LD_LIBRARY_PATH" (str (System/getenv "LD_LIBRARY_PATH"))
+                                             "HOME" (str (fs/path (:dir *env*) "home"))}
+                                      caller (assoc "T3CODE_THREAD_ID" caller))
+                               :in (str/join (map #(str (json/generate-string %) "\n") messages))
+                               :out :string :err :inherit})]
+    (mapv #(json/parse-string % true) (str/split-lines (:out @proc)))))
+
+(def ^:private stdio-handshake
+  [{:jsonrpc "2.0" :id 1 :method "initialize"
+    :params {:protocolVersion "2025-06-18" :capabilities {} :clientInfo {:name "test" :version "1"}}}
+   {:jsonrpc "2.0" :method "notifications/initialized"}])
+
+(deftest the-stdio-server-names-the-agents-thread
+  (let [phone (connect!)
+        file (str (fs/path (:dir *env*) "notes.txt"))
+        call (fn [caller caption]
+               (let [replies (stdio-session caller (conj stdio-handshake
+                                                         {:jsonrpc "2.0" :id 2 :method "tools/call"
+                                                          :params {:name "send_file"
+                                                                   :arguments {:path file :caption caption}}}))]
+                 (is (= [1 2] (map :id replies)) "one reply to each request, none to the notification")
+                 (is (= "t3-dots-bridge" (get-in (first replies) [:result :serverInfo :name])))
+                 (:result (second replies))))]
+    (hello! phone 0)
+    (spit file "notes")
+    (is (= "These phone tools belong to the main conversation; this thread cannot use them."
+           (result-text (call other-thread "from another thread"))))
+    (is (str/includes? (result-text (call nil "from no thread")) "did not say which T3 thread it is"))
+    (is (not (:isError (call thread-id "from the main thread"))))
+    (is (= "from the main thread" (:text (await-frame phone #(= "file" (:kind %))))))
+    (close! phone)))
+
+(deftest the-stdio-server-answers-a-request-the-bridge-cannot-take
+  (let [down (free-port)
+        proc (process/process [(System/getenv "T3_DOTS_BRIDGE_BIN") "mcp" "--port" (str down)]
+                              {:env {"PATH" (System/getenv "PATH")
+                                     "LD_LIBRARY_PATH" (str (System/getenv "LD_LIBRARY_PATH"))
+                                     "HOME" (str (fs/path (:dir *env*) "home"))
+                                     "T3CODE_THREAD_ID" thread-id}
+                               :in (str (json/generate-string (first stdio-handshake)) "\nnot json\n")
+                               :out :string :err :inherit})
+        [unreachable unparsed] (mapv #(json/parse-string % true) (str/split-lines (:out @proc)))]
+    (is (= 1 (:id unreachable)))
+    (is (str/includes? (get-in unreachable [:error :message]) "not reachable"))
+    (is (= -32700 (get-in unparsed [:error :code])))))
 
 (deftest agent-reacts-to-the-phone-not-to-the-desk
   (let [phone (connect!)]

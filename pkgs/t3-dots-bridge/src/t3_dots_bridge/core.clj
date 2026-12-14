@@ -20,6 +20,7 @@
             [t3-dots-bridge.agent-mcp :as agent-mcp]
             [t3-dots-bridge.dots :as dots]
             [t3-dots-bridge.html :as html]
+            [t3-dots-bridge.mcp-stdio :as mcp-stdio]
             [t3-dots-bridge.push :as push]
             [t3-dots-bridge.qr :as qr]
             [t3-dots-bridge.store :as store]
@@ -962,7 +963,7 @@
                            (some-> (:pusher bridge) push/stop!)
                            (store/close! store)
                            (throw e)))
-         stop-agent (agent-mcp/start! (get-in config [:agent-mcp :port])
+         stop-agent (agent-mcp/start! (get-in config [:agent-mcp :port]) (thread-of config "owner")
                                       {:send-file #(agent-send-file! bridge %)
                                        :render-html #(agent-render-html! bridge %)
                                        :react #(agent-react! bridge %)
@@ -1013,10 +1014,11 @@
 (defn -main
   "Run the bridge with the config file named by the first argument, `T3_DOTS_BRIDGE_CONFIG`, or
   [[default-config-path]]. With `pair` first, print the phone's pairing string and QR code instead;
-  see [[pair]]."
+  see [[pair]]. With `mcp` first, serve the agent tools over stdio; see [[mcp-stdio/-main]]."
   [& args]
-  (if (= "pair" (first args))
-    (pair-main (rest args))
+  (case (first args)
+    "pair" (pair-main (rest args))
+    "mcp" (mcp-stdio/-main (rest args))
     (let [path (or (first args) (System/getenv "T3_DOTS_BRIDGE_CONFIG") (default-config-path))
           bridge (start! (read-config path))]
       (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable #(stop! bridge)))
