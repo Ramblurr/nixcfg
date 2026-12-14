@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:ramblurr/nixpkgs/channel/personal-unstable";
     nixpkgs-mine.url = "git+https://github.com/ramblurr/nixpkgs?shallow=1&ref=channel/personal-master";
-    clojure-nix-locker.url = "github:bevuta/clojure-nix-locker";
+    clojure-nix-locker.url = "github:Ramblurr/clojure-nix-locker/outskirtslabs";
     clojure-nix-locker.inputs.nixpkgs.follows = "nixpkgs";
   };
 

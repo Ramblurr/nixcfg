@@ -133,15 +133,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1767628431,
-        "narHash": "sha256-9JHKdlgDspXbBTE9b+bYYBMfXzBwHMUymY9DUHIvZrQ=",
-        "owner": "bevuta",
+        "lastModified": 1796406547,
+        "narHash": "sha256-GXSiVaYrjF7nhOSdtsaCACi4ddmoEsTf22boIOie3Bw=",
+        "owner": "Ramblurr",
         "repo": "clojure-nix-locker",
-        "rev": "d706ad2804bf8237a61171757b44783042bc9fee",
+        "rev": "a5b46b0221c8c4d8db6989fb4847410feef56b4d",
         "type": "github"
       },
       "original": {
-        "owner": "bevuta",
+        "owner": "Ramblurr",
+        "ref": "outskirtslabs",
         "repo": "clojure-nix-locker",
         "type": "github"
       }
