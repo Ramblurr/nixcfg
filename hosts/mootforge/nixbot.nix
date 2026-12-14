@@ -58,6 +58,43 @@ let
 
     XDG_CONFIG_HOME="$attic_config_home" ${lib.getExe pkgs.attic-client} push --jobs 4 ${lib.escapeShellArg atticCache} "$out_link"
   '';
+
+  nixbotEvalCachePrune = pkgs.writeShellApplication {
+    name = "nixbot-eval-cache-prune";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.findutils
+      pkgs.procps
+    ];
+    text = ''
+      cache_root="/var/lib/nixbot/cache/eval"
+      max_bytes=$((2 * 1024 * 1024 * 1024))
+      idle_days=30
+
+      if [ ! -d "$cache_root" ]; then
+        exit 0
+      fi
+
+      if pgrep -u nixbot -x nix-eval-jobs >/dev/null 2>&1 || pgrep -u nixbot -x bwrap >/dev/null 2>&1; then
+        echo "nixbot eval is active; skipping eval cache prune"
+        exit 0
+      fi
+
+      for dir in "$cache_root"/*; do
+        [ -d "$dir" ] || continue
+        if [ -z "$(find "$dir" -type f -mtime "-$idle_days" -print -quit)" ]; then
+          echo "pruning idle eval cache $dir (>''${idle_days}d)"
+          rm -rf -- "$dir"
+        fi
+      done
+
+      total_bytes=$(du -sB1 "$cache_root" | cut -f1)
+      if [ "$total_bytes" -gt "$max_bytes" ]; then
+        echo "eval cache size ''${total_bytes}B exceeds ''${max_bytes}B; clearing $cache_root"
+        find "$cache_root" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+      fi
+    '';
+  };
 in
 {
   # Keep persistent state ownership stable when impermanent root rebuilds accounts.
@@ -283,6 +320,27 @@ in
             -f /var/lib/nixbot/.ssh/id_ed25519 -N "" -C "nixbot@${config.networking.hostName}"
         fi
       '';
+    };
+  };
+
+  systemd.services.nixbot-eval-cache-prune = {
+    description = "Prune oversized or idle Nixbot eval caches";
+    unitConfig.ConditionPathExists = "/var/lib/nixbot/cache/eval";
+    serviceConfig = {
+      Type = "oneshot";
+      User = "nixbot";
+      Group = "nixbot";
+      ExecStart = lib.getExe nixbotEvalCachePrune;
+    };
+  };
+
+  systemd.timers.nixbot-eval-cache-prune = {
+    description = "Prune oversized or idle Nixbot eval caches";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "*-*-* 04:30:00";
+      RandomizedDelaySec = "15m";
+      Persistent = true;
     };
   };
 }
