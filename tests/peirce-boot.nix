@@ -83,6 +83,10 @@ diskoTestLib.makeDiskoTest {
   postDisko = ''
     installer_machine = machine
     machine.succeed("cmp -n 65 /dev/disk/by-partlabel/peirce-cryptkey-crucial /dev/disk/by-partlabel/peirce-cryptkey-samsung")
+    _orig_disks = disks
+
+    def disks(oldmachine, num_disks):
+        return _orig_disks(oldmachine, num_disks) + ["-smp", "4"]
   '';
   extraTestScript = ''
     import subprocess
@@ -109,23 +113,26 @@ diskoTestLib.makeDiskoTest {
         machine.succeed("sync")
         machine.shutdown()
 
+    survivor_machines = []
     for index, survivor in enumerate(["crucial", "samsung"]):
+        overlay = installer_machine.state_dir / f"survivor-{survivor}.qcow2"
+        subprocess.run([
+            "${pkgs.qemu_test}/bin/qemu-img", "create", "-f", "qcow2",
+            "-F", "qcow2", "-b", str(installer_machine.state_dir / f"empty{index}.qcow2"),
+            str(overlay),
+        ], check=True)
+
+        def disks(oldmachine, num_disks, overlay=overlay):
+            return ["-drive", f"file={overlay},id=survivor,if=none,format=qcow2",
+                    "-device", "virtio-blk-pci,drive=survivor",
+                    "-smp", "4"]
+
+        survivor_machine = create_test_machine(oldmachine=installer_machine, name=f"only_{survivor}")
+        survivor_machine.start()
+        survivor_machines.append((survivor, survivor_machine))
+
+    for survivor, machine in survivor_machines:
         with subtest(f"unattended EFI boot with only {survivor}"):
-            # Each degraded boot gets an overlay on the same clean baseline.
-            # The missing SSD (including its EFI and key partitions) is not attached.
-            overlay = installer_machine.state_dir / f"survivor-{survivor}.qcow2"
-            subprocess.run([
-                "${pkgs.qemu_test}/bin/qemu-img", "create", "-f", "qcow2",
-                "-F", "qcow2", "-b", str(installer_machine.state_dir / f"empty{index}.qcow2"),
-                str(overlay),
-            ], check=True)
-
-            def disks(oldmachine, num_disks):
-                return ["-drive", f"file={overlay},id=survivor,if=none,format=qcow2",
-                        "-device", "virtio-blk-pci,drive=survivor"]
-
-            machine = create_test_machine(oldmachine=installer_machine, name=f"only_{survivor}")
-            machine.start()
             machine.wait_for_unit("multi-user.target", timeout=240)
             machine.succeed("test $(zpool list -H -o health rpool) = DEGRADED")
             machine.succeed("test $(zfs get -H -o value keystatus rpool/encrypted) = available")
