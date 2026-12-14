@@ -147,14 +147,22 @@
 
 (defn- run-is!
   "Set the live run's `status`. When it ends, a Stop is done, and T3 requeues the steers the agent
-  dropped. A failed run holds the queue; then T3 runs the queued turns it does not hold."
-  [state status]
-  (run-event! state "run.updated" "run-live" "msg-live" status)
-  (when (#{"completed" "interrupted" "failed" "cancelled"} status)
-    (let [[{:keys [dropped-steers]}] (swap-vals! state assoc :dropped-steers [] :stopping? false)]
-      (run! #(queue-turn! state %) dropped-steers))
-    (when (= "failed" status) (hold-queue! state))
-    (run-queue! state)))
+  dropped, holds the queue when `hold?`, then runs the queued turns it does not hold."
+  ([state status] (run-is! state status false))
+  ([state status hold?]
+   (run-event! state "run.updated" "run-live" "msg-live" status)
+   (when (#{"completed" "interrupted" "failed" "cancelled"} status)
+     (let [[{:keys [dropped-steers]}] (swap-vals! state assoc :dropped-steers [] :stopping? false)]
+       (run! #(queue-turn! state %) dropped-steers))
+     (when hold? (hold-queue! state))
+     (run-queue! state))))
+
+(defn- run-fails!
+  "Fail the live run with a root provider failure of `failure-class`, such as `provider_error`, or
+  with none when nil. T3 holds the queue only after a classified failure other than
+  `validation_error` (Orchestrator.ts:2817)."
+  [state failure-class]
+  (run-is! state "failed" (and (some? failure-class) (not= "validation_error" failure-class))))
 
 (defn- archive-in-t3!
   "Archive the thread at the desk, in T3's own UI."
@@ -266,13 +274,13 @@
 (defn- live-run-status [state] (run-status state "run-live"))
 
 (defn- interrupt!
-  "Interrupt run `run-id` and hold the runs queued so far, as T3 does for `thread.stop` and for
-  `run.interrupt` with `holdQueue`, the bridge's Stop. Once Stop reaches the live run, T3 queues
-  what comes next."
-  [state run-id]
+  "Interrupt run `run-id`, and hold the runs queued so far when `hold?`, as T3 does for
+  `thread.stop` and for `run.interrupt` with `holdQueue` true (Orchestrator.ts:15095). Once Stop
+  reaches the live run, T3 queues what comes next."
+  [state run-id hold?]
   (swap! state #(cond-> (update % :interrupted conj run-id)
                   (= "run-live" run-id) (assoc :stopping? true)))
-  (hold-queue! state))
+  (when hold? (hold-queue! state)))
 
 (defn- delivery
   "Return how T3 takes a message sent with deliveryIntent `auto`, the only way the bridge sends: it
@@ -326,14 +334,15 @@
       ;; T3 stops the run with the highest ordinal of those preparing, starting or running when
       ;; the stop arrives (Orchestrator.ts:15726).
       "thread.stop"
-      (some->> (:runs (projection (:events @state)))
-               (filter (comp #{"preparing" "starting" "running"} :status))
-               seq (apply max-key :ordinal) :id (interrupt! state))
+      (when-let [run-id (some->> (:runs (projection (:events @state)))
+                                 (filter (comp #{"preparing" "starting" "running"} :status))
+                                 seq (apply max-key :ordinal) :id)]
+        (interrupt! state run-id true))
 
       ;; T3 interrupts the run named, and refuses one that has ended (Orchestrator.ts:15375).
       "run.interrupt"
       (if (active-statuses (run-status state runId))
-        (interrupt! state runId)
+        (interrupt! state runId (true? (:holdQueue command)))
         (throw (ex-info (str "Run " runId " is not interruptible.") {})))
 
       "thread.unarchive"
@@ -1614,11 +1623,15 @@
 (def ^:private held-after-stop
   "[bridge] T3 is holding the queued messages. Sending a new message normally releases them.")
 
-(defn- notices [text]
+(defn- notices
+  "Count the messages in the phone's history whose text matches `pred`."
+  [pred]
   (let [phone (connect!)
         texts (map :text (:history (hello! phone 0)))]
     (close! phone)
-    (count (filter #{text} texts))))
+    (count (filter pred texts))))
+
+(defn- held-notice? [text] (str/includes? (str text) "T3 is holding"))
 
 (deftest a-run-that-fails-holds-the-queue-until-the-phone-sends-again
   (let [state (:state *env*)
@@ -1629,13 +1642,39 @@
           {other :id} (send-while-run-is! phone "starting" "and this")]
       (is (= {:type "delivered" :id other} (await-frame phone (receipt-of other))) "T3 queued both")
       (run-is! state "running")
-      (run-is! state "failed")
+      (run-fails! state "provider_error")
       (is (some? (await-frame phone (message-with held-after-failure))))
       (is (not-any? receipt? (drain phone 500)) "the agent has neither")
-      (is (= 1 (notices held-after-failure)) "the phone is told once for the whole queue")
+      (is (= 1 (notices #{held-after-failure})) "the phone is told once for the whole queue")
       (send-frame! phone {:type "message" :client_id "c-go" :text "go on"})
       (is (= {:type "read" :id other} (await-frame phone (receipt-of other))) "read once its turn starts")
       (is (= ["go on" "when you can" "and this"] (:sends (t3-state))) "they follow the message that released them"))
+    (close! phone)))
+
+(deftest a-run-that-fails-validation-does-not-hold-the-queue
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (let [{:keys [id]} (send-while-run-is! phone "starting" "when you can")]
+      (is (= {:type "delivered" :id id} (await-frame phone receipt?)) "T3 queued it")
+      (run-is! state "running")
+      (run-fails! state "validation_error")
+      (is (= {:type "read" :id id} (await-frame phone (receipt-of id))) "T3 runs it next")
+      (is (= ["when you can"] (:sends (t3-state))))
+      (is (zero? (notices held-notice?)) "the phone hears of no hold"))
+    (close! phone)))
+
+(deftest a-stop-from-the-phone-keeps-the-queued-messages-from-the-agent
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (let [{:keys [id]} (send-while-run-is! phone "starting" "when you can")]
+      (is (= {:type "delivered" :id id} (await-frame phone receipt?)) "T3 queued it")
+      (run-is! state "running")
+      (send-frame! phone {:type "stop" :chat "owner"})
+      (is (eventually #(= ["run-live"] (:interrupted (t3-state)))))
+      (run-is! state "interrupted")
+      (is (= [] (:sends (t3-state))) "T3 holds it rather than run it"))
     (close! phone)))
 
 (deftest messages-queued-before-a-stop-wait-until-the-phone-sends-again
@@ -1652,7 +1691,7 @@
       (is (not-any? receipt? (drain phone 500)) "the agent does not have it")
       (close! phone)
       (restart-bridge!)
-      (is (= 1 (notices held-after-stop)) "a restart does not tell it again")
+      (is (= 1 (notices #{held-after-stop})) "a restart does not tell it again")
       (let [phone (connect!)]
         (hello! phone 0)
         (send-frame! phone {:type "message" :client_id "c-go" :text "go on"})
