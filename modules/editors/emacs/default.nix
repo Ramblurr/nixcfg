@@ -71,7 +71,6 @@ in
           symbola
           ## Some emacs package dependencies
           ffmpegthumbnailer
-          copilot-language-server
           mediainfo
           git
           zoxide

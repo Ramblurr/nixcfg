@@ -47,7 +47,6 @@
     read-process-output-max (* 1024 1024)
     lsp-enable-file-watchers t
     lsp-inline-completion-idle-delay 1
-    lsp-copilot-enabled t
     ;; lsp-restart 'auto-restart
     ;; lsp-headerline-breadcrumb-enable t              ; Breadcrumb trail
     ;; lsp-headerline-breadcrumb-segments '(symbols)   ; namespace & symbols, no file path
@@ -94,14 +93,6 @@
     (let ((clojure-lsp-dev (expand-file-name "/etc/profiles/per-user/ramblurr/bin/clojure-lsp")))
       (when (file-exists-p clojure-lsp-dev)
         (setq  lsp-clojure-custom-server-command `("bash" "-c" ,clojure-lsp-dev))))))
-
-(after! lsp-copilot
-  (puthash "didChangeStatus/v2" #'ignore
-    (lsp--client-notification-handlers
-      (gethash 'copilot-ls lsp-clients)))
-  (puthash "copilot/customInstruction/didChange" #'ignore
-    (lsp--client-notification-handlers
-      (gethash 'copilot-ls lsp-clients))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Java
