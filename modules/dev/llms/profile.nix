@@ -255,6 +255,7 @@ in
       default = [ ];
       description = "Additional Pi model records for routes supported by the configured proxy.";
     };
+    plannotatorInbox.enable = lib.mkEnableOption "the Plannotator Inbox user service";
     codexSessionHookUsers = lib.mkOption {
       type = lib.types.nullOr (lib.types.listOf lib.types.str);
       default = null;
@@ -274,7 +275,7 @@ in
       # restarts T3, and the agents it starts never run without the opt-out.
       systemd.user.sessionVariables.DISABLE_TELEMETRY = "1";
       systemd.user.services.t3code.Service.Environment = [ "DISABLE_TELEMETRY=1" ];
-      systemd.user.services.plannotator-inbox = {
+      systemd.user.services.plannotator-inbox = lib.mkIf cfg.profile.plannotatorInbox.enable {
         Unit = {
           Description = "Plannotator Inbox";
           After = [ "network.target" ];

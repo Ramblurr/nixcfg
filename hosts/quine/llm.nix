@@ -15,6 +15,7 @@
 
   modules.dev.llms.profile = {
     enable = true;
+    plannotatorInbox.enable = true;
     piProviderCredentials = {
       anthropic = "op://LLM/Anthropic-quine/credential";
       typesafe = "op://LLM/Jev-quine/credential";
