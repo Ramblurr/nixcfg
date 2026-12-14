@@ -2621,6 +2621,23 @@
     (is (not-any? #(str/includes? % "Old model task") (pi-prompts)) "pi never titles from the replaced message")
     (close! phone)))
 
+(deftest a-queued-run-promoted-to-a-steer-keeps-its-message-in-a-snapshot
+  (let [state (:state *env*)]
+    (restart-bridge! #(do (user-types-in-t3! state "deploy" "msg-live" "run-live")
+                          (run-is! state "running")
+                          (run-event! state "run.created" "run-q" "msg-q" "queued")
+                          (user-types-in-t3! state "check the logs" "msg-q" "run-q")
+                          ;; T3 stops the queued run and moves its message to the running turn.
+                          (run-event! state "run.updated" "run-q" "msg-q" "cancelled")
+                          (user-types-in-t3! state "check the logs" "msg-q" "run-live")
+                          (agent-says! state "Deployed." "run-live")
+                          (run-is! state "completed")
+                          (fs/delete-tree (fs/path (:dir *env*) "state"))))
+    (let [phone (connect!)
+          title #(some (fn [run] (when (= "run-q" (:id run)) (:title run))) (:runs (runs! phone {})))]
+      (is (eventually #(= "check the logs" (title))))
+      (close! phone))))
+
 (deftest a-fresh-bridge-keeps-the-newest-recent-runs-of-t3s-snapshot
   (with-redefs [runs/max-history-runs 3]
     (let [state (:state *env*)

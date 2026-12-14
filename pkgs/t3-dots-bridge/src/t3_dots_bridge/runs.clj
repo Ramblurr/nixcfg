@@ -400,14 +400,17 @@
   token counts in one transaction. With `fill?`, a run the store has keeps its record and is only
   filled in."
   [{:keys [store thread] :as ctx} records now fill?]
-  (let [by-run (group-by :run (remove #(= :run (:kind %)) records))]
-    (doseq [{:keys [id] :as run} (->> records
+  (let [by-run (group-by :run (remove #(= :run (:kind %)) records))
+        ;; A message T3 moved to another run, as a queued message it made a steer, still starts its own.
+        prompts (into {} (keep #(when (= :user (:role %)) [(:message-id %) %])) records)]
+    (doseq [{:keys [id message-id] :as run} (->> records
                                       (filter #(and (= :run (:kind %))
                                                     (> (or (:ended-at %) (:requested-at %) 0) (- now title-window-ms))))
                                       (sort-by :ordinal >)
                                       (take max-history-runs))]
       (store/transaction store
-                         #(doseq [record (cond->> (by-run id) (not (and fill? (store/run store id))) (cons run))]
+                         #(doseq [record (cond->> (distinct (concat (by-run id) (some-> (prompts message-id) (assoc :run id) list)))
+                                           (not (and fill? (store/run store id))) (cons run))]
                             (import! ctx thread record))))))
 
 (defn import-snapshot!
