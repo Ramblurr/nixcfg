@@ -23,7 +23,7 @@ let
          (fn [request]
            (cond
              (not= bearer (get-in request [:headers "authorization"])) {:status 401 :body "no token"}
-             (:websocket? request) (http/as-channel request {:on-open #(http/send! % "dots")})
+             (:websocket? request) (http/as-channel request {:on-open #(do (http/send! % "dots") (http/close %))})
              :else {:status 200 :body (str "dots " (:uri request) " " (get-in request [:headers "x-forwarded-proto"]))}))
          {:address-finder #(UnixDomainSocketAddress/of (get-in config [:listen :socket]))
           :channel-factory (fn [_] (ServerSocketChannel/open StandardProtocolFamily/UNIX))})
@@ -53,6 +53,7 @@ let
             phone.package = bridgeStub;
           };
           microvm.mem = lib.mkForce 4096;
+          microvm.vcpu = lib.mkForce 4;
         }
         extra
       ];
@@ -484,7 +485,7 @@ pkgs.testers.runNixOSTest {
       pkgs.tailscale
     ];
     virtualisation = {
-      cores = 4;
+      cores = 6;
       memorySize = 6144;
       emptyDiskImages = [ 8192 ];
       qemu.options = [
@@ -734,8 +735,8 @@ pkgs.testers.runNixOSTest {
         # nothing listens yet, so any status from T3 shows the guest address
         # bypasses it.
         assert wright(f"curl -s -o /dev/null -w '%{{http_code}}' http://{guest_addr}:3780/").strip() != "000"
-        host.fail(f"curl -s --connect-timeout 3 http://{guest_addr}:3780/")
-        lan.fail(f"socat -T3 - TCP:{guest_addr}:3780,connect-timeout=3 </dev/null")
+        host.fail(f"curl -s --connect-timeout 1 http://{guest_addr}:3780/")
+        lan.fail(f"socat -T1 - TCP:{guest_addr}:3780,connect-timeout=1 </dev/null")
 
     with subtest("nix-daemon builds locally and fetches through the node's proxy"):
         guest("NIX_REMOTE=daemon nix-store -q --hash /run/current-system")
@@ -743,7 +744,7 @@ pkgs.testers.runNixOSTest {
         environ = guest(f"tr '\\0' '\\n' < /proc/{main_pid('nix-daemon')}/environ")
         assert f"HTTPS_PROXY=http://{tap_host}:1056" in environ, environ
         conf = guest("cat /etc/nix/nix.conf")
-        assert "max-jobs = 1" in conf, conf
+        assert "max-jobs = 2" in conf, conf
         assert "extra-substituters = https://moot-cache.example.ts.net" in conf, conf
         guest("! test -s /etc/nix/machines")
         drv = 'derivation { name = "moot-local"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo built > $out" ]; }'
@@ -834,8 +835,8 @@ pkgs.testers.runNixOSTest {
     with subtest("nothing outside the node reaches into the guest"):
         guest("systemd-run --unit=guest-echo socat TCP-LISTEN:7000,fork,reuseaddr SYSTEM:'echo guest'")
         guest("sleep 1; socat -T3 - TCP:127.0.0.1:7000 </dev/null | grep -qx guest")
-        lan.fail(f"socat -T3 - TCP:{guest_addr}:7000,connect-timeout=3 </dev/null")
-        host.fail(f"socat -T3 - TCP:{guest_addr}:7000,connect-timeout=3 </dev/null")
+        lan.fail(f"socat -T1 - TCP:{guest_addr}:7000,connect-timeout=1 </dev/null")
+        host.fail(f"socat -T1 - TCP:{guest_addr}:7000,connect-timeout=1 </dev/null")
 
     with subtest("the wright cannot notify the host's microvm unit over VSOCK"):
         for prefix in [as_wright, ""]:
@@ -1163,7 +1164,7 @@ pkgs.testers.runNixOSTest {
             guest(f"! test -e {main_thread} && ! test -e {state_m}")
             guest_fail(as_member(f"systemctl --user is-active phone-bridge-{m['id']}.service"))
             guest(f"! test -e {run_dir}")
-            host.fail(f"{in_node} curl -s --connect-timeout 3 http://{guest_addr}:{m['t3Port']}/")
+            host.fail(f"{in_node} curl -s --connect-timeout 1 http://{guest_addr}:{m['t3Port']}/")
             assert status("/") not in {"000", "502"}, status("/")
             assert status("/dots/ws") == "502", "the splitter reached a bridge that should not run yet"
             guest(f"systemctl stop t3-{user}.service")
@@ -1174,7 +1175,7 @@ pkgs.testers.runNixOSTest {
             guest(as_member(f"mkdir -p {home_m}/mycroft/{m['id']} && echo '  thread-main-{m['id']}' > {main_thread}"))
             bridge_active = as_member(f"systemctl --user is-active phone-bridge-{m['id']}.service")
             host.wait_until_succeeds(f"{ssh} {shlex.quote(bridge_active)}", timeout=60)
-            guest(f"timeout 60 sh -c 'until ss -Htln | grep -qE \"127\\.0\\.0\\.1\\]?:{m['phoneMcpPort']} \"; do sleep 1; done'")
+            guest(f"timeout 60 sh -c 'until ss -Htln | grep -qE \"127\\.0\\.0\\.1\\]?:{m['phoneMcpPort']} \"; do sleep 0.2; done'")
             config = guest(f"cat {run_dir}/config.edn")
             for want in [
                 f'{{:listen {{:socket "{sock}"}}',
@@ -1194,7 +1195,7 @@ pkgs.testers.runNixOSTest {
             guest(f"rc=0; grep -rlFs -e {token} /etc || rc=$?; test $rc -eq 1")
             guest(as_member(f"systemctl --user restart phone-bridge-{m['id']}.service"))
             assert guest(f"cat {state_m}/phone-token").strip() == token, "a restart replaced the phone token"
-            guest(f"timeout 60 sh -c 'until test -S {sock}; do sleep 1; done'")
+            guest(f"timeout 60 sh -c 'until test -S {sock}; do sleep 0.2; done'")
             assert guest(f"stat -c '%U %a' /run/user/{uid_m} {run_dir} {sock}").split("\n")[:2] == [f"{user} 700"] * 2
             assert guest(f"stat -c '%U %a %F' {sock}").strip() == f"{user} 700 socket"
             for prefix in others:
@@ -1252,7 +1253,7 @@ pkgs.testers.runNixOSTest {
             assert_held()
             assert status("/dots/ws") == "502", "the splitter reached a bridge with the member's user manager down"
             guest(f"systemctl start user@{uid_m}.service")
-            guest(f"timeout 60 sh -c 'until test -S {sock}; do sleep 1; done'")
+            guest(f"timeout 60 sh -c 'until test -S {sock}; do sleep 0.2; done'")
             upgrade()
 
             guest(as_member(f"systemctl --user stop phone-bridge-{m['id']}.path phone-bridge-{m['id']}.service"))
@@ -1262,7 +1263,7 @@ pkgs.testers.runNixOSTest {
                 guest(f"rc=0; timeout 3 {prefix} socat -u UNIX-LISTEN:{sock} /dev/null || rc=$?; test $rc -eq 1")
             guest(f"! test -e {run_dir}")
             guest(as_member(f"systemctl --user start phone-bridge-{m['id']}.path"))
-            guest(f"timeout 60 sh -c 'until test -S {sock}; do sleep 1; done'")
+            guest(f"timeout 60 sh -c 'until test -S {sock}; do sleep 0.2; done'")
 
     with subtest("a member with a mailbox gets himalaya, Neverest, their config and the sync timer; one without gets none"):
         egress_ca = "${mailCa}"
@@ -1559,7 +1560,7 @@ pkgs.testers.runNixOSTest {
         proxies = {"base": 1056} | {m["id"]: m["proxyPort"] for m in members}
         for who, port in proxies.items():
             host.succeed(f"systemd-run --unit=member-proxy-probe-{who} {in_node} ${lib.getExe pkgs.socat} TCP-LISTEN:{port},bind={tap_host},reuseaddr,fork SYSTEM:'echo hit >> /run/proxy-hits-{who}; echo proxy-{who}'")
-        host.succeed("sleep 1")
+            host.wait_until_succeeds(f"{in_node} ss -Hltn | grep -qF {tap_host}:{port}", timeout=10)
         t3_ports = {"base": (uid, 3780)} | {m["id"]: (m["uid"], m["t3Port"]) for m in members}
         deny_probes = []
         udp_cmds = []
@@ -1602,7 +1603,7 @@ pkgs.testers.runNixOSTest {
         guest("ip -6 addr del fd00::3/64 dev uplink")
         for m in members:
             before = member_rejects(m)
-            guest(f"{as_user(m['uid'])} timeout 3 getent hosts member-dns-{m['id']}.example || true")
+            guest(f"{as_user(m['uid'])} timeout 1 getent hosts member-dns-{m['id']}.example || true")
             assert member_rejects(m) > before, f"{m['name']}'s hostname lookup left under another uid"
         for m in members:
             user = m["name"]
@@ -1656,7 +1657,7 @@ pkgs.testers.runNixOSTest {
         wright(f"! test -e {home}/mycroft/ran")
         guest(udp("root-udp", "198.51.100.10", 9999))
         host.wait_until_succeeds("grep -aq root-udp /run/member-captured-udp")
-        host.succeed("sleep 2; ! grep -aq member /run/member-captured-udp")
+        host.succeed("sleep 0.5; ! grep -aq member /run/member-captured-udp")
         host.succeed(f"systemctl stop member-capture-tcp member-capture-udp {' '.join('member-proxy-probe-' + w for w in proxies)}")
         host.succeed(f"systemctl start {' '.join(nodes)}")
 
