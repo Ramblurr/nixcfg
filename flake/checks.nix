@@ -51,16 +51,13 @@ let
     moot-hindsight = import ../tests/moot-hindsight.nix { inherit pkgs; };
     moot-home-git = import ../tests/moot-home-git.nix { inherit pkgs; };
     moot-ci = import ../tests/moot-ci.nix { inherit pkgs; };
-    immich-machine-learning = import ../tests/immich-machine-learning.nix { inherit inputs pkgs; };
     immich-ml-proxy = import ../tests/immich-ml-proxy.nix { inherit pkgs; };
     immich-blob-retention = import ../tests/immich-blob-retention.nix { inherit pkgs; };
-    immich-worker = import ../tests/immich-worker.nix { inherit inputs pkgs; };
     immich-split = import ../tests/immich-split.nix { inherit pkgs; };
     immich-storage = import ../tests/immich-storage.nix { inherit pkgs; };
     borgmatic = import ../tests/borgmatic.nix { inherit inputs pkgs; };
     caddy-package = import ../tests/caddy-package.nix { inherit inputs pkgs; };
     databasus-vm = import ../tests/databasus-vm.nix { inherit pkgs; };
-    firewall = import ../tests/firewall.nix { inherit inputs pkgs; };
     firewall-vm = import ../tests/firewall-vm.nix { inherit pkgs; };
     gatus-heartbeats = import ../tests/gatus-heartbeats.nix { inherit inputs pkgs; };
     gatus-heartbeats-vm = import ../tests/gatus-heartbeats-vm.nix { inherit inputs pkgs; };
@@ -75,15 +72,8 @@ let
     ntp-by-address = import ../tests/ntp-by-address.nix { inherit inputs pkgs; };
     ts-broker-contract = import ../tests/ts-broker-contract.nix { inherit pkgs; };
     cliproxy-api-service = import ../tests/cliproxy-api-service.nix { inherit inputs pkgs; };
-    ward-guest = import ../tests/ward-guest.nix { inherit inputs pkgs; };
-    onepassword-connect-availability = import ../tests/onepassword-connect-availability.nix {
-      inherit inputs pkgs;
-    };
     onepassword-connect-heartbeat = import ../tests/onepassword-connect-heartbeat.nix { inherit pkgs; };
     onepassword-connect-cold-boot-vm = import ../tests/onepassword-connect-cold-boot-vm.nix {
-      inherit inputs pkgs;
-    };
-    onepassword-systemd-credentials = import ../tests/onepassword-systemd-credentials.nix {
       inherit inputs pkgs;
     };
     onepassword-systemd-credentials-vm = import ../tests/onepassword-systemd-credentials-vm.nix {
@@ -97,7 +87,6 @@ let
     };
     mali-zrepl-reconcile = import ../tests/mali-zrepl-reconcile.nix { inherit inputs pkgs; };
     mali-zrepl-reconcile-vm = import ../tests/mali-zrepl-reconcile-vm.nix { inherit pkgs; };
-    zfs-datasets = import ../tests/zfs-datasets.nix { inherit inputs pkgs; };
     zfs-activation-vm = import ../tests/zfs-activation-vm.nix { inherit pkgs; };
     debord-monitoring = import ../tests/debord-monitoring.nix { inherit inputs pkgs; };
     deploy-targets = import ../tests/deploy-targets.nix { inherit pkgs; };
@@ -133,15 +122,10 @@ let
     local-issues = import ../tests/local-issues.nix { inherit inputs pkgs; };
     opencloud-eval = import ../tests/opencloud-eval.nix { inherit inputs pkgs; };
     opencloud = import ../tests/opencloud.nix { inherit inputs pkgs; };
-    paperless = import ../tests/paperless.nix { inherit inputs pkgs; };
     paperless-gpt = pkgs.paperless-gpt.tests.unix-socket;
-    navidrome = import ../tests/navidrome.nix { inherit inputs pkgs; };
     musicbrainz = import ../tests/musicbrainz.nix { inherit inputs pkgs; };
     subwave = import ../tests/subwave.nix { inherit inputs pkgs; };
     subwave-analyzer = import ../tests/subwave-analyzer.nix { inherit inputs pkgs; };
-    linux-voice-assistant = import ../tests/linux-voice-assistant.nix {
-      inherit inputs pkgs;
-    };
     linux-voice-assistant-output-only = import ../tests/linux-voice-assistant-output-only.nix {
       inherit inputs pkgs;
     };

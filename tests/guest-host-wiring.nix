@@ -151,6 +151,35 @@ let
       (guest.enable or false) && guest.sharesHostStore && configuration.config.systemd.timers ? nix-gc
     ) configurations
   );
+  wardConfig = configurations.ward.config;
+  wardHostSecrets =
+    configurations.debord.config.modules.services.onepassword-systemd-credentials.microvmSecrets.ward;
+  wardMountPoint = wardConfig.modules.microvm-guest.hostSecrets.mountPoint;
+  wardServices = [
+    "ts-egress"
+    "ts-broker"
+    "cliproxy-api"
+  ];
+  wardLoadedSecrets =
+    service:
+    map (lib.removePrefix "${wardMountPoint}/") (
+      builtins.filter (lib.hasPrefix "${wardMountPoint}/") (
+        map (
+          entry: lib.last (lib.splitString ":" entry)
+        ) wardConfig.systemd.services.${service}.serviceConfig.LoadCredential
+      )
+    );
+  opReferences =
+    value:
+    if builtins.isAttrs value then
+      lib.concatMap opReferences (builtins.attrValues value)
+    else if builtins.isList value then
+      lib.concatMap opReferences value
+    else
+      lib.optional (builtins.isString value && lib.hasPrefix "op://" value) value;
+  inMootWard = lib.all (lib.hasPrefix "op://mootward/");
+  wardCliproxy = wardConfig.modules.services.cliproxy-api;
+  wardCliproxyRefs = opReferences wardCliproxy.settings;
 in
 assert lib.assertMsg (lib.all placementUsesSecretAwareOutput placements)
   "Every public guest placement must target the guest-declared host and use its secret-aware output";
@@ -162,4 +191,18 @@ assert lib.assertMsg (interfaceFailures == [ ])
   "Every guest interface must be renamed by a link that matches its MAC before 99-default.link, to the site network of its host VLAN parent, and addressed on that network, which its firewall and NAT use: ${lib.concatStringsSep "; " interfaceFailures}";
 assert lib.assertMsg (hostStoreGuestsWithGc == [ ])
   "A guest on the host's read-only /nix/store must not run nix-gc: ${lib.concatStringsSep ", " hostStoreGuestsWithGc}";
+assert lib.assertMsg (
+  lib.sort lib.lessThan (lib.unique (lib.concatMap wardLoadedSecrets wardServices))
+  == lib.sort lib.lessThan (builtins.attrNames wardHostSecrets)
+) "debord must materialize exactly the host-secrets files ward services load";
+assert lib.assertMsg (inMootWard (
+  builtins.attrValues wardHostSecrets
+)) "ward host secrets must come only from the mootward vault";
+assert lib.assertMsg (
+  wardCliproxyRefs != [ ] && inMootWard wardCliproxyRefs
+) "CLIProxyAPI runtime references on ward must come only from mootward";
+assert lib.assertMsg (lib.all
+  (reference: wardHostSecrets.${baseNameOf wardCliproxy.credentials.${reference}} == reference)
+  wardCliproxyRefs
+) "Each CLIProxyAPI reference must read the host-secret debord materializes for it";
 pkgs.runCommand "check-guest-host-wiring" { } "touch $out"
