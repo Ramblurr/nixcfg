@@ -73,12 +73,13 @@
 ;; `:runs` maps a run id to `{:status :started-at :held? :ordinal :completed-at}`; `:user-messages` maps a
 ;; user message id to the run that carries it now; `:user-items` maps it to `{:steer? :taken?}` from
 ;; its turn item; `:requests` maps each runtime request to T3's record of it; `:approval-items` maps an
-;; approval request to its `approval_request` turn item; `:asks` holds the secret, link, handoff and
-;; feedback request items that wait for the user; `:running-tools` maps each tool call in progress to
+;; approval request to its `approval_request` turn item; `:origins` maps the native item of each command
+;; and file change to the type of its turn item; `:asks` holds the secret, link, handoff and feedback
+;; request items that wait for the user; `:running-tools` maps each tool call in progress to
 ;; `{:run :title :at}`; `:attempts` maps each run attempt to its run; `:settings` is the thread's
 ;; current `{:model :runtime-mode}`.
 (def empty-model {:archived? false :runs {} :user-messages {} :user-items {} :requests {} :approval-items {}
-                  :questions {} :asks #{} :running-tools {} :attempts {}})
+                  :origins {} :questions {} :asks #{} :running-tools {} :attempts {}})
 
 (defn- epoch-ms [s] (some-> s java.time.Instant/parse .toEpochMilli))
 
@@ -214,6 +215,27 @@
   [{:decision "decline" :label "Decline"} {:decision "acceptForSession" :label "Always allow this session"}
    {:decision "accept" :label "Approve"}])
 
+(def ^:private origin-kinds
+  "The approval kinds a tool call vouches for, by the type of its turn item. T3's Codex adapter names
+  a bare request for permissions `command` or `file-change` by what it grants (CodexAdapterV2.ts:793),
+  so a request counts as a command or file change only when it asks about such a tool call."
+  {"command_execution" "command" "file_change" "edit"})
+
+(defn- native-key [{:keys [driver nativeId]}]
+  (when nativeId [driver nativeId]))
+
+(defn- approval-kind
+  "Return the bridge's kind of approval request `request` with turn item `item` of `model`: a command
+  or file change whose tool call `model` has not seen is a `permission`."
+  [{:keys [origins]} {:keys [kind]} {:keys [pushHooks nativeItemRef]}]
+  (let [named (approval-kinds kind)]
+    (cond
+      pushHooks "push_hooks"
+      (#{"command" "edit"} named) (if (= named (origin-kinds (get origins (native-key nativeItemRef))))
+                                    named
+                                    "permission")
+      :else named)))
+
 (defn- request-state [{:keys [status decision]}]
   (if (= "resolved" status)
     (case decision ("accept" "acceptForSession" "acceptAlways") "allowed" "decline" "denied" "cancelled")
@@ -222,11 +244,11 @@
 (defn- approval-record
   "Return the approval record of runtime request `id` of `model`, or nil until T3 has sent both the
   request and its turn item."
-  [{:keys [requests approval-items]} id]
+  [{:keys [requests approval-items] :as model} id]
   (let [{:keys [kind decision createdAt resolvedAt responseCapability] :as request} (get requests id)
         {:keys [runId prompt reason fullAccessOverride appName pushHooks options] :as item} (get approval-items id)]
     (when (and item (approval-kinds kind))
-      {:kind :approval :id id :run runId :approval-kind (if pushHooks "push_hooks" (approval-kinds kind))
+      {:kind :approval :id id :run runId :approval-kind (approval-kind model request item)
        :status (request-state request) :choice (choices decision)
        :created-at (epoch-ms createdAt) :decided-at (epoch-ms resolvedAt)
        :prompt prompt :reason reason :why fullAccessOverride :app appName
@@ -379,6 +401,11 @@
     (assoc-in model [:running-tools id] {:run runId :title (step-title item) :at (epoch-ms startedAt)})
     (update model :running-tools dissoc id)))
 
+(defn- apply-origin [model {:keys [type nativeItemRef]}]
+  (if-let [k (and (origin-kinds type) (native-key nativeItemRef))]
+    (assoc-in model [:origins k] type)
+    model))
+
 (defn- apply-turn-item [model {:keys [id type requestId questions messageId inputIntent] :as item}]
   (cond
     (= "user_input_request" type) (assoc-in model [:questions requestId] questions)
@@ -386,7 +413,7 @@
     (= "user_message" type) (assoc-in model [:user-items messageId] {:steer? (contains? steer-intents inputIntent)
                                                                     :taken? (steer-taken? item)})
     (ask-status-keys type) (update model :asks (if (= "pending" (get item (ask-status-keys type))) conj disj) id)
-    (tool-item-types type) (apply-tool-item model item)
+    (tool-item-types type) (-> model (apply-tool-item item) (apply-origin item))
     :else model))
 
 (defn- apply-attempt [model {:keys [id runId]}]
@@ -525,6 +552,16 @@
   {:kind :synchronized
    :runs (update-vals runs (comp boolean ended-run-statuses :status))})
 
+(defn- origin-approvals
+  "Return the approval records of `model` that ask about the tool call of turn item `item`, which may
+  come after them."
+  [{:keys [approval-items] :as model} {:keys [type nativeItemRef]}]
+  (when-let [k (and (origin-kinds type) (native-key nativeItemRef))]
+    (keep (fn [[id approval-item]]
+            (when (= k (native-key (:nativeItemRef approval-item)))
+              (approval-record model id)))
+          approval-items)))
+
 (defn- event-items
   "Return the bridge events of T3 event `event` of `model`, the model after it."
   [model {:keys [type payload]}]
@@ -533,9 +570,10 @@
     ("run.created" "run.updated") (cons (run-record payload)
                                         (when (ended-run-statuses (:status payload))
                                           [(run-ended-event (:id payload) (:status payload))]))
-    "turn-item.updated" (keep identity [(step-record payload) (ask-record payload)
-                                        (when (= "approval_request" (:type payload))
-                                          (approval-record model (:requestId payload)))])
+    "turn-item.updated" (concat (keep identity [(step-record payload) (ask-record payload)
+                                                (when (= "approval_request" (:type payload))
+                                                  (approval-record model (:requestId payload)))])
+                                (origin-approvals model payload))
     "runtime-request.updated" (keep identity [(approval-record model (:id payload))])
     "subagent.updated" [(subagent-record payload)]
     "provider-turn.updated" (keep #(usage-record model %) [payload])
@@ -818,7 +856,7 @@
   | `{:kind :step :run :id :ordinal :updated :step}` | A tool call, as T3 last updated it at `:updated`. `:step` is `{:id :kind :status :title :detail :at}`; `:kind` is `command`, `edit`, `search`, `web`, `tool` or `subagent`; `:status` as for a run, but `running` while in progress; `:title` has at most [[max-title]] characters. `:run` is nil in a native subagent's thread. |
   | `{:kind :subagent :run :id :origin :child-thread :title :model :status :at :updated :workflow-tokens}` | A subagent of run `:run`, as T3 last updated it at `:updated`: `:origin` `native` or `delegated`; `:status` as for a run; its steps are the steps of `:child-thread`, for a delegated task those of the runs that work on it. |
   | `{:kind :usage :run :turn :at :input :output :cached :partial?}` | The tokens of one provider turn that started at `:at`: new input (cache writes count as new), output and cache reads. A turn that ended without counts comes with none, `:partial?`. |
-  | `{:kind :approval :id :run :approval-kind :status :choice :created-at :decided-at :prompt :reason :why :app :push-hooks :label :url :choices :live?}` | A request for the user's approval, sent once T3 has sent all of it. `:approval-kind` is `command`, `push_hooks` (T3's own request to run a repository's push hooks, `:push-hooks` `{:branch :files :commands}`), `mcp` (an MCP server's, `:app`), `edit`, `read` or `permission`, answered with [[respond!]] while `:live?`, else `secret`, `link`, `handoff` or `feedback`, which carry `:label`, `:reason` and `:url` and are answered in T3 only. `:status` is `pending`, `allowed` (`:choice` `once`, `session` or `always`), `denied`, `cancelled` or `expired`, and for the others `saved`, `linked`, `accepted`, `sent` or `failed`. `:why` is `ask_rule` or `provider_check` when the request came despite full access. `:choices` lists `{:choice :label}` as T3 offers them. |"
+  | `{:kind :approval :id :run :approval-kind :status :choice :created-at :decided-at :prompt :reason :why :app :push-hooks :label :url :choices :live?}` | A request for the user's approval, sent once T3 has sent all of it. `:approval-kind` is `command` or `edit` when it asks about a command or file change the client has seen, `push_hooks` (T3's own request to run a repository's push hooks, `:push-hooks` `{:branch :files :commands}`), `mcp` (an MCP server's, `:app`), `read` or `permission`, which includes a command or file change request whose tool call is not a command or file change, answered with [[respond!]] while `:live?`, else `secret`, `link`, `handoff` or `feedback`, which carry `:label`, `:reason` and `:url` and are answered in T3 only. `:status` is `pending`, `allowed` (`:choice` `once`, `session` or `always`), `denied`, `cancelled` or `expired`, and for the others `saved`, `linked`, `accepted`, `sent` or `failed`. `:why` is `ask_rule` or `provider_check` when the request came despite full access. `:choices` lists `{:choice :label}` as T3 offers them. |"
   [{:keys [state]} thread-id cursor on-events]
   (swap! state assoc-in [:subs thread-id] {:cursor cursor :model nil :on-events on-events}))
 

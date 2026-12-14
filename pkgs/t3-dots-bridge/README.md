@@ -78,7 +78,7 @@ frame's ids, those the frame carried:
 - `endpoint`, from a `push_register` or `push_unregister` frame.
 - `id`, from a `cron_action` frame.
 - `run`, from a `run_get` or `run_watch` frame.
-- `approval_id`, from an `approval` frame.
+- `approval_id`, from an `approval` or `approval_get` frame.
 
 An `approval_refused` error also carries `message`, T3's reason.
 
@@ -100,11 +100,12 @@ The codes:
 | `bad_cron`         | a `cron_action` without an `id` or a known `action`               | `client_id`, `id`                                |
 | `unknown_cron`     | a `cron_action` naming a task the main chat does not have         | `client_id`, `id`                                |
 | `cron_refused`     | a `cron_action` T3 refused or did not answer; `message` says why  | `client_id`, `id`                                |
-| `bad_approval`     | an `approval` without an `approval_id` or a valid `choice`        | `client_id`, `approval_id`                       |
-| `unknown_approval` | an `approval` naming a request the bridge does not have           | `client_id`, `approval_id`                       |
+| `bad_approval`     | an `approval` without an `approval_id`, a valid `choice` or a `scope_id`, or an `approval_get` without an `approval_id` | `client_id`, `approval_id` |
+| `unknown_approval` | an `approval` or `approval_get` naming a request the bridge does not have | `client_id`, `approval_id`               |
 | `approval_in_t3`   | an `approval` for a request only T3 answers                       | `client_id`, `approval_id`                       |
 | `approval_closed`  | an `approval` for a request no longer pending                     | `client_id`, `approval_id`                       |
 | `bad_choice`       | an `approval` with a choice T3 does not offer for the request     | `client_id`, `approval_id`                       |
+| `approval_changed` | an `approval` whose `scope_id` is not the request's scope now     | `client_id`, `approval_id`                       |
 | `approval_refused` | an `approval` T3 refused or did not take                          | `client_id`, `approval_id`                       |
 | `unknown_chat`     | a frame naming a chat the bridge does not serve                   | `client_id`; `upload_id` for a `file` or `voice` |
 | `bad_batch_item`   | a batch item of a type a batch may not carry                      | the item's ids                                   |
@@ -573,7 +574,9 @@ An approval:
 ```json
 {"approval_id": "...", "kind": "push_hooks", "title": "Run the push hooks for feat-x?",
  "explanation": null,
- "details": [["Branch", "feat-x"], ["Hook file", ".githooks/pre-push"], ["Configured hook", "lint: nix run .#lint"]],
+ "details": [["Branch", "feat-x"], ["Hook file", ".githooks/pre-push"], ["Configured hook", "lint: nix run .#lint"],
+             ["Contents", "1a2b3c4d 5e6f7a8b"]],
+ "complete": true, "scope_id": "k3VbW0aQ2hYdFz1nC8xR4e",
  "why": "provider_check", "run": "run:...", "status": "pending", "choice": null,
  "created_at": 1765660000000, "decided_at": null, "answerable": true,
  "choices": [{"choice": "once", "label": "Approve"}, {"choice": "deny", "label": "Decline"}]}
@@ -582,12 +585,21 @@ An approval:
 - `kind` is `command`, `push_hooks` (T3 asks before it runs a repository's
   push hooks), `mcp` (an MCP server asks to confirm an action), `edit` (a file
   change), `read` (a file read), `permission`, `secret`, `link`, `handoff` or
-  `feedback`.
+  `feedback`. A request is a `command` or `edit` only when it asks about the
+  agent's command or file change; T3 also names a Codex request for
+  permissions, such as network access, a command or file change, and the
+  bridge calls that a `permission`.
 - `title` is one line, at most 120 characters, such as `Run nix build?`.
   `explanation` is the agent's or the provider's reason, at most 240
-  characters, or `null`. `details` are label and value pairs, each value at
-  most 240 characters: the command, the branch and hooks of a push, the app
-  and its request, or the address a secret or link names.
+  characters, or `null`. `details` are label and value pairs, at most 16 of
+  them, each value at most 240 characters: the command, the branch, hooks and
+  `Contents` of a push (the start of the key of the hooks' contents, as T3
+  names it), the app and its request, each line of a file change, read or
+  permission (each file and each grant), or the address a secret or link
+  names.
+- `complete` is true when `details` show all the request asks to allow. Then
+  `scope_id` names that scope; otherwise it is `null`, and the phone gets the
+  whole scope and its `scope_id` with `approval_get`.
 - `why` is `ask_rule` when one of the agent's own ask rules matched, and
   `provider_check` when the provider asks despite full access, else `null`.
 - `run` is the run that asked, as the Activity tab names it.
@@ -597,11 +609,12 @@ An approval:
   choice that allowed or denied it, from the phone or in T3, else `null`.
 - `created_at` and `decided_at` are ms since the epoch; `decided_at` is `null`
   while it is pending.
-- `answerable` is true for a command, push hooks, an MCP confirmation or a file
-  change while T3 can pass the answer on. The rest are answered in T3 only, so
-  a secret never crosses the bridge. `choices` lists what T3 offers for an
-  answerable request, out of `once`, `session` (allow for the session),
-  `always` and `deny`, each with T3's label, and is empty otherwise.
+- `answerable` is true for a pending command, push hooks, an MCP confirmation
+  or a file change while T3 can pass the answer on and its whole scope fits in
+  a 64 KiB frame. The rest are answered in T3 only, so a secret never crosses
+  the bridge. `choices` lists what T3 offers for an answerable request, out of
+  `once`, `session` (allow for the session), `always` and `deny`, each with
+  T3's label, and is empty otherwise.
 
 `{"type": "approvals_get", "before": <cursor>}` gets the pending approvals
 and a page of the others. Leave out `before` for the newest page:
@@ -613,6 +626,17 @@ and a page of the others. Leave out `before` for the newest page:
 `pending` holds up to 30, and `history` 30, fewer when the reply would pass
 64 KiB. `before` is an opaque cursor for the next, older page, or `null` at
 the end.
+
+`{"type": "approval_get", "approval_id": "..."}` gets all that a request asks
+to allow, every row uncut:
+
+```json
+{"type": "approval_scope", "approval_id": "...", "kind": "edit",
+ "rows": [["Request", "update src/a.clj"], ["Request", "update src/b.clj"], ["Request", "write /w"]],
+ "scope_id": "Qm9u8pV2cHkT1sYe0aLx3w"}
+```
+
+`scope_id` changes whenever the scope does.
 
 A request that the bridge sees pending is also an event of the main chat, in
 the history and replay like a message, with the approval's fields and:
@@ -635,13 +659,16 @@ every app gets:
 The phone answers with:
 
 ```json
-{"type": "approval", "approval_id": "...", "choice": "once"}
+{"type": "approval", "approval_id": "...", "choice": "once", "scope_id": "k3VbW0aQ2hYdFz1nC8xR4e"}
 ```
 
-`choice` is one of the approval's `choices`. The bridge passes it to T3 and
-sends nothing until T3 reports the outcome as `approval_resolved`. An answer
-it cannot pass on gets an `error` naming the `approval_id`; see
-[Errors](#errors). An answer sent again with the same choice reaches T3 once.
+`choice` is one of the approval's `choices`, and `scope_id` names the scope the
+phone showed: the approval's own when it is `complete`, else the one
+`approval_get` gave. The bridge passes the answer to T3 only while the
+request's scope still has that id, and sends nothing until T3 reports the
+outcome as `approval_resolved`. An answer it cannot pass on gets an `error`
+naming the `approval_id`; see [Errors](#errors). An answer sent again with
+the same choice reaches T3 once.
 
 ## Push notifications
 
@@ -686,9 +713,13 @@ approval and each agent reaction is noted for a push:
 - The first waits 3 s, so a turn's message and its question go out as one push.
 - After that a chat gets at most one push a minute, carrying its newest event
   and how many there were since the phone last looked.
-- Each push has `Topic: <chat>`, so the push server replaces one it has not
-  delivered yet, `TTL: 43200`, and `Urgency: high` for a question or an
-  approval, else `normal`.
+- Each approval is pushed on its own, once, 3 s after it came, with `count`
+  1, whatever the chat's minute. Before each try, retries included and after
+  a restart, the bridge checks that the request still waits; once T3 has
+  answered or closed it, its push is called off.
+- A chat's push has `Topic: <chat>`, so the push server replaces one it has
+  not delivered yet, and an approval's a `Topic` of its own. Each has `TTL:
+  43200`, and `Urgency: high` for a question or an approval, else `normal`.
 - When the app comes to the foreground, everything is seen and no push waits.
 
 The decrypted payload is flat JSON, at most 1024 bytes:

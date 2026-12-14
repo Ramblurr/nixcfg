@@ -12,6 +12,7 @@
   | `push:seen` | The highest seq the phone has seen. |
   | `push:sent:<chat>` | The seq of the latest push of the chat a push server took. |
   | `push:pending:<chat>` | `{:latest :count}`: the newest push-worthy event of the chat noted while the phone was away, and how many were noted. |
+  | `push:approval:<id>` | `{:chat :summary}`: approval request `id`, noted while the phone was away and not pushed yet. |
 
   A chat owes a push while the phone is away and its latest pending seq is
   above both `push:seen` and its `push:sent`. The first event starts a
@@ -19,9 +20,14 @@
   [[interval-ms]] after it. Each push replaces the chat's undelivered one at
   the push server through its `Topic`.
 
+  An approval request is pushed on its own, once, [[debounce-ms]] after it
+  is noted, under a `Topic` of its own, while `:approval-state` says it is
+  pending. It is checked before each try, and the bridge forgets it with
+  [[approval-closed!]] once it closes.
+
   One thread sends, never under the store lock, so a slow push server holds up
   neither T3 nor the phone. Each subscription holds at most one queued push
-  per chat; a newer one replaces it."
+  per chat and per approval; a newer one replaces it."
   (:require [babashka.fs :as fs]
             [babashka.http-client :as http]
             [cheshire.core :as json]
@@ -164,6 +170,8 @@
 (def ^:private seen-key "push:seen")
 (defn- sent-key [chat] (str "push:sent:" chat))
 (defn- pending-key [chat] (str "push:pending:" chat))
+(def ^:private approval-prefix "push:approval:")
+(defn- approval-key [id] (str approval-prefix id))
 
 (defn- subscriptions [store] (store/kv store subscriptions-key []))
 
@@ -198,13 +206,27 @@
    #(store/kv-put! store subscriptions-key (not-empty (filterv (fn [s] (not= endpoint (:endpoint s))) (subscriptions store)))))
   (swap! state update :slots #(into {} (remove (fn [[[e _] _]] (= endpoint e))) %)))
 
+(defn- approval-ids [store]
+  (map #(subs % (count approval-prefix)) (store/kv-keys store approval-prefix)))
+
 (defn seen!
   "Record that the phone has seen everything stored, inside the store
   transaction of what it was shown, and cancel every push that waits."
   [{:keys [store state chats]}]
   (store/kv-put! store seen-key (store/last-seq store))
   (doseq [chat chats] (store/kv-put! store (pending-key chat) nil))
+  (doseq [id (approval-ids store)] (store/kv-put! store (approval-key id) nil))
   (swap! state assoc :due {} :slots {}))
+
+(defn approval-closed!
+  "Forget the push of approval request `id`, queued or waiting, now that it no longer waits for the
+  user."
+  [{:keys [store state]} id]
+  (let [lane [:approval id]]
+    (store/kv-put! store (approval-key id) nil)
+    (swap! state #(-> %
+                      (update :due dissoc lane)
+                      (update :slots (fn [slots] (into {} (remove (fn [[[_ l] _]] (= lane l))) slots)))))))
 
 (defn- schedule!
   "Start the wait of `chat` unless one runs: [[debounce-ms]] from now, and at least [[interval-ms]] after its last push."
@@ -214,18 +236,25 @@
                    (update-in s [:due chat] #(or % (max (+ t debounce-ms)
                                                         (+ (get-in s [:last chat] (- t interval-ms)) interval-ms))))))))
 
+(defn- schedule-approval! [{:keys [state now]} id]
+  (swap! state update-in [:due [:approval id]] #(or % (+ (now) debounce-ms))))
+
 (defn note!
   "Note push-worthy event `summary`, `{:kind :id :seq :body}`, of `chat`,
   inside the store transaction that stores it: seen when the phone is
-  present, else pending."
-  [{:keys [store present?] :as pusher} chat summary]
-  (if (present?)
-    (store/kv-put! store seen-key (max (:seq summary) (store/kv store seen-key 0)))
-    (do (store/kv-put! store (pending-key chat)
-                       (-> (store/kv store (pending-key chat) {:count 0})
-                           (update :count inc)
-                           (assoc :latest summary)))
-        (schedule! pusher chat))))
+  present, else pending. An approval, `:kind` `approval`, is pending on its
+  own, once per request `:id`."
+  [{:keys [store present?] :as pusher} chat {:keys [kind id] :as summary}]
+  (cond
+    (present?) (store/kv-put! store seen-key (max (:seq summary) (store/kv store seen-key 0)))
+    (= "approval" kind) (when-not (store/kv store (approval-key id))
+                          (store/kv-put! store (approval-key id) {:chat chat :summary summary})
+                          (schedule-approval! pusher id))
+    :else (do (store/kv-put! store (pending-key chat)
+                             (-> (store/kv store (pending-key chat) {:count 0})
+                                 (update :count inc)
+                                 (assoc :latest summary)))
+              (schedule! pusher chat))))
 
 (defn- owed
   "The pending record of `chat` when it owes a push, else nil."
@@ -236,35 +265,59 @@
 
 ;; The push thread
 
-(defn- fire-due!
-  "Queue the push of every chat whose wait is over and that still owes one, for every subscription."
-  [{:keys [store state now present? payload]}]
-  (let [t (now)]
-    (doseq [[chat due] (:due @state) :when (<= due t)]
-      (swap! state update :due dissoc chat)
-      (when-let [{:keys [latest] :as pending} (and (not (present?)) (owed store chat))]
-        (let [slot {:chat chat :seq (:seq latest) :plaintext (utf8 (payload chat pending))
-                    :urgency (if (#{"clarify" "approval"} (:kind latest)) "high" "normal")
-                    :retry-at t :attempt 0 :expires (+ t (* 1000 ttl-s))}]
-          (swap! state #(-> %
-                            (assoc-in [:last chat] t)
-                            (update :slots into (for [sub (subscriptions store)]
-                                                  [[(:endpoint sub) chat] (assoc slot :sub sub)])))))))))
-
 (defn- topic
   "The `Topic` of `chat`: up to 32 of `[A-Za-z0-9_-]`."
   [chat]
   (let [t (str/replace chat #"[^A-Za-z0-9_-]" "_")]
     (subs t 0 (min 32 (count t)))))
 
+(defn- approval-topic
+  "The `Topic` of approval request `id`: 32 characters of base64url of its SHA-256, so it never
+  meets a chat's."
+  [id]
+  (subs (b64e (.digest (java.security.MessageDigest/getInstance "SHA-256") (utf8 (str "approval:" id)))) 0 32))
+
+(defn- queue! [{:keys [store state]} lane slot]
+  (swap! state update :slots into (for [sub (subscriptions store)] [[(:endpoint sub) lane] (assoc slot :sub sub)])))
+
+(defn- fire-chat! [{:keys [store state present? payload] :as pusher} chat t]
+  (when-let [{:keys [latest] :as pending} (and (not (present?)) (owed store chat))]
+    (swap! state assoc-in [:last chat] t)
+    (queue! pusher chat {:chat chat :seq (:seq latest) :plaintext (utf8 (payload chat pending))
+                         :topic (topic chat) :urgency (if (= "clarify" (:kind latest)) "high" "normal")
+                         :retry-at t :attempt 0 :expires (+ t (* 1000 ttl-s))})))
+
+(defn- fire-approval!
+  "Queue the push of approval request `id` while it is pending; wait while its state is unknown."
+  [{:keys [store state present? payload approval-state] :as pusher} id t]
+  (when-let [{:keys [chat summary]} (and (not (present?)) (store/kv store (approval-key id)))]
+    (case (approval-state id)
+      :pending (queue! pusher [:approval id]
+                       {:chat chat :approval id :plaintext (utf8 (payload chat {:latest summary :count 1}))
+                        :topic (approval-topic id) :urgency "high"
+                        :retry-at t :attempt 0 :expires (+ t (* 1000 ttl-s))})
+      :closed (approval-closed! pusher id)
+      :unknown (swap! state assoc-in [:due [:approval id]] (+ t 1000)))))
+
+(defn- fire-due!
+  "Queue the push of every chat and approval whose wait is over and that still owes one, for every
+  subscription."
+  [{:keys [state now] :as pusher}]
+  (let [t (now)]
+    (doseq [[lane due] (:due @state) :when (<= due t)]
+      (swap! state update :due dissoc lane)
+      (if (vector? lane)
+        (fire-approval! pusher (second lane) t)
+        (fire-chat! pusher lane t)))))
+
 (defn- post!
   "POST the push in `slot` to its subscription. Return the HTTP response."
-  [{:keys [now] :as pusher} {{:keys [endpoint p256dh auth]} :sub :keys [chat plaintext urgency expires]}]
+  [{:keys [now] :as pusher} {{:keys [endpoint p256dh auth]} :sub :keys [topic plaintext urgency expires]}]
   (http/post endpoint
              {:headers {"content-type" "application/octet-stream"
                         "content-encoding" "aes128gcm"
                         "ttl" (str (max 0 (quot (- expires (now)) 1000)))
-                        "topic" (topic chat)
+                        "topic" topic
                         "urgency" urgency
                         "authorization" (vapid-header pusher endpoint)}
               :body (encrypt plaintext (b64d p256dh) (b64d auth))
@@ -318,9 +371,11 @@
 
 (defn- settle!
   "Act on `response` to the push in `slot`, queued under `k`, or on its failure `{:error e}`."
-  [{:keys [store log] :as pusher} k {:keys [sub chat] :as slot} response]
+  [{:keys [store log] :as pusher} k {:keys [sub chat approval] :as slot} response]
   (case (outcome response)
-    :sent (do (store/transaction store #(store/kv-put! store (sent-key chat) (max (:seq slot) (store/kv store (sent-key chat) 0))))
+    :sent (do (store/transaction store #(if approval
+                                          (store/kv-put! store (approval-key approval) nil)
+                                          (store/kv-put! store (sent-key chat) (max (:seq slot) (store/kv store (sent-key chat) 0)))))
               (done! pusher k slot))
     :gone (do (log "Push endpoint gone, HTTP" (:status response) "- dropping it:" (:endpoint sub))
               (unregister! pusher (:endpoint sub)))
@@ -329,12 +384,18 @@
     :retry (retry! pusher k slot response)))
 
 (defn- send-ready!
-  "Try every push whose retry time has come. Whatever happens to one, it waits
-  for its next try and the others still go."
-  [{:keys [state now] :as pusher}]
-  (doseq [[k slot] (:slots @state) :when (<= (:retry-at slot) (now))]
+  "Try every push whose retry time has come, but an approval's only while it is
+  pending. Whatever happens to one, it waits for its next try and the others
+  still go."
+  [{:keys [state now approval-state] :as pusher}]
+  (doseq [[k {:keys [approval] :as slot}] (:slots @state) :when (<= (:retry-at slot) (now))]
     (try
-      (settle! pusher k slot (try (post! pusher slot) (catch Exception e {:error e})))
+      (case (if approval (approval-state approval) :pending)
+        :pending (settle! pusher k slot (try (post! pusher slot) (catch Exception e {:error e})))
+        :closed (approval-closed! pusher approval)
+        :unknown (swap! state update :slots #(if (identical? slot (get % k))
+                                               (assoc % k (assoc slot :retry-at (+ (now) 1000)))
+                                               %)))
       (catch Exception e (retry! pusher k slot {:error e})))))
 
 (defn- run-thread! [{:keys [running log] :as pusher}]
@@ -354,6 +415,7 @@
   | `:subject` | The VAPID `sub`, a `mailto:` or `https:` URI. |
   | `:chats` | The chats that may push. |
   | `:present?` | Returns true while some phone connection is present. |
+  | `:approval-state` | `(approval-state id)` returns `:pending` while approval request `id` waits for the user, `:closed` once it does not, and `:unknown` until the bridge knows. |
   | `:payload` | `(payload chat pending)` returns the plaintext JSON of a push. |
   | `:now`, `:log` | Clock in epoch ms and logger. |"
   [{:keys [store state-dir chats] :as opts}]
@@ -364,6 +426,8 @@
                       :running (atom true))]
     (doseq [chat chats :when (owed store chat)]
       (schedule! pusher chat))
+    (doseq [id (approval-ids store)]
+      (schedule-approval! pusher id))
     (assoc pusher :thread (future (run-thread! pusher)))))
 
 (defn stop!

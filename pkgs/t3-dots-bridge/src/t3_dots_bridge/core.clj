@@ -151,6 +151,14 @@
                             (push/note! pusher (:chat stored) summary))
                           stored)))))
 
+(defn- approval-state
+  "Return the state of approval request `id` for its push: `:unknown` until the main chat has caught
+  up with T3 since the start, then `:pending` while it waits for the user, else `:closed`."
+  [store synced id]
+  (cond (not @synced) :unknown
+        (= "pending" (:status (store/approval store id))) :pending
+        :else :closed))
+
 (defn- present?
   "Whether some app that got its welcome is in the foreground."
   [{:keys [clients foreground]}]
@@ -475,8 +483,9 @@
   "Apply a batch of T3 thread events to `chat`, then keep `cursor` for the next start. The main
   chat's activity records go to its runs, and its approval records to its approvals: each request
   as the batch leaves it, so one that came and went within it, as in the events T3 replays on a
-  resume, never shows as pending."
-  [{:keys [store config runs approvals] :as bridge} chat events cursor]
+  resume, never shows as pending. Once the main chat has caught up with T3, its approvals' pushes
+  may go."
+  [{:keys [store config runs approvals approvals-synced] :as bridge} chat events cursor]
   (let [thread-id (thread-of config chat)
         now (System/currentTimeMillis)]
     (doseq [{:keys [kind] :as event} events]
@@ -499,6 +508,7 @@
                 nil)))
     (when (= dots/main-chat chat)
       (run! #(approvals/import! approvals %) (batch-approvals events))
+      (when (some (comp #{:synchronized} :kind) events) (reset! approvals-synced true))
       (runs/flush-titles! runs now))
     (when cursor
       (store/kv-put! store (str "cursor:" thread-id) cursor))))
@@ -847,9 +857,13 @@
       :approvals-get
       (refusing ch command #(dots/send! ch (approvals/page approvals (:before command))))
 
+      :approval-get
+      (refusing ch command #(dots/send! ch (approvals/scope-reply approvals (:approval-id command))))
+
       ;; Answering waits for T3, so it runs off the socket's thread.
       :approval
-      (future (refusing ch command #(approvals/answer! approvals (:approval-id command) (:choice command))))
+      (future (refusing ch command #(approvals/answer! approvals (:approval-id command) (:choice command)
+                                                       (:scope-id command))))
 
       :usage-get
       (dots/send! ch (runs/usage runs (:from command) (:to command)))
@@ -1077,6 +1091,7 @@
          store (store/open! (:state-dir config))
          clients (atom #{})
          foreground (atom #{})
+         approvals-synced (atom false)
          queues (into {} (map (fn [chat] [chat (LinkedBlockingQueue.)])) (keys (:chats config)))
          t3-client (t3/client {:url (get-in config [:t3 :url]) :bin (get-in config [:t3 :bin])
                                :ttl (get-in config [:t3 :token-ttl]) :log log})
@@ -1095,6 +1110,7 @@
                  :runs runs-ctx
                  :clients clients
                  :foreground foreground
+                 :approvals-synced approvals-synced
                  :activities (atom {})
                  :tasks (atom [])
                  :incoming-tasks (atom nil)
@@ -1105,10 +1121,12 @@
                            (push/start! {:store store :state-dir (:state-dir config) :subject subject
                                          :chats (keys (:chats config)) :now now :log log
                                          :present? #(present? {:clients clients :foreground foreground})
+                                         :approval-state #(approval-state store approvals-synced %)
                                          :payload #(dots/push-payload config %1 %2)}))}
          bridge (assoc bridge :approvals {:store store :t3 t3-client :thread (thread-of config dots/main-chat)
                                           :publish! #(publish! bridge %)
-                                          :broadcast! #(broadcast! bridge % nil)})
+                                          :broadcast! #(broadcast! bridge % nil)
+                                          :closed! #(some-> (:pusher bridge) (push/approval-closed! %))})
          _ (doseq [[chat {:keys [thread-id]}] (:chats config)]
              (t3/subscribe! (:t3 bridge) thread-id (store/kv store (str "cursor:" thread-id))
                             #(enqueue! bridge chat [:t3-events %1 %2])))

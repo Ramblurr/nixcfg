@@ -87,7 +87,7 @@
   "By frame type, the key of the id a phone frame names its subject by."
   {"clarify" :clarify_id "file" :upload_id "voice" :upload_id
    "push_register" :endpoint "push_unregister" :endpoint "cron_action" :id
-   "run_get" :run "run_watch" :run "approval" :approval_id})
+   "run_get" :run "run_watch" :run "approval" :approval_id "approval_get" :approval_id})
 
 (defn- frame-ids
   "The ids of `frame` an error answering it carries: its `client_id` and its
@@ -172,9 +172,13 @@
                            (if (or (nil? before) (string? before))
                              {:type :approvals-get :before before}
                              {:type :invalid :code "bad_cursor"}))
-         "approval" (let [{:keys [approval_id choice]} frame]
-                      (if (and (string? approval_id) (#{"once" "session" "always" "deny"} choice))
-                        {:type :approval :approval-id approval_id :choice choice}
+         "approval_get" (let [{:keys [approval_id]} frame]
+                          (if (string? approval_id)
+                            {:type :approval-get :approval-id approval_id}
+                            {:type :invalid :code "bad_approval"}))
+         "approval" (let [{:keys [approval_id choice scope_id]} frame]
+                      (if (and (string? approval_id) (#{"once" "session" "always" "deny"} choice) (string? scope_id))
+                        {:type :approval :approval-id approval_id :choice choice :scope-id scope_id}
                         {:type :invalid :code "bad_approval"}))
          "cron_action" (let [{:keys [id action]} frame]
                          (if (and (string? id) (seq id) (cron-actions action))

@@ -51,7 +51,9 @@
     (let [s (str/trim (str s))]
       (if (<= (count s) n) s (str (str/trim (subs s 0 (dec n))) "…")))))
 
-(defn- frame-bytes [frame]
+(defn frame-bytes
+  "Return the size of `frame` as JSON, in bytes."
+  [frame]
   (alength (.getBytes ^String (json/generate-string frame) "UTF-8")))
 
 ;; Cursors are opaque to the app: base64url of JSON.

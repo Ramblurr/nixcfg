@@ -4271,18 +4271,39 @@
 ;; The Approvals tab: the main thread's approval requests, pending and past, answered from the phone
 ;; for commands, push hooks, MCP confirmations and file changes.
 
+(def ^:private tool-item-types
+  "The turn item of the tool call a command or file change request asks about."
+  {"command" "command_execution" "file-change" "file_change"})
+
+(defn- tool-call-started!
+  "Start the agent's tool call `native-id` of the live run, a turn item of `type`."
+  [state native-id type]
+  (let [at (clock state)]
+    (emit! state "turn-item.updated" {:id (str "tool-" native-id) :type type :runId "run-live" :status "running"
+                                      :nativeItemRef {:driver "claudeAgent" :nativeId native-id :strength "strong"}
+                                      :title nil :input "tool input" :fileName "tool-file"
+                                      :startedAt at :completedAt nil :updatedAt at})))
+
 (defn- approval-asked!
   "Have the agent of the live run ask for approval `request-id`, a runtime request of `kind`, as
-  Claude's adapter does (ClaudeAdapterV2.ts:10295): the request, then its `approval_request` turn
-  item with the fields `item`."
-  [state request-id kind item]
-  (let [at (clock state)]
-    (emit! state "runtime-request.updated" {:id request-id :kind kind :status "pending" :createdAt at :resolvedAt nil
-                                            :responseCapability {:type "live" :providerSessionId "session-1"}})
-    (emit! state "turn-item.updated" (merge {:id (str "item-" request-id) :type "approval_request" :requestId request-id
-                                             :requestKind kind :runId "run-live" :status "waiting" :title nil
-                                             :startedAt at :completedAt nil :updatedAt at}
-                                            item))))
+  Claude's adapter does (ClaudeAdapterV2.ts:14586): the tool call it asks about, by default the one
+  of `kind`, then the request, then its `approval_request` turn item with the fields `item`."
+  ([state request-id kind item] (approval-asked! state request-id kind item (tool-item-types kind)))
+  ([state request-id kind item tool-type]
+   (when tool-type (tool-call-started! state request-id tool-type))
+   (let [at (clock state)]
+     (emit! state "runtime-request.updated" {:id request-id :kind kind :status "pending" :createdAt at :resolvedAt nil
+                                             :responseCapability {:type "live" :providerSessionId "session-1"}})
+     (emit! state "turn-item.updated" (merge {:id (str "item-" request-id) :type "approval_request" :requestId request-id
+                                              :requestKind kind :runId "run-live" :status "waiting" :title nil
+                                              :nativeItemRef {:driver "claudeAgent" :nativeId request-id :strength "strong"}
+                                              :startedAt at :completedAt nil :updatedAt at}
+                                             item)))))
+
+(defn- answer!
+  "Have `phone` answer approval `card`, as the phone shows it, with `choice`."
+  [phone card choice]
+  (send-frame! phone {:type "approval" :approval_id (:approval_id card) :choice choice :scope_id (:scope_id card)}))
 
 (defn- approved-in-t3!
   "Answer approval request `request-id` at the desk with T3 decision `decision`."
@@ -4303,8 +4324,10 @@
 
 (def ^:private push-hooks-item
   "What T3 asks before it runs a repository's push hooks: its own MCP elicitation, which offers no
-  grant for the session (ClaudeAdapterV2.ts:14290)."
-  {:prompt "Run this repository's push hooks before pushing feat-x?"
+  grant for the session (ClaudeAdapterV2.ts:14290), with the start of the key of the hooks' contents
+  (`pushHooksQuestion` in handlers.ts)."
+  {:prompt (str "Push feat-x and run this repository's hook file .githooks/pre-push and its configured hook "
+                "lint (\"nix run .#lint\") (contents 1a2b3c4d 5e6f7a8b)?")
    :pushHooks {:branch "feat-x" :files [".githooks/pre-push"] :commands [{:name "lint" :command "nix run .#lint"}]}
    :options [{:decision "cancel" :label "Cancel"} {:decision "decline" :label "Decline"} {:decision "accept" :label "Approve"}]})
 
@@ -4317,14 +4340,14 @@
                                                 :fullAccessOverride "provider_check"})
     (let [card (await-frame phone (approval-of "req-cmd"))]
       (is (= {:id "req-cmd" :chat "owner" :kind "command" :title "Run rm -rf build/cache?"
-              :explanation "Dangerous rm: path not verified" :details [["Command" "rm -rf build/cache"]]
+              :explanation "Dangerous rm: path not verified" :details [["Command" "rm -rf build/cache"]] :complete true
               :why "provider_check" :run "run-live" :status "pending" :choice nil :decided_at nil :answerable true
               :choices [{:choice "once" :label "Approve"} {:choice "session" :label "Always allow this session"}
                         {:choice "deny" :label "Decline"}]}
-             (select-keys card [:id :chat :kind :title :explanation :details :why :run :status :choice :decided_at
-                                :answerable :choices]))
-          "the chat shows it with T3's default choices"))
-    (send-frame! phone {:type "approval" :approval_id "req-cmd" :choice "once"})
+             (select-keys card [:id :chat :kind :title :explanation :details :complete :why :run :status :choice
+                                :decided_at :answerable :choices]))
+          "the chat shows it with T3's default choices")
+      (answer! phone card "once"))
     (is (= {:status "allowed" :choice "once"} (select-keys (await-frame phone (resolved-of "req-cmd")) [:status :choice])))
     (is (= [["req-cmd" "accept"]] (:decisions (t3-state))) "T3 got the answer once")
     (let [{:keys [pending history]} (approvals! phone {})]
@@ -4342,11 +4365,13 @@
     (hello! phone 0)
     (live-run! state)
     (approval-asked! state "req-hooks" "mcp-elicitation" push-hooks-item)
-    (is (= {:kind "push_hooks" :title "Run the push hooks for feat-x?"
-            :details [["Branch" "feat-x"] ["Hook file" ".githooks/pre-push"] ["Configured hook" "lint: nix run .#lint"]]
-            :choices [{:choice "once" :label "Approve"} {:choice "deny" :label "Decline"}]}
-           (select-keys (await-frame phone (approval-of "req-hooks")) [:kind :title :details :choices])))
-    (send-frame! phone {:type "approval" :approval_id "req-hooks" :choice "deny"})
+    (let [card (await-frame phone (approval-of "req-hooks"))]
+      (is (= {:kind "push_hooks" :title "Run the push hooks for feat-x?"
+              :details [["Branch" "feat-x"] ["Hook file" ".githooks/pre-push"] ["Configured hook" "lint: nix run .#lint"]
+                        ["Contents" "1a2b3c4d 5e6f7a8b"]]
+              :choices [{:choice "once" :label "Approve"} {:choice "deny" :label "Decline"}]}
+             (select-keys card [:kind :title :details :choices])))
+      (answer! phone card "deny"))
     (is (= {:status "denied" :choice "deny"} (select-keys (await-frame phone (resolved-of "req-hooks")) [:status :choice])))
     (is (= [["req-hooks" "decline"]] (:decisions (t3-state))))
     (close! phone)))
@@ -4362,13 +4387,14 @@
                                 {:decision "acceptForSession" :label "Always allow this session"}
                                 {:decision "accept" :label "Approve"}]})
     (approval-asked! state "req-edit" "file-change" {:prompt "Edit hosts/mali/zrepl.nix"})
-    (is (= {:title "Linear: Create the issue \"Bridge drops a wake\""
-            :details [["App" "Linear"] ["Request" "Create the issue \"Bridge drops a wake\""]]}
-           (select-keys (await-frame phone (approval-of "req-mcp")) [:title :details])))
-    (is (= {:kind "edit" :details [["Request" "Edit hosts/mali/zrepl.nix"]]}
-           (select-keys (await-frame phone (approval-of "req-edit")) [:kind :details])))
-    (send-frame! phone {:type "approval" :approval_id "req-mcp" :choice "session"})
-    (send-frame! phone {:type "approval" :approval_id "req-edit" :choice "once"})
+    (let [mcp (await-frame phone (approval-of "req-mcp"))
+          edit (await-frame phone (approval-of "req-edit"))]
+      (is (= {:title "Linear: Create the issue \"Bridge drops a wake\""
+              :details [["App" "Linear"] ["Request" "Create the issue \"Bridge drops a wake\""]]}
+             (select-keys mcp [:title :details])))
+      (is (= {:kind "edit" :details [["Request" "Edit hosts/mali/zrepl.nix"]]} (select-keys edit [:kind :details])))
+      (answer! phone mcp "session")
+      (answer! phone edit "once"))
     (is (eventually #(= #{["req-mcp" "acceptForSession"] ["req-edit" "accept"]} (set (:decisions (t3-state))))))
     (close! phone)))
 
@@ -4376,7 +4402,7 @@
   (let [state (:state *env*)
         phone (connect!)
         refusal (fn [frame]
-                  (send-frame! phone (assoc frame :type "approval"))
+                  (send-frame! phone (merge {:type "approval" :scope_id "scope"} frame))
                   (await-frame phone (typed "error")))]
     (hello! phone 0)
     (live-run! state)
@@ -4392,7 +4418,12 @@
             :status "pending" :answerable false :choices []}
            (select-keys (await-frame phone (approval-of "item-secret"))
                         [:kind :title :explanation :status :answerable :choices])))
-    (await-frame phone (approval-of "req-cmd"))
+    (let [{:keys [scope_id]} (await-frame phone (approval-of "req-cmd"))]
+      (is (= "approval_changed" (:code (refusal {:approval_id "req-cmd" :choice "once"}))) "the phone has not seen it")
+      (is (= "bad_approval" (:code (refusal {:approval_id "req-cmd" :choice "once" :scope_id nil}))))
+      (swap! state assoc :failing-answers 1)
+      (is (= {:code "approval_refused" :approval_id "req-cmd" :message "orchestration.dispatchCommand: T3 is busy"}
+             (select-keys (refusal {:approval_id "req-cmd" :choice "once" :scope_id scope_id}) [:code :approval_id :message]))))
     (is (= {:type "error" :code "approval_in_t3" :client_id "a1" :approval_id "item-secret"}
            (refusal {:approval_id "item-secret" :choice "once" :client_id "a1"}))
         "a secret is answered in T3")
@@ -4400,9 +4431,6 @@
     (is (= "unknown_approval" (:code (refusal {:approval_id "req-none" :choice "once"}))))
     (is (= "bad_choice" (:code (refusal {:approval_id "req-cmd" :choice "session"}))) "T3 does not offer it")
     (is (= "bad_approval" (:code (refusal {:approval_id "req-cmd" :choice "maybe"}))))
-    (swap! state assoc :failing-answers 1)
-    (is (= {:code "approval_refused" :approval_id "req-cmd" :message "orchestration.dispatchCommand: T3 is busy"}
-           (select-keys (refusal {:approval_id "req-cmd" :choice "once"}) [:code :approval_id :message])))
     (approved-in-t3! state "req-cmd" "accept")
     (is (= {:status "allowed" :choice "once"} (select-keys (await-frame phone (resolved-of "req-cmd")) [:status :choice]))
         "an answer at the desk reaches the phone")
@@ -4457,6 +4485,186 @@
           (is (= {:kind "approval" :id "req-push" :body "Run the push hooks for feat-x?"}
                  (select-keys (json/parse-string (decrypt keys (:body push)) true) [:kind :id :body])))
           (is (= "high" (get-in push [:headers "urgency"])) "an approval is urgent"))))))
+
+;; T3's Codex adapter turns a bare request for permissions into a `command` approval when it asks
+;; for no file access, and a `file-change` one when it asks to write (CodexAdapterV2.ts:793). It asks
+;; about the request_permissions tool call, which has no turn item.
+
+(defn- permissions-asked!
+  "Have Codex ask for the permissions `prompt` lists, as T3's Codex adapter shows them, as approval
+  `request-id` of runtime request `kind`."
+  [state request-id kind prompt]
+  (approval-asked! state request-id kind {:prompt prompt :nativeItemRef {:driver "codex" :nativeId (str "call-" request-id)
+                                                                         :strength "strong"}}
+                   nil))
+
+(deftest a-permissions-request-t3-names-a-command-or-file-change-is-answered-in-t3
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (live-run! state)
+    (permissions-asked! state "req-network" "command" "network")
+    (let [network (await-frame phone (approval-of "req-network"))
+          _ (permissions-asked! state "req-write" "file-change" "write /w\nnetwork")
+          write (await-frame phone (approval-of "req-write"))]
+      (is (= [{:kind "permission" :title "network" :answerable false :choices []}
+              {:kind "permission" :title "write /w" :answerable false :choices []}]
+             (map #(select-keys % [:kind :title :answerable :choices]) [network write])))
+      (is (= [["Request" "write /w"] ["Request" "network"]] (:details write)) "the card shows every grant")
+      (doseq [card [network write]]
+        (send-frame! phone {:type "approval_get" :approval_id (:approval_id card)})
+        (answer! phone (await-frame phone (typed "approval_scope")) "session")
+        (is (= {:code "approval_in_t3" :approval_id (:approval_id card)}
+               (select-keys (await-frame phone (typed "error")) [:code :approval_id])))))
+    (testing "a command whose tool call T3 sends after the request is answered once it comes"
+      (approval-asked! state "req-late" "command" {:prompt "make deploy"} nil)
+      (is (= "permission" (:kind (await-frame phone (approval-of "req-late")))))
+      (tool-call-started! state "req-late" "command_execution")
+      (let [card (await-frame phone #(and ((approval-of "req-late") %) (:answerable %)))]
+        (is (= "command" (:kind card)))
+        (answer! phone card "once")))
+    (is (eventually #(= [["req-late" "accept"]] (:decisions (t3-state)))) "T3 got only the command's answer")
+    (close! phone)))
+
+(def ^:private patch-prompt
+  "T3's prompt for a patch of 21 files that also grants writing to `/w` (CodexAdapterV2.ts:246)."
+  (str/join "\n" (concat (for [n (range 21)] (format "update src/module-%02d/handlers/very/deep/path/file.clj" n))
+                         ["write /w"])))
+
+(deftest the-phone-answers-an-approval-only-after-seeing-all-it-grants
+  (let [state (:state *env*)
+        phone (connect!)
+        scope! (fn [id]
+                 (send-frame! phone {:type "approval_get" :approval_id id})
+                 (await-frame phone (typed "approval_scope")))]
+    (hello! phone 0)
+    (live-run! state)
+    (approval-asked! state "req-patch" "file-change" {:prompt patch-prompt})
+    (let [card (await-frame phone (approval-of "req-patch"))
+          {:keys [rows scope_id]} (scope! "req-patch")]
+      (is (= {:details-shown 16 :complete false :scope_id nil :answerable true}
+             {:details-shown (count (:details card)) :complete (:complete card) :scope_id (:scope_id card)
+              :answerable (:answerable card)})
+          "the card is a summary")
+      (is (= 22 (count rows)))
+      (is (= ["Request" "write /w"] (last rows)) "the scope holds the grant the card leaves out")
+      (answer! phone card "once")
+      (is (= "bad_approval" (:code (await-frame phone (typed "error")))) "the summary names no scope to answer")
+      (answer! phone {:approval_id "req-patch" :scope_id scope_id} "once")
+      (is (eventually #(= [["req-patch" "accept"]] (:decisions (t3-state)))) "an answer to all of it reaches T3"))
+    (testing "push hooks whose contents change while the request waits"
+      (approval-asked! state "req-hooks" "mcp-elicitation" push-hooks-item)
+      (let [card (await-frame phone (approval-of "req-hooks"))]
+        (is (= ["Contents" "1a2b3c4d 5e6f7a8b"] (last (:details card))))
+        (is (= (:scope_id card) (:scope_id (scope! "req-hooks"))) "the card shows all of it")
+        (emit! state "turn-item.updated" (merge (some #(when (= "item-req-hooks" (:id %)) %)
+                                                      (:turnItems (projection (:events @state))))
+                                                {:prompt (str/replace (:prompt push-hooks-item) "1a2b3c4d" "99999999")}))
+        (is (= ["Contents" "99999999 5e6f7a8b"]
+               (last (:details (await-frame phone #(and ((approval-of "req-hooks") %)
+                                                        (not= (:scope_id card) (:scope_id %)))))))
+            "the new contents show")
+        (answer! phone card "once")
+        (is (= "approval_changed" (:code (await-frame phone (typed "error")))))))
+    (send-frame! phone {:type "approval_get" :approval_id "req-none"})
+    (is (= "unknown_approval" (:code (await-frame phone (typed "error")))))
+    (close! phone)))
+
+(defn- stored!
+  "Wait until the bridge has stored event `id`."
+  [id]
+  (is (eventually #(store/event (:store @(:bridge *env*)) id)) (str id " is stored")))
+
+(defn- closed!
+  "Wait until the bridge has stored that approval `id` is no longer pending."
+  [id]
+  (is (eventually #(not= "pending" (:status (store/event (:store @(:bridge *env*)) id)))) (str id " is closed")))
+
+(deftest an-approval-answered-before-its-push-is-never-pushed
+  (with-push-server [{:status 503}]
+    (fn [server]
+      (let [keys (phone-keys)
+            state (:state *env*)]
+        (subscribe! server keys "/sub/closed")
+        (live-run! state)
+        (testing "answered at the desk during the wait"
+          (approval-asked! state "req-desk" "command" {:prompt "make"})
+          (stored! "req-desk")
+          (approved-in-t3! state "req-desk" "decline")
+          (closed! "req-desk")
+          (advance! push/debounce-ms)
+          (is (empty? (pushes-after server 500))))
+        (testing "answered while its push waits to be retried"
+          (approval-asked! state "req-retry" "command" {:prompt "make check"})
+          (stored! "req-retry")
+          (advance! push/debounce-ms)
+          (is (= 1 (count (await-pushes server 1))) "the push server is busy")
+          (approved-in-t3! state "req-retry" "accept")
+          (closed! "req-retry")
+          (advance! 600000)
+          (is (= 1 (count (pushes-after server 500))) "the retry is called off"))
+        (testing "expired while the bridge was down"
+          (approval-asked! state "req-down" "command" {:prompt "make install"})
+          (stored! "req-down")
+          (restart-pushing! #(emit! state "runtime-request.updated"
+                                    (assoc (some (fn [r] (when (= "req-down" (:id r)) r))
+                                                 (:runtimeRequests (projection (:events @state))))
+                                           :status "expired" :resolvedAt (clock state)
+                                           :responseCapability {:type "not_resumable" :reason "The server restarted."})))
+          (advance! push/debounce-ms)
+          (is (= 1 (count (pushes-after server 1000))) "the restarted bridge does not push it"))))))
+
+(deftest two-approvals-in-one-interval-are-two-pushes
+  (with-push-server []
+    (fn [server]
+      (let [keys (phone-keys)
+            state (:state *env*)]
+        (subscribe! server keys "/sub/two")
+        (live-run! state)
+        (agent-says! state "pushing now")
+        (Thread/sleep 300)
+        (advance! push/debounce-ms)
+        (await-pushes server 1)
+        (approval-asked! state "req-one" "command" {:prompt "make one"})
+        (approval-asked! state "req-two" "command" {:prompt "make two"})
+        (stored! "req-two")
+        (advance! push/debounce-ms)
+        (let [pushes (rest (await-pushes server 3))
+              payloads (map #(json/parse-string (decrypt keys (:body %)) true) pushes)]
+          (is (= #{"req-one" "req-two"} (set (map :id payloads))) "within the chat's minute")
+          (is (= 2 (count (set (map #(get-in % [:headers "topic"]) pushes)))) "each under a topic of its own")
+          (is (every? #(not= "owner" (get-in % [:headers "topic"])) pushes)))
+        (restart-pushing!)
+        (advance! (* 5 push/interval-ms))
+        (is (= 3 (count (pushes-after server 500))) "neither is pushed again")))))
+
+(deftest a-closed-approval-offers-no-answer
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (live-run! state)
+    (approval-asked! state "req-cmd" "command" {:prompt "make"})
+    (let [card (await-frame phone (approval-of "req-cmd"))]
+      (approved-in-t3! state "req-cmd" "accept")
+      (await-frame phone (resolved-of "req-cmd"))
+      (approval-asked! state "req-lost" "command" {:prompt "make lost"})
+      (let [lost (await-frame phone (approval-of "req-lost"))]
+        (emit! state "runtime-request.updated"
+               (assoc (some #(when (= "req-lost" (:id %)) %) (:runtimeRequests (projection (:events @state))))
+                      :status "cancelled" :resolvedAt (clock state)
+                      :responseCapability {:type "not_resumable" :reason "The run was interrupted."}))
+        (await-frame phone (resolved-of "req-lost"))
+        (is (= [["req-lost" false []] ["req-cmd" false []]]
+               (map (juxt :approval_id :answerable :choices) (:history (approvals! phone {}))))
+            "the history offers no choices")
+        (is (= [false false] (keep #(when (#{"req-cmd" "req-lost"} (:id %)) (:answerable %)) (:history (hello! phone 0))))
+            "nor does the chat")
+        (answer! phone lost "once")
+        (is (= "approval_closed" (:code (await-frame phone (typed "error")))) "a stale tap after T3 gave up on it"))
+      (answer! phone card "deny")
+      (is (= "approval_closed" (:code (await-frame phone (typed "error"))))))
+    (is (= [] (:decisions (t3-state))))
+    (close! phone)))
 
 (when (= *file* (System/getProperty "babashka.file"))
   (let [{:keys [fail error]} (run-tests 't3-dots-bridge.bridge-test)]
