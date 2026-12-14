@@ -170,11 +170,14 @@
 
 (defn- import-text!
   "Keep the text of the user message that starts a run as its prompt, with who sent it, and the
-  newest agent text as its answer."
+  newest agent text as its answer. Once the bridge has the run, only the message T3 names as its
+  start is its prompt, never a later steer; before, the first message that comes starts it."
   [{:keys [store thread touched]} {:keys [run message-id role text at origin]}]
   (let [old (store/run store run)
         new (if (= :user role)
-              (if (or (nil? (:prompt-id old)) (= message-id (:prompt-id old)) (= message-id (:message-id old)))
+              (if (if (:message-id old)
+                    (= message-id (:message-id old))
+                    (or (nil? (:prompt-id old)) (= message-id (:prompt-id old))))
                 (assoc old :prompt text :prompt-id message-id :origin origin)
                 old)
               (if (>= (or at 0) (or (:answer-at old) 0))

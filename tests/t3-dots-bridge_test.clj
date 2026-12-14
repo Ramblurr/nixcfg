@@ -2504,6 +2504,26 @@
         "pi never titles a run from an empty prompt")
     (close! phone)))
 
+(defn- pi-prompts
+  "Return the prompt of each call the bridge made to the fake pi."
+  []
+  (mapv #(slurp (str %)) (fs/glob (fs/path (:dir *env*) "pi-calls") "*.prompt")))
+
+(deftest a-run-is-titled-from-its-own-message-not-a-later-steer
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (run-event! state "run.created" "run-s" "msg-s" "starting")
+    (run-event! state "run.updated" "run-s" "msg-s" "running")
+    (user-types-in-t3! state "Do it tomorrow" "msg-steer" "run-s")
+    (agent-says! state "Rescheduled." "run-s")
+    (run-event! state "run.updated" "run-s" "msg-s" "completed")
+    (Thread/sleep 1000)
+    (user-types-in-t3! state "Reschedule the backup" "msg-s" "run-s")
+    (is (= "Reschedule the backup" (:title (:run (await-frame phone (titled "run-s"))))))
+    (is (not-any? #(str/includes? % "Do it tomorrow") (pi-prompts)) "pi never reads a steer as the run's message")
+    (close! phone)))
+
 (deftest a-delegates-partial-tokens-leave-its-runs-total-partial
   (let [state (:state *env*)
         phone (connect!)]
