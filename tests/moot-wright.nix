@@ -1094,6 +1094,25 @@ pkgs.testers.runNixOSTest {
             user, home_m, uid_m = m["name"], f"/home/{m['name']}", m["uid"]
             as_member = lambda cmd: as_login(user, cmd)
             mcp = f"http://127.0.0.1:{m['phoneMcpPort']}/mcp"
+            if m["phone"]:
+                household = "https://moot-swamp.example.ts.net/mcp"
+
+                def member_write(path, text):
+                    guest(as_member(f"echo {base64.b64encode(text.encode()).decode()} | base64 -d > {path}"))
+
+                claude_path = f"{home_m}/.config/claude/.claude.json"
+                claude = json.loads(guest(f"cat {claude_path}"))
+                claude["mcpServers"]["phone"] = {"type": "http", "url": mcp}
+                member_write(claude_path, json.dumps(claude))
+                member_write(f"{home_m}/.config/codex/config.toml", f'[mcp_servers.phone]\nurl = "{mcp}"\n\n[mcp_servers.household]\nurl = "{household}"\nenabled = false\n')
+                for d in ["pi", "pi-t3"]:
+                    pi_path = f"{home_m}/.config/{d}/agent/mcp.json"
+                    pi = json.loads(guest(f"cat {pi_path}"))
+                    pi["mcpServers"]["phone"] = {"url": mcp, "description": "old"}
+                    pi["mcpServers"]["household"]["disabled"] = True
+                    member_write(pi_path, json.dumps(pi))
+                for _ in range(2):
+                    guest(f"systemctl restart moot-wright-config-{user}.service")
             claude_mcp = json.loads(guest(f"cat {home_m}/.config/claude/.claude.json"))["mcpServers"]
             codex_mcp = tomllib.loads(guest(f"cat {home_m}/.config/codex/config.toml"))["mcp_servers"]
             pi_mcps = [json.loads(guest(f"cat {home_m}/.config/{d}/agent/mcp.json"))["mcpServers"] for d in ["pi", "pi-t3"]]
@@ -1110,8 +1129,10 @@ pkgs.testers.runNixOSTest {
             phone_mcp = {"command": "${lib.getExe bridgeStub}", "args": ["mcp", "--port", str(m["phoneMcpPort"])]}
             assert claude_mcp["phone"] == {"type": "stdio", **phone_mcp}, claude_mcp
             assert codex_mcp["phone"] == phone_mcp, codex_mcp
+            assert codex_mcp["household"] == {"url": household, "enabled": False}, codex_mcp
             for pi in pi_mcps:
                 assert {k: pi["phone"][k] for k in phone_mcp} == phone_mcp and "Dots" in pi["phone"]["description"], pi
+                assert "url" not in pi["phone"] and pi["household"]["disabled"] is True, pi
             guest("! ss -Htln | grep -q ':2019 '")
 
             main_thread = f"{home_m}/mycroft/{m['id']}/main-thread"

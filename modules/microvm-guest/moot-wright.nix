@@ -470,7 +470,8 @@ let
       '';
 
       rel = lib.removePrefix "${home}/";
-      ownServers = key: ".${key} += ($managed[0].${key} // {})";
+      ownPhone =
+        key: "if $managed[0].${key}.phone then .${key}.phone = $managed[0].${key}.phone else . end";
       mergeJson =
         absolute:
         {
@@ -500,7 +501,7 @@ let
           install -d -m 0700 "$(dirname ${path})"
           [ -s ${path} ] || : > ${path}
           ${remarshal} -if toml -of json < ${path} \
-            | ${jq} --slurpfile managed ${json.generate "config.json" settings} ${lib.escapeShellArg ". * $managed[0] | ${ownServers "mcp_servers"}"} \
+            | ${jq} --slurpfile managed ${json.generate "config.json" settings} ${lib.escapeShellArg ". * $managed[0] | ${ownPhone "mcp_servers"}"} \
             | ${remarshal} -if json -of toml > ${path}.new
           mv ${path}.new ${path}
         '';
@@ -531,7 +532,7 @@ let
         }}
         ${mergeJson "${dirs.claude}/.claude.json" {
           managed = claudeState;
-          filter = ownServers "mcpServers";
+          filter = ownPhone "mcpServers";
         }}
         ${mergeToml "${dirs.codex}/config.toml" codexSettings}
         ${mergeJson "${t3Home}/userdata/settings.json" {
@@ -552,7 +553,7 @@ let
             }
             + mergeJson "${dir}/mcp.json" {
               managed = piMcp;
-              filter = ownServers "mcpServers";
+              filter = ownPhone "mcpServers";
             }
           )
           [
