@@ -1,3 +1,8 @@
+Upstream issue: https://github.com/Mic92/nixbot/issues/324
+Drop this patch (and nixbot-eval-cache-prune in hosts/mootforge/nixbot.nix)
+once Mic92/nixbot persists NIX_CACHE_HOME in the bwrap eval sandbox with
+trusted-only scoping and cache retention.
+
 diff -ruN a/nixbot/build_run.py b/nixbot/build_run.py
 --- a/nixbot/build_run.py	2026-12-14 20:38:16.947681237 +0100
 +++ b/nixbot/build_run.py	2026-12-14 20:38:16.947681237 +0100

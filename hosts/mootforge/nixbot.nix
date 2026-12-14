@@ -324,7 +324,7 @@ in
   };
 
   systemd.services.nixbot-eval-cache-prune = {
-    description = "Prune oversized or idle Nixbot eval caches";
+    description = "Prune oversized or idle Nixbot eval caches (workaround for Mic92/nixbot#324)";
     unitConfig.ConditionPathExists = "/var/lib/nixbot/cache/eval";
     serviceConfig = {
       Type = "oneshot";
@@ -335,7 +335,7 @@ in
   };
 
   systemd.timers.nixbot-eval-cache-prune = {
-    description = "Prune oversized or idle Nixbot eval caches";
+    description = "Prune oversized or idle Nixbot eval caches (workaround for Mic92/nixbot#324)";
     wantedBy = [ "timers.target" ];
     timerConfig = {
       OnCalendar = "*-*-* 04:30:00";
