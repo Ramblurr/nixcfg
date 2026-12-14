@@ -1076,7 +1076,13 @@ in
           ]
           ++ cfg.extraPackages;
         nix = {
-          settings.max-jobs = cfg.nix.maxJobs;
+          settings = {
+            max-jobs = cfg.nix.maxJobs;
+            experimental-features = [
+              "nix-command"
+              "flakes"
+            ];
+          };
           distributedBuilds = builder != null;
           buildMachines = lib.optional (builder != null) {
             inherit (builder)
