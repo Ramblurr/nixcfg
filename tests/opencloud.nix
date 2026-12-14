@@ -96,6 +96,7 @@ pkgs.testers.runNixOSTest {
         name: "/exports/${name} client(rw,sync,no_subtree_check,root_squash)"
       ) names;
     };
+    systemd.services.nfs-server.wantedBy = lib.mkForce [ ];
     networking.firewall.allowedTCPPorts = [ 2049 ];
     systemd.tmpfiles.rules = map (
       name: "d /exports/${name} 0700 ${toString ids.${name}} ${toString ids.${name}} - -"
@@ -112,18 +113,22 @@ pkgs.testers.runNixOSTest {
     modules.services.opencloud.instances = lib.genAttrs names (instance config.virtualisation.quadlet);
     modules.mount-retry = {
       mountPoints = map (name: "/mnt/${name}") names;
-      timeoutSec = "5s";
-      retryInterval = "2s";
+      timeoutSec = "2s";
+      retryInterval = "1s";
     };
     virtualisation = {
       memorySize = 12288;
-      cores = 4;
+      cores = 6;
       diskSize = 32768;
       quadlet.images = lib.mkMerge (map imageUnits names);
-      # Bind test tools, not replacement applications, into the real containers.
-      quadlet.containers = lib.genAttrs (map (name: "opencloud-${name}") names) (_: {
-        containerConfig.Volume = [ "/nix/store:/nix/store:ro" ];
-      });
+      quadlet.containers = lib.mkMerge [
+        (lib.genAttrs (map (name: "opencloud-${name}") names) (_: {
+          containerConfig.Volume = [ "/nix/store:/nix/store:ro" ];
+        }))
+        {
+          opencloud-beta-office.serviceConfig.RestartSec = lib.mkForce "1s";
+        }
+      ];
       fileSystems = lib.genAttrs (map (name: "/mnt/${name}") names) (path: {
         device = "server:/exports/${builtins.baseNameOf path}";
         fsType = "nfs";
@@ -173,10 +178,7 @@ pkgs.testers.runNixOSTest {
         client.wait_until_succeeds(f"curl -fsS http://127.0.0.1:{port}/hosting/discovery", timeout=300)
 
 
-    # The storage host is up but not serving NFS while the client boots.
     server.start()
-    server.wait_for_unit("nfs-server.service")
-    server.succeed("systemctl stop nfs-server.service")
     client.start()
     client.wait_for_unit("multi-user.target")
     for name in ["alpha", "beta"]:
@@ -193,6 +195,7 @@ pkgs.testers.runNixOSTest {
             timeout=180,
         )
 
+    server.wait_for_unit("multi-user.target")
     server.succeed("systemctl start nfs-server.service")
     for name in ["alpha", "beta"]:
         client.wait_until_succeeds(f"systemctl is-active mnt-{name}.mount", timeout=300)
