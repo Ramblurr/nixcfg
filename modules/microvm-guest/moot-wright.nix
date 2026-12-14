@@ -464,6 +464,9 @@ let
             enabled = true;
           };
         };
+      clojureConfig = pkgs.replaceVars ../dev/clojure/configs/deps.edn {
+        cacheDirectory = "${home}/.cache";
+      };
       pluginsSyncConfig = pkgs.writeText "ol-plugins-sync.edn" ''
         {:state-dir ${builtins.toJSON pluginsStateDir}
          :t3-settings ${builtins.toJSON "${t3Home}/userdata/settings.json"}
@@ -577,6 +580,7 @@ let
         }
         ${
           writeConfig "${configHome}/ol-plugins-sync/config.edn" pluginsSyncConfig
+          + writeConfig "${home}/.clojure/deps.edn" clojureConfig
           + lib.optionalString (user.bank != null) (
             writeConfig "${home}/.hindsight/coding-agent.json" (hindsightConfig user)
           )
