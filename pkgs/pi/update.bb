@@ -50,13 +50,7 @@
     :source      {:kind :github
                   :owner "ramblurr"
                   :repo  "pi-nrepl"
-                  :mode  :head}}
-   "plannotator"
-   {:nix-name    "plannotator-pi-extension"
-    :package-file "pkgs/pi/plannotator/package.nix"
-    :lock-file   "pkgs/pi/plannotator/package-lock.json"
-    :source      {:kind :npm
-                  :name "@plannotator/pi-extension"}}})
+                  :mode  :head}}})
 
 (defn command-output
   [dir & args]

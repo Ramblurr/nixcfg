@@ -132,13 +132,6 @@ let
     plugins."github@openai-curated".enabled = true;
     # pstack's session-start hook runs from /etc/codex/config.toml, where Codex trusts it.
     hooks.state."pstack@harness-plugins:hooks/codex-hooks.json:session_start:0:0".enabled = false;
-    mcp_servers.plannotator-inbox = {
-      command = lib.getExe' packages.plannotator "plannotator";
-      args = [
-        "inbox"
-        "mcp"
-      ];
-    };
     service_tier = "fast";
     approval_policy = "never";
     sandbox_mode = "danger-full-access";
@@ -279,6 +272,7 @@ in
         PI_CODING_AGENT_DIR = "$XDG_CONFIG_HOME/pi/agent";
         PLANNOTATOR_DATA_DIR = "$XDG_CONFIG_HOME/plannotator";
         PLANNOTATOR_GLIMPSE = "0";
+        PLANNOTATOR_INBOX_TOOL = "0";
         PLANNOTATOR_SHARE = "disabled";
         UCP_HOME = "$XDG_STATE_HOME/ucp";
         SPEL_CONFIG = "$XDG_CONFIG_HOME/spel/config.json";
@@ -292,7 +286,6 @@ in
     };
     modules.dev.llms = {
       enable = true;
-      agents.extraFiles = [ ./plannotator-instructions.md ];
       skills.enable = true;
       pluginsSync = {
         enable = cfg.skills.enable;
@@ -315,7 +308,6 @@ in
               pkgs.pi-speak
               pkgs.pi-subq
               pkgs.brepl-balance
-              pkgs.plannotator-pi-extension
               pkgs.pi-openai-fast
               pkgs.pi-link
               pkgs.pi-lens

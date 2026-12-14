@@ -326,7 +326,6 @@ pkgs.runCommand "llm-agents-test"
 
     for agents in ${antigravityAgents profileHm} ${antigravityAgents memoryHm}; do
       grep -qx '# Antigravity Defaults' "$agents"
-      grep -qx '## Plannotator Inbox' "$agents"
     done
     grep -qx 'Antigravity-only rule.' ${antigravityAgents antigravity.home}
     grep -qF 'Verify remembered technical facts' ${antigravityAgents memoryHm}
@@ -425,8 +424,7 @@ pkgs.runCommand "llm-agents-test"
       | map(.[0].hooks[0] | (.command | test("dist/claude-(sessionstart-hook|hook|stop-hook)[.]js$")), .timeout)
       == [true, 30, true, 30, true, 60]' "$memoryHome/.config/claude/settings.json"
     jaq --from toml -e '.mcp_servers.hindsight.env.HINDSIGHT_MCP_HARNESS == "codex"
-      and .mcp_servers.hindsight.env_vars == ["HINDSIGHT_API_TOKEN", "HINDSIGHT_DISABLED"]
-      and .mcp_servers["plannotator-inbox"] != null' "$memoryHome/.config/codex/config.toml"
+      and .mcp_servers.hindsight.env_vars == ["HINDSIGHT_API_TOKEN", "HINDSIGHT_DISABLED"]' "$memoryHome/.config/codex/config.toml"
 
     jq -e '.apiUrl == "https://hindsight.home.test/hindsight-api" and .bankId == "main"
       and .manageBankConfig == false and .recallTagsMatch == "any_strict"

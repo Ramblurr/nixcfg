@@ -124,7 +124,6 @@ inputs: [
       pi-web = prev.callPackage ./pi-web/package.nix { };
       pi-nrepl = prev.callPackage ./pi/pi-nrepl/package.nix { };
       pi-hashline-edit-pro = prev.callPackage ./pi/pi-hashline-edit-pro/package.nix { };
-      plannotator-pi-extension = prev.callPackage ./pi/plannotator/package.nix { };
       epimetheus = prev.callPackage ./pi/epimetheus/package.nix { };
       pi-mcp-adapter = prev.callPackage ./pi/pi-mcp-adapter/package.nix { };
       pi-link = prev.callPackage ./pi/pi-link/package.nix { };
