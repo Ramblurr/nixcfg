@@ -234,8 +234,14 @@
         :else (post-message request (tools) main-thread)))))
 
 (defn start!
-  "Serve the agent tools on 127.0.0.1:`port` to the agent of the T3 thread
-  `main-thread`. Return a stop function."
+  "Serve the agent tools on 127.0.0.1:`port`, or on a free port when `port` is
+  0, to the agent of the T3 thread `main-thread`. Return a stop function whose
+  metadata holds the bound port as `:local-port`.
+
+  The handler checks the `Host` header against the bound port, so a request
+  that arrives before it is known waits for it."
   [port main-thread callbacks]
-  (http/run-server (handler #(tools callbacks) port main-thread)
-                   {:ip "127.0.0.1" :port port :max-body max-request-bytes}))
+  (let [serve (promise)
+        stop (http/run-server #(@serve %) {:ip "127.0.0.1" :port port :max-body max-request-bytes})]
+    (deliver serve (handler #(tools callbacks) (:local-port (meta stop)) main-thread))
+    stop))

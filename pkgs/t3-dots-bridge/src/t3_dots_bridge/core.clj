@@ -66,12 +66,12 @@
 
   | Key | Meaning |
   |-----|---------|
-  | `:listen` | Where the phone WebSocket server listens: `{:socket path}` for a Unix socket, `:socket` for `phone.sock` in `$XDG_RUNTIME_DIR/t3-dots-bridge`, or `{:ip :port}`, by default 127.0.0.1:8787. |
+  | `:listen` | Where the phone WebSocket server listens: `{:socket path}` for a Unix socket, `:socket` for `phone.sock` in `$XDG_RUNTIME_DIR/t3-dots-bridge`, or `{:ip :port}`, by default 127.0.0.1:8787; port 0 picks a free one. |
   | `:phone-token-file` | File holding the bearer token the app presents, by default `phone-token` in `$XDG_CONFIG_HOME/t3-dots-bridge`. |
   | `:public-url` | Optional `wss://` URL the phone reaches the gateway at, for `pair`. |
   | `:state-dir` | Directory for the database and files, by default `$XDG_STATE_HOME/t3-dots-bridge`. |
   | `:agent-name`, `:agent-id` | Name and stable id the app shows. |
-  | `:agent-mcp` | `{:port}` of the loopback agent MCP server. |
+  | `:agent-mcp` | `{:port}` of the loopback agent MCP server; 0 picks a free one. |
   | `:t3` | `{:url :bin :token-ttl}`: T3 base URL, `t3` CLI, token lifetime. |
   | `:chats` | Map of Dots chat to `{:thread-id}`; must hold `\"owner\"`. |
   | `:push` | Optional `{:subject}`: the VAPID contact, a `mailto:` or `https:` URI. Web Push is off without it, or with `{}`. |"
@@ -907,7 +907,8 @@
     (str (fs/path dir "phone.sock"))))
 
 (defn- serve-phone!
-  "Run `handler` where config `listen` says. Return its stop function.
+  "Run `handler` where config `listen` says. Return its stop function; on TCP,
+  its metadata holds the bound port as `:local-port`.
 
   http-kit answers 413 to a request whose body is larger than T3 takes, from
   its Content-Length, before reading the body."
@@ -926,6 +927,9 @@
 
 (defn start!
   "Start the bridge from `config` (see [[read-config]]). Return a bridge map; stop it with [[stop!]].
+
+  A port of 0 in the config binds a free port. The bridge map holds the bound
+  ports as `:phone-port`, nil on a Unix socket, and `:agent-mcp-port`.
 
   `now` is the push clock, in epoch ms."
   ([config] (start! config {:now #(System/currentTimeMillis)}))
@@ -971,10 +975,13 @@
                                        :react #(agent-react! bridge %)
                                        :suggest-replies #(agent-suggest-replies! bridge %)
                                        :viewport #(store/kv store "viewport")})
+         phone-port (:local-port (meta stop-phone))
+         agent-mcp-port (:local-port (meta stop-agent))
          workers (mapv (fn [chat] (future (run-worker! bridge chat))) (keys (:chats config)))]
-     (log "Dots gateway on" (phone-url listen)
-          "agent MCP on" (str "http://127.0.0.1:" (get-in config [:agent-mcp :port]) "/mcp"))
-     (assoc bridge :stop-servers [stop-phone stop-agent] :workers workers))))
+     (log "Dots gateway on" (phone-url (cond-> listen phone-port (assoc :port phone-port)))
+          "agent MCP on" (str "http://127.0.0.1:" agent-mcp-port "/mcp"))
+     (assoc bridge :stop-servers [stop-phone stop-agent] :workers workers
+            :phone-port phone-port :agent-mcp-port agent-mcp-port))))
 
 (defn stop!
   "Stop `bridge`: close the servers and the T3 connection, finish the workers, revoke its T3 sessions."
