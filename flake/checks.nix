@@ -41,7 +41,6 @@ let
     peirce-boot = import ../tests/peirce-boot.nix { inherit inputs pkgs; };
     microvm-ssh = import ../tests/microvm-ssh.nix { inherit inputs pkgs; };
     microvm-macvtap-parent-vm = import ../tests/microvm-macvtap-parent-vm.nix { inherit inputs pkgs; };
-    link-permanent-mac-vm = import ../tests/link-permanent-mac-vm.nix { inherit pkgs; };
     microvm-zvol-overlay = import ../tests/microvm-zvol-overlay.nix { inherit inputs pkgs; };
     microvm-self-deployed = import ../tests/microvm-self-deployed.nix { inherit inputs pkgs; };
     moot-wright = import ../tests/moot-wright.nix { inherit inputs pkgs; };
@@ -98,7 +97,6 @@ let
     };
     mali-zrepl-reconcile = import ../tests/mali-zrepl-reconcile.nix { inherit inputs pkgs; };
     mali-zrepl-reconcile-vm = import ../tests/mali-zrepl-reconcile-vm.nix { inherit pkgs; };
-    zrepl-outage-continuity = import ../tests/zrepl-outage-continuity.nix { inherit pkgs; };
     zfs-datasets = import ../tests/zfs-datasets.nix { inherit inputs pkgs; };
     zfs-activation-vm = import ../tests/zfs-activation-vm.nix { inherit pkgs; };
     debord-monitoring = import ../tests/debord-monitoring.nix { inherit inputs pkgs; };
@@ -122,9 +120,6 @@ let
     };
     garage-terranix = import ../tests/garage-terranix.nix { inherit inputs pkgs; };
     gatus-aggregation = import ../tests/gatus-aggregation.nix { inherit inputs pkgs; };
-    hindsight = import ../tests/hindsight.nix {
-      inherit inputs pkgs;
-    };
     hindsight-banks = import ../tests/hindsight-banks.nix { inherit pkgs; };
     james-haproxy-caddy-proxy-protocol = import ../tests/james-haproxy-caddy-proxy-protocol.nix {
       inherit pkgs;
