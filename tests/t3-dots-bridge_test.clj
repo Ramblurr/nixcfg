@@ -28,8 +28,13 @@
            [javax.crypto.spec GCMParameterSpec SecretKeySpec]
            [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
-(defn- free-port []
-  (with-open [socket (ServerSocket. 0)] (.getLocalPort socket)))
+(defn- reserve-port
+  "Return a socket bound to a free loopback port that does not listen: connecting to the port is refused,
+  and no other process can bind it, but a server of ours can listen on it."
+  ^java.net.Socket []
+  (doto (java.net.Socket.)
+    (.setReuseAddress true)
+    (.bind (java.net.InetSocketAddress. "127.0.0.1" 0))))
 
 (defn- b64 [^bytes bs] (.encodeToString (Base64/getEncoder) bs))
 (defn- unb64 [s] (.decode (Base64/getDecoder) (str s)))
@@ -452,22 +457,20 @@
 
 (def ^:dynamic *env* nil)
 
-(defn- bridge-config [{:keys [dir t3-port phone-port agent-port cli]}]
-  {:listen {:ip "127.0.0.1" :port phone-port}
+(defn- bridge-config [{:keys [dir t3-port cli]}]
+  {:listen {:ip "127.0.0.1" :port 0}
    :phone-token-file (str (fs/path dir "phone-token"))
    :state-dir (str (fs/path dir "state"))
    :agent-name "T3 test"
-   :agent-mcp {:port agent-port}
+   :agent-mcp {:port 0}
    :t3 {:url (str "http://127.0.0.1:" t3-port) :bin cli}
    :chats {"owner" {:thread-id thread-id}}})
 
 (defn- with-env [f]
   (let [dir (fs/create-temp-dir)
         state (fake-t3-state)
-        t3-port (free-port)
-        stop-t3 (http/run-server (fake-t3-handler state) {:ip "127.0.0.1" :port t3-port})
-        env {:dir dir :state state :t3-port t3-port :phone-port (free-port) :agent-port (free-port)
-             :cli (fake-cli! dir)}
+        stop-t3 (http/run-server (fake-t3-handler state) {:ip "127.0.0.1" :port 0})
+        env {:dir dir :state state :t3-port (:local-port (meta stop-t3)) :cli (fake-cli! dir)}
         _ (spit (str (fs/path dir "phone-token")) "phone-secret\n")
         running (atom (bridge/start! (bridge-config env)))]
     (try
@@ -488,6 +491,9 @@
      (bridge/stop! @running)
      (while-stopped)
      (reset! running (bridge/start! (bridge-config *env*))))))
+
+(defn- phone-port [] (:phone-port @(:bridge *env*)))
+(defn- agent-port [] (:agent-mcp-port @(:bridge *env*)))
 
 (defn- t3-state [] @(:state *env*))
 
@@ -514,13 +520,13 @@
   ([token]
    (let [frames (LinkedBlockingQueue.)
          buffer (StringBuilder.)
-         socket (ws/websocket {:uri (str "ws://127.0.0.1:" (:phone-port *env*) "/dots/ws")
-                                :headers {"Authorization" (str "Bearer " token)}
-                                :on-message (fn [_ data last?]
-                                              (.append buffer (str data))
-                                              (when last?
-                                                (.put frames (json/parse-string (str buffer) true))
-                                                (.setLength buffer 0)))})]
+         socket (ws/websocket {:uri (str "ws://127.0.0.1:" (phone-port) "/dots/ws")
+                               :headers {"Authorization" (str "Bearer " token)}
+                               :on-message (fn [_ data last?]
+                                             (.append buffer (str data))
+                                             (when last?
+                                               (.put frames (json/parse-string (str buffer) true))
+                                               (.setLength buffer 0)))})]
      {:frames frames
       :send! #(deref (ws/send! socket %))
       :close! #(deref (ws/close! socket))})))
@@ -648,7 +654,7 @@
   the agent of the T3 thread `caller`, nil for a request that names none.
   Return its result, or nil."
   [caller method params]
-  (let [response (http-client/post (str "http://127.0.0.1:" (:agent-port *env*) "/mcp")
+  (let [response (http-client/post (str "http://127.0.0.1:" (agent-port) "/mcp")
                                    {:headers (cond-> {"content-type" "application/json"
                                                       "accept" "application/json, text/event-stream"
                                                       "mcp-protocol-version" "2025-06-18"}
@@ -673,7 +679,7 @@
 
 (deftest refuses-phone-without-the-token
   (doseq [headers [{} {"authorization" "Bearer wrong"}]]
-    (is (= 401 (:status (http-client/get (str "http://127.0.0.1:" (:phone-port *env*) "/dots/ws")
+    (is (= 401 (:status (http-client/get (str "http://127.0.0.1:" (phone-port) "/dots/ws")
                                          {:headers headers :throw false}))))))
 
 (deftest phone-message-reaches-t3-and-the-reply-comes-back
@@ -762,7 +768,7 @@
 ;; Files over HTTP: PUT and HEAD /dots/uploads/<id>, then a frame that names the upload.
 
 (defn- upload-url [id]
-  (str "http://127.0.0.1:" (:phone-port *env*) "/dots/uploads/" id))
+  (str "http://127.0.0.1:" (phone-port) "/dots/uploads/" id))
 
 (defn- auth [token]
   (if token {"authorization" (str "Bearer " token)} {}))
@@ -828,7 +834,7 @@
     (is (= [200 3 (sha256 one)] (head-upload "u1")) "the first bytes stay")))
 
 (deftest an-oversized-upload-is-refused-before-its-body-is-read
-  (with-open [ch (SocketChannel/open (java.net.InetSocketAddress. "127.0.0.1" (int (:phone-port *env*))))]
+  (with-open [ch (SocketChannel/open (java.net.InetSocketAddress. "127.0.0.1" (int (phone-port))))]
     ;; Only the head is sent: a server that waited for the body would never answer.
     (is (= 413 (deref (future (request! ch (put-head "big" (inc t3/max-file-bytes) "phone-secret"))) 5000 :no-answer))))
   (is (= 404 (first (head-upload "big")))))
@@ -2149,7 +2155,7 @@
   to `caller`, or unset when nil, send it `messages`, close its stdin, and
   return the replies it wrote."
   [caller messages]
-  (let [proc (process/process [(System/getenv "T3_DOTS_BRIDGE_BIN") "mcp" "--port" (str (:agent-port *env*))]
+  (let [proc (process/process [(System/getenv "T3_DOTS_BRIDGE_BIN") "mcp" "--port" (str (agent-port))]
                               {:env (cond-> {"PATH" (System/getenv "PATH")
                                              "LD_LIBRARY_PATH" (str (System/getenv "LD_LIBRARY_PATH"))
                                              "HOME" (str (fs/path (:dir *env*) "home"))}
@@ -2189,18 +2195,18 @@
                        "Never start native subagents (the Agent or Task tool, Codex workers); when you need a subagent, use T3's delegate_task so the user can see it on their phone."))))
 
 (deftest the-stdio-server-answers-a-request-the-bridge-cannot-take
-  (let [down (free-port)
-        proc (process/process [(System/getenv "T3_DOTS_BRIDGE_BIN") "mcp" "--port" (str down)]
-                              {:env {"PATH" (System/getenv "PATH")
-                                     "LD_LIBRARY_PATH" (str (System/getenv "LD_LIBRARY_PATH"))
-                                     "HOME" (str (fs/path (:dir *env*) "home"))
-                                     "T3CODE_THREAD_ID" thread-id}
-                               :in (str (json/generate-string (first stdio-handshake)) "\nnot json\n")
-                               :out :string :err :inherit})
-        [unreachable unparsed] (mapv #(json/parse-string % true) (str/split-lines (:out @proc)))]
-    (is (= 1 (:id unreachable)))
-    (is (str/includes? (get-in unreachable [:error :message]) "not reachable"))
-    (is (= -32700 (get-in unparsed [:error :code])))))
+  (with-open [down (reserve-port)]
+    (let [proc (process/process [(System/getenv "T3_DOTS_BRIDGE_BIN") "mcp" "--port" (str (.getLocalPort down))]
+                                {:env {"PATH" (System/getenv "PATH")
+                                       "LD_LIBRARY_PATH" (str (System/getenv "LD_LIBRARY_PATH"))
+                                       "HOME" (str (fs/path (:dir *env*) "home"))
+                                       "T3CODE_THREAD_ID" thread-id}
+                                 :in (str (json/generate-string (first stdio-handshake)) "\nnot json\n")
+                                 :out :string :err :inherit})
+          [unreachable unparsed] (mapv #(json/parse-string % true) (str/split-lines (:out @proc)))]
+      (is (= 1 (:id unreachable)))
+      (is (str/includes? (get-in unreachable [:error :message]) "not reachable"))
+      (is (= -32700 (get-in unparsed [:error :code]))))))
 
 (deftest the-stdio-server-gives-up-on-a-bridge-that-stalls
   (doseq [[stall respond] {"accepts the connection and never answers" (fn [_])
@@ -2400,7 +2406,7 @@
 (deftest refuses-to-start-against-another-t3-protocol
   (swap! (:state *env*) assoc :refuse-protocol? true)
   (let [config (assoc (bridge-config *env*) :state-dir (str (fs/path (:dir *env*) "other-state"))
-                      :listen {:ip "127.0.0.1" :port (free-port)} :agent-mcp {:port (free-port)})
+                      :listen {:ip "127.0.0.1" :port 0} :agent-mcp {:port 0})
         error (try (bridge/start! config) nil (catch clojure.lang.ExceptionInfo e e))]
     (is (re-find #"HTTP 426.*version" (str (ex-message error))))))
 
@@ -2464,10 +2470,10 @@
       [(json/parse-string (String. (unb64url claims) "UTF-8") true) k])))
 
 (defn- push-server!
-  "Start a fake push server on `port`. It answers each push with the next of `replies`, then 201.
-  Return `{:url :pushes :stop}`; `pushes` holds each request's path, headers and body bytes."
+  "Start a fake push server on `port`, or a free port. It answers each push with the next of `replies`,
+  then 201. Return `{:url :pushes :stop}`; `pushes` holds each request's path, headers and body bytes."
   ([] (push-server! []))
-  ([replies] (push-server! replies (free-port)))
+  ([replies] (push-server! replies 0))
   ([replies port]
    (let [pushes (atom [])
          replies (atom replies)
@@ -2477,7 +2483,7 @@
                                  (let [[reply] (swap-vals! replies #(vec (rest %)))]
                                    (or (first reply) {:status 201})))
                                {:ip "127.0.0.1" :port port})]
-     {:url (str "http://127.0.0.1:" port) :pushes pushes :stop stop})))
+     {:url (str "http://127.0.0.1:" (:local-port (meta stop))) :pushes pushes :stop stop})))
 
 (defn- push-config [] (assoc (bridge-config *env*) :push {:subject push-subject} :agent-id "agent-1"))
 
@@ -2759,22 +2765,23 @@
 (deftest an-unreachable-push-server-backs-off-without-holding-up-the-others
   (with-push-server []
     (fn [server]
-      (let [keys (phone-keys)
-            closed-port (free-port)]
-        (subscribe! {:url (str "http://127.0.0.1:" closed-port)} keys "/sub/closed")
-        (subscribe! server keys "/sub/open")
-        (agent-says! (:state *env*) "anyone there?")
-        (Thread/sleep 300)
-        (advance! push/debounce-ms)
-        (is (= ["/sub/open"] (map :path (await-pushes server 1))) "the reachable endpoint gets its push")
-        (let [late (push-server! [] closed-port)]
-          (try
-            (is (empty? (pushes-after late 500)) "the refused push waits for its retry")
-            (advance! 5000)
-            (is (= ["/sub/closed"] (map :path (await-pushes late 1))) "and is retried once it is due")
-            (is (= 1 (count (pushes-after late 500))))
-            (finally ((:stop late)))))
-        (is (= 1 (count @(:pushes server))) "the reachable endpoint is not pushed again")))))
+      (with-open [closed (reserve-port)]
+        (let [keys (phone-keys)
+              closed-port (.getLocalPort closed)]
+          (subscribe! {:url (str "http://127.0.0.1:" closed-port)} keys "/sub/closed")
+          (subscribe! server keys "/sub/open")
+          (agent-says! (:state *env*) "anyone there?")
+          (Thread/sleep 300)
+          (advance! push/debounce-ms)
+          (is (= ["/sub/open"] (map :path (await-pushes server 1))) "the reachable endpoint gets its push")
+          (let [late (push-server! [] closed-port)]
+            (try
+              (is (empty? (pushes-after late 500)) "the refused push waits for its retry")
+              (advance! 5000)
+              (is (= ["/sub/closed"] (map :path (await-pushes late 1))) "and is retried once it is due")
+              (is (= 1 (count (pushes-after late 500))))
+              (finally ((:stop late)))))
+          (is (= 1 (count @(:pushes server))) "the reachable endpoint is not pushed again"))))))
 
 (deftest a-restart-neither-repeats-nor-loses-a-push
   (with-push-server []
@@ -2841,7 +2848,7 @@
   fails with, or stop it and return nil."
   [path]
   (let [config (assoc (bridge-config *env*) :state-dir (str (fs/path (:dir *env*) "other-state"))
-                      :listen {:socket (str path)} :agent-mcp {:port (free-port)})]
+                      :listen {:socket (str path)} :agent-mcp {:port 0})]
     (try (bridge/stop! (bridge/start! config)) nil (catch Exception e (ex-message e)))))
 
 (deftest a-file-at-the-socket-path-stops-the-start
@@ -2926,8 +2933,8 @@
   (is (= {:ip "127.0.0.1" :port 8787} (read-listen ::omitted)))
   (is (= {:ip "0.0.0.0" :port 8787} (read-listen {:ip "0.0.0.0"})))
   (let [running (:bridge *env*)
-        listen (read-listen {:port (:phone-port *env*)})]
-    (is (= {:ip "127.0.0.1" :port (:phone-port *env*)} listen))
+        listen (read-listen {:port 0})]
+    (is (= {:ip "127.0.0.1" :port 0} listen))
     (bridge/stop! @running)
     (reset! running (bridge/start! (assoc (bridge-config *env*) :listen listen)))
     (let [phone (connect!)]
@@ -2950,7 +2957,7 @@
         _ (spit (str (fs/path config-dir "config.edn"))
                 (pr-str (-> (bridge-config *env*)
                             (dissoc :state-dir :phone-token-file)
-                            (assoc :listen :socket :agent-mcp {:port (free-port)}))))
+                            (assoc :listen :socket :agent-mcp {:port 0}))))
         proc (process/process [(System/getenv "T3_DOTS_BRIDGE_BIN")]
                               {:env {"PATH" (System/getenv "PATH")
                                      "LD_LIBRARY_PATH" (str (System/getenv "LD_LIBRARY_PATH"))
