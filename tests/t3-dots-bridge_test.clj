@@ -738,34 +738,12 @@
       (is (= ["before restart"] (:sends (t3-state)))))
     (close! phone)))
 
-(deftest files-and-voice-notes-go-both-ways
+(deftest the-agent-sends-voice-notes-and-files
   (let [phone (connect!)
         pdf (.getBytes "%PDF-1.4 fake" "UTF-8")
         audio (byte-array (range 64))]
     (hello! phone 0)
-    (testing "a file from the phone reaches T3 with its caption and stays fetchable"
-      (send-frame! phone {:type "file" :client_id "f1" :name "notes.pdf" :mime "application/pdf"
-                          :caption "read this" :data (b64 pdf)})
-      (let [{:keys [id]} (await-frame phone (typed "ack"))]
-        (await-frame phone (message-with "got 1 attachment(s)"))
-        (let [{:keys [message files]} (last (:attachment-sends (t3-state)))]
-          (is (= "read this" message))
-          (is (= [["file" "notes.pdf" "application/pdf"]] (map (juxt :type :name :mimeType) files)))
-          (is (= (seq pdf) (seq (:bytes (first files))))))
-        (send-frame! phone {:type "file_get" :id id})
-        (is (= (seq pdf) (seq (unb64 (:data (await-frame phone (typed "file_data")))))))))
-    (testing "a voice note reaches T3 as an audio file"
-      (send-frame! phone {:type "voice" :client_id "v1" :mime "audio/mp4" :duration_ms 1200
-                          :waveform [0.1 0.5] :audio (b64 audio)})
-      (let [{:keys [id]} (await-frame phone (typed "ack"))]
-        (await-frame phone (message-with "got 1 attachment(s)"))
-        (let [file (first (:files (last (:attachment-sends (t3-state)))))]
-          (is (= "audio/mp4" (:mimeType file)))
-          (is (str/ends-with? (:name file) ".m4a"))
-          (is (= (seq audio) (seq (:bytes file)))))
-        (send-frame! phone {:type "audio_get" :id id})
-        (is (= (seq audio) (seq (unb64 (:data (await-frame phone (typed "audio")))))))))
-    (testing "the agent sends a voice note and a file"
+    (testing "an audio file arrives as a voice note, any other file as a file"
       (let [voice-file (str (fs/path (:dir *env*) "reply.m4a"))
             doc-file (str (fs/path (:dir *env*) "report.pdf"))]
         (fs/write-bytes voice-file audio)
@@ -824,14 +802,16 @@
       (is (= "read this" (:message (first (:attachment-sends (t3-state))))))
       (send-frame! phone {:type "file_get" :id id})
       (is (= (seq pdf) (seq (unb64 (:data (await-frame phone (typed "file_data"))))))))
-    (testing "a voice note goes the same way"
+    (testing "a voice note goes the same way, and stays fetchable"
       (put-upload! "v1" audio)
       (send-frame! phone {:type "voice" :client_id "v1" :upload_id "v1" :mime "audio/mp4" :duration_ms 900})
-      (await-frame phone (typed "ack"))
-      (is (eventually #(= 2 (count (attachments-sent)))))
-      (let [[name mime bytes] (last (attachments-sent))]
-        (is (str/ends-with? name ".m4a"))
-        (is (= ["audio/mp4" (seq audio)] [mime bytes]))))
+      (let [{:keys [id]} (await-frame phone (typed "ack"))]
+        (is (eventually #(= 2 (count (attachments-sent)))))
+        (let [[name mime bytes] (last (attachments-sent))]
+          (is (str/ends-with? name ".m4a"))
+          (is (= ["audio/mp4" (seq audio)] [mime bytes])))
+        (send-frame! phone {:type "audio_get" :id id})
+        (is (= (seq audio) (seq (unb64 (:data (await-frame phone (typed "audio")))))))))
     (testing "a frame naming an upload the bridge does not have is refused, and nothing is stored"
       (send-frame! phone {:type "file" :client_id "f2" :upload_id "nope" :name "x.pdf" :mime "application/pdf"})
       (is (= {:type "error" :code "upload_missing" :client_id "f2" :upload_id "nope"} (await-frame phone (typed "error"))))
@@ -940,10 +920,10 @@
           by-question (into {} (map (juxt :question identity)) cards)]
       (is (= ["Red" "Blue"] (:choices (by-question "Color: Which color?"))))
       (is (= ["S" "L"] (:choices (by-question "Which size?"))))
-      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id (by-question "Which size?")) :response "L"})
+      (send-frame! phone {:type "clarify" :client_id "tap-1" :clarify_id (:clarify_id (by-question "Which size?")) :response "L"})
       (Thread/sleep 300)
       (is (empty? (answer-commands)) "T3 gets nothing until every question is answered")
-      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id (by-question "Color: Which color?")) :response "Red"})
+      (send-frame! phone {:type "clarify" :client_id "tap-2" :clarify_id (:clarify_id (by-question "Color: Which color?")) :response "Red"})
       (is (eventually #(= [{:color "red" :size "L"}] (:answers (t3-state)))))
       (Thread/sleep 300)
       (is (= 1 (count (answer-commands))) "the answers go in one command"))
@@ -1033,7 +1013,7 @@
                                     {:label "Ham" :description ""} {:label "Olives" :description ""}]}])
     (let [card (await-frame phone (typed "clarify"))]
       (is (= [true ["Cheese" "Ham" "Olives"]] ((juxt :multi_select :choices) card)))
-      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card)
+      (send-frame! phone {:type "clarify" :client_id "tap-3" :clarify_id (:clarify_id card)
                           :response "Cheese, Olives" :responses ["Cheese" "Olives"]})
       (is (some? (await-frame phone (answered-card card "Cheese, Olives"))))
       (is (eventually #(= [{(keyword "Which toppings?") ["cheese" "Olives"]}] (:answers (t3-state))))))
@@ -1048,7 +1028,7 @@
     (hello! phone 0)
     (ask! state "req-1" (take 1 color-and-size))
     (let [card (await-frame phone (typed "clarify"))]
-      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Blue"})
+      (send-frame! phone {:type "clarify" :client_id "tap-4" :clarify_id (:clarify_id card) :response "Blue"})
       (is (some? (await-frame phone (answered-card card "Blue"))) "the phone sees the card answered")
       (is (eventually #(= [{:color "Blue"}] (:answers (t3-state)))))
       (close! phone)
@@ -1056,8 +1036,8 @@
         (let [phone (connect!)]
           (is (some (answered-card card "Blue") (:history (hello! phone last-seq)))
               (str "a phone reconnecting after " last-seq " sees it answered"))
-          (testing "the app's repeat of a tap T3 took changes nothing"
-            (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Blue"})
+          (testing "a second tap on a card T3 took changes nothing"
+            (send-frame! phone {:type "clarify" :client_id "tap-5" :clarify_id (:clarify_id card) :response "Blue"})
             (is (not-any? #(str/includes? (str (:text %)) "closed") (drain phone 500)))
             (is (= 1 (count (answer-commands)))))
           (close! phone))))))
@@ -1103,7 +1083,7 @@
     (let [notice (await-frame phone #(str/includes? (str (:text %)) "What name?"))]
       (is (every? #(str/includes? (:text notice) %) ["Color: Which color?" "Which size?" "Answer this in T3"]))
       (is (not-any? (typed "clarify") (drain phone 300)) "no question becomes a card")
-      (send-frame! phone {:type "clarify" :clarify_id (:id notice) :response "Red"})
+      (send-frame! phone {:type "clarify" :client_id "tap-6" :clarify_id (:id notice) :response "Red"})
       (is (= "unknown_clarify" (:code (await-frame phone (typed "error"))))))
     (Thread/sleep 300)
     (is (empty? (answer-commands)))
@@ -1117,7 +1097,7 @@
     (let [card (await-frame phone (typed "clarify"))]
       ;; T3 takes the answer, but its reply never reaches the bridge.
       (swap! state assoc :withhold-answer-replies? true)
-      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Blue"})
+      (send-frame! phone {:type "clarify" :client_id "tap-7" :clarify_id (:clarify_id card) :response "Blue"})
       (is (eventually #(= [{:color "Blue"}] (:answers (t3-state)))))
       (close! phone)
       (restart-bridge! #(swap! state assoc :withhold-answer-replies? false))
@@ -1138,7 +1118,7 @@
     (let [card (await-frame phone (typed "clarify"))]
       ;; T3 takes the answer, then interrupts its reply, as it does when shutting down.
       (swap! state assoc :interrupt-answer-replies 1)
-      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Blue"})
+      (send-frame! phone {:type "clarify" :client_id "tap-8" :clarify_id (:clarify_id card) :response "Blue"})
       (is (eventually #(< 1 (count (answer-commands)))) "the bridge asks again")
       (Thread/sleep 500)
       (is (= 1 (count (set (map :commandId (answer-commands))))) "under one command id")
@@ -1855,8 +1835,8 @@
   (let [phone (connect!)]
     (send-frame! phone {:type "screen_watch" :on true})
     (is (= "unknown_type" (:code (await-frame phone (typed "error")))))
-    (send-frame! phone {:type "file" :client_id "bad" :name "x" :data "!!not base64!!"})
-    (is (= "bad_file" (:code (await-frame phone (typed "error")))))
+    (send-frame! phone {:type "message" :client_id "bad" :text "  "})
+    (is (= "bad_message" (:code (await-frame phone (typed "error")))))
     (is (some? (hello! phone 0)))
     (close! phone)))
 
@@ -1875,9 +1855,20 @@
     (hello! phone 0)
     (send-frame! phone {:type "voice" :client_id "v9" :upload_id "nope" :mime "audio/mp4"})
     (is (= {:type "error" :code "upload_missing" :client_id "v9" :upload_id "nope"} (await-frame phone (typed "error"))))
-    (testing "a frame without a client_id gets none back"
-      (send-frame! phone {:type "file" :upload_id "nope" :name "x.pdf"})
-      (is (= {:type "error" :code "upload_missing" :upload_id "nope"} (await-frame phone (typed "error")))))
+    (close! phone)))
+
+(deftest a-frame-without-a-client-id-is-refused
+  (let [phone (connect!)]
+    (hello! phone 0)
+    (put-upload! "u9" (.getBytes "uploaded" "UTF-8"))
+    (doseq [[frame error] [[{:type "message" :text "hi"} {:type "error" :code "bad_message"}]
+                           [{:type "file" :upload_id "u9" :name "x.pdf"} {:type "error" :code "bad_file" :upload_id "u9"}]
+                           [{:type "voice" :upload_id "u9"} {:type "error" :code "bad_voice" :upload_id "u9"}]
+                           [{:type "clarify" :clarify_id "c9" :response "Red"} {:type "error" :code "bad_clarify" :clarify_id "c9"}]]]
+      (send-frame! phone frame)
+      (is (= error (await-frame phone (typed "error"))) (:type frame)))
+    (Thread/sleep 300)
+    (is (empty? (:sends (t3-state))) "nothing reaches T3")
     (close! phone)))
 
 (deftest a-broken-file-or-voice-frame-names-its-upload
@@ -1992,7 +1983,8 @@
     (swap! state assoc :down? true)
     (drop-sockets! state)
     (send-frame! phone {:type "message" :client_id "c1" :text "sent during the outage"})
-    (send-frame! phone {:type "file" :client_id "f1" :name "notes.txt" :mime "text/plain" :data (b64 notes)})
+    (put-upload! "f1" notes)
+    (send-frame! phone {:type "file" :client_id "f1" :upload_id "f1" :name "notes.txt" :mime "text/plain"})
     (is (= #{"c1" "f1"} (set (map :client_id [(await-frame phone (typed "ack")) (await-frame phone (typed "ack"))]))))
     (close! phone)
     (restart-bridge!)
@@ -2012,10 +2004,10 @@
     (ask! state "req-1" [{:id "color" :header "" :question "Which color?"
                           :options [{:label "Red" :description ""} {:label "Blue" :description ""}]}])
     (let [card (await-frame phone (typed "clarify"))]
-      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Red"})
+      (send-frame! phone {:type "clarify" :client_id "tap-9" :clarify_id (:clarify_id card) :response "Red"})
       (is (some? (await-frame phone (open-card card))) "the card comes back unanswered")
       (is (some? (await-frame phone #(str/includes? (str (:text %)) "answer again"))))
-      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Blue"})
+      (send-frame! phone {:type "clarify" :client_id "tap-10" :clarify_id (:clarify_id card) :response "Blue"})
       (is (eventually #(= [{:color "Blue"}] (:answers (t3-state))))))
     (close! phone)))
 
@@ -2077,7 +2069,7 @@
                           :options [{:label "Red" :description ""} {:label "Blue" :description ""}]}])
     (let [card (await-frame phone (typed "clarify"))]
       ;; The app disables the card on the tap, then loses its connection.
-      (send-frame! phone {:type "clarify" :clarify_id (:clarify_id card) :response "Red"})
+      (send-frame! phone {:type "clarify" :client_id "tap-11" :clarify_id (:clarify_id card) :response "Red"})
       (close! phone)
       (is (eventually #(= 1 (count (answer-commands)))))
       (Thread/sleep 300)

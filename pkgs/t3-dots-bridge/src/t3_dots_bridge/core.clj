@@ -617,14 +617,11 @@
         (throw e)))))
 
 (defn- phone-upload
-  "Return the upload a file or voice `command` names, or its inline bytes
-  stored as upload `id`. Throw ex-info with `:code` when the bridge does not
-  have the upload it names."
-  [store id {:keys [upload-id bytes]}]
-  (if upload-id
-    (or (store/upload store upload-id)
-        (throw (ex-info (str "No upload " upload-id) {:code "upload_missing"})))
-    (second (store/put-upload! store id (java.io.ByteArrayInputStream. bytes)))))
+  "Return the upload a file or voice `command` names. Throw ex-info with
+  `:code` when the bridge does not have it."
+  [store {:keys [upload-id]}]
+  (or (store/upload store upload-id)
+      (throw (ex-info (str "No upload " upload-id) {:code "upload_missing"}))))
 
 (defn- queue-send! [{:keys [store]} {:keys [chat id]}]
   (store/outbox-put! store chat {:op "send" :event-id id}))
@@ -668,20 +665,18 @@
 
       :voice
       (accept! bridge ch command
-               #(let [id (dots/new-id)
-                      upload (phone-upload store id command)]
+               #(let [upload (phone-upload store command)]
                   (dots/voice-message
                    (assoc (select-keys command [:chat :mime :duration-ms :waveform])
-                          :id id :role "user" :blob-name (:blob upload) :upload-id (:id upload))))
+                          :id (dots/new-id) :role "user" :blob-name (:blob upload) :upload-id (:id upload))))
                #(queue-send! bridge %))
 
       :file
       (accept! bridge ch command
-               #(let [id (dots/new-id)
-                      upload (phone-upload store id command)]
+               #(let [upload (phone-upload store command)]
                   (dots/file-message
                    (assoc (select-keys command [:chat :name :mime :caption])
-                          :id id :role "user" :size (:size upload) :blob-name (:blob upload) :upload-id (:id upload))))
+                          :id (dots/new-id) :role "user" :size (:size upload) :blob-name (:blob upload) :upload-id (:id upload))))
                #(queue-send! bridge %))
 
       :blob-get
@@ -698,7 +693,7 @@
             tap #(some->> (tap! bridge clarify-id (:response command) (:responses command))
                           (hash-map :id clarify-id :chat)
                           (dots/ack client-id))]
-        (if-let [{card-chat :chat} (if client-id (once! bridge ch client-id tap) (tap))]
+        (if-let [{card-chat :chat} (once! bridge ch client-id tap)]
           (enqueue! bridge card-chat [:drain])
           (dots/send! ch (dots/error "unknown_clarify" (:frame-ids command)))))
 

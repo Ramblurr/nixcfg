@@ -73,22 +73,23 @@ frame's ids, those the frame carried:
 
 The codes:
 
-| Code               | Answers                                            | Ids                                              |
-|--------------------|----------------------------------------------------|--------------------------------------------------|
-| `unknown_clarify`  | a tap on a card the bridge does not have           | `client_id`, `clarify_id`                        |
-| `upload_missing`   | a `file` or `voice` naming a missing upload        | `client_id`, `upload_id`                         |
-| `bad_file`         | a `file` with no valid upload or inline data       | `client_id`, `upload_id`                         |
-| `bad_voice`        | a `voice` with no valid upload or inline audio     | `client_id`, `upload_id`                         |
-| `bad_message`      | a `message` with blank or overlong text            | `client_id`                                      |
-| `bad_usage`        | a `usage_get` without a valid window               | `client_id`                                      |
-| `cron_unsupported` | a `cron_action`: the bridge has no scheduled tasks | `client_id`, `id`                                |
-| `unknown_chat`     | a frame naming a chat the bridge does not serve    | `client_id`; `upload_id` for a `file` or `voice` |
-| `bad_batch_item`   | a batch item of a type a batch may not carry       | the item's ids                                   |
-| `invalid_push`     | a push frame with a bad endpoint or keys           | `client_id`, `endpoint`                          |
-| `push_disabled`    | a push frame while push is off                     | `client_id`, `endpoint`                          |
-| `unknown_type`     | a frame type the bridge does not serve             | `client_id`                                      |
-| `bad_batch`        | a `batch` without an `items` list                  | `client_id`                                      |
-| `bad_json`         | text that is not a JSON object                     | none                                             |
+| Code               | Answers                                                           | Ids                                              |
+|--------------------|-------------------------------------------------------------------|--------------------------------------------------|
+| `unknown_clarify`  | a tap on a card the bridge does not have                          | `client_id`, `clarify_id`                        |
+| `upload_missing`   | a `file` or `voice` naming a missing upload                       | `client_id`, `upload_id`                         |
+| `bad_file`         | a `file` without a `client_id` or a valid upload id               | `client_id`, `upload_id`                         |
+| `bad_voice`        | a `voice` without a `client_id` or a valid upload id              | `client_id`, `upload_id`                         |
+| `bad_message`      | a `message` without a `client_id`, or with blank or overlong text | `client_id`                                      |
+| `bad_clarify`      | a `clarify` without a `client_id`                                 | `clarify_id`                                     |
+| `bad_usage`        | a `usage_get` without a valid window                              | `client_id`                                      |
+| `cron_unsupported` | a `cron_action`: the bridge has no scheduled tasks                | `client_id`, `id`                                |
+| `unknown_chat`     | a frame naming a chat the bridge does not serve                   | `client_id`; `upload_id` for a `file` or `voice` |
+| `bad_batch_item`   | a batch item of a type a batch may not carry                      | the item's ids                                   |
+| `invalid_push`     | a push frame with a bad endpoint or keys                          | `client_id`, `endpoint`                          |
+| `push_disabled`    | a push frame while push is off                                    | `client_id`, `endpoint`                          |
+| `unknown_type`     | a frame type the bridge does not serve                            | `client_id`                                      |
+| `bad_batch`        | a `batch` without an `items` list                                 | `client_id`                                      |
+| `bad_json`         | text that is not a JSON object                                    | none                                             |
 
 An error answering a batch item names that item, not the batch.
 
@@ -384,9 +385,7 @@ The frames that send an upload:
 
 The bridge acks them like any message. A frame naming an upload it does not
 have gets `{"type": "error", "code": "upload_missing", "client_id": "...", "upload_id": "..."}` and
-nothing is stored; upload the file, then send the frame again. The upstream
-frames with the file inline as base64 (`data` for a file, `audio` for a voice
-note) still work, up to 20 MiB for a file and 6 MiB for a voice note.
+nothing is stored; upload the file, then send the frame again.
 
 ## Sending a queue at once
 
@@ -403,8 +402,8 @@ T3 once and in order. Every item is answered by its `client_id`, in order: an
 or `bad_batch_item` for a frame a batch may not carry. A refused item does not
 undo or stop the others.
 
-A `clarify` frame, alone or in a batch, may carry a `client_id`; the bridge
-then acks the tap with `{"type": "ack", "client_id", "id": <clarify_id>,
+A `clarify` frame, alone or in a batch, carries a `client_id`, and the bridge
+acks the tap with `{"type": "ack", "client_id", "id": <clarify_id>,
 "chat"}` once it has it, also when the card was answered or closed before, and
 answers an unknown card with `unknown_clarify`, that `client_id` and the
 `clarify_id`. A tap sent

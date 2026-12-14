@@ -15,8 +15,9 @@
 (def initial-page 120)
 (def replay-limit 600)
 (def max-page 200)
-(def max-voice-bytes (* 6 1024 1024))
-(def max-file-bytes (* 20 1024 1024))
+(def max-file-bytes
+  "The largest file the agent may send the phone, which gets it whole in one frame."
+  (* 20 1024 1024))
 (def max-text-length 100000)
 (def upload-id-pattern #"[A-Za-z0-9_-]{1,128}")
 (def max-replies
@@ -31,9 +32,6 @@
 
 (defn now-ms [] (System/currentTimeMillis))
 (defn new-id [] (str (random-uuid)))
-
-(defn- decode-base64 [s]
-  (try (.decode (Base64/getDecoder) (str s)) (catch IllegalArgumentException _ nil)))
 
 (defn- chat-of [frame]
   (let [chat (:chat frame)]
@@ -63,15 +61,11 @@
           s))
       (catch Exception _ nil))))
 
-(defn- attached
-  "The upload a file or voice `frame` names, else its inline base64 `field`, of
-  at most `max-bytes`: `{:upload-id}`, `{:bytes}`, or nil when it carries neither."
-  [frame field max-bytes]
-  (if (contains? frame :upload_id)
-    (let [id (:upload_id frame)]
-      (when (and (string? id) (re-matches upload-id-pattern id)) {:upload-id id}))
-    (let [data (decode-base64 (get frame field))]
-      (when (and (seq data) (<= (alength ^bytes data) max-bytes)) {:bytes data}))))
+(defn- named-upload
+  "The upload id a file or voice `frame` names, or nil when it names none or a broken one."
+  [frame]
+  (let [id (:upload_id frame)]
+    (when (and (string? id) (re-matches upload-id-pattern id)) id)))
 
 (defn- viewport
   "The phone's viewport a hello frame reports, or nil when it reports none or a broken one."
@@ -123,23 +117,21 @@
                          :before-seq (let [n (:before_seq frame)] (when (and (number? n) (pos? n)) (long n)))
                          :limit (let [n (:limit frame)] (if (number? n) (max 1 (min max-page (long n))) 80))}
          "message" (let [text (str/trim (str (:text frame)))]
-                     (if (or (str/blank? text) (> (count text) max-text-length))
+                     (if (or (nil? client-id) (str/blank? text) (> (count text) max-text-length))
                        {:type :invalid :code "bad_message"}
-                       {:type :message :chat (chat-of frame) :client-id (or client-id (new-id)) :text text}))
-         "voice" (if-let [audio (attached frame :audio max-voice-bytes)]
-                   (merge {:type :voice :chat (chat-of frame) :client-id (or client-id (new-id))
-                           :mime (or (:mime frame) "audio/mp4")
-                           :duration-ms (if (number? (:duration_ms frame)) (long (:duration_ms frame)) 0)
-                           :waveform (vec (take 64 (filter number? (:waveform frame))))}
-                          audio)
+                       {:type :message :chat (chat-of frame) :client-id client-id :text text}))
+         "voice" (if-let [upload-id (and client-id (named-upload frame))]
+                   {:type :voice :chat (chat-of frame) :client-id client-id :upload-id upload-id
+                    :mime (or (:mime frame) "audio/mp4")
+                    :duration-ms (if (number? (:duration_ms frame)) (long (:duration_ms frame)) 0)
+                    :waveform (vec (take 64 (filter number? (:waveform frame))))}
                    {:type :invalid :code "bad_voice"})
-         "file" (if-let [data (attached frame :data max-file-bytes)]
-                  (merge {:type :file :chat (chat-of frame) :client-id (or client-id (new-id))
-                          :name (let [n (last (str/split (str (:name frame)) #"[/\\]"))]
-                                  (if (str/blank? n) "file" (subs n 0 (min 120 (count n)))))
-                          :mime (or (:mime frame) "application/octet-stream")
-                          :caption (str/trim (str (:caption frame)))}
-                         data)
+         "file" (if-let [upload-id (and client-id (named-upload frame))]
+                  {:type :file :chat (chat-of frame) :client-id client-id :upload-id upload-id
+                   :name (let [n (last (str/split (str (:name frame)) #"[/\\]"))]
+                           (if (str/blank? n) "file" (subs n 0 (min 120 (count n)))))
+                   :mime (or (:mime frame) "application/octet-stream")
+                   :caption (str/trim (str (:caption frame)))}
                   {:type :invalid :code "bad_file"})
          "audio_get" {:type :blob-get :reply "audio" :id (str (:id frame))}
          "file_get" {:type :blob-get :reply "file_data" :id (str (:id frame))}
@@ -147,10 +139,12 @@
                      :emoji (let [e (:emoji frame)] (when (and (string? e) (seq e)) e))}
          "clarify" (let [response (str (:response frame))
                          responses (:responses frame)]
-                     {:type :clarify :client-id client-id :clarify-id (str (:clarify_id frame)) :response response
-                      :responses (if (and (sequential? responses) (seq responses) (every? string? responses))
-                                   (vec responses)
-                                   [response])})
+                     (if client-id
+                       {:type :clarify :client-id client-id :clarify-id (str (:clarify_id frame)) :response response
+                        :responses (if (and (sequential? responses) (seq responses) (every? string? responses))
+                                     (vec responses)
+                                     [response])}
+                       {:type :invalid :code "bad_clarify"}))
          "stop" {:type :stop :chat (chat-of frame)}
          "activity_get" {:type :activity-get}
          "usage_get" (let [{:keys [from to]} frame]
