@@ -265,7 +265,7 @@ in
   };
 
   config = lib.mkIf cfg.profile.enable {
-    myhm = {
+    myhm = hm: {
       home.packages = [ antigravityPackage ];
       home.file = lib.optionalAttrs antigravityInstructionsEnabled {
         ".gemini/config/AGENTS.md".source = antigravityAgents;
@@ -284,6 +284,7 @@ in
           ExecStart = "${lib.getExe' packages.plannotator "plannotator"} inbox --no-open";
           Environment = lib.mapAttrsToList (name: value: "${name}=${value}") plannotatorEnv ++ [
             "PATH=/run/wrappers/bin:/etc/profiles/per-user/${config.modules.users.primaryUser.username}/bin:/run/current-system/sw/bin"
+            "T3CODE_HOME=${hm.config.xdg.configHome}/t3"
           ];
           Restart = "on-failure";
           RestartSec = 5;
