@@ -48,7 +48,7 @@
 
 (defn- scope
   "Return all that approval `approval` asks the user to allow, as label and value rows."
-  [{:keys [approval-kind prompt app push-hooks url]}]
+  [{:keys [approval-kind prompt app push-hooks url file]}]
   (let [{:keys [branch files commands]} push-hooks]
     (->> (case approval-kind
            "push_hooks" (concat [["Branch" branch]]
@@ -57,7 +57,8 @@
                                 [(if-let [digest (hooks-digest prompt)] ["Contents" digest] ["Request" prompt])])
            "command" [["Command" prompt]]
            "mcp" [["App" app] ["Request" prompt]]
-           ("edit" "read" "permission") (for [line (lines prompt)] ["Request" line])
+           "edit" (cons ["File" file] (for [line (lines prompt)] ["Request" line]))
+           ("read" "permission") (for [line (lines prompt)] ["Request" line])
            ("secret" "link") [["Address" url]]
            [])
          (keep (fn [[label value]] (when-let [v (some-> value str str/trim not-empty)] [label v])))

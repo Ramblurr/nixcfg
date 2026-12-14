@@ -594,9 +594,10 @@ An approval:
   characters, or `null`. `details` are label and value pairs, at most 16 of
   them, each value at most 240 characters: the command, the branch, hooks and
   `Contents` of a push (the start of the key of the hooks' contents, as T3
-  names it), the app and its request, each line of a file change, read or
-  permission (each file and each grant), or the address a secret or link
-  names.
+  names it), the app and its request, the `File` a file change writes, as the
+  agent's tool call names it, and each line of its request, each line of a
+  read or permission (each file and each grant), or the address a secret or
+  link names.
 - `complete` is true when `details` show all the request asks to allow. Then
   `scope_id` names that scope; otherwise it is `null`, and the phone gets the
   whole scope and its `scope_id` with `approval_get`.
@@ -632,7 +633,8 @@ to allow, every row uncut:
 
 ```json
 {"type": "approval_scope", "approval_id": "...", "kind": "edit",
- "rows": [["Request", "update src/a.clj"], ["Request", "update src/b.clj"], ["Request", "write /w"]],
+ "rows": [["File", "/home/u/src/a.clj"], ["Request", "update src/a.clj"], ["Request", "update src/b.clj"],
+          ["Request", "write /w"]],
  "scope_id": "Qm9u8pV2cHkT1sYe0aLx3w"}
 ```
 

@@ -4276,13 +4276,16 @@
   {"command" "command_execution" "file-change" "file_change"})
 
 (defn- tool-call-started!
-  "Start the agent's tool call `native-id` of the live run, a turn item of `type`."
-  [state native-id type]
-  (let [at (clock state)]
-    (emit! state "turn-item.updated" {:id (str "tool-" native-id) :type type :runId "run-live" :status "running"
-                                      :nativeItemRef {:driver "claudeAgent" :nativeId native-id :strength "strong"}
-                                      :title nil :input "tool input" :fileName "tool-file"
-                                      :startedAt at :completedAt nil :updatedAt at})))
+  "Start the agent's tool call `native-id` of the live run, a turn item of `type` with the fields
+  `item`."
+  ([state native-id type] (tool-call-started! state native-id type {}))
+  ([state native-id type item]
+   (let [at (clock state)]
+     (emit! state "turn-item.updated" (merge {:id (str "tool-" native-id) :type type :runId "run-live" :status "running"
+                                              :nativeItemRef {:driver "claudeAgent" :nativeId native-id :strength "strong"}
+                                              :title nil :input "tool input" :fileName "tool-file"
+                                              :startedAt at :completedAt nil :updatedAt at}
+                                             item)))))
 
 (defn- approval-asked!
   "Have the agent of the live run ask for approval `request-id`, a runtime request of `kind`, as
@@ -4392,10 +4395,32 @@
       (is (= {:title "Linear: Create the issue \"Bridge drops a wake\""
               :details [["App" "Linear"] ["Request" "Create the issue \"Bridge drops a wake\""]]}
              (select-keys mcp [:title :details])))
-      (is (= {:kind "edit" :details [["Request" "Edit hosts/mali/zrepl.nix"]]} (select-keys edit [:kind :details])))
+      (is (= {:kind "edit" :details [["File" "tool-file"] ["Request" "Edit hosts/mali/zrepl.nix"]]}
+             (select-keys edit [:kind :details])))
       (answer! phone mcp "session")
       (answer! phone edit "once"))
     (is (eventually #(= #{["req-mcp" "acceptForSession"] ["req-edit" "accept"]} (set (:decisions (t3-state))))))
+    (close! phone)))
+
+(deftest a-file-change-card-names-the-whole-path
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (live-run! state)
+    (doseq [[id dir] [["req-a" "/home/u/a"] ["req-b" "/home/u/b"]]]
+      (tool-call-started! state id "file_change" {:fileName (str dir "/notes.txt")})
+      (approval-asked! state id "file-change" {:prompt "notes.txt"} nil))
+    (let [a (await-frame phone (approval-of "req-a"))
+          b (await-frame phone (approval-of "req-b"))]
+      (is (= [[["File" "/home/u/a/notes.txt"] ["Request" "notes.txt"]]
+              [["File" "/home/u/b/notes.txt"] ["Request" "notes.txt"]]]
+             (map :details [a b])))
+      (is (not= (:scope_id a) (:scope_id b)) "the same name in another directory is another scope")
+      (send-frame! phone {:type "approval_get" :approval_id "req-a"})
+      (is (= {:rows (:details a) :scope_id (:scope_id a)}
+             (select-keys (await-frame phone (typed "approval_scope")) [:rows :scope_id])))
+      (answer! phone b "once"))
+    (is (eventually #(= [["req-b" "accept"]] (:decisions (t3-state)))))
     (close! phone)))
 
 (deftest approvals-the-phone-cannot-answer-are-refused-by-their-id
@@ -4546,7 +4571,7 @@
              {:details-shown (count (:details card)) :complete (:complete card) :scope_id (:scope_id card)
               :answerable (:answerable card)})
           "the card is a summary")
-      (is (= 22 (count rows)))
+      (is (= 23 (count rows)))
       (is (= ["Request" "write /w"] (last rows)) "the scope holds the grant the card leaves out")
       (answer! phone card "once")
       (is (= "bad_approval" (:code (await-frame phone (typed "error")))) "the summary names no scope to answer")
