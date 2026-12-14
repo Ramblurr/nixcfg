@@ -163,7 +163,11 @@ let
       "dewey"
       "mali"
       "peirce"
+      "thingstead"
     ];
+    zreplEndpoints = {
+      thingstead = "thingstead.mgmt.${homeDomain}";
+    };
     rsyncnetRelay = "mali.mgmt.${homeDomain}:${toString rsyncnetRelayPort}";
     upsAndBmcHost = {
       nut = "mali";

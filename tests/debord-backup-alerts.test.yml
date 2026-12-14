@@ -51,6 +51,10 @@ tests:
         values: '0x180'
       - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="peirce"}'
         values: '1+60x180'
+      - series: 'zrepl_replication_filesystem_errors{job="zrepl_mali", instance="mali:9811", zrepl_job="thingstead"}'
+        values: '0x180'
+      - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="thingstead"}'
+        values: '1+60x180'
     alert_rule_test:
       - eval_time: 3h
         alertname: ZfsPoolCollectorFailed
@@ -95,6 +99,10 @@ tests:
         values: '1x1700'
       - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="peirce"}'
         values: '1x1700'
+      - series: 'zrepl_replication_filesystem_errors{job="zrepl_mali", instance="mali:9811", zrepl_job="thingstead"}'
+        values: '0x1700'
+      - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="thingstead"}'
+        values: '1+60x1700'
     alert_rule_test:
       - eval_time: 14h
         alertname: ZreplReplicationFilesystemErrors
@@ -133,7 +141,7 @@ tests:
         alertname: ZreplReplicationMetricsMissing
         exp_alerts: []
 
-  - name: missing Peirce zrepl metrics alert while Debord and Dewey report
+  - name: missing Peirce zrepl metrics alert while Debord, Dewey and Thingstead report
     interval: 1m
     input_series:
       - series: 'zrepl_replication_filesystem_errors{job="zrepl_mali", instance="mali:9811", zrepl_job="debord"}'
@@ -143,6 +151,10 @@ tests:
       - series: 'zrepl_replication_filesystem_errors{job="zrepl_mali", instance="mali:9811", zrepl_job="dewey"}'
         values: '0x180'
       - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="dewey"}'
+        values: '1+60x180'
+      - series: 'zrepl_replication_filesystem_errors{job="zrepl_mali", instance="mali:9811", zrepl_job="thingstead"}'
+        values: '0x180'
+      - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="thingstead"}'
         values: '1+60x180'
     alert_rule_test:
       - eval_time: 3h
@@ -154,7 +166,34 @@ tests:
               severity: warning
             exp_annotations:
               summary: Expected Mali zrepl active-job metrics are missing
-              description: Mali has not exposed both latest-attempt and last-successful metrics for an expected Debord, Dewey or Peirce pull job for two hours.
+              description: Mali has not exposed both latest-attempt and last-successful metrics for an expected Debord, Dewey, Peirce or Thingstead pull job for two hours.
+
+  - name: missing Thingstead zrepl metrics alert while other pulls report
+    interval: 1m
+    input_series:
+      - series: 'zrepl_replication_filesystem_errors{job="zrepl_mali", instance="mali:9811", zrepl_job="debord"}'
+        values: '0x180'
+      - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="debord"}'
+        values: '1+60x180'
+      - series: 'zrepl_replication_filesystem_errors{job="zrepl_mali", instance="mali:9811", zrepl_job="dewey"}'
+        values: '0x180'
+      - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="dewey"}'
+        values: '1+60x180'
+      - series: 'zrepl_replication_filesystem_errors{job="zrepl_mali", instance="mali:9811", zrepl_job="peirce"}'
+        values: '0x180'
+      - series: 'zrepl_replication_last_successful{job="zrepl_mali", instance="mali:9811", zrepl_job="peirce"}'
+        values: '1+60x180'
+    alert_rule_test:
+      - eval_time: 3h
+        alertname: ZreplReplicationMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              job: zrepl_mali
+              zrepl_job: thingstead
+              severity: warning
+            exp_annotations:
+              summary: Expected Mali zrepl active-job metrics are missing
+              description: Mali has not exposed both latest-attempt and last-successful metrics for an expected Debord, Dewey, Peirce or Thingstead pull job for two hours.
 
   - name: a transient zrepl attempt error clears before the persistent threshold
     interval: 1m

@@ -14,6 +14,7 @@
     ./llm.nix
     ./moot.nix
     ../../config
+    ../../config/zrepl.nix
   ];
 
   system.stateVersion = "26.05";
@@ -21,6 +22,7 @@
   environment.etc."machine-id".text = config.repo.secrets.local.machineId;
   # ZFS pools record this hostid; changing it blocks the next import.
   networking.hostId = "350d17ed";
+  repo.secretFiles.home-ops = ../../secrets/home-ops.nix;
   sops.defaultSopsFile = ./secrets.sops.yaml;
   site.gatus.heartbeatToken = {
     gatusEnvironmentVariable = "GATUS_THINGSTEAD_EXTERNAL_TOKEN";
@@ -31,6 +33,19 @@
   networking.firewall.interfaces.mgmt.allowedTCPPorts = [
     config.services.prometheus.exporters.node.port
   ];
+
+  home-ops.zrepl = {
+    enable = true;
+    sourceAddress = builtins.head config.site.net.mgmt.hosts4.thingstead;
+    receiverAddress = builtins.head config.site.net.mgmt.hosts4.mali;
+    filesystems = {
+      "rpool<" = false;
+      "rpool/encrypted/safe/svc<" = true;
+      "rpool/encrypted/safe/persist<" = true;
+      "rpool/encrypted/safe/microvms/homestead/home<" = true;
+      "rpool/encrypted/safe/microvms/homestead/var_lib<" = true;
+    };
+  };
 
   modules = {
     motd = {

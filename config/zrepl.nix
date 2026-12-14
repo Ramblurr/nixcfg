@@ -6,7 +6,6 @@
 
 let
   inherit (config.repo.secrets) home-ops;
-  nodeSettings = config.repo.secrets.global.nodes.${config.networking.hostName};
   cidrToIp = ip: builtins.head (builtins.split "/" ip);
 in
 {
@@ -14,13 +13,25 @@ in
     enable = lib.mkEnableOption "Enable zrepl";
     sourceAddress = lib.mkOption {
       type = lib.types.str;
-      default = cidrToIp nodeSettings.dataCIDR;
+      default = cidrToIp config.repo.secrets.global.nodes.${config.networking.hostName}.dataCIDR;
       description = "Address on which the replication source listens";
     };
     receiverAddress = lib.mkOption {
       type = lib.types.str;
       default = lib.my.cidrToIp config.repo.secrets.global.nodes.mali.dataCIDR;
       description = "Address of the Mali receiver allowed to pull snapshots";
+    };
+    filesystems = lib.mkOption {
+      type = lib.types.attrsOf lib.types.bool;
+      default = {
+        "rpool<" = false;
+        "rpool/encrypted/safe/svc<" = true;
+        "rpool/encrypted/safe/persist<" = true;
+        "rpool/encrypted/safe/vms<" = true;
+        "rpool/encrypted/safe/extra/atuin<" = true;
+        "tank<" = false;
+      };
+      description = "ZFS dataset filter for the zrepl source job";
     };
   };
   config = lib.mkIf config.home-ops.zrepl.enable {
@@ -63,14 +74,7 @@ in
                 "${config.home-ops.zrepl.receiverAddress}" = "mali";
               };
             };
-            filesystems = {
-              "rpool<" = false;
-              "rpool/encrypted/safe/svc<" = true;
-              "rpool/encrypted/safe/persist<" = true;
-              "rpool/encrypted/safe/vms<" = true;
-              "rpool/encrypted/safe/extra/atuin<" = true;
-              "tank<" = false;
-            };
+            inherit (config.home-ops.zrepl) filesystems;
             # "send.compressed" = true;
             snapshotting = {
               type = "periodic";

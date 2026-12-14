@@ -125,10 +125,16 @@ in
           };
           nodeJobs =
             lib.mapAttrsToList (name: node: mkNodePullJob name (cidrToIp node.dataCIDR)) (
-              builtins.removeAttrs nodesWithZReplSources [ "peirce" ]
+              builtins.removeAttrs nodesWithZReplSources [
+                "peirce"
+                "thingstead"
+              ]
             )
             # Peirce has no data-network interface; use encrypted Tailscale transport.
-            ++ [ (mkNodePullJob "peirce" config.site.hosts.peirce.tailscaleIPv4) ];
+            ++ [
+              (mkNodePullJob "peirce" config.site.hosts.peirce.tailscaleIPv4)
+              (mkNodePullJob "thingstead" (builtins.head config.site.net.mgmt.hosts4.thingstead))
+            ];
         in
         nodeJobs
         ++ [
@@ -196,6 +202,8 @@ in
               "tank2/replication/dewey/rpool/encrypted/safe/vms<" = true;
               "tank2/replication/peirce<" = false;
               "tank2/replication/peirce/rpool/encrypted/safe<" = true;
+              "tank2/replication/thingstead<" = false;
+              "tank2/replication/thingstead/rpool/encrypted/safe<" = true;
               "tank2/backups/gamsjaegers<" = false;
             };
             # "send.compressed" = true;
@@ -234,6 +242,8 @@ in
               # The receive root has no snapshots; export its backed-up descendants only.
               "tank2/replication/peirce<" = false;
               "tank2/replication/peirce/rpool/encrypted/safe<" = true;
+              "tank2/replication/thingstead<" = false;
+              "tank2/replication/thingstead/rpool/encrypted/safe<" = true;
               "tank2/backups/gamsjaegers<" = false;
             };
             # "send.compressed" = true;

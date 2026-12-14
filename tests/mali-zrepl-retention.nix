@@ -50,9 +50,12 @@ let
           fsType = "tmpfs";
         };
         networking.hostName = "mali";
-        site.hosts = {
-          mali.tailscaleIPv4 = "100.64.0.1";
-          peirce.tailscaleIPv4 = "100.64.0.2";
+        site = {
+          hosts = {
+            mali.tailscaleIPv4 = "100.64.0.1";
+            peirce.tailscaleIPv4 = "100.64.0.2";
+          };
+          net.mgmt.hosts4.thingstead = [ "192.0.2.18" ];
         };
         repo.secrets = {
           global.nodes = {
@@ -96,7 +99,11 @@ in
 assert lib.all (name: builtins.any (job: job.name == name) pullJobs) [
   "debord"
   "dewey"
+  "peirce"
+  "thingstead"
 ];
+assert jobs.thingstead.connect.address == "192.0.2.18:9812";
+assert jobs.thingstead.root_fs == "tank2/replication/thingstead";
 assert !(jobs ? ignored);
 # Every pull must preserve the offsite queue and protect unreplicated snapshots.
 assert lib.assertMsg (lib.all
@@ -143,7 +150,7 @@ pkgs.runCommand "mali-zrepl-retention-test" { nativeBuildInputs = [ pkgs.zrepl ]
     check_filter mali_snap REJECT "$root/rpool/encrypted/safe/svc"
   done
   for job in mali_source mali_rsyncnet; do
-    for host in dewey peirce; do
+    for host in dewey peirce thingstead; do
       root=tank2/replication/$host
       for dataset in "$root" "$root/rpool" "$root/rpool/encrypted" "$root/rpool/other"; do
         check_filter "$job" REJECT "$dataset"
@@ -153,6 +160,9 @@ pkgs.runCommand "mali-zrepl-retention-test" { nativeBuildInputs = [ pkgs.zrepl ]
       done
     done
     check_filter "$job" ACCEPT tank2/replication/dewey/rpool/encrypted/safe/extra/atuin
+    for suffix in microvms/homestead/home microvms/homestead/var_lib; do
+      check_filter "$job" ACCEPT "tank2/replication/thingstead/rpool/encrypted/safe/$suffix"
+    done
   done
   touch "$out"
 ''

@@ -17,7 +17,8 @@ $want[0] as $want
       | select($zreplJobs != $expected)
       | "zrepl jobs are \($zreplJobs), not exactly \($expected)"),
     ($want.zreplSources[] | . as $host | ("zrepl_" + $host) as $job
-      | select(addresses($job) != [endpoint($host; $want.zreplPort)])
+      | "\($want.zreplEndpoints[$host] // $want.hostEndpoints[$host]):\($want.zreplPort)" as $expected
+      | select(addresses($job) != [$expected])
       | "\($job): scrapes \(addresses($job)), not \($host)'s zrepl metrics port \($want.zreplPort)"),
     (select(addresses("zrepl_rsyncnet") != [$want.rsyncnetRelay])
       | "zrepl_rsyncnet: scrapes \(addresses("zrepl_rsyncnet")), not Mali's rsync.net metrics relay \($want.rsyncnetRelay)"),
