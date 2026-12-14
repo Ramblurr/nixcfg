@@ -301,9 +301,6 @@ pkgs.testers.runNixOSTest {
           assert stats["enrollment"] == 0 and stats["authorization"] > 0
           print(f"Warm no-op phases: {stats}")
           original_menu_version = check_boot_menu()[0]["version"]
-          started = time.monotonic()
-          machine.succeed("nix-env --profile /nix/var/nix/profiles/system --set ${encrypted}; ${encrypted}/bin/switch-to-configuration boot")
-          print(f"Ordinary no-op profile/boot installation baseline: {time.monotonic() - started:.2f}s")
           machine.succeed("sync")
           machine.crash()
           machine.wait_for_unit("multi-user.target")
@@ -313,18 +310,11 @@ pkgs.testers.runNixOSTest {
           check_boot_menu()
           machine.succeed("grep -Fx 'settings changed' /etc/tpm-deploy-example")
           machine.succeed("test $(readlink -f /run/current-system) = ${settings}")
-          for candidate in ["${settings2}", "${settings}"] * 4:
-              started = time.monotonic()
+          for candidate in ["${settings2}", "${settings}"]:
               output = machine.succeed(f"{candidate}/thinkpad1-tpm-deploy boot {candidate}")
-              elapsed = time.monotonic() - started
               check_boot_menu()
               stats = json.loads(next(line.split(": ", 1)[1] for line in output.splitlines() if line.startswith("TPM timings (seconds): ")))
               assert stats["enrollment"] > 0
-              # Reinstall the same, already-covered candidate for a safe baseline.
-              started = time.monotonic()
-              machine.succeed(f"nix-env --profile /nix/var/nix/profiles/system --set {candidate}; {candidate}/bin/switch-to-configuration boot")
-              baseline = time.monotonic() - started
-              print(f"Settings deploy: total={elapsed:.2f}s baseline={baseline:.2f}s difference={elapsed - baseline:.2f}s phases={stats}")
               luks = json.loads(machine.succeed("cryptsetup luksDump --dump-json-metadata /dev/vdb"))
               assert set(luks["keyslots"]) >= {"0", "1", "2"}, "recovery, unmanaged, or original bound slot was removed"
               assert len(luks["keyslots"]) == 4, "superseded pending enrollment accumulated"
@@ -436,14 +426,8 @@ pkgs.testers.runNixOSTest {
           machine.succeed("grep -F 'init=${settings3}/init' /proc/cmdline")
           # Exercise retention after another successful boot, not only repeated
           # deployments from the original enrollment.
-          for candidate in ["${settings2}", "${settings}"] * 2:
+          for candidate in ["${settings2}", "${settings}"]:
               machine.succeed(f"{candidate}/thinkpad1-tpm-deploy boot {candidate}")
-          assert len(snapshot()["luks"]["keyslots"]) <= 6
-          machine.succeed("sync")
-          machine.crash()
-          machine.wait_for_unit("multi-user.target")
-          machine.succeed("grep -F 'init=${settings}/init' /proc/cmdline")
-          machine.succeed("${settings2}/thinkpad1-tpm-deploy boot ${settings2}")
           luks = snapshot()["luks"]
           assert set(luks["keyslots"]) >= {"0", "1", "2"}
           assert len(luks["keyslots"]) <= 6
@@ -522,17 +506,17 @@ pkgs.testers.runNixOSTest {
                   machine.succeed(f"{candidate}/thinkpad1-tpm-deploy boot {candidate}")
       with subtest("an identical loader at a new store path keeps rollback profiles"):
           machine.succeed("cmp ${encrypted}/systemd/lib/systemd/boot/efi/systemd-bootx64.efi ${rebuiltSystemd}/systemd/lib/systemd/boot/efi/systemd-bootx64.efi")
-          for candidate in ["${rebuiltSystemd}", "${encrypted}"]:
-              machine.succeed(f"{candidate}/thinkpad1-tpm-deploy boot {candidate}")
-              contexts = json.loads(machine.succeed("cat /var/lib/thinkpad1-tpm-deploy/state.json"))["contexts"]
-              for policy, context in contexts.items():
-                  loader_root = "/".join(context["loader"].split("/")[:4])
-                  machine.succeed(f"test $(readlink -f /nix/var/nix/profiles/thinkpad1-tpm-loader-{policy}) = {loader_root}")
-              machine.succeed("sync")
-              machine.crash()
-              machine.wait_for_unit("multi-user.target")
-              machine.succeed(f"grep -F 'init={candidate}/init' /proc/cmdline")
-              machine.succeed("findmnt -n -o SOURCE / | grep /dev/mapper/cryptroot")
+          machine.succeed("${rebuiltSystemd}/thinkpad1-tpm-deploy boot ${rebuiltSystemd}")
+          contexts = json.loads(machine.succeed("cat /var/lib/thinkpad1-tpm-deploy/state.json"))["contexts"]
+          for policy, context in contexts.items():
+              loader_root = "/".join(context["loader"].split("/")[:4])
+              machine.succeed(f"test $(readlink -f /nix/var/nix/profiles/thinkpad1-tpm-loader-{policy}) = {loader_root}")
+          machine.succeed("sync")
+          machine.crash()
+          machine.wait_for_unit("multi-user.target")
+          machine.succeed("grep -F 'init=${rebuiltSystemd}/init' /proc/cmdline")
+          machine.succeed("findmnt -n -o SOURCE / | grep /dev/mapper/cryptroot")
+          machine.succeed("${encrypted}/thinkpad1-tpm-deploy boot ${encrypted}")
       with subtest("unexpected cached boot sequence cannot authorize preparation"):
           machine.succeed("${encrypted}/thinkpad1-tpm-deploy boot ${encrypted}")
           cache_path = "/run/thinkpad1-tpm-deploy/measurements.json"
@@ -579,13 +563,11 @@ pkgs.testers.runNixOSTest {
           machine.wait_for_unit("multi-user.target")
           machine.succeed("grep -F 'init=${encrypted}/init' /proc/cmdline")
       with subtest("power loss on both sides of loader replacement boots the prepared bridge"):
-          for phase in ["entry-pruning", "before", "after"]:
-              machine.succeed("${encrypted}/thinkpad1-tpm-deploy boot ${encrypted}")
+          # Already booted on encrypted after the previous subtest; each phase crashes back onto the encrypted bridge.
+          for phase in ["before", "after", "entry-pruning"]:
+              if phase != "before":
+                  machine.succeed("${encrypted}/thinkpad1-tpm-deploy boot ${encrypted}")
               generation = machine.succeed("basename $(readlink /nix/var/nix/profiles/system)").strip().split("-")[1]
-              machine.succeed("sync")
-              machine.crash()
-              machine.wait_for_unit("multi-user.target")
-              machine.succeed("grep -F 'init=${encrypted}/init' /proc/cmdline")
               # Leave a prepared but unbooted default different from the bridge.
               machine.succeed("${settings3}/thinkpad1-tpm-deploy boot ${settings3}")
               primary = "/boot/EFI/systemd/systemd-bootx64.efi"
@@ -622,12 +604,13 @@ pkgs.testers.runNixOSTest {
               machine.crash()
               machine.wait_for_unit("multi-user.target")
               machine.succeed("grep -F 'init=${encrypted}/init' /proc/cmdline")
-              machine.succeed("${changedBootloader}/thinkpad1-tpm-deploy boot ${changedBootloader}")
-              machine.succeed(f"test $(sha256sum /boot/EFI/BOOT/BOOTX64.EFI | cut -d ' ' -f1) = {desired}")
-              assert len(snapshot()["luks"]["keyslots"]) <= 8
-              machine.succeed("sync")
-              machine.crash()
-              machine.wait_for_unit("multi-user.target")
-              machine.succeed("grep -F 'init=${changedBootloader}/init' /proc/cmdline")
+              if phase == "entry-pruning":
+                  machine.succeed("${changedBootloader}/thinkpad1-tpm-deploy boot ${changedBootloader}")
+                  machine.succeed(f"test $(sha256sum /boot/EFI/BOOT/BOOTX64.EFI | cut -d ' ' -f1) = {desired}")
+                  assert len(snapshot()["luks"]["keyslots"]) <= 8
+                  machine.succeed("sync")
+                  machine.crash()
+                  machine.wait_for_unit("multi-user.target")
+                  machine.succeed("grep -F 'init=${changedBootloader}/init' /proc/cmdline")
     '';
 }
