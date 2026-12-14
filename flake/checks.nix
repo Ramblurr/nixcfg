@@ -30,9 +30,8 @@ let
     git-credential-cache = import ../tests/git-credential-cache.nix { inherit inputs pkgs; };
     neogrok = import ../tests/neogrok.nix { inherit pkgs; };
     motd = import ../tests/motd.nix { inherit inputs pkgs; };
-    code-search-mcp-vm = import ../tests/code-search-mcp-vm.nix { inherit pkgs; };
-    kagi-search-vm = import ../tests/kagi-search-vm.nix { inherit pkgs; };
-    dnsdist-switch-reload = import ../tests/dnsdist-switch-reload.nix { inherit pkgs; };
+    private-network-services-vm = import ../tests/private-network-services-vm.nix { inherit pkgs; };
+    standalone-services-vm = import ../tests/standalone-services-vm.nix { inherit inputs pkgs; };
     ha-mqtt = import ../tests/ha-mqtt.nix { inherit inputs pkgs; };
     thunderbird-cli = import ../tests/thunderbird-cli.nix { inherit inputs pkgs; };
     pi = import ../tests/pi.nix { inherit inputs pkgs; };
@@ -45,33 +44,24 @@ let
     microvm-self-deployed = import ../tests/microvm-self-deployed.nix { inherit inputs pkgs; };
     moot-wright = import ../tests/moot-wright.nix { inherit inputs pkgs; };
     moot-builder = import ../tests/moot-builder.nix { inherit inputs pkgs; };
-    moot-lan-fronts = import ../tests/moot-lan-fronts.nix { inherit pkgs; };
-    moot-ha = import ../tests/moot-ha.nix { inherit pkgs; };
-    moot-swamp = import ../tests/moot-swamp.nix { inherit inputs pkgs; };
-    moot-hindsight = import ../tests/moot-hindsight.nix { inherit pkgs; };
-    moot-home-git = import ../tests/moot-home-git.nix { inherit pkgs; };
-    moot-ci = import ../tests/moot-ci.nix { inherit pkgs; };
-    immich-ml-proxy = import ../tests/immich-ml-proxy.nix { inherit pkgs; };
+    moot-git-fronts-vm = import ../tests/moot-git-fronts-vm.nix { inherit pkgs; };
+    moot-fronts-vm = import ../tests/moot-fronts-vm.nix { inherit inputs pkgs; };
     immich-blob-retention = import ../tests/immich-blob-retention.nix { inherit pkgs; };
     immich-split = import ../tests/immich-split.nix { inherit pkgs; };
     immich-storage = import ../tests/immich-storage.nix { inherit pkgs; };
     borgmatic = import ../tests/borgmatic.nix { inherit inputs pkgs; };
     caddy-package = import ../tests/caddy-package.nix { inherit inputs pkgs; };
-    databasus-vm = import ../tests/databasus-vm.nix { inherit pkgs; };
     firewall-vm = import ../tests/firewall-vm.nix { inherit pkgs; };
     gatus-heartbeats = import ../tests/gatus-heartbeats.nix { inherit inputs pkgs; };
-    gatus-heartbeats-vm = import ../tests/gatus-heartbeats-vm.nix { inherit inputs pkgs; };
     maintenance-heartbeats = import ../tests/maintenance-heartbeats.nix { inherit inputs pkgs; };
     home-ops-caddy = import ../tests/home-ops-caddy.nix { inherit inputs pkgs; };
     home-dl-qbittorrent = import ../tests/home-dl-qbittorrent.nix { inherit inputs pkgs; };
     home-dl-slskd = import ../tests/home-dl-slskd.nix { inherit inputs pkgs; };
     recyclarr-policy = import ../tests/recyclarr-policy.nix { inherit pkgs; };
     ts-egress = import ../tests/ts-egress.nix { inherit inputs pkgs; };
-    ts-broker = import ../tests/ts-broker.nix { inherit pkgs; };
     site-net-source-routing = import ../tests/site-net-source-routing.nix { inherit inputs pkgs; };
     ntp-by-address = import ../tests/ntp-by-address.nix { inherit inputs pkgs; };
     ts-broker-contract = import ../tests/ts-broker-contract.nix { inherit pkgs; };
-    cliproxy-api-service = import ../tests/cliproxy-api-service.nix { inherit inputs pkgs; };
     onepassword-connect-heartbeat = import ../tests/onepassword-connect-heartbeat.nix { inherit pkgs; };
     onepassword-connect-cold-boot-vm = import ../tests/onepassword-connect-cold-boot-vm.nix {
       inherit inputs pkgs;
@@ -86,7 +76,6 @@ let
       inherit pkgs;
     };
     mali-zrepl-reconcile = import ../tests/mali-zrepl-reconcile.nix { inherit inputs pkgs; };
-    mali-zrepl-reconcile-vm = import ../tests/mali-zrepl-reconcile-vm.nix { inherit pkgs; };
     zfs-activation-vm = import ../tests/zfs-activation-vm.nix { inherit pkgs; };
     debord-monitoring = import ../tests/debord-monitoring.nix { inherit inputs pkgs; };
     deploy-targets = import ../tests/deploy-targets.nix { inherit pkgs; };
@@ -117,7 +106,6 @@ let
     james-guide-acme = import ../tests/james-guide-acme.nix { inherit inputs pkgs; };
     swamp-hooks-ingress = import ../tests/swamp-hooks-ingress.nix { inherit inputs pkgs; };
     static-sites = import ../tests/static-sites.nix { inherit inputs pkgs; };
-    static-sites-vm = import ../tests/static-sites-vm.nix { inherit inputs pkgs; };
     james-webhook = import ../tests/james-webhook.nix { inherit inputs pkgs; };
     local-issues = import ../tests/local-issues.nix { inherit inputs pkgs; };
     opencloud-eval = import ../tests/opencloud-eval.nix { inherit inputs pkgs; };
@@ -126,9 +114,6 @@ let
     musicbrainz = import ../tests/musicbrainz.nix { inherit inputs pkgs; };
     subwave = import ../tests/subwave.nix { inherit inputs pkgs; };
     subwave-analyzer = import ../tests/subwave-analyzer.nix { inherit inputs pkgs; };
-    linux-voice-assistant-output-only = import ../tests/linux-voice-assistant-output-only.nix {
-      inherit inputs pkgs;
-    };
   };
 in
 {

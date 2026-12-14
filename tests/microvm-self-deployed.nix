@@ -9,6 +9,7 @@ let
       extraModules = [
         {
           modules.microvm-guest.mounts = [ "srv" ];
+          microvm.vcpu = lib.mkForce 2;
           environment.etc."moot-release".text = release;
         }
       ];
@@ -103,7 +104,7 @@ pkgs.testers.runNixOSTest {
     services.openssh.enable = true;
     users.users.root.openssh.authorizedKeys.keys = [ sshKeys.snakeOilEd25519PublicKey ];
     virtualisation = {
-      cores = 2;
+      cores = 4;
       memorySize = 3072;
       emptyDiskImages = [ 4096 ];
       qemu.options = [
@@ -126,6 +127,10 @@ pkgs.testers.runNixOSTest {
         BatchMode yes
         StrictHostKeyChecking no
         UserKnownHostsFile /dev/null
+      Host vsock-mux/*
+        ControlMaster auto
+        ControlPath /run/ssh-mux-%C
+        ControlPersist 120
     '';
   };
 

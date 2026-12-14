@@ -11,14 +11,17 @@ let
       pkgs.busybox
       webRoot
     ];
-    config.Cmd = [
-      "${pkgs.busybox}/bin/httpd"
-      "-f"
-      "-p"
-      "8080"
-      "-h"
-      "/www"
-    ];
+    config = {
+      StopSignal = "SIGKILL";
+      Cmd = [
+        "${pkgs.busybox}/bin/httpd"
+        "-f"
+        "-p"
+        "8080"
+        "-h"
+        "/www"
+      ];
+    };
   };
 in
 pkgs.testers.runNixOSTest {
@@ -40,6 +43,7 @@ pkgs.testers.runNixOSTest {
             family = "inet";
             content = "chain marker { }";
           };
+          virtualisation.cores = 4;
           virtualisation.memorySize = 1024;
           virtualisation.podman.enable = true;
           virtualisation.oci-containers = {

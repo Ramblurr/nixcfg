@@ -25,6 +25,7 @@ let
         users.mutableUsers = false;
         system.stateVersion = "26.05";
         virtualisation = {
+          cores = 2;
           memorySize = 1536;
           diskSize = 3072;
           useBootLoader = true;
@@ -142,10 +143,21 @@ pkgs.testers.runNixOSTest {
         machine.succeed("test /var/lib/userborn/passwd -ef /persist/var/lib/userborn/passwd")
         machine.succeed("test /etc/passwd -ef /persist/var/lib/userborn/passwd")
 
-    with subtest("cold boot resets volatile state without losing accounts or mappings"):
+    with subtest("an unseeded database is rejected without allocating new identities"):
+        unseeded.wait_until_succeeds("systemctl is-failed userborn.service", timeout=60)
+        unseeded.succeed("systemctl is-failed userborn.service && test ! -e /var/lib/userborn/passwd && test ! -e /var/lib/userborn/group && test ! -e /var/lib/userborn/shadow")
+
+    with subtest("cold boot resets volatile state and installer-seeded transfer boots in parallel"):
+        installer = "setpriv --reuid=1000 --regid=100 --clear-groups"
+        unseeded.succeed("install -d -o 1000 -g 100 -m 0700 /tmp/stage")
+        unseeded.succeed(f"{installer} ${lib.getExe seed} /run/current-system /tmp/stage")
+        unseeded.succeed(f"set -o pipefail; {installer} tar -C /tmp/stage -cpf- . | tar -C / -xf- --no-same-owner")
+        unseeded.succeed("chmod 755 / && sync")
         machine.succeed("touch /etc/volatile-account-test /var/volatile-account-test; sync")
-        machine.shutdown()
+        machine.crash()
+        unseeded.crash()
         machine.start()
+        unseeded.start()
         machine.wait_for_unit("multi-user.target")
         machine.fail("test -e /etc/volatile-account-test")
         machine.fail("test -e /var/volatile-account-test")
@@ -156,6 +168,15 @@ pkgs.testers.runNixOSTest {
         machine.succeed("test ! -L /etc/subuid; test ! -L /etc/subgid")
         if native_subids:
             machine.succeed("test /etc/subuid -ef /var/lib/userborn/subuid; test /etc/subgid -ef /var/lib/userborn/subgid")
+        unseeded.wait_for_unit("multi-user.target")
+        unseeded.succeed("systemctl is-active userborn.service")
+        assert unseeded.succeed("id -u alice").strip() == "1000"
+        unseeded.succeed("sudo -u alice getent passwd zservice")
+        unseeded.fail("sudo -u alice test -r /etc/shadow")
+        owner, mode = unseeded.succeed("stat -c '%U:%G %a' /var/lib/userborn/shadow").split()
+        assert owner == "root:root" and int(mode, 8) & 0o077 == 0, (owner, mode)
+        assert unseeded.succeed("sort /etc/subuid") == ranges
+        unseeded.crash()
 
     with subtest("a partially seeded database is rejected without recreating missing files"):
         machine.succeed("systemctl stop userborn.service && umount /var/lib/userborn/shadow && mv /var/lib/userborn/shadow /var/lib/userborn/shadow.saved")
@@ -180,27 +201,5 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed("id -u retired").strip() == retired_uid
         assert machine.succeed("id -u anew").strip() == new_uid
         assert machine.succeed("passwd -S anew").split()[1] == "L"
-
-    with subtest("an unseeded database is rejected without allocating new identities"):
-        unseeded.wait_until_succeeds("systemctl is-failed userborn.service", timeout=60)
-        unseeded.succeed("systemctl is-failed userborn.service && test ! -e /var/lib/userborn/passwd && test ! -e /var/lib/userborn/group && test ! -e /var/lib/userborn/shadow")
-
-    with subtest("an installer-seeded database survives the nixos-anywhere transfer and boots"):
-        installer = "setpriv --reuid=1000 --regid=100 --clear-groups"
-        unseeded.succeed("install -d -o 1000 -g 100 -m 0700 /tmp/stage")
-        unseeded.succeed(f"{installer} ${lib.getExe seed} /run/current-system /tmp/stage")
-        unseeded.succeed(f"set -o pipefail; {installer} tar -C /tmp/stage -cpf- . | tar -C / -xf- --no-same-owner")
-        unseeded.succeed("chmod 755 / && sync")
-        unseeded.shutdown()
-        unseeded.start()
-        unseeded.wait_for_unit("multi-user.target")
-        unseeded.succeed("systemctl is-active userborn.service")
-        assert unseeded.succeed("id -u alice").strip() == "1000"
-        unseeded.succeed("sudo -u alice getent passwd zservice")
-        unseeded.fail("sudo -u alice test -r /etc/shadow")
-        owner, mode = unseeded.succeed("stat -c '%U:%G %a' /var/lib/userborn/shadow").split()
-        assert owner == "root:root" and int(mode, 8) & 0o077 == 0, (owner, mode)
-        assert unseeded.succeed("sort /etc/subuid") == ranges
-        unseeded.crash()
   '';
 }
