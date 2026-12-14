@@ -82,7 +82,8 @@
 (def ^:private subject-id
   "By frame type, the key of the id a phone frame names its subject by."
   {"clarify" :clarify_id "file" :upload_id "voice" :upload_id
-   "push_register" :endpoint "push_unregister" :endpoint "cron_action" :id})
+   "push_register" :endpoint "push_unregister" :endpoint "cron_action" :id
+   "run_get" :run "run_watch" :run})
 
 (defn- frame-ids
   "The ids of `frame` an error answering it carries: its `client_id` and its
@@ -147,6 +148,18 @@
                        {:type :invalid :code "bad_clarify"}))
          "stop" {:type :stop :chat (chat-of frame)}
          "activity_get" {:type :activity-get}
+         "runs_get" (let [{:keys [before limit]} frame]
+                      (if (and (or (nil? before) (string? before)) (or (nil? limit) (number? limit)))
+                        {:type :runs-get :before before :limit (some-> limit long)}
+                        {:type :invalid :code "bad_runs"}))
+         "run_get" (let [{:keys [run group before]} frame]
+                     (if (and (string? run) (or (nil? group) (string? group)) (or (nil? before) (string? before)))
+                       {:type :run-get :run run :group group :before before}
+                       {:type :invalid :code "bad_run"}))
+         "run_watch" (let [{:keys [run]} frame]
+                       (if (or (nil? run) (string? run))
+                         {:type :run-watch :run run}
+                         {:type :invalid :code "bad_run"}))
          "usage_get" (let [{:keys [from to]} frame]
                        (if (and (number? from) (number? to) (<= from to))
                          {:type :usage-get :from (max (long from) (- (long to) max-usage-window-ms)) :to (long to)}
@@ -302,14 +315,18 @@
   [delivery id]
   {:type delivery :id id})
 
-(defn activity [chat state] {:type "activity" :chat chat :state state})
+(defn activity
+  "Return the `activity` frame of `chat`: its `state`, the `label` of the tool call in progress (or nil)
+  and what it `needs` from the user, `approval`, `answer` or nil."
+  [chat {:keys [state label needs]}]
+  {:type "activity" :chat chat :state state :label label :needs needs})
 
 (defn activity-snapshot
   "Return the Activity screen's `activity_snapshot` of the main chat in
-  activity `state`, busy with the turn of phone event `turn` (or nil). The
-  bridge serves no scheduled tasks and no browser."
-  [state turn]
-  {:type "activity_snapshot" :crons [] :turn turn :state state :browser nil})
+  `activity` (see [[activity]]), busy with the turn of phone event `turn` (or nil).
+  The bridge serves no scheduled tasks and no browser."
+  [{:keys [state label needs]} turn]
+  {:type "activity_snapshot" :crons [] :turn turn :state state :label label :needs needs :browser nil})
 
 (defn usage
   "Return the `usage` reply for the window `from` to `to`, in ms since the

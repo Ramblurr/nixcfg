@@ -72,9 +72,117 @@
 
 ;; `:runs` maps a run id to `{:status :started-at :held? :ordinal :completed-at}`; `:user-messages` maps a
 ;; user message id to the run that carries it now; `:user-items` maps it to `{:steer? :taken?}` from
-;; its turn item; `:running-tools` maps each tool call in progress to its run.
+;; its turn item; `:requests` maps each runtime request to `{:kind :status}`; `:asks` holds the secret,
+;; link, handoff and feedback request items that wait for the user; `:running-tools` maps each tool call
+;; in progress to `{:run :title :at}`; `:attempts` maps each run attempt to its run.
 (def empty-model {:archived? false :runs {} :user-messages {} :user-items {} :requests {} :questions {}
-                  :running-tools {}})
+                  :asks #{} :running-tools {} :attempts {}})
+
+(defn- epoch-ms [s] (some-> s java.time.Instant/parse .toEpochMilli))
+
+(defn- first-line [s]
+  (some-> s str str/trim not-empty str/split-lines first str/trim not-empty))
+
+;; Activity records: T3's runs, their texts, steps, subagents and token counts, in the bridge's terms.
+
+(def ^:private run-states
+  {"preparing" "queued" "queued" "queued" "starting" "queued" "running" "running" "waiting" "running"
+   "completed" "completed" "failed" "failed" "interrupted" "stopped" "cancelled" "stopped" "rolled_back" "stopped"})
+
+(def ^:private work-states
+  {"idle" "completed" "pending" "running" "running" "running" "waiting" "running" "completed" "completed"
+   "failed" "failed" "cancelled" "stopped" "interrupted" "stopped"})
+
+(def ^:private step-kinds
+  {"command_execution" "command" "file_change" "edit" "file_search" "search" "web_search" "web"
+   "dynamic_tool" "tool" "subagent" "subagent"})
+
+(defn- run-record [{:keys [id ordinal status requestedAt startedAt completedAt userMessageId modelSelection]}]
+  {:kind :run :id id :ordinal ordinal :status (run-states status "running")
+   :requested-at (epoch-ms requestedAt) :started-at (epoch-ms startedAt) :ended-at (epoch-ms completedAt)
+   :message-id userMessageId :model (:model modelSelection)})
+
+(defn- origin
+  "Who sent user message `message`: a scheduled task, T3 waking the agent (a delegated task's
+  completion, a monitor, T3 itself), another agent, or the user."
+  [{:keys [createdBy scheduledTaskId notification delegatedCompletion senderThreadId linkedSender]}]
+  (cond scheduledTaskId "scheduled"
+        (or notification delegatedCompletion (= "system" createdBy)) "wake"
+        (or senderThreadId linkedSender (= "agent" createdBy)) "agent"
+        :else "you"))
+
+(defn- text-record [{:keys [id role text streaming runId createdAt] :as message}]
+  (when (and (not streaming) runId (#{"user" "assistant"} role))
+    (cond-> {:kind :run-text :run runId :message-id id :role (if (= "user" role) :user :agent)
+             :text (or text "") :at (epoch-ms createdAt)}
+      (= "user" role) (assoc :origin (origin message)))))
+
+(defn- failed-exit? [{:keys [type exitCode outputIndicatesFailure]}]
+  (and (= "command_execution" type) (or (and exitCode (not (zero? exitCode))) (true? outputIndicatesFailure))))
+
+(defn- step-status [{:keys [status] :as item}]
+  (let [state (work-states status "running")]
+    (if (and (= "completed" state) (failed-exit? item)) "failed" state)))
+
+(defn- step-title [{:keys [type title input fileName toolName]}]
+  (or (first-line title)
+      (case type
+        "command_execution" (str "Ran " (first-line input))
+        "file_change" (str "Edited " fileName)
+        "file_search" "Searched files"
+        "web_search" "Searched the web"
+        "dynamic_tool" (str "Used " (or toolName "a tool"))
+        "subagent" "Launched a subagent")))
+
+(defn- step-detail [{:keys [type input exitCode fileName additions deletions pattern results patterns toolName prompt]}]
+  (case type
+    "command_execution" (str (when (and exitCode (not (zero? exitCode))) (str "exit " exitCode ": ")) (first-line input))
+    "file_change" (str fileName (when (or additions deletions) (str " +" (or additions 0) " -" (or deletions 0))))
+    "file_search" (str/join " " (remove nil? [(first-line pattern) (when results (str "(" (count results) " results)"))]))
+    "web_search" (str/join ", " (keep first-line patterns))
+    "dynamic_tool" toolName
+    "subagent" (first-line prompt)))
+
+;; A native subagent's child thread has no runs, so its items carry no `runId`.
+(defn- step-record [{:keys [id type runId ordinal startedAt updatedAt] :as item}]
+  (when-let [kind (step-kinds type)]
+    {:kind :step :run runId :id id :ordinal (or ordinal 0)
+     :step {:id id :kind kind :status (step-status item) :title (step-title item)
+            :detail (not-empty (step-detail item)) :at (epoch-ms (or startedAt updatedAt))}}))
+
+(defn- prompt-title
+  "Return the title T3 shows for a subagent without one (`promptTitle` in subagentRuntime.ts): its
+  prompt, here its first line, cut to 77 characters and an ellipsis when longer than 80."
+  [prompt]
+  (when-let [line (first-line prompt)]
+    (if (<= (count line) 80) line (str (subs line 0 77) "..."))))
+
+;; A native subagent's spend is folded into its parent turn's `otherUsage`, so it has no count of
+;; its own; a workflow counts its agents' tokens; a delegated task's turns are in its child thread.
+(defn- subagent-record [{:keys [id runId origin childThreadId title model executedModel status prompt workflow
+                                startedAt updatedAt]}]
+  {:kind :subagent :run runId :id id :origin (if (= "app_owned" origin) "delegated" "native")
+   :child-thread childThreadId :title (or (first-line title) (prompt-title prompt))
+   :model (or executedModel model) :status (work-states status "running") :at (epoch-ms (or startedAt updatedAt))
+   :workflow-tokens (:totalTokens workflow)})
+
+;; T3 counts cache reads and writes in `inputTokens`. New input is what the provider did not read from
+;; its cache, so a cache write counts as new, as T3's own cache hit rate does.
+(defn- usage-record [{:keys [attempts]} {:keys [id runAttemptId turnTokenUsage]}]
+  (when-let [run (and turnTokenUsage (get attempts runAttemptId))]
+    (let [{:keys [inputTokens outputTokens cachedInputTokens usageStatus]} turnTokenUsage]
+      {:kind :usage :run run :turn id
+       :input (max 0 (- (or inputTokens 0) (or cachedInputTokens 0)))
+       :output (or outputTokens 0) :cached (or cachedInputTokens 0) :partial? (not= "complete" usageStatus)})))
+
+(defn- projection-records
+  "Return the activity records of thread projection `projection`, folded into `model`."
+  [model {:keys [runs messages turnItems subagents providerTurns]}]
+  (concat (map run-record runs)
+          (keep text-record messages)
+          (keep step-record turnItems)
+          (map subagent-record subagents)
+          (keep #(usage-record model %) providerTurns)))
 
 (defn- question [{:keys [id header question options multiSelect]}]
   {:id id
@@ -117,7 +225,7 @@
   (if (= "user" role) (assoc-in model [:user-messages id] runId) model))
 
 (defn- apply-request [model {:keys [id kind status]}]
-  (if (= "user_input" kind) (assoc-in model [:requests id] status) model))
+  (assoc-in model [:requests id] {:kind kind :status status}))
 
 (def ^:private steer-intents #{"steer" "promoted_queued_to_steer"})
 
@@ -130,21 +238,32 @@
        (some? completedAt)
        (.isAfter (java.time.Instant/parse completedAt) (java.time.Instant/parse startedAt))))
 
-(defn- apply-tool-item [model {:keys [id status runId]}]
+(defn- apply-tool-item [model {:keys [id status runId startedAt] :as item}]
   (if (in-progress-item-statuses status)
-    (assoc-in model [:running-tools id] runId)
+    (assoc-in model [:running-tools id] {:run runId :title (step-title item) :at (epoch-ms startedAt)})
     (update model :running-tools dissoc id)))
 
-(defn- apply-turn-item [model {:keys [type requestId questions messageId inputIntent] :as item}]
-  (case type
-    "user_input_request" (assoc-in model [:questions requestId] questions)
-    "user_message" (assoc-in model [:user-items messageId] {:steer? (contains? steer-intents inputIntent)
-                                                            :taken? (steer-taken? item)})
-    (if (tool-item-types type) (apply-tool-item model item) model)))
+;; The requests a turn item carries that the user answers in T3: each has a status field of its own.
+(def ^:private ask-status-keys
+  {"secret_request" :secretStatus "link_request" :linkStatus "handoff_request" :handoffStatus
+   "feedback_request" :feedbackStatus})
 
-(defn- projection-model [{:keys [thread runs messages runtimeRequests turnItems]}]
+(defn- apply-turn-item [model {:keys [id type requestId questions messageId inputIntent] :as item}]
+  (cond
+    (= "user_input_request" type) (assoc-in model [:questions requestId] questions)
+    (= "user_message" type) (assoc-in model [:user-items messageId] {:steer? (contains? steer-intents inputIntent)
+                                                                    :taken? (steer-taken? item)})
+    (ask-status-keys type) (update model :asks (if (= "pending" (get item (ask-status-keys type))) conj disj) id)
+    (tool-item-types type) (apply-tool-item model item)
+    :else model))
+
+(defn- apply-attempt [model {:keys [id runId]}]
+  (assoc-in model [:attempts id] runId))
+
+(defn- projection-model [{:keys [thread runs attempts messages runtimeRequests turnItems]}]
   (as-> (assoc empty-model :archived? (some? (:archivedAt thread))) m
     (reduce apply-run m runs)
+    (reduce apply-attempt m attempts)
     (reduce apply-message m messages)
     (reduce apply-request m runtimeRequests)
     (reduce apply-turn-item m turnItems)))
@@ -153,6 +272,7 @@
   (case type
     ("thread.archived" "thread.unarchived") (assoc model :archived? (some? (:archivedAt payload)))
     ("run.created" "run.updated") (apply-run model payload)
+    ("run-attempt.created" "run-attempt.updated") (apply-attempt model payload)
     "message.updated" (apply-message model payload)
     "runtime-request.updated" (apply-request model payload)
     "turn-item.updated" (apply-turn-item model payload)
@@ -175,9 +295,20 @@
       {:kind :receipt :id id :read? read?})))
 
 (defn- pending-questions [{:keys [requests questions]}]
-  (vec (for [[id status] requests
-             :when (and (= "pending" status) (seq (get questions id)))]
+  (vec (for [[id {:keys [kind status]}] requests
+             :when (and (= "user_input" kind) (= "pending" status) (seq (get questions id)))]
          {:id id :questions (mapv question (get questions id))})))
+
+;; The runtime requests T3 shows as approvals, as opposed to questions and its own requests.
+(def ^:private approval-kinds #{"command" "file-read" "file-change" "mcp-elicitation" "permission"})
+
+(defn- needs
+  "Return what `model` waits for from the user: `\"approval\"` for an approval or a secret, link,
+  handoff or feedback request, `\"answer\"` for a question, else nil."
+  [{:keys [requests asks]}]
+  (let [pending (set (keep (fn [{:keys [kind status]}] (when (= "pending" status) kind)) (vals requests)))]
+    (cond (or (some approval-kinds pending) (seq asks)) "approval"
+          (pending "user_input") "answer")))
 
 (defn- active-runs
   "Return the runs of `runs` that are under way, as a map of run id to run."
@@ -195,18 +326,32 @@
                      [(if completed-at (.toEpochMilli ^java.time.Instant completed-at) Long/MAX_VALUE) ordinal])
                    executed))))
 
+(defn- running-tools
+  "Return the tool calls in progress of the running runs of `model`."
+  [{:keys [runs running-tools]}]
+  (let [running (set (keys (active-runs runs)))]
+    (filter (comp running :run) (vals running-tools))))
+
 (defn- activity
   "Return what the agent does in `model` while `asking` questions are pending: `:working` in a
   tool call of a running run, `:thinking` otherwise in a running run, `:failed` when the run that ran
   last failed, else `:idle`. A pending question leaves the turn to the user, so it reads `:idle`."
-  [{:keys [runs running-tools]} asking]
-  (let [running (set (keys (active-runs runs)))]
-    (cond
-      (seq asking) :idle
-      (some running (vals running-tools)) :working
-      (seq running) :thinking
-      (= "failed" (:status (latest-executed-run runs))) :failed
-      :else :idle)))
+  [{:keys [runs] :as model} asking]
+  (cond
+    (seq asking) :idle
+    (seq (running-tools model)) :working
+    (seq (active-runs runs)) :thinking
+    (= "failed" (:status (latest-executed-run runs))) :failed
+    :else :idle))
+
+(defn- activity-event
+  "Return the activity event of `model`: its state, the title of the tool call that started last
+  while `:working`, and what it waits for from the user."
+  [model asking]
+  (let [state (activity model asking)]
+    {:kind :activity :state state
+     :label (when (= :working state) (:title (apply max-key #(or (:at %) 0) (running-tools model))))
+     :needs (needs model)}))
 
 (defn- queue-event
   "Return the queue event of `model`: whether T3 holds a queued run, as T3's clients read a held
@@ -221,7 +366,7 @@
   "Return the activity event, the questions event and the queue event of `model`."
   [model]
   (let [asking (pending-questions model)]
-    [{:kind :activity :state (activity model asking)}
+    [(activity-event model asking)
      {:kind :questions :pending asking}
      (queue-event model)]))
 
@@ -241,9 +386,13 @@
   "Return the bridge events of T3 event `event` of `model`, the model after it."
   [model {:keys [type payload]}]
   (case type
-    "message.updated" (keep #(message-event model %) [payload])
-    ("run.created" "run.updated") (when (ended-run-statuses (:status payload))
-                                    [(run-ended-event (:id payload) (:status payload))])
+    "message.updated" (keep identity [(message-event model payload) (text-record payload)])
+    ("run.created" "run.updated") (cons (run-record payload)
+                                        (when (ended-run-statuses (:status payload))
+                                          [(run-ended-event (:id payload) (:status payload))]))
+    "turn-item.updated" (keep step-record [payload])
+    "subagent.updated" [(subagent-record payload)]
+    "provider-turn.updated" (keep #(usage-record model %) [payload])
     nil))
 
 (defn- apply-stream-item
@@ -256,6 +405,7 @@
                   :cursor snapshotSequence
                   :events (-> (:events acc)
                               (into (keep #(message-event model %)) (:messages projection))
+                              (into (projection-records model projection))
                               (into (snapshot-ends (:model acc) model)))})
     "event" (if (and cursor (<= sequence cursor))
               acc
@@ -273,6 +423,11 @@
   [{:keys [send-lock]} socket message]
   (try (locking send-lock @(ws/send! socket (json/generate-string message)) true)
        (catch Exception _ false)))
+
+(defn- interrupt!
+  "Ask T3 to end stream `request-id` on `socket`, as Effect RPC clients do."
+  [c socket request-id]
+  (send-json! c socket {:_tag "Interrupt" :requestId request-id :interruptors []}))
 
 (defn- failure-message [cause]
   (or (some (fn [{:keys [error defect]}]
@@ -339,31 +494,41 @@
   "Fold a chunk of thread `thread-id`'s subscription into its model. The `synchronized` item marks
   the model caught up with T3 on this socket."
   [{:keys [state]} thread-id values]
-  (let [{before :model :keys [cursor on-events]} (get-in @state [:subs thread-id])
-        before (or before empty-model)
-        {:keys [model cursor events]} (reduce apply-stream-item
-                                              {:model before :cursor cursor :events []}
-                                              values)
-        synced? (some #(= "synchronized" (:kind %)) values)]
-    (swap! state #(cond-> (update-in % [:subs thread-id] assoc :model model :cursor cursor)
-                    synced? (update :synced conj thread-id)))
-    (on-events (cond-> (-> events (into (receipt-events before model)) (into (status-events model)))
-                 synced? (conj (synchronized-event model)))
-               cursor)))
+  (when-let [{before :model :keys [cursor on-events]} (get-in @state [:subs thread-id])]
+    (let [before (or before empty-model)
+          {:keys [model cursor events]} (reduce apply-stream-item
+                                                {:model before :cursor cursor :events []}
+                                                values)
+          synced? (some #(= "synchronized" (:kind %)) values)]
+      ;; A thread [[unfollow!]] dropped meanwhile stays dropped.
+      (swap! state #(if (contains? (:subs %) thread-id)
+                      (cond-> (update-in % [:subs thread-id] assoc :model model :cursor cursor)
+                        synced? (update :synced conj thread-id))
+                      %))
+      (on-events (cond-> (-> events (into (receipt-events before model)) (into (status-events model)))
+                   synced? (conj (synchronized-event model)))
+                 cursor))))
 
 (defn- on-message [{:keys [state log] :as c} socket raw]
   (swap! state assoc :heard (now))
   (try
     (doseq [{:keys [requestId] :as m} (let [x (json/parse-string raw true)] (if (sequential? x) x [x]))]
       (case (:_tag m)
-        "Chunk" (when-let [thread-id (get-in @state [:streams requestId])]
-                  (deliver-chunk! c thread-id (:values m))
-                  (send-json! c socket {:_tag "Ack" :requestId requestId}))
-        "Exit" (if-let [reply (get-in @state [:pending requestId])]
-                 (deliver reply (exit-result m))
-                 (when-let [thread-id (get-in @state [:streams requestId])]
-                   (log "T3 ended the subscription of" thread-id (str (exit-result m)) "; reconnecting")
-                   (hang-up! c)))
+        "Chunk" (let [stream (get-in @state [:streams requestId])]
+                  (cond
+                    (string? stream) (do (deliver-chunk! c stream (:values m))
+                                         (send-json! c socket {:_tag "Ack" :requestId requestId}))
+                    ;; A one-time read needs only the first chunk, which holds the snapshot.
+                    (map? stream) (do (swap! state update :streams dissoc requestId)
+                                      (deliver (:once stream) (:values m))
+                                      (interrupt! c socket requestId))))
+        "Exit" (let [stream (get-in @state [:streams requestId])]
+                 (cond
+                   (get-in @state [:pending requestId]) (deliver (get-in @state [:pending requestId]) (exit-result m))
+                   (map? stream) (do (swap! state update :streams dissoc requestId)
+                                     (deliver (:once stream) (exit-result m)))
+                   (string? stream) (do (log "T3 ended the subscription of" stream (str (exit-result m)) "; reconnecting")
+                                        (hang-up! c))))
         "Ping" (send-json! c socket {:_tag "Pong"})
         "Defect" (log "T3 RPC defect:" (str (:defect m)))
         nil))
@@ -403,10 +568,12 @@
   (let [{:keys [model cursor]} (get-in @state [:subs thread-id])]
     ;; A resume replays only events, so a new process first learns the thread's runs, messages and questions.
     (when (and cursor (nil? model))
-      (let [model (projection-model (rpc! c "orchestration.getThreadProjection" {:threadId thread-id}))]
+      (let [projection (rpc! c "orchestration.getThreadProjection" {:threadId thread-id})
+            model (projection-model projection)]
         (swap! state assoc-in [:subs thread-id :model] model)
         ((get-in @state [:subs thread-id :on-events])
-         (into (vec (receipt-events empty-model model)) (status-events model)) cursor)))
+         (-> (vec (receipt-events empty-model model)) (into (projection-records model projection)) (into (status-events model)))
+         cursor)))
     (let [id (str (swap! ids inc))]
       (swap! state assoc-in [:streams id] thread-id)
       (send-json! c socket {:_tag "Request" :id id :tag "orchestration.subscribeThread"
@@ -431,8 +598,9 @@
             (hang-up! c)
             (do (send-json! c socket {:_tag "Ping"}) (recur)))))
       (finally
-        (let [{:keys [pending]} (swap! state assoc :socket nil :closed nil :streams {} :synced #{})]
-          (doseq [[_ reply] pending] (deliver reply ::lost)))
+        (let [[{:keys [streams]} {:keys [pending]}] (swap-vals! state assoc :socket nil :closed nil :streams {} :synced #{})]
+          (doseq [[_ reply] pending] (deliver reply ::lost))
+          (doseq [[_ stream] streams :when (map? stream)] (deliver (:once stream) ::lost)))
         (try (ws/abort! socket) (catch Exception _ nil))))))
 
 (defn- protocol-refused-message []
@@ -475,14 +643,69 @@
   |-------|---------|
   | `{:kind :message :id :role :text :turn :during}` | A finished message; `:role` is `:user` or `:agent`; `:turn` is the run that carries it, shared by a user message and the agent messages that answer it. A user message has `:during`, the run that was running when T3 took it, or nil; the run it starts began later. The same message can come again. |
   | `{:kind :receipt :id :read?}` | User message `:id` is in the thread; `:read?` once the agent has it, false while it waits in T3's queue or as a steer the agent has not taken. Sent when it changes. |
-  | `{:kind :activity :state}` | What the agent does: `:thinking`, `:working` in a tool call, `:failed` after a failed run until the next run starts, or `:idle`. Sent after every batch. |
+  | `{:kind :activity :state :label :needs}` | What the agent does: `:thinking`, `:working` in a tool call, `:failed` after a failed run until the next run starts, or `:idle`. `:label` is the title of the tool call that started last while `:working`; `:needs` is `\"approval\"` while an approval or a secret, link, handoff or feedback request waits, `\"answer\"` while a question waits, else nil. Sent after every batch. |
   | `{:kind :questions :pending}` | Every pending question request, each `{:id :questions}`; each question has `:id`, `:question`, `:options` (`:label`, `:value`) and `:multi-select?`. Sent after every batch. A request missing from it is resolved, expired or cancelled. |
   | `{:kind :queue :held? :failed?}` | Whether T3 holds queued runs until the user sends a message, and whether the run that ran last failed. Sent after every batch. |
   | `{:kind :run-ended :run :completed?}` | Run `:run` ended, `:completed?` or else failed, interrupted or cancelled. It comes after the run's messages. It can come again, and does not come for a run that ended before the client followed it, or while a snapshot replaced the events it missed. |
   | `{:kind :synchronized :runs}` | The client caught the thread up with T3, as of the events before it. `:runs` maps each run of the thread to whether it has ended. |
-  | `{:kind :failed :message}` | The client gave up on T3 for good; `cursor` is nil. |"
+  | `{:kind :failed :message}` | The client gave up on T3 for good; `cursor` is nil. |
+
+  The activity records, which describe the thread's runs. Each can come again, also unchanged:
+
+  | Record | Meaning |
+  |--------|---------|
+  | `{:kind :run :id :ordinal :status :requested-at :started-at :ended-at :message-id :model}` | A run. `:status` is `queued`, `running`, `completed`, `failed` or `stopped`; times are epoch ms; `:message-id` is the T3 user message that started it. |
+  | `{:kind :run-text :run :message-id :role :text :at :origin}` | A finished user or agent message of run `:run`. A user message has `:origin`: `you`, `scheduled`, `wake` (T3 or a finished task woke the agent) or `agent`. |
+  | `{:kind :step :run :id :ordinal :step}` | A tool call. `:step` is `{:id :kind :status :title :detail :at}`; `:kind` is `command`, `edit`, `search`, `web`, `tool` or `subagent`; `:status` as for a run, but `running` while in progress. `:run` is nil in a native subagent's thread. |
+  | `{:kind :subagent :run :id :origin :child-thread :title :model :status :at :workflow-tokens}` | A subagent of run `:run`: `:origin` `native` or `delegated`; its steps are the steps of `:child-thread`. |
+  | `{:kind :usage :run :turn :input :output :cached :partial?}` | The tokens of one provider turn: new input (cache writes count as new), output and cache reads. |"
   [{:keys [state]} thread-id cursor on-events]
   (swap! state assoc-in [:subs thread-id] {:cursor cursor :model nil :on-events on-events}))
+
+(defn follow!
+  "Follow thread `thread-id` from its beginning while the client runs, like [[subscribe!]] but at any
+  time, until [[unfollow!]]. `on-events` gets `[events cursor]` as for [[subscribe!]]. Following a
+  thread the client follows already changes nothing."
+  [{:keys [state] :as c} thread-id on-events]
+  (let [[old] (swap-vals! state #(if (contains? (:subs %) thread-id)
+                                   %
+                                   (assoc-in % [:subs thread-id] {:cursor nil :model nil :on-events on-events})))]
+    (when-not (contains? (:subs old) thread-id)
+      (when-let [socket (:socket @state)]
+        (subscribe-thread! c socket thread-id)))))
+
+(defn unfollow!
+  "Stop following thread `thread-id`, which [[follow!]] followed."
+  [{:keys [state] :as c} thread-id]
+  (let [[old] (swap-vals! state (fn [s] (-> s
+                                            (update :subs dissoc thread-id)
+                                            (update :synced disj thread-id)
+                                            (update :streams #(into {} (remove (comp #{thread-id} val)) %)))))]
+    (when-let [socket (:socket old)]
+      (doseq [[id stream] (:streams old) :when (= thread-id stream)]
+        (interrupt! c socket id)))))
+
+(defn thread-records
+  "Return the activity records of thread `thread-id`, as [[subscribe!]] describes them, read once from
+  T3's whole snapshot of the thread. Throw ex-info when T3 refuses or does not answer."
+  [{:keys [state ids] :as c} thread-id]
+  (let [deadline (+ (now) request-timeout-ms)]
+    (loop []
+      (let [{:keys [socket]} (await! c "orchestration.subscribeThread" deadline :socket)
+            id (str (swap! ids inc))
+            values (promise)
+            _ (swap! state assoc-in [:streams id] {:once values})
+            sent? (send-json! c socket {:_tag "Request" :id id :tag "orchestration.subscribeThread"
+                                        :payload {:threadId thread-id :requestCompletionMarker true} :headers []})
+            result (if sent? (deref values (max 1 (- deadline (now))) ::timeout) ::lost)]
+        (swap! state update :streams dissoc id)
+        (cond
+          (= ::timeout result) (throw (ex-info (str "Reading " thread-id ": T3 did not answer") {}))
+          (= ::lost result) (do (Thread/sleep 200) (recur))
+          (map? result) (throw (ex-info (str "Reading " thread-id ": " (or (:failure result) (:unknown result))) {:refused true}))
+          :else (if-let [{:keys [projection]} (some #(when (= "snapshot" (:kind %)) %) result)]
+                  (vec (projection-records (projection-model projection) projection))
+                  []))))))
 
 (defn start!
   "Connect to T3 in the background and keep reconnecting. Return `c`.

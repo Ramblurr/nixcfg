@@ -33,6 +33,16 @@
     (sqlite/execute! db "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
     (sqlite/execute! db "CREATE TABLE IF NOT EXISTS outbox (n INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL, work TEXT NOT NULL)")
     (sqlite/execute! db "CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, size INTEGER NOT NULL, sha256 TEXT NOT NULL, t3 TEXT)")
+    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, thread TEXT NOT NULL, ordinal INTEGER NOT NULL, data TEXT NOT NULL)")
+    (sqlite/execute! db "CREATE INDEX IF NOT EXISTS runs_thread ON runs(thread, ordinal)")
+    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS steps (id TEXT PRIMARY KEY, thread TEXT NOT NULL, run TEXT NOT NULL, at INTEGER NOT NULL, ordinal INTEGER NOT NULL, data TEXT NOT NULL)")
+    (sqlite/execute! db "CREATE INDEX IF NOT EXISTS steps_thread ON steps(thread, at, ordinal, id)")
+    (sqlite/execute! db "CREATE INDEX IF NOT EXISTS steps_run ON steps(run, at, ordinal, id)")
+    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS subagents (id TEXT PRIMARY KEY, run TEXT NOT NULL, data TEXT NOT NULL)")
+    (sqlite/execute! db "CREATE INDEX IF NOT EXISTS subagents_run ON subagents(run)")
+    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS turn_usage (turn TEXT PRIMARY KEY, thread TEXT NOT NULL, run TEXT NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL, cached INTEGER NOT NULL, partial INTEGER NOT NULL)")
+    (sqlite/execute! db "CREATE INDEX IF NOT EXISTS turn_usage_run ON turn_usage(run)")
+    (sqlite/execute! db "CREATE INDEX IF NOT EXISTS turn_usage_thread ON turn_usage(thread)")
     {:db db :lock (Object.) :after-commit (atom nil) :blob-dir (fs/path state-dir "blobs")}))
 
 (defn close!
@@ -234,3 +244,113 @@
   [{:keys [db lock]} id attachment]
   (locking lock
     (sqlite/execute! db ["UPDATE uploads SET t3 = ? WHERE id = ?" (json/generate-string attachment) id])))
+
+;; Activity: the runs of each followed T3 thread, their steps, subagents and token counts, as
+;; `t3-dots-bridge.runs` keeps them. Each record is a JSON map; the columns are keys and sort keys.
+
+(defn run
+  "Return run `id`, or nil."
+  [{:keys [db lock]} id]
+  (locking lock
+    (some-> (first (sqlite/query db ["SELECT data FROM runs WHERE id = ?" id])) decode)))
+
+(defn put-run!
+  "Store `run`, a map with `:id`, `:thread` and `:ordinal`, in place of run `(:id run)`. Return it."
+  [{:keys [db lock]} run]
+  (locking lock
+    (sqlite/execute! db ["INSERT INTO runs (id, thread, ordinal, data) VALUES (?, ?, ?, ?)
+                          ON CONFLICT(id) DO UPDATE SET thread = excluded.thread, ordinal = excluded.ordinal, data = excluded.data"
+                         (:id run) (:thread run) (:ordinal run) (json/generate-string run)])
+    run))
+
+(defn runs-page
+  "Return up to `limit` runs of `thread` with an ordinal below `before`, nil for none, newest first."
+  [{:keys [db lock]} thread before limit]
+  (locking lock
+    (mapv decode (sqlite/query db ["SELECT data FROM runs WHERE thread = ? AND ordinal < ? ORDER BY ordinal DESC LIMIT ?"
+                                   thread (or before Long/MAX_VALUE) limit]))))
+
+(defn untitled-runs
+  "Return the runs of `thread` that ended after `since`, in ms since the epoch, and have no title
+  from the model, newest first."
+  [{:keys [db lock]} thread since]
+  (locking lock
+    (mapv decode (sqlite/query db ["SELECT data FROM runs WHERE thread = ? AND json_extract(data, '$.ended-at') > ?
+                                    AND json_extract(data, '$.titled') IS NOT 'model' ORDER BY ordinal DESC"
+                                   thread since]))))
+
+(defn put-step!
+  "Store `step`, a map with `:id`, of `run` in `thread`, sorted by `at` then `ordinal`. Return true
+  when it changed."
+  [{:keys [db lock]} thread run at ordinal step]
+  (locking lock
+    (let [data (json/generate-string step)
+          old (first (sqlite/query db ["SELECT thread, run, at, ordinal, data FROM steps WHERE id = ?" (:id step)]))]
+      (when (not= old {:thread thread :run run :at at :ordinal ordinal :data data})
+        (sqlite/execute! db ["INSERT INTO steps (id, thread, run, at, ordinal, data) VALUES (?, ?, ?, ?, ?, ?)
+                              ON CONFLICT(id) DO UPDATE SET thread = excluded.thread, run = excluded.run, at = excluded.at,
+                              ordinal = excluded.ordinal, data = excluded.data"
+                             (:id step) thread run at ordinal data])
+        true))))
+
+(defn steps-page
+  "Return `[steps more?]`: the newest `limit` steps whose `column`, `:thread` or `:run`, is `value`
+  and that sort before `before` (`[at ordinal id]`, nil for none), oldest first. Each step has its
+  sort key as `::key`."
+  [{:keys [db lock]} column value before limit]
+  (locking lock
+    (let [[at ordinal id] (or before [Long/MAX_VALUE 0 ""])
+          rows (sqlite/query db [(str "SELECT data, at, ordinal, id FROM steps WHERE " (case column :thread "thread" :run "run")
+                                      " = ? AND (at, ordinal, id) < (?, ?, ?) ORDER BY at DESC, ordinal DESC, id DESC LIMIT ?")
+                                 value at ordinal id (inc limit)])]
+      [(mapv #(assoc (decode %) ::key [(:at %) (:ordinal %) (:id %)]) (reverse (take limit rows)))
+       (> (count rows) limit)])))
+
+(defn step-counts
+  "Return `{:steps :failed}`, how many steps run `run` has in `thread` and how many failed."
+  [{:keys [db lock]} thread run]
+  (locking lock
+    (first (sqlite/query db ["SELECT COUNT(*) AS steps, COALESCE(SUM(json_extract(data, '$.status') = 'failed'), 0) AS failed
+                              FROM steps WHERE thread = ? AND run = ?" thread run]))))
+
+(defn put-subagent!
+  "Store `subagent`, a map with `:id` and `:run`, in place of subagent `(:id subagent)`."
+  [{:keys [db lock]} subagent]
+  (locking lock
+    (sqlite/execute! db ["INSERT INTO subagents (id, run, data) VALUES (?, ?, ?)
+                          ON CONFLICT(id) DO UPDATE SET run = excluded.run, data = excluded.data"
+                         (:id subagent) (:run subagent) (json/generate-string subagent)])))
+
+(defn subagent
+  "Return subagent `id`, or nil."
+  [{:keys [db lock]} id]
+  (locking lock
+    (some-> (first (sqlite/query db ["SELECT data FROM subagents WHERE id = ?" id])) decode)))
+
+(defn subagents-of
+  "Return the subagents of run `run`, the first launched first."
+  [{:keys [db lock]} run]
+  (locking lock
+    (mapv decode (sqlite/query db ["SELECT data FROM subagents WHERE run = ? ORDER BY json_extract(data, '$.at'), id" run]))))
+
+(defn put-turn-usage!
+  "Store the token counts of provider turn `turn` of `run` in `thread`."
+  [{:keys [db lock]} {:keys [turn thread run input output cached partial?]}]
+  (locking lock
+    (sqlite/execute! db ["INSERT INTO turn_usage (turn, thread, run, input, output, cached, partial) VALUES (?, ?, ?, ?, ?, ?, ?)
+                          ON CONFLICT(turn) DO UPDATE SET thread = excluded.thread, run = excluded.run, input = excluded.input,
+                          output = excluded.output, cached = excluded.cached, partial = excluded.partial"
+                         turn thread run input output cached (if partial? 1 0)])))
+
+(defn usage-sum
+  "Return `{:input :output :cached :partial? :turns}` summed over the turns whose `column`, `:run` or
+  `:thread`, is `value`."
+  [{:keys [db lock]} column value]
+  (locking lock
+    (let [{:keys [input output cached partial turns]}
+          (first (sqlite/query db [(str "SELECT COALESCE(SUM(input), 0) AS input, COALESCE(SUM(output), 0) AS output,
+                                         COALESCE(SUM(cached), 0) AS cached, COALESCE(MAX(partial), 0) AS partial,
+                                         COUNT(*) AS turns FROM turn_usage WHERE "
+                                        (case column :run "run" :thread "thread") " = ?")
+                                   value]))]
+      {:input input :output output :cached cached :partial? (= 1 partial) :turns turns})))

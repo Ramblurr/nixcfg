@@ -47,7 +47,7 @@
   (atom {:events [] :sequence 100 :channels {} :uploads {} :commands [] :sends [] :attachment-sends []
          :archived? false :receipts #{} :queued [] :held #{} :dropped-steers [] :drops-steers? false :untaken-steers []
          :in-tool-call? false :answers [] :failing-answers 0 :interrupted [] :stopping? false :rejected #{}
-         :tokens-seen #{}
+         :tokens-seen #{} :interrupted-streams []
          :subscriptions [] :down? false :refuse-protocol? false :withhold-answer-replies? false
          :interrupt-answer-replies 0 :withhold-stop-replies? false :withhold-dispatch-replies 0
          :hold-dispatch-replies? false :held-replies []}))
@@ -56,33 +56,47 @@
 
 (defn- frame! [ch message] (http/send! ch (json/generate-string message)))
 
-(defn- emit!
-  "Append a T3 domain event and stream it to every subscribed channel."
-  [state type payload]
+(defn- emit-in!
+  "Append a T3 domain event of thread `thread` and stream it to every subscription of that thread."
+  [state thread type payload]
   (locking fake-lock
     (let [{:keys [sequence channels]} (swap! state update :sequence inc)
           item {:kind "event" :sequence sequence
-                :event {:id (str "event-" sequence) :threadId thread-id :type type :payload payload
+                :event {:id (str "event-" sequence) :threadId thread :type type :payload payload
                         :occurredAt "2026-12-13T00:00:00.000Z"}}]
       (swap! state update :events conj item)
-      (doseq [[ch request-id] channels]
+      (doseq [[ch streams] channels
+              [request-id subscribed] streams :when (= thread subscribed)]
         (frame! ch {:_tag "Chunk" :requestId request-id :values [item]})))))
 
+(defn- emit!
+  "Append a T3 domain event of the main thread and stream it to its subscriptions."
+  [state type payload]
+  (emit-in! state thread-id type payload))
+
+(defn- of-thread [thread events]
+  (filterv #(= thread (get-in % [:event :threadId])) events))
+
 (defn- projection
-  "Fold the event log into the parts of a thread projection the bridge reads."
-  [events]
-  (let [upsert (fn [records record] (if-let [i (first (keep-indexed #(when (= (:id record) (:id %2)) %1) records))]
-                                      (assoc records i record)
-                                      (conj records record)))
-        key-of {"message.updated" :messages "run.created" :runs "run.updated" :runs
-                "runtime-request.updated" :runtimeRequests "turn-item.updated" :turnItems}]
-    (reduce (fn [p {{:keys [type payload]} :event}]
-              (cond
-                (key-of type) (update p (key-of type) upsert payload)
-                (#{"thread.archived" "thread.unarchived"} type) (assoc-in p [:thread :archivedAt] (:archivedAt payload))
-                :else p))
-            {:thread {:id thread-id :archivedAt nil} :messages [] :runs [] :runtimeRequests [] :turnItems []}
-            events)))
+  "Fold the event log of thread `thread`, by default the main thread, into the parts of a thread
+  projection the bridge reads."
+  ([events] (projection thread-id events))
+  ([thread events]
+   (let [upsert (fn [records record] (if-let [i (first (keep-indexed #(when (= (:id record) (:id %2)) %1) records))]
+                                       (assoc records i record)
+                                       (conj records record)))
+         key-of {"message.updated" :messages "run.created" :runs "run.updated" :runs
+                 "runtime-request.updated" :runtimeRequests "turn-item.updated" :turnItems
+                 "subagent.updated" :subagents "provider-turn.updated" :providerTurns
+                 "run-attempt.created" :attempts "run-attempt.updated" :attempts}]
+     (reduce (fn [p {{:keys [type payload]} :event}]
+               (cond
+                 (key-of type) (update p (key-of type) upsert payload)
+                 (#{"thread.archived" "thread.unarchived"} type) (assoc-in p [:thread :archivedAt] (:archivedAt payload))
+                 :else p))
+             {:thread {:id thread :archivedAt nil} :messages [] :runs [] :runtimeRequests [] :turnItems []
+              :subagents [] :providerTurns [] :attempts []}
+             (of-thread thread events)))))
 
 (declare clock)
 
@@ -115,7 +129,8 @@
                       (let [at (clock state)]
                         (get-in (swap! state update-in [:started-at run-id] #(or % at)) [:started-at run-id])))]
      (emit! state type (merge {:id run-id :ordinal ordinal :status status :userMessageId message-id
-                               :startedAt started-at
+                               :modelSelection {:instanceId "claudeAgent" :model "claude-opus-5-5"}
+                               :requestedAt (clock state) :startedAt started-at
                                :completedAt (when ended? (clock state))}
                               extra))
      ;; The tests run the live run again after it ended, as a new run under the same id.
@@ -194,10 +209,14 @@
       (swap! state update :sends conj text))
     files))
 
+(def ^:private t3-epoch
+  "When the fake T3's clock starts: now, so that its runs are recent enough for the model to title."
+  (System/currentTimeMillis))
+
 (defn- clock
   "Return a T3 timestamp that moves with the fake's event sequence."
   [state]
-  (str (java.time.Instant/ofEpochMilli (+ 1765584000000 (:sequence @state)))))
+  (str (java.time.Instant/ofEpochMilli (+ t3-epoch (:sequence @state)))))
 
 (defn- message-joins!
   "Put message `command` in the thread under run `run-id`, as T3 does when it takes it: the message,
@@ -365,19 +384,21 @@
         "orchestration.subscribeThread"
         (locking fake-lock
           (swap! state update :subscriptions conj payload)
-          (let [{:keys [events]} @state
+          (let [thread (:threadId payload)
+                events (of-thread thread (:events @state))
                 after (:afterSequence payload)]
             ;; Like T3, end the first chunk with the marker the client asked for. T3 also answers a
             ;; resume with a snapshot when the client missed too much, which `:snapshot-on-resume?` forces.
             (frame! ch {:_tag "Chunk" :requestId id
                         :values (cond-> (if (and after (not (:snapshot-on-resume? @state)))
                                           (filterv #(> (:sequence %) after) events)
-                                          [{:kind "snapshot" :snapshotSequence (:sequence @state) :projection (projection events)}])
+                                          [{:kind "snapshot" :snapshotSequence (:sequence @state)
+                                            :projection (projection thread events)}])
                                   (:requestCompletionMarker payload) (conj {:kind "synchronized"}))})
-            (swap! state assoc-in [:channels ch] id)))
+            (swap! state assoc-in [:channels ch id] thread)))
 
         "orchestration.getThreadProjection"
-        (frame! ch (exit (projection (:events @state))))
+        (frame! ch (exit (projection (:threadId payload) (:events @state))))
 
         "orchestration.dispatchCommand"
         (let [value (dispatch-command state payload)]
@@ -437,9 +458,35 @@
             (http/as-channel request
                              {:on-receive (fn [ch raw]
                                             (let [message (json/parse-string raw true)]
-                                              (when (= "Request" (:_tag message))
-                                                (rpc-request state ch message))))
+                                              (case (:_tag message)
+                                                "Request" (rpc-request state ch message)
+                                                ;; Like Effect RPC, end the stream and say so.
+                                                "Interrupt" (let [thread (get-in @state [:channels ch (:requestId message)])]
+                                                              (swap! state #(-> % (update-in [:channels ch] dissoc (:requestId message))
+                                                                                (update :interrupted-streams conj thread)))
+                                                              (frame! ch {:_tag "Exit" :requestId (:requestId message)
+                                                                          :exit {:_tag "Failure" :cause [{:_tag "Interrupt"}]}}))
+                                                nil)))
                               :on-close (fn [ch _] (swap! state update :channels dissoc ch))}))))))
+
+(defn- fake-pi!
+  "Write a stand-in for `pi` that answers as the model would: the user's message, the second line of
+  its prompt, as the title, and a sentence about it as the summary. It fails when the message says
+  `please-fail`, and keeps each call's arguments and prompt in `pi-calls`."
+  [dir]
+  (let [path (str (fs/path dir "pi"))
+        calls (fs/path dir "pi-calls")]
+    (fs/create-dirs calls)
+    (spit path (str "#!/bin/sh\n"
+                    "prompt=$(cat)\n"
+                    "call=" calls "/$(date +%s%N)\n"
+                    "printf '%s\\n' \"$@\" > \"$call.args\"\n"
+                    "printf '%s' \"$prompt\" > \"$call.prompt\"\n"
+                    "case \"$prompt\" in *please-fail*) echo 'model down' >&2; exit 3;; esac\n"
+                    "first=$(printf '%s\\n' \"$prompt\" | sed -n 2p)\n"
+                    "printf 'Title: %s\\nThe agent handled %s.\\n' \"$first\" \"$first\"\n"))
+    (fs/set-posix-file-permissions path "rwxr-xr-x")
+    path))
 
 (defn- fake-cli! [dir]
   (let [path (str (fs/path dir "t3"))
@@ -457,20 +504,21 @@
 
 (def ^:dynamic *env* nil)
 
-(defn- bridge-config [{:keys [dir t3-port cli]}]
+(defn- bridge-config [{:keys [dir t3-port cli pi]}]
   {:listen {:ip "127.0.0.1" :port 0}
    :phone-token-file (str (fs/path dir "phone-token"))
    :state-dir (str (fs/path dir "state"))
    :agent-name "T3 test"
    :agent-mcp {:port 0}
    :t3 {:url (str "http://127.0.0.1:" t3-port) :bin cli}
+   :titles {:command pi :timeout-seconds 10}
    :chats {"owner" {:thread-id thread-id}}})
 
 (defn- with-env [f]
   (let [dir (fs/create-temp-dir)
         state (fake-t3-state)
         stop-t3 (http/run-server (fake-t3-handler state) {:ip "127.0.0.1" :port 0})
-        env {:dir dir :state state :t3-port (:local-port (meta stop-t3)) :cli (fake-cli! dir)}
+        env {:dir dir :state state :t3-port (:local-port (meta stop-t3)) :cli (fake-cli! dir) :pi (fake-pi! dir)}
         _ (spit (str (fs/path dir "phone-token")) "phone-secret\n")
         running (atom (bridge/start! (bridge-config env)))]
     (try
@@ -1154,7 +1202,7 @@
     (close! phone)
     (close! tablet)))
 
-(defn- activity-is [state] #(= {:type "activity" :chat "owner" :state state} %))
+(defn- activity-is [state] #(= {:type "activity" :chat "owner" :state state} (select-keys % [:type :chat :state])))
 
 (deftest stop-interrupts-and-activity-follows-the-run
   (let [phone (connect!)]
@@ -1907,12 +1955,12 @@
   (let [state (:state *env*)
         phone (connect!)]
     (hello! phone 0)
-    (is (= {:type "activity_snapshot" :crons [] :turn nil :state "idle" :browser nil} (snapshot! phone)))
+    (is (= {:type "activity_snapshot" :crons [] :turn nil :state "idle" :label nil :needs nil :browser nil} (snapshot! phone)))
     (user-types-in-t3! state "deploy dewey" "msg-live" "run-live")
     (let [{:keys [id]} (await-frame phone (message-with "deploy dewey"))]
       (run-is! state "running")
       (await-frame phone (activity-is "thinking"))
-      (is (= {:type "activity_snapshot" :crons [] :turn id :state "thinking" :browser nil} (snapshot! phone))
+      (is (= {:type "activity_snapshot" :crons [] :turn id :state "thinking" :label nil :needs nil :browser nil} (snapshot! phone))
           "the turn is the phone event of the message the run answers")
       (tool-call-is! state "item-cmd" "running")
       (await-frame phone (activity-is "working"))
@@ -1948,6 +1996,283 @@
     (testing "as the app sends it, without a client_id"
       (send-frame! phone {:type "cron_action" :id "job-1" :action "pause"})
       (is (= {:type "error" :code "cron_unsupported" :id "job-1"} (await-frame phone (typed "error")))))
+    (close! phone)))
+
+;; The Activity tab: the main thread's runs, a run's steps as MAIN and per subagent, titles from the
+;; model, and the header's status line.
+
+(defn- item!
+  "Report turn item `item` of run `run-id` in thread `thread`, by default the main thread, as T3
+  reports a tool call: completed, unless `item` says otherwise."
+  ([state run-id item] (item! state thread-id run-id item))
+  ([state thread run-id item]
+   (emit-in! state thread "turn-item.updated"
+             (merge {:threadId thread :runId run-id :ordinal 0 :status "completed" :title nil
+                     :startedAt (clock state) :completedAt (clock state) :updatedAt (clock state)}
+                    item))))
+
+(defn- usage!
+  "Record provider turn `turn` of run `run-id` in thread `thread` with token counts `usage`, through
+  the run attempt it belongs to, as T3 does."
+  [state thread run-id turn usage]
+  (let [attempt (str "attempt-" turn)]
+    (emit-in! state thread "run-attempt.created" {:id attempt :runId run-id :attemptOrdinal 1 :status "running"})
+    (emit-in! state thread "provider-turn.updated"
+              {:id turn :runAttemptId attempt :ordinal 1 :status "completed"
+               :turnTokenUsage (merge {:usageScope "main_agent" :hasSubagents false :usageStatus "complete"} usage)})))
+
+(defn- subagent!
+  "Report subagent `subagent` of run `run-id` in the main thread, by default a native one that runs."
+  [state run-id subagent]
+  (emit! state "subagent.updated"
+         (merge {:threadId thread-id :runId run-id :parentNodeId "node-root" :origin "provider_native"
+                 :createdBy "agent" :driver "claudeAgent" :providerInstanceId "claudeAgent" :providerThreadId nil
+                 :childThreadId nil :nativeTaskRef nil :prompt "" :title nil :model nil :status "running"
+                 :result nil :startedAt (clock state) :completedAt nil :updatedAt (clock state)}
+                subagent)))
+
+(defn- run-in-t3!
+  "Run `run-id` for message `text` typed at the desk: it starts, `during` does its work, the agent
+  answers `answer` and the run completes."
+  [state run-id text answer during]
+  (let [message-id (str "msg-" run-id)]
+    (user-types-in-t3! state text message-id run-id)
+    (run-event! state "run.created" run-id message-id "starting")
+    (run-event! state "run.updated" run-id message-id "running")
+    (during)
+    (agent-says! state answer run-id)
+    (run-event! state "run.updated" run-id message-id "completed")))
+
+(defn- runs! [phone frame]
+  (send-frame! phone (assoc frame :type "runs_get"))
+  (await-frame phone (typed "runs")))
+
+(defn- sheet! [phone frame]
+  (send-frame! phone (assoc frame :type "run_get"))
+  (await-frame phone #(#{"run" "error"} (:type %))))
+
+(defn- run-update [run-id pred]
+  #(and (= "run_update" (:type %)) (= run-id (get-in % [:run :id])) (pred (:run %))))
+
+(defn- titled [run-id] (run-update run-id (comp some? :summary)))
+
+(defn- pi-calls
+  "Return the arguments of each call the bridge made to the fake pi."
+  []
+  (mapv #(str/split-lines (slurp (str %))) (fs/glob (fs/path (:dir *env*) "pi-calls") "*.args")))
+
+(defn- step-view [step] (select-keys step [:title :status :detail :kind]))
+
+(deftest runs-come-newest-first-with-titles-the-model-wrote
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (send-frame! phone {:type "message" :client_id "c1" :text "check the backups"})
+    (let [{ack-id :id} (await-frame phone (typed "ack"))
+          {first-run :run} (await-frame phone (titled (get-in (await-frame phone (typed "run_update")) [:run :id])))]
+      (is (= {:title "check the backups" :summary "The agent handled check the backups." :status "completed"
+              :origin "you" :message_id ack-id}
+             (select-keys first-run [:title :summary :status :origin :message_id]))
+          "the title and summary are the model's; the message is the phone's")
+      (run-in-t3! state "run-2" "deploy dewey\nwith the new kernel" "Deployed." #())
+      (is (= {:title "deploy dewey" :summary "The agent handled deploy dewey."}
+             (select-keys (:run (await-frame phone (titled "run-2"))) [:title :summary])))
+      (let [{:keys [runs before]} (runs! phone {})]
+        (is (= ["run-2" (:id first-run)] (mapv :id runs)) "newest first")
+        (is (nil? before) "one page holds them all")
+        (is (every? #(and (:started_at %) (:ended_at %) (<= (:started_at %) (:ended_at %))) runs)))
+      (testing "pi runs headless with the configured provider and model"
+        (is (= 2 (count (pi-calls))))
+        (is (every? #(and (= "-p" (first %)) (some #{"--no-session"} %) (some #{"--no-tools"} %)
+                          (= ["--provider" "cliproxy" "--model" "claude-haiku-5-5"]
+                             (take 4 (drop-while (complement #{"--provider"}) %))))
+                    (pi-calls))))
+      (testing "a restart keeps the runs and their titles, and asks the model nothing again"
+        (close! phone)
+        (restart-bridge!)
+        (let [phone (connect!)]
+          (is (= ["deploy dewey" "check the backups"] (mapv :title (:runs (runs! phone {})))))
+          (Thread/sleep 500)
+          (is (= 2 (count (pi-calls))))
+          (close! phone))))))
+
+(deftest a-run-the-model-cannot-title-keeps-the-first-line-of-the-message
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (run-in-t3! state "run-f" "please-fail the deploy\nand more" "It failed halfway.\nDetails follow." #())
+    (is (= {:title "please-fail the deploy" :summary "It failed halfway."}
+           (select-keys (:run (await-frame phone (titled "run-f"))) [:title :summary])))
+    (close! phone)))
+
+(deftest runs-come-thirty-a-page
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (doseq [i (range 1 36)]
+      (run-event! state "run.created" (str "run-" i) (str "msg-" i) "queued"))
+    (await-frame phone (run-update "run-35" (constantly true)))
+    (let [{:keys [runs before]} (runs! phone {:limit 100})]
+      (is (= (mapv #(str "run-" %) (range 35 5 -1)) (mapv :id runs)))
+      (is (every? #(= "queued" (:status %)) runs))
+      (is (= (mapv #(str "run-" %) (range 5 0 -1)) (mapv :id (:runs (runs! phone {:before before})))))
+      (is (nil? (:before (runs! phone {:before before})))))
+    (is (= ["run-35" "run-34"] (mapv :id (:runs (runs! phone {:limit 2})))))
+    (close! phone)))
+
+(deftest a-run-sheet-groups-its-steps-as-main-and-per-subagent
+  (let [state (:state *env*)
+        phone (connect!)
+        long-prompt (str "Look at every snapshot on mali and tell me which ones are older than ninety days, "
+                         "since the pool is nearly full\nand more")]
+    (hello! phone 0)
+    (run-in-t3! state "run-s" "why is mali full" "Mali's pool was full."
+                #(do (item! state "run-s" {:id "i1" :type "command_execution" :title "Ran zfs list" :input "zfs list" :exitCode 0})
+                     (item! state "run-s" {:id "i2" :type "command_execution" :input "zfs destroy tank@old" :exitCode 1})
+                     (item! state "run-s" {:id "i3" :type "file_change" :fileName "hosts/mali/zrepl.nix" :additions 4 :deletions 1})
+                     (subagent! state "run-s" {:id "sub-d" :origin "app_owned" :childThreadId "child-d"
+                                               :title "Check mali pool usage" :model "claude-sonnet-5-5" :status "completed"})
+                     (item! state "child-d" "child-run-d" {:id "c1" :type "command_execution" :title "Ran zpool list" :input "zpool list"})
+                     (usage! state "child-d" "child-run-d" "turn-d" {:inputTokens 1500 :cachedInputTokens 1000 :outputTokens 200})
+                     (subagent! state "run-s" {:id "sub-n" :prompt long-prompt :childThreadId "child-n" :status "completed"
+                                               :model "claude-haiku-5-5"})
+                     (item! state "child-n" nil {:id "n1" :type "file_search" :pattern "*.nix" :results [{:fileName "a.nix"}]})
+                     (usage! state thread-id "run-s" "turn-s" {:inputTokens 52000 :cachedInputTokens 50000
+                                                               :cacheCreationTokens 400 :outputTokens 900
+                                                               :otherUsage {:inputTokens 90000 :outputTokens 9}})))
+    (await-frame phone (titled "run-s"))
+    (let [{:keys [run result groups more_groups]} (sheet! phone {:run "run-s"})
+          [main delegated native] groups]
+      (is (= {:steps 3 :failed_steps 1 :subagents 2
+              :tokens {:in 2000 :out 900 :cached 50000 :cache_hit 0.962 :partial false :subagents 700}}
+             (select-keys run [:steps :failed_steps :subagents :tokens]))
+          "new input and output; cache reads apart; subagents counts the delegated task's own turns")
+      (is (= "Mali's pool was full." result))
+      (is (nil? more_groups))
+      (is (= {:key "main" :label "MAIN" :model "claude-opus-5-5" :status "completed" :earlier nil}
+             (select-keys main [:key :label :model :status :earlier])))
+      (is (= [{:kind "command" :status "completed" :title "Ran zfs list" :detail "zfs list"}
+              {:kind "command" :status "failed" :title "Ran zfs destroy tank@old" :detail "exit 1: zfs destroy tank@old"}
+              {:kind "edit" :status "completed" :title "Edited hosts/mali/zrepl.nix" :detail "hosts/mali/zrepl.nix +4 -1"}]
+             (mapv step-view (:steps main))))
+      (is (= {:key "sub-d" :label "SUBAGENT 01" :title "Check mali pool usage" :model "claude-sonnet-5-5"
+              :status "completed" :tokens {:in 500 :out 200 :cached 1000 :cache_hit 0.667 :partial false}}
+             (select-keys delegated [:key :label :title :model :status :tokens]))
+          "a delegated task's tokens are its child thread's turns")
+      (is (= ["Ran zpool list"] (mapv :title (:steps delegated))))
+      (is (= {:key "sub-n" :label "SUBAGENT 02" :tokens nil
+              :title "Look at every snapshot on mali and tell me which ones are older than ninety d..."}
+             (select-keys native [:key :label :title :tokens]))
+          "a native subagent has no tokens of its own, and no title but its prompt")
+      (is (= [{:kind "search" :status "completed" :title "Searched files" :detail "*.nix (1 results)"}]
+             (mapv step-view (:steps native)))))
+    (testing "an ended child is read once"
+      (sheet! phone {:run "run-s"})
+      (is (= 1 (count (filter #(= "child-d" (:threadId %)) (:subscriptions (t3-state))))))
+      (is (eventually #(= #{"child-d" "child-n"} (set (:interrupted-streams (t3-state)))))))
+    (close! phone)))
+
+(deftest earlier-steps-come-a-page-at-a-time
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (run-in-t3! state "run-p" "many steps" "Done."
+                #(dotimes [i 45]
+                   (item! state "run-p" {:id (str "p" i) :type "command_execution" :title (str "step " i) :input "true" :ordinal i})))
+    (await-frame phone (titled "run-p"))
+    (let [main (first (:groups (sheet! phone {:run "run-p"})))
+          page (sheet! phone {:run "run-p" :group "main" :before (:earlier main)})]
+      (is (= (mapv #(str "step " %) (range 5 45)) (mapv :title (:steps main))) "the newest 40, oldest first")
+      (is (= "main" (:group page)))
+      (is (= [(mapv #(str "step " %) (range 0 5))] (mapv #(mapv :title (:steps %)) (:groups page))))
+      (is (nil? (:earlier (first (:groups page))))))
+    (close! phone)))
+
+(deftest a-watched-run-streams-its-steps-and-its-running-subagent
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (user-types-in-t3! state "watch me" "msg-w" "run-w")
+    (run-event! state "run.created" "run-w" "msg-w" "starting")
+    (run-event! state "run.updated" "run-w" "msg-w" "running")
+    (await-frame phone (run-update "run-w" #(= "running" (:status %))))
+    (send-frame! phone {:type "run_watch" :run "run-w"})
+    (is (= "running" (get-in (sheet! phone {:run "run-w"}) [:run :status])))
+    (item! state "run-w" {:id "w1" :type "command_execution" :title "Ran nix build" :input "nix build"
+                          :status "running" :completedAt nil})
+    (is (= {:type "run_steps" :run "run-w" :group "main"
+            :header {:key "main" :label "MAIN" :title nil :model "claude-opus-5-5" :status "running"}
+            :steps [{:id "w1" :kind "command" :status "running" :title "Ran nix build" :detail "nix build"}]}
+           (update (await-frame phone (typed "run_steps")) :steps (partial mapv #(dissoc % :at)))))
+    (subagent! state "run-w" {:id "sub-w" :origin "app_owned" :childThreadId "child-w" :title "Review the change"})
+    (is (= {:group "sub-w" :header {:key "sub-w" :label "SUBAGENT 01" :title "Review the change" :model nil
+                                    :status "running" :tokens nil}
+            :steps []}
+           (select-keys (await-frame phone #(= "sub-w" (:group %))) [:group :header :steps])))
+    (is (eventually #(some (comp #{"child-w"} :threadId) (:subscriptions (t3-state))))
+        "the bridge follows the running subagent's thread")
+    (Thread/sleep 300)
+    (item! state "child-w" "child-run-w" {:id "cw1" :type "web_search" :patterns ["nix flake docs"] :status "running"})
+    (is (= [{:kind "web" :status "running" :title "Searched the web" :detail "nix flake docs"}]
+           (mapv step-view (:steps (await-frame phone #(and (= "sub-w" (:group %)) (seq (:steps %))))))))
+    (testing "closing the sheet stops the live steps and the child's subscription"
+      (send-frame! phone {:type "run_watch" :run nil})
+      (is (eventually #(some #{"child-w"} (:interrupted-streams (t3-state)))))
+      (item! state "run-w" {:id "w2" :type "command_execution" :input "ls"})
+      (is (not-any? (typed "run_steps") (drain phone 500))))
+    (close! phone)))
+
+(deftest the-header-names-the-running-step-and-what-the-agent-needs
+  (let [state (:state *env*)
+        phone (connect!)
+        activity #(await-frame phone (fn [f] (and (= "activity" (:type f)) (% f))))]
+    (hello! phone 0)
+    (user-types-in-t3! state "deploy" "msg-live" "run-live")
+    (run-is! state "running")
+    (tool-call-is! state "item-cmd" "running")
+    (is (= {:state "working" :label "Ran ls" :needs nil}
+           (select-keys (activity #(= "working" (:state %))) [:state :label :needs])))
+    (emit! state "runtime-request.updated" {:id "req-1" :kind "command" :status "pending"})
+    (is (some? (activity #(= "approval" (:needs %)))) "an approval waits")
+    (emit! state "runtime-request.updated" {:id "req-1" :kind "command" :status "resolved"})
+    (is (some? (activity #(nil? (:needs %)))))
+    (ask! state "req-2" [{:id "q" :header "Pick" :question "Which host?" :options [{:label "dewey" :description "d"}]}])
+    (is (= {:state "idle" :needs "answer"} (select-keys (activity #(= "answer" (:needs %))) [:state :needs])))
+    (close! phone)))
+
+(deftest a-sheet-shows-eight-subagents-and-fits-in-64-kib
+  (let [state (:state *env*)
+        phone (connect!)
+        long-title (apply str (repeat 300 "x"))]
+    (hello! phone 0)
+    (run-in-t3! state "run-b" "fan out" "Done."
+                #(doseq [n (range 10)
+                         :let [child (str "child-" n)]]
+                   (subagent! state "run-b" {:id (str "sub-" n) :childThreadId child :title (str "agent " n) :status "completed"})
+                   (dotimes [i 40]
+                     (item! state child (str "child-run-" n)
+                            {:id (str "s" n "-" i) :type "command_execution" :title long-title :input long-title :ordinal i}))))
+    (await-frame phone (titled "run-b"))
+    (let [reply (sheet! phone {:run "run-b"})]
+      (is (<= (count (.getBytes ^String (json/generate-string reply) "UTF-8")) (* 64 1024)))
+      (is (= (into ["main"] (map #(str "sub-" %) (range 8))) (mapv :key (:groups reply))))
+      (is (= ["sub-8" "sub-9"] (mapv :key (:more_groups reply))) "the rest arrive on request")
+      (is (every? #(<= (count (:title %)) 120) (mapcat :steps (:groups reply))))
+      (is (every? #(<= (count (:detail %)) 240) (mapcat :steps (:groups reply))))
+      (is (every? :earlier (rest (:groups reply))) "a shortened group says where its earlier steps start")
+      (let [{:keys [groups group]} (sheet! phone {:run "run-b" :group "sub-9"})]
+        (is (= "sub-9" group))
+        (is (= ["sub-9"] (mapv :key groups)))
+        (is (seq (:steps (first groups))))))
+    (close! phone)))
+
+(deftest a-sheet-for-an-unknown-run-or-cursor-is-refused
+  (let [phone (connect!)]
+    (is (= {:type "error" :code "unknown_run" :run "nope"} (sheet! phone {:run "nope"})))
+    (send-frame! phone {:type "runs_get" :before "%%%"})
+    (is (= {:type "error" :code "bad_cursor"} (await-frame phone (typed "error"))))
+    (send-frame! phone {:type "run_get" :client_id "r1"})
+    (is (= {:type "error" :code "bad_run" :client_id "r1"} (await-frame phone (typed "error"))))
     (close! phone)))
 
 (deftest expired-t3-token-is-replaced

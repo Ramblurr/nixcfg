@@ -40,8 +40,11 @@ What crosses the bridge:
 - The agent's activity, as `activity` frames: `thinking` while a run is
   under way, `working` while it runs a tool call, `failed` once a run has
   failed, and `idle` otherwise. See [Activity](#activity).
-- Answers for the app's Activity screen: the agent's activity, an empty
-  usage window and no scheduled tasks. See [Activity screen](#activity-screen).
+- Answers for the app's Activity screen: the agent's activity, the main
+  thread's runs with titles and summaries a model writes, each run's steps
+  grouped by subagent, live while a sheet is open, an empty usage window and no
+  scheduled tasks. See [Activity screen](#activity-screen) and
+  [Runs](#runs).
 - HTML the agent renders with the `render_html` tool, shown inline in the
   chat and updatable in place.
 - Reactions: the phone's are kept and shown on its other devices; the agent
@@ -70,6 +73,7 @@ frame's ids, those the frame carried:
 - `upload_id`, from a `file` or `voice` frame.
 - `endpoint`, from a `push_register` or `push_unregister` frame.
 - `id`, from a `cron_action` frame.
+- `run`, from a `run_get` or `run_watch` frame.
 
 The codes:
 
@@ -82,6 +86,10 @@ The codes:
 | `bad_message`      | a `message` without a `client_id`, or with blank or overlong text | `client_id`                                      |
 | `bad_clarify`      | a `clarify` without a `client_id`                                 | `clarify_id`                                     |
 | `bad_usage`        | a `usage_get` without a valid window                              | `client_id`                                      |
+| `bad_runs`         | a `runs_get` whose `before` or `limit` is broken                  | `client_id`                                      |
+| `bad_run`          | a `run_get` or `run_watch` without a valid `run`                  | `client_id`, `run`                               |
+| `bad_cursor`       | a `runs_get` or `run_get` with a cursor the bridge did not give   | `client_id`, `run`                               |
+| `unknown_run`      | a `run_get` naming a run the bridge does not have                 | `client_id`, `run`                               |
 | `cron_unsupported` | a `cron_action`: the bridge has no scheduled tasks                | `client_id`, `id`                                |
 | `unknown_chat`     | a frame naming a chat the bridge does not serve                   | `client_id`; `upload_id` for a `file` or `voice` |
 | `bad_batch_item`   | a batch item of a type a batch may not carry                      | the item's ids                                   |
@@ -108,8 +116,14 @@ One EDN file:
       :bin "t3"                               ; T3 CLI, used to mint tokens
       :token-ttl "24h"}
  :chats {"owner" {:thread-id "mcp:..."}}      ; the app's main chat
+ :titles {:command "pi"                       ; the pi CLI that titles runs
+          :provider "cliproxy" :model "claude-haiku-5-5"
+          :timeout-seconds 60}
  :push {:subject "mailto:push@example.org"}}  ; optional, turns on Web Push
 ```
+
+`:titles` may be left out, or name only the keys that differ from the values
+above, its defaults. See [Titles](#titles).
 
 Without `:phone-token-file` the token is read from
 `$XDG_CONFIG_HOME/t3-dots-bridge/phone-token`, and without `:state-dir` the
@@ -213,9 +227,18 @@ nix build .#t3-dots-bridge
 
 ## Activity
 
-The bridge sends the main chat's state as
-`{"type": "activity", "chat": "owner", "state": ...}` whenever it changes, and
-in `welcome` as `activities`, a map from chat to state:
+The bridge sends the main chat's state whenever it changes, and in `welcome`
+as `activities`, a map from chat to state:
+
+```json
+{"type": "activity", "chat": "owner", "state": "working", "label": "Ran nix build .#dewey", "needs": null}
+```
+
+`label` is the title of the tool call that started last while the state is
+`working`, else `null`. `needs` says what the agent waits for from the user:
+`approval` while an approval request, or a secret, link, handoff or feedback
+request, waits in T3, `answer` while a question waits, else `null`. The app's
+header reads its status line from these fields.
 
 | State      | When                                                                                     |
 |------------|------------------------------------------------------------------------------------------|
@@ -236,16 +259,17 @@ and the last run is the one T3's client shows the outcome of.
 
 ## Activity screen
 
-The app's Activity screen asks for three things. The bridge answers each with
-the shape the app parses, but has no scheduled tasks and counts no usage yet.
+The app's Activity screen asks for the agent's state, its usage and its
+scheduled tasks here, and for its runs as [Runs](#runs) describes. The bridge
+has no scheduled tasks and counts no usage yet.
 
 `{"type": "activity_get"}` gets the main chat's snapshot:
 
 ```json
-{"type": "activity_snapshot", "crons": [], "turn": "<event id>", "state": "thinking", "browser": null}
+{"type": "activity_snapshot", "crons": [], "turn": "<event id>", "state": "thinking", "label": null, "needs": null, "browser": null}
 ```
 
-`state` is the main chat's [activity](#activity). While it is `thinking` or
+`state`, `label` and `needs` are the main chat's [activity](#activity). While it is `thinking` or
 `working`, `turn` is the id of the phone event of the user message the running
 run answers; otherwise, or when the run answers no message the bridge has,
 `turn` is `null`. `crons` is always empty and `browser` always `null`.
@@ -265,6 +289,150 @@ after its `to`, gets `bad_usage`.
 `{"type": "cron_action", "id": "<cron id>", "action": "run"}` gets
 `{"type": "error", "code": "cron_unsupported", "id": "<cron id>"}`, with the
 frame's `client_id` when it carried one: the bridge serves no scheduled tasks.
+
+## Runs
+
+The Activity tab lists the runs of the main chat's thread: one per turn the
+agent took, whoever sent the message that started it. The bridge keeps them,
+their steps and their token counts in its state directory, so the list
+survives restarts. A bridge that starts with no state reads the thread's whole
+history from T3; one that starts on existing state gets the runs T3 sends from
+then on, and those of T3's latest projection window.
+
+`{"type": "runs_get", "before": <cursor>, "limit": <n>}` gets a page of runs,
+newest first: `limit` runs, at most 30 and 30 when left out. Leave out
+`before` for the newest page:
+
+```json
+{"type": "runs", "runs": [<run>, ...], "before": "<cursor>"}
+```
+
+`before` is an opaque cursor for the next, older page, or `null` at the end.
+
+A run:
+
+```json
+{"id": "run:...", "title": "Why did dewey's backup fail last night", "summary": "Mali's backup pool was full; pruned old snapshots and re-ran the push.",
+ "status": "completed", "origin": "you", "started_at": 1765660000000, "ended_at": 1765660420000,
+ "steps": 12, "failed_steps": 1, "subagents": 1,
+ "tokens": {"in": 52400, "out": 1900, "cached": 1900000, "cache_hit": 0.973, "partial": false, "subagents": 12100},
+ "message_id": "<event id>"}
+```
+
+- `status` is `queued`, `running`, `completed`, `failed` or `stopped`.
+- `origin` is `you`, `scheduled` (a scheduled task sent the message), `wake`
+  (T3 woke the agent, for a finished task or a monitor) or `agent` (another
+  agent or thread sent it).
+- `title` and `summary` come from a model once the run has ended; see
+  [Titles](#titles). Until then `title` is the first line of the message that
+  started the run, or `null` before T3 has sent it, and `summary` is `null`.
+- `started_at` and `ended_at` are ms since the epoch; `ended_at` is `null`
+  while the run is under way.
+- `steps` and `failed_steps` count the main agent's steps.
+- `tokens` counts the main agent's provider turns: `in` is new input, the
+  input the provider did not read from its cache (cache writes count as new),
+  `out` is output, `cached` is cache reads, and `cache_hit` is `cached` over
+  all input, as T3 shows it. `partial` is true when T3 counted some turn only
+  in part. `subagents` is there when a delegated task or a workflow counted
+  its own tokens: their new input plus output. `tokens` is `null` before T3
+  counts any turn. The bridge counts no cost.
+- `message_id` is the phone event of the message that started the run, for
+  the app's Show in chat, or `null`.
+
+The bridge pushes `{"type": "run_update", "run": <run>}` to every app when a
+run starts or ends, and when it gets its title and summary.
+
+### A run's sheet
+
+`{"type": "run_get", "run": "<run id>"}` gets one run with its steps:
+
+```json
+{"type": "run", "run": <run>, "result": "<the agent's last message>",
+ "groups": [{"key": "main", "label": "MAIN", "title": null, "model": "claude-opus-5-5", "status": "completed",
+             "steps": [<step>, ...], "earlier": "<cursor>"},
+            {"key": "<subagent id>", "label": "SUBAGENT 01", "title": "Check mali pool usage",
+             "model": "claude-sonnet-5-5", "status": "completed", "tokens": null,
+             "steps": [<step>, ...], "earlier": null}],
+ "more_groups": [{"key": "<subagent id>", "label": "SUBAGENT 09", ...}]}
+```
+
+`result` is the agent's last message of the run, at most 4,000 characters.
+The groups are the main agent's steps, then one group per subagent, the first
+launched first, titled with the subagent's title, or the start of its prompt
+when it has none. A sheet carries 8 subagent groups at most; `more_groups`,
+there only when the run has more, holds the headers of the rest, without
+steps.
+
+A subagent group's `tokens` has the shape of a run's for a delegated task,
+which T3 runs in a thread of its own; it is `{"total": n}` for a workflow, as
+the workflow counts it, and `null` for a native subagent, whose tokens T3
+counts only together with its parent's.
+
+Each group holds its newest 40 steps, oldest first, and `earlier`, a cursor
+for the steps before them, or `null` when there are none.
+`{"type": "run_get", "run": "<run id>", "group": "<key>", "before": "<cursor>"}`
+gets that page; the reply holds that group alone and names it in `group`.
+`group` without `before` gets a group's newest steps, such as one from
+`more_groups`.
+
+A step:
+
+```json
+{"id": "turn-item:...", "kind": "command", "status": "failed", "title": "Ran zfs destroy tank@old",
+ "detail": "exit 1: zfs destroy tank@old", "at": 1765660100000}
+```
+
+`kind` is `command`, `edit`, `search`, `web`, `tool` (an MCP or other dynamic
+tool) or `subagent` (the launch of one). `status` is `running`, `completed`,
+`failed` (also a command that exited non-zero) or `stopped`. `title` is T3's
+own label of the step, at most 120 characters, and `detail` a line about it,
+such as a command, a file with its added and removed lines, or a search, at
+most 240 characters, or `null`. Command output and diffs never cross the
+bridge.
+
+No reply exceeds 64 KiB. When the steps would, the bridge sends fewer per
+group, the newest, and `earlier` points at the rest; a runs page gets fewer
+runs and a `before`.
+
+### Live steps
+
+`{"type": "run_watch", "run": "<run id>"}` asks for the run's steps as they
+change, until `{"type": "run_watch", "run": null}` or the connection closes;
+a new `run_watch` replaces the last. The bridge sends each new or changed
+step:
+
+```json
+{"type": "run_steps", "run": "<run id>", "group": "main",
+ "header": {"key": "main", "label": "MAIN", "title": null, "model": "claude-opus-5-5", "status": "running"},
+ "steps": [<step>]}
+```
+
+`header` is the group's current header; a new or changed subagent arrives as
+a `run_steps` with its header and no steps. A subagent's steps are the turn
+items of its own T3 thread. The bridge follows that thread while some app
+watches the run and the subagent runs, and reads an ended subagent's thread
+once, when a sheet first shows it.
+
+### Titles
+
+When a run ends, the bridge asks a model for its title and a one-line summary
+with a headless `pi` call, and keeps them with the run:
+
+```sh
+pi -p --no-session --provider <provider> --model <model> --thinking off --system-prompt '...' \
+  --no-tools --no-mcp --no-extensions --no-skills --no-prompt-templates \
+  --no-context-files --no-themes --no-approve --offline
+```
+
+The prompt, on stdin, holds the message that started the run, how it ended,
+its step titles and the agent's last message, each cut short. pi runs in the
+empty directory `pi` of the state directory and saves no session. The calls
+run one at a time on a thread of their own, newest run first, and each may
+take `:timeout-seconds`. A call that fails, runs out of time or prints no title
+gives the run the first line of its message as title and the first line of the
+agent's last message as summary; the bridge asks the model again for those
+runs when it next starts. The model titles only runs that ended in the last 30
+days. Run the bridge as a user whose pi can reach the provider.
 
 ## Push notifications
 
@@ -571,7 +739,8 @@ app taps a reply by sending its text as an ordinary `message` frame.
 
 ## Tests
 
-`tests/t3-dots-bridge_test.clj` runs against a fake T3 WebSocket RPC server,
-a fake `t3` CLI and a real WebSocket client, over TCP and over a Unix socket. The package runs it in its install check. To update `deps.lock.json`,
+`tests/t3-dots-bridge_test.clj` runs against a fake T3 WebSocket RPC server
+that serves the main thread and subagents' threads, a fake `t3` CLI, a fake
+`pi` that titles runs from their prompt, and a real WebSocket client, over TCP and over a Unix socket. The package runs it in its install check. To update `deps.lock.json`,
 build the package's `locker` passthru from the repository root and run it from
 this directory.

@@ -23,8 +23,10 @@
             [t3-dots-bridge.mcp-stdio :as mcp-stdio]
             [t3-dots-bridge.push :as push]
             [t3-dots-bridge.qr :as qr]
+            [t3-dots-bridge.runs :as runs]
             [t3-dots-bridge.store :as store]
-            [t3-dots-bridge.t3 :as t3])
+            [t3-dots-bridge.t3 :as t3]
+            [t3-dots-bridge.titles :as titles])
   (:import [java.net URI UnixDomainSocketAddress StandardProtocolFamily]
            [java.nio.channels ServerSocketChannel SocketChannel]
            [java.nio.file Files LinkOption]
@@ -45,7 +47,8 @@
    :agent-name "T3"
    :agent-id "t3"
    :agent-mcp {:port 8788}
-   :t3 {:url "http://127.0.0.1:3773" :bin "t3" :token-ttl "24h"}})
+   :t3 {:url "http://127.0.0.1:3773" :bin "t3" :token-ttl "24h"}
+   :titles titles/defaults})
 
 (defn- gateway-url?
   "Whether `s` is a ws:// or wss:// URL with a host and, if it names one, a valid port."
@@ -74,7 +77,8 @@
   | `:agent-mcp` | `{:port}` of the loopback agent MCP server; 0 picks a free one. |
   | `:t3` | `{:url :bin :token-ttl}`: T3 base URL, `t3` CLI, token lifetime. |
   | `:chats` | Map of Dots chat to `{:thread-id}`; must hold `\"owner\"`. |
-  | `:push` | Optional `{:subject}`: the VAPID contact, a `mailto:` or `https:` URI. Web Push is off without it, or with `{}`. |"
+  | `:push` | Optional `{:subject}`: the VAPID contact, a `mailto:` or `https:` URI. Web Push is off without it, or with `{}`. |
+  | `:titles` | `{:command :provider :model :timeout-seconds}`: the `pi` command that titles runs, the provider and model it asks, and how long a call may take; see [[titles/defaults]]. |"
   [path]
   (let [raw (edn/read-string (slurp (str path)))
         socket? (or (= :socket (:listen raw)) (and (map? (:listen raw)) (contains? (:listen raw) :socket)))
@@ -89,6 +93,9 @@
                           [:chats #(and (map? %) (every? (comp string? :thread-id) (vals %))
                                         (contains? % dots/main-chat))
                            "a map of chat to {:thread-id ...} with an \"owner\" chat"]
+                          [:titles #(and (map? %) (every? string? ((juxt :command :provider :model) %))
+                                         (pos-int? (:timeout-seconds %)))
+                           "{:command \"pi\" :provider \"...\" :model \"...\" :timeout-seconds 60}"]
                           [:push #(or (nil? %) (= {} %)
                                       (and (map? %) (string? (:subject %))
                                            (re-matches #"(mailto:|https://)\S+" (:subject %))))
@@ -158,10 +165,13 @@
   (log chat text)
   (publish! bridge (dots/agent-message chat (str "[bridge] " text) nil)))
 
-(defn- set-activity! [{:keys [activities] :as bridge} chat state]
-  (let [[old _] (swap-vals! activities assoc chat state)]
-    (when (not= state (get old chat))
-      (broadcast! bridge (dots/activity chat state) nil))))
+(defn- set-activity!
+  "Keep `activity` (`:state`, `:label`, `:needs`) as what `chat`'s agent does, and tell the apps when it changed."
+  [{:keys [activities] :as bridge} chat {:keys [state] :as activity}]
+  (let [activity (assoc activity :state (name state))
+        [old _] (swap-vals! activities assoc chat activity)]
+    (when (not= activity (get old chat))
+      (broadcast! bridge (dots/activity chat activity) nil))))
 
 (def ^:private audio-suffixes
   {"audio/mp4" ".m4a" "audio/aac" ".aac" "audio/mpeg" ".mp3" "audio/ogg" ".ogg" "audio/webm" ".webm" "audio/wav" ".wav"})
@@ -443,22 +453,38 @@
                                    "Sending a new message normally releases them.")))
        (store/kv-put! store k (when held? true))))))
 
+(def ^:private activity-kinds #{:run :run-text :step :subagent :usage})
+
 (defn- import-events!
-  "Apply a batch of T3 thread events to `chat`, then keep `cursor` for the next start."
-  [{:keys [store config] :as bridge} chat events cursor]
-  (let [thread-id (thread-of config chat)]
+  "Apply a batch of T3 thread events to `chat`, then keep `cursor` for the next start. The main
+  chat's activity records go to its runs."
+  [{:keys [store config runs] :as bridge} chat events cursor]
+  (let [thread-id (thread-of config chat)
+        now (System/currentTimeMillis)]
     (doseq [{:keys [kind] :as event} events]
-      (case kind
-        :message (import-message! bridge chat event)
-        :receipt (follow-receipt! bridge event)
-        :questions (sync-questions! bridge chat thread-id (:pending event))
-        :activity (set-activity! bridge chat (name (:state event)))
-        :queue (follow-queue! bridge chat event)
-        :run-ended (end-run! bridge chat event)
-        :synchronized (drop-ended-offers! bridge chat (:runs event))
-        :failed (notice! bridge chat (:message event))))
+      (cond
+        (activity-kinds kind) (when (= dots/main-chat chat)
+                                (store/transaction store #(runs/import! runs thread-id event now)))
+        :else (case kind
+                :message (import-message! bridge chat event)
+                :receipt (follow-receipt! bridge event)
+                :questions (sync-questions! bridge chat thread-id (:pending event))
+                :activity (set-activity! bridge chat event)
+                :queue (follow-queue! bridge chat event)
+                :run-ended (end-run! bridge chat event)
+                :synchronized (drop-ended-offers! bridge chat (:runs event))
+                :failed (notice! bridge chat (:message event))
+                nil)))
     (when cursor
       (store/kv-put! store (str "cursor:" thread-id) cursor))))
+
+(defn- import-child-events!
+  "Store the activity records of child thread `child`, a subagent's, which the bridge follows live."
+  [{:keys [store runs]} child events]
+  (let [now (System/currentTimeMillis)]
+    (store/transaction store
+                       #(doseq [{:keys [kind] :as event} events :when (activity-kinds kind)]
+                          (runs/import! runs child event now)))))
 
 ;; Phone to T3, run by the chat worker
 
@@ -551,7 +577,8 @@
   (try
     (case op
       :drain nil
-      :t3-events (apply import-events! bridge chat args))
+      :t3-events (apply import-events! bridge chat args)
+      :child-events (apply import-child-events! bridge args))
     (catch clojure.lang.ExceptionInfo e
       (if @running
         (notice! bridge chat (str "T3 refused " (name op) ": " (ex-message e)))
@@ -626,7 +653,16 @@
 (defn- queue-send! [{:keys [store]} {:keys [chat id]}]
   (store/outbox-put! store chat {:op "send" :event-id id}))
 
-(defn- on-frame [{:keys [store t3 config activities clients pusher] :as bridge} ch {:keys [type chat] :as command}]
+(defn- refusing
+  "Call `f`, which answers frame `command` on `ch`; when it throws ex-info with a `:code`, answer that error."
+  [ch command f]
+  (try (f)
+       (catch clojure.lang.ExceptionInfo e
+         (if-let [code (:code (ex-data e))]
+           (dots/send! ch (dots/error code (:frame-ids command)))
+           (throw e)))))
+
+(defn- on-frame [{:keys [store t3 config activities clients pusher runs] :as bridge} ch {:keys [type chat] :as command}]
   (if (and chat (not (contains? (:chats config) chat)))
     (dots/send! ch (dots/error "unknown_chat" (:frame-ids command)))
     (case type
@@ -636,7 +672,8 @@
        #(do (some->> (:viewport command) (store/kv-put! store "viewport"))
             (dots/send! ch (dots/welcome {:agent-name (:agent-name config) :agent-id (:agent-id config)
                                           :seq (store/last-seq store)
-                                          :activities (merge (zipmap (keys (:chats config)) (repeat "idle")) @activities)
+                                          :activities (merge (zipmap (keys (:chats config)) (repeat "idle"))
+                                                             (update-vals @activities :state))
                                           :vapid (some-> pusher push/vapid-public)}
                                          (:last-seq command)
                                          (fn [seq limit] (store/since store seq limit))
@@ -708,10 +745,24 @@
         (notice! bridge chat "Nothing to stop: no turn is running."))
 
       :activity-get
-      (let [state (get @activities dots/main-chat "idle")
+      (let [{:keys [state] :as activity} (get @activities dots/main-chat {:state "idle"})
             turn (when (#{"thinking" "working"} state)
                    (some->> (t3/active-run t3 (thread-of config dots/main-chat)) (str "turn:") (store/kv store)))]
-        (dots/send! ch (dots/activity-snapshot state turn)))
+        (dots/send! ch (dots/activity-snapshot activity turn)))
+
+      :runs-get
+      (refusing ch command #(dots/send! ch (runs/runs-page runs (:before command) (:limit command))))
+
+      ;; Reading a child thread waits for T3, so a sheet is answered off the socket's thread.
+      :run-get
+      (future
+        (refusing ch command
+                  #(dots/send! ch (or (runs/run-reply runs (:run command) (:group command) (:before command)
+                                                      (System/currentTimeMillis))
+                                      (dots/error "unknown_run" (:frame-ids command))))))
+
+      :run-watch
+      (runs/watch! runs ch (:run command))
 
       :usage-get
       (dots/send! ch (dots/usage (:from command) (:to command)))
@@ -939,15 +990,25 @@
          store (store/open! (:state-dir config))
          clients (atom #{})
          foreground (atom #{})
+         queues (into {} (map (fn [chat] [chat (LinkedBlockingQueue.)])) (keys (:chats config)))
+         t3-client (t3/client {:url (get-in config [:t3 :url]) :bin (get-in config [:t3 :bin])
+                               :ttl (get-in config [:t3 :token-ttl]) :log log})
+         runs-ctx {:store store :t3 t3-client :thread (thread-of config dots/main-chat)
+                   :titles-config (:titles config) :title-dir (titles/work-dir! (:state-dir config))
+                   :watching (atom {}) :children (atom #{}) :log log
+                   :broadcast! #(broadcast! {:store store :clients clients} % nil)
+                   :send! dots/send!
+                   :on-child-events #(.put ^LinkedBlockingQueue (get queues dots/main-chat) [:child-events %1 %2])}
+         runs-ctx (assoc runs-ctx :titles (titles/start! (runs/title-job runs-ctx) log))
          bridge {:config config
                  :store store
-                 :t3 (t3/client {:url (get-in config [:t3 :url]) :bin (get-in config [:t3 :bin])
-                                 :ttl (get-in config [:t3 :token-ttl]) :log log})
+                 :t3 t3-client
+                 :runs runs-ctx
                  :clients clients
                  :foreground foreground
                  :activities (atom {})
                  :running (atom true)
-                 :queues (into {} (map (fn [chat] [chat (LinkedBlockingQueue.)])) (keys (:chats config)))
+                 :queues queues
                  :pusher (when-let [subject (get-in config [:push :subject])]
                            (push/start! {:store store :state-dir (:state-dir config) :subject subject
                                          :chats (keys (:chats config)) :now now :log log
@@ -959,13 +1020,15 @@
          stop-phone (try (t3/start! (:t3 bridge))
                          (serve-phone! (dots/handler {:token token
                                                       :on-close #(do (swap! (:clients bridge) disj %)
-                                                                     (swap! foreground disj %))
+                                                                     (swap! foreground disj %)
+                                                                     (runs/watch! runs-ctx % nil))
                                                       :on-frame #(on-frame bridge %1 %2)
                                                       :upload #(store/upload store %)
                                                       :put-upload! #(store/put-upload! store %1 %2)})
                                        listen)
                          (catch Exception e
                            (t3/close! (:t3 bridge))
+                           (titles/stop! (:titles runs-ctx))
                            (some-> (:pusher bridge) push/stop!)
                            (store/close! store)
                            (throw e)))
@@ -978,6 +1041,7 @@
          phone-port (:local-port (meta stop-phone))
          agent-mcp-port (:local-port (meta stop-agent))
          workers (mapv (fn [chat] (future (run-worker! bridge chat))) (keys (:chats config)))]
+     (runs/title-backlog! runs-ctx (System/currentTimeMillis))
      (log "Dots gateway on" (phone-url (cond-> listen phone-port (assoc :port phone-port)))
           "agent MCP on" (str "http://127.0.0.1:" agent-mcp-port "/mcp"))
      (assoc bridge :stop-servers [stop-phone stop-agent] :workers workers
@@ -985,9 +1049,10 @@
 
 (defn stop!
   "Stop `bridge`: close the servers and the T3 connection, finish the workers, revoke its T3 sessions."
-  [{:keys [running stop-servers workers t3 store pusher]}]
+  [{:keys [running stop-servers workers t3 store pusher runs]}]
   (reset! running false)
   (doseq [stop stop-servers] (stop :timeout 1000))
+  (titles/stop! (:titles runs))
   (t3/close! t3)
   (doseq [worker workers] (deref worker 10000 nil))
   (some-> pusher push/stop!)
