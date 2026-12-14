@@ -1034,9 +1034,9 @@ in
               description = "Search code across the mirrored dependency repositories.";
             };
             home-assistant = lib.mkIf cfg.homeAssistant.enable {
-              scope = "base";
+              scope = "all";
               url = "${fronts.ha}/api/webhook/mcp_${name}";
-              description = "Inspect and control Home Assistant. Its REST API is at ${fronts.ha}/api/ with no token needed, and `ssh ${homeAssistant.sshHost}` reaches its host as root.";
+              description = "Inspect and control Home Assistant.";
             };
             household = lib.mkIf (members != [ ]) {
               scope = "members";

@@ -1054,13 +1054,17 @@ pkgs.testers.runNixOSTest {
             assert guest(as_login(user, f"curl -s -o /dev/null -w '%{{http_code}}' http://{guest_addr}:{m['t3Port']}/")).strip() != "000"
             guest(f"! test -e {home_m}/.ssh/id_ed25519")
             household = "https://moot-swamp.example.ts.net/mcp"
+            ha = f"https://moot-ha.example.ts.net/api/webhook/mcp_{name}"
             claude_mcp = json.loads(guest(f"cat {home_m}/.config/claude/.claude.json"))["mcpServers"]
-            assert "code-search" in claude_mcp and "home-assistant" not in claude_mcp, claude_mcp
+            assert "code-search" in claude_mcp, claude_mcp
+            assert claude_mcp["home-assistant"] == {"type": "http", "url": ha}, claude_mcp
             assert claude_mcp["household"] == {"type": "http", "url": household}, claude_mcp
             for d in ["pi", "pi-t3"]:
                 pi_mcp = json.loads(guest(f"cat {home_m}/.config/{d}/agent/mcp.json"))["mcpServers"]
+                assert pi_mcp["home-assistant"]["url"] == ha and "scope" not in pi_mcp["home-assistant"], pi_mcp
                 assert pi_mcp["household"]["url"] == household and "scope" not in pi_mcp["household"], pi_mcp
             codex_config = tomllib.loads(guest(f"cat {home_m}/.config/codex/config.toml"))
+            assert codex_config["mcp_servers"]["home-assistant"] == {"url": ha}, codex_config
             assert codex_config["mcp_servers"]["household"] == {"url": household}, codex_config
             assert codex_config["features"] == {"code_mode": True}, codex_config
             groups = json.loads(guest(f"cat {home_m}/.config/claude/settings.json"))["hooks"]
