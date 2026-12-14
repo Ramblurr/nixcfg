@@ -32,10 +32,11 @@ What crosses the bridge:
 - Stop, which interrupts the turn that runs when you tap it, and no later
   turn, also when T3 gets the stop late. With no turn running, the bridge says
   there is nothing to stop.
-- A held queue. T3 holds the messages queued behind a run when the run fails
-  and when you stop it, until the user comes back. The bridge then tells the
-  phone in a notice, and the next message the phone sends releases them: T3
-  runs that message, then the held ones.
+- A held queue. T3 holds the messages queued behind a run when the provider
+  fails the run and when you stop it, until the user comes back. The bridge
+  then tells the phone in a notice. A new message from the phone normally
+  releases them, but they may run before it, and some holds, such as one
+  after a failed worktree setup, last until they are cleared in T3.
 - The agent's activity, as `activity` frames: `thinking` while a run is
   under way, `working` while it runs a tool call, `failed` once a run has
   failed, and `idle` otherwise. See [Activity](#activity).

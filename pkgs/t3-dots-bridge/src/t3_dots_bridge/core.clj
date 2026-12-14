@@ -439,7 +439,7 @@
      (let [k (str "queue-held:" chat)]
        (when (and held? (not (store/kv store k)))
          (notice! bridge chat (str (when failed? "The run failed, so ") "T3 is holding the queued messages. "
-                                   "Send any message to release them; they run after it.")))
+                                   "Sending a new message normally releases them.")))
        (store/kv-put! store k (when held? true))))))
 
 (defn- import-events!

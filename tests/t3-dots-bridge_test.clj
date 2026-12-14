@@ -1609,10 +1609,10 @@
     (close! tablet)))
 
 (def ^:private held-after-failure
-  "[bridge] The run failed, so T3 is holding the queued messages. Send any message to release them; they run after it.")
+  "[bridge] The run failed, so T3 is holding the queued messages. Sending a new message normally releases them.")
 
 (def ^:private held-after-stop
-  "[bridge] T3 is holding the queued messages. Send any message to release them; they run after it.")
+  "[bridge] T3 is holding the queued messages. Sending a new message normally releases them.")
 
 (defn- notices [text]
   (let [phone (connect!)
