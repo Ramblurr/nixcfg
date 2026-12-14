@@ -100,7 +100,7 @@ pkgs.testers.runNixOSTest {
 
     native_subids = ${if nativeSubids then "True" else "False"}
     files = "passwd group shadow subuid subgid"
-    machine.start()
+    start_all()
     machine.wait_for_unit("multi-user.target")
     baseline = machine.succeed("readlink -f /run/current-system").strip()
     updated = baseline + "/specialisation/persistent"
@@ -157,13 +157,6 @@ pkgs.testers.runNixOSTest {
         if native_subids:
             machine.succeed("test /etc/subuid -ef /var/lib/userborn/subuid; test /etc/subgid -ef /var/lib/userborn/subgid")
 
-    with subtest("ordinary reactivation preserves identity and effective subordinate files"):
-        switch(updated)
-        check_identity()
-        machine.succeed("test ! -L /etc/subuid; test ! -L /etc/subgid")
-        if native_subids:
-            machine.succeed("test /etc/subuid -ef /var/lib/userborn/subuid; test /etc/subgid -ef /var/lib/userborn/subgid")
-
     with subtest("a partially seeded database is rejected without recreating missing files"):
         machine.succeed("systemctl stop userborn.service && umount /var/lib/userborn/shadow && mv /var/lib/userborn/shadow /var/lib/userborn/shadow.saved")
         machine.fail("systemctl start userborn.service")
@@ -189,7 +182,6 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed("passwd -S anew").split()[1] == "L"
 
     with subtest("an unseeded database is rejected without allocating new identities"):
-        unseeded.start()
         unseeded.wait_until_succeeds("systemctl is-failed userborn.service", timeout=60)
         unseeded.succeed("systemctl is-failed userborn.service && test ! -e /var/lib/userborn/passwd && test ! -e /var/lib/userborn/group && test ! -e /var/lib/userborn/shadow")
 

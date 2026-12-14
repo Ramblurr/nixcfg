@@ -285,7 +285,7 @@ pkgs.testers.runNixOSTest {
         unitConfig.ConditionPathExists = "/var/lib/doom-boot";
         serviceConfig = {
           Type = "oneshot";
-          ExecStart = pkgs.writeShellScript "boot-doomed" "${pkgs.coreutils}/bin/sleep 20; exit 1";
+          ExecStart = pkgs.writeShellScript "boot-doomed" "${pkgs.coreutils}/bin/sleep 5; exit 1";
         };
       };
       specialisation.daily.configuration.systemd.services."worker@daily" = {

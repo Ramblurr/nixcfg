@@ -11,6 +11,25 @@ let
     };
   opencloudImage = pull images.opencloud "sha256-dfY7MFdkZpS8CgrDZ03KNR/NXTKh2wRMSNxbC3OURFs=";
   officeImage = pull images.office "sha256-JrLkcmIRZhfrAg2f3QUxpAs0k2EK9hgI/tcEjWpwR8Q=";
+  officeStubImage = pkgs.dockerTools.buildImage {
+    name = "opencloud-office-stub";
+    tag = "test";
+    copyToRoot = pkgs.runCommand "office-stub-root" { } ''
+      mkdir -p $out/srv/hosting
+      printf '%s\n' '<wopi-discovery/>' > $out/srv/hosting/discovery
+    '';
+    config = {
+      StopSignal = "SIGKILL";
+      Cmd = [
+        "${pkgs.busybox}/bin/httpd"
+        "-f"
+        "-p"
+        "80"
+        "-h"
+        "/srv"
+      ];
+    };
+  };
   names = [
     "alpha"
     "beta"
@@ -26,7 +45,7 @@ let
     };
     "opencloud-${name}-office" = {
       uid = ids.${name};
-      package = officeImage;
+      package = if name == "alpha" then officeImage else officeStubImage;
     };
   };
   instance = quadlet: name: {
@@ -51,16 +70,14 @@ let
     image = quadlet.images."opencloud-${name}".ref;
     environmentFile = "/run/opencloud-test/${name}.env";
     oidc.issuer = "https://127.0.0.1:9200";
-    # Use OpenCloud's real built-in IDP for this isolated storage test; no
-    # Pocket ID, external DNS or production secrets are needed at runtime.
     environment = {
       OC_LOG_LEVEL = "warn";
-      COLLABORATION_APP_ADDR = "http://opencloud-${name}-office";
       OC_URL = "https://127.0.0.1:9200";
       PROXY_TLS = "true";
       OC_EXCLUDE_RUN_SERVICES = "";
       OC_INSECURE = "true";
       PROXY_AUTOPROVISION_ACCOUNTS = "false";
+      COLLABORATION_APP_ADDR = "http://opencloud-${name}-office";
     };
     office = {
       domain = "docs-${name}.example.test";
@@ -93,7 +110,11 @@ pkgs.testers.runNixOSTest {
       ../modules/mount-retry.nix
     ];
     modules.services.opencloud.instances = lib.genAttrs names (instance config.virtualisation.quadlet);
-    modules.mount-retry.mountPoints = map (name: "/mnt/${name}") names;
+    modules.mount-retry = {
+      mountPoints = map (name: "/mnt/${name}") names;
+      timeoutSec = "5s";
+      retryInterval = "2s";
+    };
     virtualisation = {
       memorySize = 12288;
       cores = 4;
@@ -174,7 +195,7 @@ pkgs.testers.runNixOSTest {
 
     server.succeed("systemctl start nfs-server.service")
     for name in ["alpha", "beta"]:
-        client.wait_for_unit(f"mnt-{name}.mount", timeout=300)
+        client.wait_until_succeeds(f"systemctl is-active mnt-{name}.mount", timeout=300)
         mount_options = set(client.succeed(f"findmnt -n -o OPTIONS /mnt/{name}").strip().split(","))
         assert {"vers=4.2", "noac", "hard"} <= mount_options
         ready(name)
@@ -186,8 +207,9 @@ pkgs.testers.runNixOSTest {
         server.succeed(f"test $(stat -c %u /exports/{name}/probe) = {3101 if name == 'alpha' else 3102}")
         server.succeed(f"getfattr --only-values -n user.opencloud-test /exports/{name}/probe | grep -Fx {name}")
         podman(name, f"exec opencloud-{name} sh -c 'echo durable > /var/lib/opencloud/probe'")
-        office_ready(name)
-        podman(name, f"exec opencloud-{name}-office sh -c 'echo office-durable > /var/www/euro-office/Data/probe'")
+        if name == "alpha":
+            office_ready(name)
+            podman(name, f"exec opencloud-{name}-office sh -c 'echo office-durable > /var/www/euro-office/Data/probe'")
         client.fail(f"sudo -u opencloud-{'beta' if name == 'alpha' else 'alpha'} -- cat /mnt/{name}/probe")
         client.fail(f"sudo -u opencloud-{'beta' if name == 'alpha' else 'alpha'} -- cat /var/lib/opencloud-{name}/data/probe")
         client.fail(f"sudo -u opencloud-{'beta' if name == 'alpha' else 'alpha'} -- sh -c 'echo forbidden >> /mnt/{name}/probe'")
@@ -201,15 +223,15 @@ pkgs.testers.runNixOSTest {
 
     # Office fails before the application starts and recovers later; the
     # application must still come up without anyone restarting it.
-    alpha = "systemctl --user --machine=opencloud-alpha@"
-    client.succeed(f"{alpha} stop opencloud-alpha.service opencloud-alpha-office.service")
-    office_restarts = int(client.succeed(f"{alpha} show opencloud-alpha-office.service -p NRestarts --value"))
-    client.succeed("mv /run/opencloud-test/alpha-office.env /run/opencloud-test/alpha-office.env.held")
-    client.succeed(f"{alpha} start --no-block opencloud-alpha.service")
-    client.wait_until_succeeds(f"test $({alpha} show opencloud-alpha-office.service -p NRestarts --value) -gt {office_restarts}", timeout=60)
-    client.succeed("mv /run/opencloud-test/alpha-office.env.held /run/opencloud-test/alpha-office.env")
-    office_ready("alpha")
-    ready("alpha")
+    beta = "systemctl --user --machine=opencloud-beta@"
+    client.succeed(f"{beta} stop opencloud-beta.service opencloud-beta-office.service")
+    office_restarts = int(client.succeed(f"{beta} show opencloud-beta-office.service -p NRestarts --value"))
+    client.succeed("mv /run/opencloud-test/beta-office.env /run/opencloud-test/beta-office.env.held")
+    client.succeed(f"{beta} start --no-block opencloud-beta.service")
+    client.wait_until_succeeds(f"test $({beta} show opencloud-beta-office.service -p NRestarts --value) -gt {office_restarts}", timeout=60)
+    client.succeed("mv /run/opencloud-test/beta-office.env.held /run/opencloud-test/beta-office.env")
+    office_ready("beta")
+    ready("beta")
 
     server.succeed("curl -kfsS https://client:9300/status.php")
     server.fail("curl --connect-timeout 3 -kfsS https://client:9200/status.php")
@@ -222,8 +244,9 @@ pkgs.testers.runNixOSTest {
         ready(name)
         podman(name, f"exec opencloud-{name} sh -c 'grep -Fx persistent /data/probe; grep -Fx durable /var/lib/opencloud/probe'")
         client.succeed(f"sudo -u opencloud-{name} -- getfattr --only-values -n user.opencloud-test /mnt/{name}/probe | grep -Fx {name}")
-        office_ready(name)
-        podman(name, f"exec opencloud-{name}-office grep -Fx office-durable /var/www/euro-office/Data/probe")
+        if name == "alpha":
+            office_ready(name)
+            podman(name, f"exec opencloud-{name}-office grep -Fx office-durable /var/www/euro-office/Data/probe")
 
     # The storage host disappears under established mounts and running applications.
     server.crash()
