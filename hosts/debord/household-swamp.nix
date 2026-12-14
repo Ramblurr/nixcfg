@@ -7,6 +7,9 @@
 }:
 let
   inherit (import ../../config/moot-lan.nix) nodes;
+  inherit (config.repo.secrets.global.domain) tailnet;
+  frontHost = "${nodes.swamp}.${tailnet}";
+  operator = "Ramblurr@github";
   members = (import ../../config/moot-members.nix).homestead;
   onepassword = config.modules.services.onepassword-systemd-credentials;
   tls = import ../../configs/home-ops/onepassword-connect-tls.nix;
@@ -211,6 +214,11 @@ let
         "--steps-require-explicit-grant"
         "--auto-resume"
         "--mcp"
+        "--dashboard"
+        "--trusted-hosts"
+        frontHost
+        "--dashboard-idle-timeout"
+        "30d"
         "--shutdown-drain-timeout"
         "5m"
       ]
@@ -413,8 +421,12 @@ in
     };
     proxy.site = ''
       @encoded expression `{http.request.uri}.matches('(?i)%2e|%2f|%5c|\\.\\.')`
+      @operator header Tailscale-User-Login ${operator}
       @origin header Origin *
 
+      handle @operator {
+        reverse_proxy 127.0.0.1:${toString port}
+      }
       handle @encoded {
         respond 403
       }

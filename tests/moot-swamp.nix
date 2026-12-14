@@ -125,7 +125,10 @@ pkgs.testers.runNixOSTest {
           enable = true;
           connectHosts = [ "https://127.0.0.1:9443" ];
         };
-        repo.secrets.global.domain.home = "example.test";
+        repo.secrets.global.domain = {
+          home = "example.test";
+          tailnet = "example.ts.net";
+        };
         site.net.mgmt.hosts4.onepassword-connect = [ "127.0.0.1" ];
         systemd.services = {
           moot-lan-swamp.wantedBy = lib.mkForce [ ];
@@ -202,19 +205,23 @@ pkgs.testers.runNixOSTest {
     requests = "/tmp/swamp-serve.jsonl"
     sock = "/run/moot-swamp-proxy/http.sock"
     front = "http://moot-swamp.example.ts.net"
+    front_origin = "https://moot-swamp.example.ts.net"
+    operator = "Ramblurr@github"
     as_front = "runuser -u moot-swamp --"
     mcp_headers = "-H 'content-type: application/json' -H 'accept: application/json, text/event-stream'"
     responses = []
 
-    def call(want, node_user, args, origin=None):
+    def call(want, node_user, args, origin=None, login=None, keep_cookie=False):
         user = f"-H 'Tailscale-Node-User: {node_user}'" if node_user is not None else ""
+        who = f"-H 'Tailscale-User-Login: {login}'" if login is not None else ""
         extra = f"-H 'Origin: {origin}'" if origin is not None else ""
-        out = debord.succeed(f"{as_front} curl -s -D - -o /tmp/body -w '\\n%{{http_code}}' --unix-socket {sock} -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' {user} {extra} {args}")
+        out = debord.succeed(f"{as_front} curl -s -D - -o /tmp/body -w '\\n%{{http_code}}' --unix-socket {sock} -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' {user} {who} {extra} {args}")
         headers, code = out.rsplit("\n", 1)
         body = debord.succeed("cat /tmp/body")
         responses.append(headers + body)
-        assert code == str(want), f"{node_user} {args}: {code}, want {want}: {body}"
-        assert "set-cookie" not in headers.lower(), headers
+        assert code == str(want), f"{node_user} {login} {args}: {code}, want {want}: {body}"
+        if not keep_cookie:
+            assert "set-cookie" not in headers.lower(), headers
         return headers.lower()
 
     def recorded():
@@ -289,6 +296,30 @@ pkgs.testers.runNixOSTest {
             call(403, "wright-casey", f"-X POST {mcp_headers} -d '{{}}' '{front}/mcp'", origin=origin)
         assert len(recorded()) == before, recorded()[before:]
 
+    with subtest("the operator login reaches the dashboard, its API and WebSocket, with its session cookie"):
+        for method, path, args in [
+            ("GET", "/dashboard", f"'{front}/dashboard'"),
+            ("POST", "/auth/dashboard/session", f"-X POST -d '{{}}' '{front}/auth/dashboard/session'"),
+            ("GET", "/dashboard/reports/@swamp%2Fworkflow-summary", f"--path-as-is '{front}/dashboard/reports/@swamp%2Fworkflow-summary'"),
+        ]:
+            headers = call(200, None, args, origin=front_origin, login=operator, keep_cookie=True)
+            assert "set-cookie: session=minted" in headers, headers
+            got = last()
+            assert got["method"] == method and got["path"] == path, got
+            assert got["headers"]["cookie"] == "session=stolen", got
+        ws = debord.succeed(
+            f"echo ping | {as_front} websocat -1 --ws-c-uri=ws://moot-swamp/ "
+            f"-H='Tailscale-User-Login: {operator}' -H='Origin: {front_origin}' "
+            f"- ws-c:unix:{sock}"
+        ).strip()
+        assert ws == "echo:ping", ws
+
+    with subtest("any other login, or none, does not reach the dashboard"):
+        before = len(recorded())
+        for login in [None, "viki@passkey"]:
+            call(403, None, f"'{front}/dashboard'", login=login)
+        assert len(recorded()) == before, recorded()[before:]
+
     with subtest("moot-swamp's ts-plug has a uid and group of its own, so moot-ha's ts-plug cannot reach its proxy"):
         assert debord.succeed("systemctl show -P User moot-lan-swamp").strip() == "moot-swamp"
         assert debord.succeed("systemctl show -P Group moot-swamp-proxy").strip() == "moot-swamp"
@@ -326,6 +357,7 @@ pkgs.testers.runNixOSTest {
         for want in [
             " serve --host 127.0.0.1 --port 3414 --auth-mode token --admins user:casey ",
             " --approve-requires-explicit-grant --tag-requires-explicit-grant --steps-require-explicit-grant --auto-resume --mcp ",
+            " --dashboard --trusted-hosts moot-swamp.example.ts.net --dashboard-idle-timeout 30d ",
             '--repo-dir "$repo"',
         ]:
             assert want in script, script
