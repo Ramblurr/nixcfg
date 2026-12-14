@@ -2504,6 +2504,19 @@
         "pi never titles a run from an empty prompt")
     (close! phone)))
 
+(deftest a-delegates-partial-tokens-leave-its-runs-total-partial
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (run-in-t3! state "run-p" "delegate it" "Done."
+                #(do (usage! state thread-id "run-p" "turn-p" {:inputTokens 100 :outputTokens 1})
+                     (usage! state "child-p" "cr-p" "turn-cp" {:inputTokens 20 :outputTokens 10 :usageStatus "partial"})
+                     (subagent! state "run-p" {:id "sub-p" :origin "app_owned" :childThreadId "child-p"
+                                               :title "Work" :status "completed"})))
+    (is (eventually #(= {:subagents 30 :partial true}
+                        (select-keys (:tokens (first (:runs (runs! phone {})))) [:subagents :partial]))))
+    (close! phone)))
+
 (deftest the-header-label-is-cut-to-120-characters
   (let [state (:state *env*)
         phone (connect!)]

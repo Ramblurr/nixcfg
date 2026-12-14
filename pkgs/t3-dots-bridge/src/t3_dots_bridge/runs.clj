@@ -136,9 +136,8 @@
   [store {:keys [id title summary status origin requested-at started-at ended-at message-id] :as run}]
   (let [{:keys [steps failed]} (store/step-counts store (:thread run) id)
         subagents (store/subagents-of store id)
-        sub-total (reduce + 0 (keep #(let [{:keys [in out total]} (subagent-tokens store %)]
-                                       (or total (when in (+ in out))))
-                                    subagents))]
+        sub-tokens (keep #(subagent-tokens store %) subagents)
+        sub-total (reduce + 0 (keep (fn [{:keys [in out total]}] (or total (when in (+ in out)))) sub-tokens))]
     {:id id
      :title (or title (:title (titles/fallback run)))
      :summary summary
@@ -151,7 +150,7 @@
      :subagents (count subagents)
      :tokens (some-> (tokens (store/usage-sum store [:run id]))
                      (cond-> (pos? sub-total) (assoc :subagents sub-total)
-                             (not-every? tokens-in? subagents) (assoc :partial true)))
+                             (or (not-every? tokens-in? subagents) (some :partial sub-tokens)) (assoc :partial true)))
      :message_id (let [event (some->> message-id (str "msg:") (store/kv store))]
                    (when (and event (not= "none" event)) event))}))
 
