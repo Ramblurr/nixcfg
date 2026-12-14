@@ -4,20 +4,26 @@
   have open.
 
   The activity records [[t3-dots-bridge.t3]] reads from T3 land in the store. A subagent's steps
-  are the turn items of its child thread: the bridge reads an ended child once, when a sheet first
-  shows it, and follows a running child while some app watches its run.
+  are the turn items of its child thread: the bridge follows a running child while some app watches
+  its run, reads an ended delegated task's child once for its token counts, and reads any child a
+  sheet shows that it has not read. A delegated task and its follow-ups share one child thread; each
+  has the steps and tokens of the child runs that work on it. Reads that wait for T3 run on the
+  reader, a thread of their own, or on the thread that answers a sheet, never on the thread that
+  takes T3's events.
 
   A context `ctx` holds `:store`, `:t3`, `:thread` (the main thread), `:titles` (the title worker),
-  `:titles-config`, `:title-dir`, `:watching` (an atom of app channel to watched run id),
-  `:children` (an atom of the child threads followed live),
-  `:broadcast!` (send a frame to every app), `:send!` (send a frame to one app), `:on-child-events`
-  (handle a followed child's events) and `:log`."
+  `:titles-config`, `:title-dir`, `:reader` (see [[reader]]), `:read-timeout-ms` (how long a sheet
+  waits for a child thread), `:watching` (an atom of app channel to watched run id), `:children` (an
+  atom of the child threads followed live), `:touched` (an atom of the runs imported since the last
+  [[flush-titles!]]), `:broadcast!` (send a frame to every app), `:send!` (send a frame to one app),
+  `:on-child-events` (handle a followed child's events) and `:log`."
   (:require [cheshire.core :as json]
             [clojure.string :as str]
             [t3-dots-bridge.store :as store]
             [t3-dots-bridge.t3 :as t3]
             [t3-dots-bridge.titles :as titles])
-  (:import [java.util Base64]))
+  (:import [java.util Base64]
+           [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
 (def runs-page-size 30)
 (def steps-page-size 40)
@@ -26,8 +32,12 @@
 (def max-result 4000)
 (def max-frame-bytes (* 64 1024))
 (def title-window-ms
-  "How far back the model titles runs: those that ended in the last 30 days."
+  "How far back the model titles runs, and the bridge reads history: runs of the last 30 days."
   (* 30 24 3600 1000))
+(def max-history-runs
+  "The most runs the bridge reads from T3's history of the main thread."
+  500)
+(def ^:private history-retry-ms 60000)
 
 (def ^:private ended-states #{"completed" "failed" "stopped"})
 
@@ -50,7 +60,37 @@
   (try (json/parse-string (String. (.decode (Base64/getUrlDecoder) (str s)) "UTF-8"))
        (catch Exception _ (throw (ex-info "bad cursor" {:code "bad_cursor"})))))
 
-;; Records in
+;; The reader
+
+(defn reader
+  "Start the reader: the thread that reads from T3 for the run list, one job at a time, so that no
+  read holds up T3's events or the phone. Stop it with [[stop-reader!]]."
+  [log]
+  (let [queue (LinkedBlockingQueue.)
+        pending (atom #{})
+        running (atom true)]
+    {:queue queue :pending pending :running running
+     :thread (future
+               (while @running
+                 (when-let [[k job] (.poll queue 250 TimeUnit/MILLISECONDS)]
+                   (swap! pending disj k)
+                   (try (job)
+                        (catch Exception e (log "Reading" (pr-str k) "from T3 failed:" (ex-message e)))))))}))
+
+(defn stop-reader!
+  "Stop the reader once its current job ends."
+  [{:keys [running thread]}]
+  (reset! running false)
+  (deref thread 5000 nil))
+
+(defn- later!
+  "Run `job` on the reader, unless a job under key `k` waits there already."
+  [{{:keys [queue pending]} :reader} k job]
+  (let [[old] (swap-vals! pending conj k)]
+    (when-not (contains? old k)
+      (.put ^LinkedBlockingQueue queue [k job]))))
+
+;; Token counts
 
 (defn- tokens
   "Return token counts `usage` as the app shows them, T3's way: new input, output, cache reads and the
@@ -62,13 +102,34 @@
        :cache_hit (when (pos? all-input) (double (/ (Math/round (* 1000.0 (/ cached all-input))) 1000)))
        :partial partial?})))
 
+(defn- delegated? [{:keys [origin child-thread]}]
+  (and (= "delegated" origin) (some? child-thread)))
+
+(defn- tokens-in?
+  "Whether the store has every token count of `subagent`: a delegated task's once the bridge read its
+  child thread after it ended. T3 counts a native subagent's tokens with its parent's, and a
+  workflow's in its record."
+  [{:keys [read?] :as subagent}]
+  (or (not (delegated? subagent)) (true? read?)))
+
+(defn- scope
+  "Return the scope, as [[store/steps-page]] takes it, of the steps and token counts of `subagent`:
+  for a delegated task, the runs of its child thread that work on it, else its whole child thread.
+  Nil when it has no child thread."
+  [store {:keys [id child-thread] :as subagent}]
+  (when child-thread
+    (if (delegated? subagent)
+      [:task child-thread id (= id (:id (first (store/subagents-in store child-thread))))]
+      [:thread child-thread])))
+
 (defn- subagent-tokens
-  "Return the token counts of `subagent`: its child thread's turns for a delegated task, its workflow's
-  total for a workflow, else nil, since T3 folds a native subagent's spend into its parent's turn."
-  [store {:keys [origin child-thread workflow-tokens]}]
+  "Return the token counts of `subagent`: its runs' for a delegated task, its workflow's total for a
+  workflow, else nil."
+  [store {:keys [workflow-tokens] :as subagent}]
   (cond
     workflow-tokens {:total workflow-tokens}
-    (and (= "delegated" origin) child-thread) (tokens (store/usage-sum store :thread child-thread))))
+    (delegated? subagent) (some-> (tokens (store/usage-sum store (scope store subagent)))
+                                  (cond-> (not (tokens-in? subagent)) (assoc :partial true)))))
 
 (defn summary
   "Return the summary the app shows of stored run `run`."
@@ -88,33 +149,30 @@
      :steps steps
      :failed_steps failed
      :subagents (count subagents)
-     :tokens (some-> (tokens (store/usage-sum store :run id))
-                     (cond-> (pos? sub-total) (assoc :subagents sub-total)))
+     :tokens (some-> (tokens (store/usage-sum store [:run id]))
+                     (cond-> (pos? sub-total) (assoc :subagents sub-total)
+                             (not-every? tokens-in? subagents) (assoc :partial true)))
      :message_id (let [event (some->> message-id (str "msg:") (store/kv store))]
                    (when (and event (not= "none" event)) event))}))
 
 (defn- run-update! [{:keys [store broadcast!]} run]
   (broadcast! {:type "run_update" :run (summary store run)}))
 
-(defn- title-run!
-  "Hand `run` to the title worker when it ended within [[title-window-ms]] and has no title yet."
-  [{:keys [titles]} {:keys [id ordinal status ended-at titled]} now]
-  (when (and titles (nil? titled) (ended-states status) ended-at (> ended-at (- now title-window-ms)))
-    (titles/title! titles id ordinal)))
+;; Records in
 
-(defn- import-run! [{:keys [store thread] :as ctx} {:keys [id] :as record} now]
+(defn- import-run! [{:keys [store thread touched] :as ctx} {:keys [id] :as record}]
   (let [old (store/run store id)
-        run (merge old (dissoc record :kind) {:thread thread})]
+        run (merge old (dissoc record :kind :task) {:thread thread})]
     (when (not= old run)
       (store/put-run! store run)
+      (swap! touched conj id)
       (when (not= (:status old) (:status run))
-        (run-update! ctx run)
-        (title-run! ctx run now)))))
+        (run-update! ctx run)))))
 
 (defn- import-text!
   "Keep the text of the user message that starts a run as its prompt, with who sent it, and the
   newest agent text as its answer."
-  [{:keys [store thread]} {:keys [run message-id role text at origin]}]
+  [{:keys [store thread touched]} {:keys [run message-id role text at origin]}]
   (let [old (store/run store run)
         new (if (= :user role)
               (if (or (nil? (:prompt-id old)) (= message-id (:prompt-id old)) (= message-id (:message-id old)))
@@ -124,7 +182,8 @@
                 (assoc old :answer text :answer-at at)
                 old))]
     (when (not= old new)
-      (store/put-run! store (merge {:id run :thread thread :ordinal 0 :status "queued"} new)))))
+      (store/put-run! store (merge {:id run :thread thread :ordinal 0 :status "queued"} new))
+      (swap! touched conj run))))
 
 (defn- group-header
   "Return the header of the group of `subagent`, the `n`th of its run: everything but its steps."
@@ -138,21 +197,25 @@
   (keep (fn [[ch run]] (when (= run run-id) ch)) @watching))
 
 (defn- push-steps!
-  "Send the apps that watch `run-id` the group `header` with `steps`."
+  "Send the apps that watch `run-id` the group whose header `(header)` returns, with `steps`."
   [{:keys [send!] :as ctx} run-id header steps]
-  (doseq [ch (watchers ctx run-id)]
-    (send! ch {:type "run_steps" :run run-id :group (:key header) :header header :steps steps})))
+  (when-let [chs (seq (watchers ctx run-id))]
+    (let [header (header)]
+      (doseq [ch chs]
+        (send! ch {:type "run_steps" :run run-id :group (:key header) :header header :steps steps})))))
 
 (defn- main-header [run]
   {:key "main" :label "MAIN" :title nil :model (:model run) :status (:status run)})
 
-(defn- subagent-of-thread
-  "Return the subagent whose child thread is `thread-id`, or nil."
-  [store thread-id]
-  (some->> (store/kv store (str "child:" thread-id)) (store/subagent store)))
-
 (defn- subagent-number [store {:keys [id run]}]
   (inc (.indexOf ^java.util.List (mapv :id (store/subagents-of store run)) id)))
+
+(defn- subagent-of-step
+  "Return the subagent a step of child run `run` in child thread `thread` belongs to: the delegated
+  task the run works on, else the thread's original task or native subagent."
+  [store thread run]
+  (or (some->> (not-empty run) (store/child-run-task store) (store/subagent store))
+      (first (store/subagents-in store thread))))
 
 (defn- clean-step [step]
   (-> step (dissoc ::store/key) (update :title cut 120) (update :detail cut max-detail)))
@@ -160,34 +223,38 @@
 (defn- import-step!
   "Store `step` of thread `thread`: in the main thread a step of its run, in a child thread a step of
   its subagent, whose thread may have no runs."
-  [{:keys [store] :as ctx} thread {:keys [run ordinal step]} main-thread]
-  (let [step (clean-step step)]
+  [{:keys [store] :as ctx} thread {:keys [run ordinal updated step]} main-thread]
+  (let [step (clean-step step)
+        at (or (:at step) 0)]
     (if (= thread main-thread)
-      (when (and run (store/put-step! store thread run (or (:at step) 0) ordinal step))
-        (when-let [r (store/run store run)]
-          (push-steps! ctx run (main-header r) [step])))
-      (when (store/put-step! store thread (or run "") (or (:at step) 0) ordinal step)
-        (when-let [sa (subagent-of-thread store thread)]
-          (push-steps! ctx (:run sa) (group-header store sa (subagent-number store sa)) [step]))))))
+      (when (and run (store/put-step! store thread run at ordinal updated step))
+        (push-steps! ctx run #(main-header (store/run store run)) [step]))
+      (when (store/put-step! store thread (or run "") at ordinal updated step)
+        (when-let [sa (subagent-of-step store thread run)]
+          (push-steps! ctx (:run sa) #(group-header store sa (subagent-number store sa)) [step]))))))
 
-(declare sync-follows!)
+(declare sync-follows! read-later!)
 
-(defn- import-subagent! [{:keys [store] :as ctx} {:keys [id child-thread] :as record}]
+(defn- import-subagent!
+  "Store subagent `record`, unless the store has it from a later update."
+  [{:keys [store] :as ctx} {:keys [id] :as record}]
   (let [old (store/subagent store id)
         new (assoc (dissoc record :kind) :read? (boolean (and (:read? old) (= (:status old) (:status record)))))]
-    (when (not= old new)
+    (when (and (not= old new) (<= (or (:updated old) 0) (:updated new)))
       (store/put-subagent! store new)
-      (when child-thread (store/kv-put! store (str "child:" child-thread) id))
-      (push-steps! ctx (:run new) (group-header store new (subagent-number store new)) [])
+      (push-steps! ctx (:run new) #(group-header store new (subagent-number store new)) [])
+      (when (and (ended-states (:status new)) (not (tokens-in? new)))
+        (store/after-commit! store #(read-later! ctx id)))
       (sync-follows! ctx))))
 
 (defn import!
   "Store activity record `record` of thread `from`, and tell the apps what changed. Only the main
-  thread's runs are kept; a child thread gives steps and token counts."
-  [{:keys [store thread] :as ctx} from {:keys [kind] :as record} now]
+  thread's runs are kept; a child thread gives the task each of its runs works on, steps and token
+  counts. Call [[flush-titles!]] after a batch."
+  [{:keys [store thread] :as ctx} from {:keys [kind] :as record}]
   (let [main? (= from thread)]
     (case kind
-      :run (when main? (import-run! ctx record now))
+      :run (if main? (import-run! ctx record) (store/put-child-run! store from (:id record) (:task record)))
       :run-text (when main? (import-text! ctx record))
       :step (import-step! ctx from record thread)
       :subagent (when main? (import-subagent! ctx record))
@@ -220,57 +287,148 @@
   (if run-id (swap! watching assoc ch run-id) (swap! watching dissoc ch))
   (sync-follows! ctx))
 
+;; Reading child threads
+
+(defn- read-child!
+  "Read the child thread of subagent `subagent` from T3 within `timeout-ms` and store its records.
+  Once the read covers the subagent's end, mark it read. Return nil, or why the read failed."
+  [{:keys [store t3 log] :as ctx} {:keys [id child-thread status]} timeout-ms]
+  (try
+    (let [records (t3/thread-records t3 child-thread timeout-ms)]
+      (store/transaction store
+                         #(do (doseq [r records] (import! ctx child-thread r))
+                              (let [stored (store/subagent store id)]
+                                (when (and (ended-states status) (= status (:status stored)))
+                                  (store/put-subagent! store (assoc stored :read? true))))))
+      nil)
+    (catch Exception e
+      (log "Reading" child-thread "failed:" (ex-message e))
+      (cut (str "T3 did not send this subagent's steps: " (ex-message e)) max-detail))))
+
+(defn- read-later!
+  "Read on the reader the child thread of ended delegated task `id` for its token counts, and tell
+  the apps its run's new totals."
+  [{:keys [store] :as ctx} id]
+  (later! ctx [:task id]
+          #(let [sa (store/subagent store id)]
+             (when (and sa (ended-states (:status sa)) (not (tokens-in? sa))
+                        (nil? (read-child! ctx sa t3/request-timeout-ms)))
+               (some->> (store/run store (:run sa)) (run-update! ctx))))))
+
+(defn- read-children!
+  "Read in parallel each child thread of `subagents` not read yet, each within the sheet's wait.
+  Return a map of subagent id to why its read failed."
+  [{:keys [read-timeout-ms] :as ctx} subagents]
+  (let [reads (doall (for [{:keys [id child-thread read?] :as sa} subagents
+                           :when (and child-thread (not read?))]
+                       [id (future (read-child! ctx sa read-timeout-ms))]))]
+    (into {} (keep (fn [[id error]] (some->> @error (vector id)))) reads)))
+
 ;; Titles
+
+(defn- titleable?
+  "Whether the model may title run `run` at `now`: it ended within [[title-window-ms]] and its message
+  is in, and, when it completed, the agent's answer too."
+  [{:keys [status ended-at prompt answer]} now]
+  (boolean (and (ended-states status) ended-at (> ended-at (- now title-window-ms))
+                (not (str/blank? prompt))
+                (or (not (str/blank? answer)) (not= "completed" status)))))
+
+(defn flush-titles!
+  "Hand the title worker the runs imported since the last call that have no title and are ready
+  for one, see [[titleable?]]. Call after each batch of records, so the model reads a run whole."
+  [{:keys [store titles touched]} now]
+  (let [[ids] (reset-vals! touched #{})]
+    (when titles
+      (doseq [id ids
+              :let [{:keys [ordinal titled] :as run} (store/run store id)]
+              :when (and run (nil? titled) (titleable? run now))]
+        (titles/title! titles id ordinal)))))
 
 (defn title-job
   "Return the title worker's job: title the run it is handed with the model, or, when that fails,
-  with [[titles/fallback]], and tell the apps."
+  with [[titles/fallback]], and tell the apps. A model answer without a summary keeps the model's
+  title with the fallback's summary, and the model is asked again on the next start."
   [{:keys [store titles-config title-dir log] :as ctx}]
   (fn [id]
     (when-let [run (store/run store id)]
-      (when (not= "model" (:titled run))
-        (let [[steps] (store/steps-page store :run id nil steps-page-size)
+      (when (and (not= "model" (:titled run)) (titleable? run (System/currentTimeMillis)))
+        (let [[steps] (store/steps-page store [:run id] nil steps-page-size)
+              fallback (titles/fallback run)
               {:keys [title summary titled]}
-              (try (assoc (titles/generate titles-config title-dir run (map :title steps)) :titled "model")
+              (try (let [{:keys [title summary]} (titles/generate titles-config title-dir run (map :title steps))]
+                     (if summary
+                       {:title title :summary summary :titled "model"}
+                       {:title title :summary (:summary fallback) :titled "fallback"}))
                    (catch Exception e
                      (log "The model gave run" id "no title:" (ex-message e))
-                     (assoc (titles/fallback run) :titled "fallback")))
+                     (assoc fallback :titled "fallback")))
               ;; The record may have changed while the model wrote.
               new (assoc (store/run store id) :title title :summary summary :titled titled)]
           (store/put-run! store new)
           (run-update! ctx new))))))
 
-(defn title-backlog!
-  "Hand the title worker every run of the main thread that ended within [[title-window-ms]] and has
-  no title from the model, such as one whose call failed before the last start."
-  [{:keys [store thread titles]} now]
-  (doseq [{:keys [id ordinal]} (store/untitled-runs store thread (- now title-window-ms))]
-    (titles/title! titles id ordinal)))
+;; History
 
-;; Reading the children a sheet shows
+(defn- read-history!
+  "Read the main thread from T3 and store the runs of the last [[title-window-ms]], at most
+  [[max-history-runs]], newest first, each in one transaction. T3's history pages hold turn items
+  only, so the bridge reads its whole snapshot, the thread's runs and token counts with them. A run
+  the store has keeps its record, which the live events keep current; its texts, steps, subagents
+  and token counts are filled in, since T3's window can carry a run without them. The apps are not
+  told: they read the runs when they show them."
+  [{:keys [store t3 thread] :as ctx} now]
+  (let [records (t3/thread-records t3 thread t3/request-timeout-ms)
+        by-run (group-by :run (remove #(= :run (:kind %)) records))
+        quiet (assoc ctx :broadcast! (fn [_]))]
+    (doseq [{:keys [id] :as run} (->> records
+                                      (filter #(and (= :run (:kind %))
+                                                    (> (or (:ended-at %) (:requested-at %) 0) (- now title-window-ms))))
+                                      (sort-by :ordinal >)
+                                      (take max-history-runs))]
+      (store/transaction store
+                         #(doseq [record (cond->> (by-run id) (nil? (store/run store id)) (cons run))]
+                            (import! quiet thread record))))))
 
-(defn- read-children!
-  "Read once each child thread of `subagents` not read yet, in parallel, and store its records."
-  [{:keys [store t3 log] :as ctx} subagents now]
-  (let [reads (doall (for [{:keys [child-thread read?] :as sa} subagents
-                           :when (and child-thread (not read?))]
-                       [sa (future (try (t3/thread-records t3 child-thread)
-                                        (catch Exception e (log "Reading" child-thread "failed:" (ex-message e)) nil)))]))]
-    (doseq [[sa records] reads]
-      (when-let [records (deref records 20000 nil)]
-        (store/transaction store
-                           #(do (doseq [r records] (import! ctx (:child-thread sa) r now))
-                                (when (ended-states (:status sa))
-                                  (store/put-subagent! store (assoc (store/subagent store (:id sa)) :read? true)))))))))
+(defn- history-later!
+  "Read the main thread's history on the reader once, see [[read-history!]], then title its runs and
+  count its delegated tasks. A failed read is tried again after a minute."
+  [{:keys [store thread reader log] :as ctx}]
+  (let [k (str "history:" thread)]
+    (when-not (store/kv store k)
+      (later! ctx [:history]
+              #(let [now (System/currentTimeMillis)]
+                 (try
+                   (read-history! ctx now)
+                   (store/kv-put! store k true)
+                   (flush-titles! ctx now)
+                   (doseq [{:keys [id]} (store/unread-delegates store (- now title-window-ms))]
+                     (read-later! ctx id))
+                   (catch Exception e
+                     (log "Reading the history of" thread "failed:" (ex-message e) "; trying again in a minute")
+                     (future (Thread/sleep history-retry-ms)
+                             (when @(:running reader) (history-later! ctx))))))))))
+
+(defn catch-up!
+  "On start: hand the title worker every run of the main thread that ended within
+  [[title-window-ms]], is ready for a title and has none from the model, such as one whose call
+  failed; read the delegated tasks that ended unread; and read the thread's history once."
+  [{:keys [store thread titles] :as ctx} now]
+  (doseq [{:keys [id ordinal] :as run} (store/untitled-runs store thread (- now title-window-ms))
+          :when (titleable? run now)]
+    (titles/title! titles id ordinal))
+  (doseq [{:keys [id]} (store/unread-delegates store (- now title-window-ms))]
+    (read-later! ctx id))
+  (history-later! ctx))
 
 ;; Pages
 
 (defn- fit
-  "Return the first of the frames `(make n)` makes for each `n` of `ns` that fits in
+  "Return the first of the frames `(make x)` makes for each `x` of `xs` that fits in
   [[max-frame-bytes]], else the last."
-  [make ns]
-  (or (some #(let [frame (make %)] (when (<= (frame-bytes frame) max-frame-bytes) frame)) ns)
-      (make (last ns))))
+  [make xs]
+  (or (some #(let [frame (make %)] (when (<= (frame-bytes frame) max-frame-bytes) frame)) xs)
+      (make (last xs))))
 
 (defn runs-page
   "Return the `runs` reply: up to `limit` runs of the main thread before cursor `before`, newest first."
@@ -285,44 +443,56 @@
          (range limit 0 -1))))
 
 (defn- group
-  "Return the group with `header` of the steps whose `column` is `value`: the newest `n` before
-  cursor `before`, oldest first, and the cursor of the earlier ones, or nil."
-  [store header column value before n]
-  (let [[steps more?] (store/steps-page store column value before n)]
-    (assoc header
-           :steps (mapv clean-step steps)
-           :earlier (when (and more? (seq steps)) (encode-cursor (::store/key (first steps)))))))
+  "Return the group with `header` of the steps of `scope`: the newest `n` before cursor `before`,
+  oldest first, and the cursor of the earlier ones, or nil. No steps without a scope."
+  [store header scope before n]
+  (if-not scope
+    (assoc header :steps [] :earlier nil)
+    (let [[steps more?] (store/steps-page store scope before n)]
+      (assoc header
+             :steps (mapv clean-step steps)
+             :earlier (when (and more? (seq steps)) (encode-cursor (::store/key (first steps))))))))
 
 (defn- groups
-  "Return the headers of run `run`'s groups, each with how to read its steps: `[header column value]`."
-  [store run subagents]
-  (into [[(main-header run) :run (:id run)]]
-        (map-indexed (fn [i sa] [(group-header store sa (inc i)) :thread (:child-thread sa)]))
+  "Return the headers of run `run`'s groups, each with the scope of its steps: `[header scope]`. A
+  subagent whose child thread could not be read has the reason in `errors`, by subagent id."
+  [store run subagents errors]
+  (into [[(main-header run) [:run (:id run)]]]
+        (map-indexed (fn [i {:keys [id] :as sa}]
+                       [(cond-> (group-header store sa (inc i)) (errors id) (assoc :error (errors id)))
+                        (scope store sa)]))
         subagents))
+
+(defn- halves
+  "Return `n`, its half, its quarter and so on down to 1, then 0."
+  [n]
+  (concat (take-while pos? (iterate #(quot % 2) n)) [0]))
 
 (defn run-reply
   "Return the `run` reply for run `run-id`: its summary, its result and its groups, MAIN and the
-  first [[max-subagent-groups]] subagents, each with its newest steps. With `group-key`, only that
-  group, before cursor `before`. Read the child threads the reply shows that were not read yet. Nil
-  for a run the bridge does not have."
-  [{:keys [store] :as ctx} run-id group-key before now]
-  (when-let [run (store/run store run-id)]
-    (let [subagents (store/subagents-of store run-id)
-          shown (if group-key (filter #(= group-key (:id %)) subagents) (take max-subagent-groups subagents))
-          _ (read-children! ctx shown now)
-          all (groups store run (store/subagents-of store run-id))
-          before (some-> before decode-cursor)
+  first [[max-subagent-groups]] subagents, each with its newest steps, then the headers of the
+  other subagents as fit. With `group-key`, only that group, before cursor `before`. Read the child
+  threads the reply shows that were not read yet, each within the sheet's wait. Nil for a run the
+  bridge does not have."
+  [{:keys [store] :as ctx} run-id group-key before]
+  (when (store/run store run-id)
+    (let [before (some-> before decode-cursor)
+          subagents (store/subagents-of store run-id)
+          errors (read-children! ctx (if group-key
+                                       (filter #(= group-key (:id %)) subagents)
+                                       (take max-subagent-groups subagents)))
+          run (store/run store run-id)
+          all (groups store run (store/subagents-of store run-id) errors)
           picked (if group-key
                    (filter #(= group-key (:key (first %))) all)
                    (take (inc max-subagent-groups) all))
+          more (when-not group-key (mapv first (drop (count picked) all)))
           base (cond-> {:type "run" :run (summary store run) :result (cut (:answer run) max-result)}
-                 group-key (assoc :group group-key)
-                 (and (nil? group-key) (> (count all) (count picked)))
-                 (assoc :more_groups (mapv first (drop (count picked) all))))]
-      (fit (fn [n]
-             (assoc base :groups (mapv (fn [[header column value]]
-                                         (if value
-                                           (group store header column value before n)
-                                           (assoc header :steps [] :earlier nil)))
-                                       picked)))
-           [steps-page-size 30 20 10 5 2 1]))))
+                 group-key (assoc :group group-key))
+          with-steps (memoize (fn [n] (mapv (fn [[header scope]] (group store header scope before n)) picked)))]
+      (fit (fn [[n k]]
+             (cond-> (assoc base :groups (with-steps n))
+               (seq more) (assoc :more_groups (subvec more 0 k))
+               (< k (count more)) (assoc :more_groups_omitted (- (count more) k))))
+           (concat (for [n [steps-page-size 30 20 10 5 2 1]] [n (count more)])
+                   (for [k (rest (halves (count more)))] [1 k]))))))

@@ -50,7 +50,8 @@
          :tokens-seen #{} :interrupted-streams []
          :subscriptions [] :down? false :refuse-protocol? false :withhold-answer-replies? false
          :interrupt-answer-replies 0 :withhold-stop-replies? false :withhold-dispatch-replies 0
-         :hold-dispatch-replies? false :held-replies []}))
+         :hold-dispatch-replies? false :held-replies []
+         :hold-reads-of #{} :held-reads {} :refuse-reads-of #{} :projection-window nil}))
 
 (def ^:private fake-lock (Object.))
 
@@ -377,6 +378,28 @@
     (swap! state update :receipts conj commandId))
   {:sequence (:sequence @state)})
 
+(defn- windowed
+  "Return projection `p` with the records of only its newest `n` runs, as T3's bounded window
+  (`getThreadProjection`, ws.ts:2419), or `p` when `n` is nil. Like T3's, the window keeps older
+  runs it presents, here all of them, without their messages, items or token counts."
+  [p n]
+  (if-not n
+    p
+    (let [kept (set (map :id (take-last n (sort-by :ordinal (:runs p)))))
+          kept-attempts (set (keep #(when (kept (:runId %)) (:id %)) (:attempts p)))]
+      (-> p
+          (update :messages (partial filterv (comp kept :runId)))
+          (update :turnItems (partial filterv (comp kept :runId)))
+          (update :subagents (partial filterv (comp kept :runId)))
+          (update :attempts (partial filterv (comp kept :runId)))
+          (update :providerTurns (partial filterv (comp kept-attempts :runAttemptId)))))))
+
+(defn- release-reads!
+  "Send the snapshots of the reads the fake held, as T3 does when it answers late."
+  [state]
+  (let [[{:keys [held-reads]}] (swap-vals! state assoc :held-reads {})]
+    (run! (fn [[_ {:keys [send!]}]] (send!)) held-reads)))
+
 (defn- rpc-request [state ch {:keys [id tag payload]}]
   (let [exit (fn [value] {:_tag "Exit" :requestId id :exit {:_tag "Success" :value value}})]
     (try
@@ -386,19 +409,30 @@
           (swap! state update :subscriptions conj payload)
           (let [thread (:threadId payload)
                 events (of-thread thread (:events @state))
-                after (:afterSequence payload)]
-            ;; Like T3, end the first chunk with the marker the client asked for. T3 also answers a
-            ;; resume with a snapshot when the client missed too much, which `:snapshot-on-resume?` forces.
-            (frame! ch {:_tag "Chunk" :requestId id
-                        :values (cond-> (if (and after (not (:snapshot-on-resume? @state)))
-                                          (filterv #(> (:sequence %) after) events)
-                                          [{:kind "snapshot" :snapshotSequence (:sequence @state)
-                                            :projection (projection thread events)}])
-                                  (:requestCompletionMarker payload) (conj {:kind "synchronized"}))})
-            (swap! state assoc-in [:channels ch id] thread)))
+                after (:afterSequence payload)
+                ;; Like T3, end the first chunk with the marker the client asked for. T3 also answers a
+                ;; resume with a snapshot when the client missed too much, which `:snapshot-on-resume?` forces.
+                chunk {:_tag "Chunk" :requestId id
+                       :values (cond-> (if (and after (not (:snapshot-on-resume? @state)))
+                                         (filterv #(> (:sequence %) after) events)
+                                         [{:kind "snapshot" :snapshotSequence (:sequence @state)
+                                           :projection (projection thread events)}])
+                                 (:requestCompletionMarker payload) (conj {:kind "synchronized"}))}]
+            (cond
+              ((:refuse-reads-of @state) thread)
+              (throw (ex-info (str "Thread " thread " could not be read.") {}))
+
+              ;; A slow T3: a snapshot as of now, sent when the test releases it.
+              (and (nil? after) ((:hold-reads-of @state) thread))
+              (swap! state #(-> % (update :hold-reads-of disj thread)
+                                (assoc-in [:held-reads id] {:thread thread :send! (fn [] (frame! ch chunk))})))
+
+              :else
+              (do (frame! ch chunk)
+                  (swap! state assoc-in [:channels ch id] thread)))))
 
         "orchestration.getThreadProjection"
-        (frame! ch (exit (projection (:threadId payload) (:events @state))))
+        (frame! ch (exit (windowed (projection (:threadId payload) (:events @state)) (:projection-window @state))))
 
         "orchestration.dispatchCommand"
         (let [value (dispatch-command state payload)]
@@ -461,7 +495,8 @@
                                               (case (:_tag message)
                                                 "Request" (rpc-request state ch message)
                                                 ;; Like Effect RPC, end the stream and say so.
-                                                "Interrupt" (let [thread (get-in @state [:channels ch (:requestId message)])]
+                                                "Interrupt" (let [thread (or (get-in @state [:channels ch (:requestId message)])
+                                                                             (get-in @state [:held-reads (:requestId message) :thread]))]
                                                               (swap! state #(-> % (update-in [:channels ch] dissoc (:requestId message))
                                                                                 (update :interrupted-streams conj thread)))
                                                               (frame! ch {:_tag "Exit" :requestId (:requestId message)
@@ -484,6 +519,7 @@
                     "printf '%s' \"$prompt\" > \"$call.prompt\"\n"
                     "case \"$prompt\" in *please-fail*) echo 'model down' >&2; exit 3;; esac\n"
                     "first=$(printf '%s\\n' \"$prompt\" | sed -n 2p)\n"
+                    "case \"$prompt\" in *one-line*) printf 'Title: %s\\n' \"$first\"; exit 0;; esac\n"
                     "printf 'Title: %s\\nThe agent handled %s.\\n' \"$first\" \"$first\"\n"))
     (fs/set-posix-file-permissions path "rwxr-xr-x")
     path))
@@ -510,7 +546,7 @@
    :state-dir (str (fs/path dir "state"))
    :agent-name "T3 test"
    :agent-mcp {:port 0}
-   :t3 {:url (str "http://127.0.0.1:" t3-port) :bin cli}
+   :t3 {:url (str "http://127.0.0.1:" t3-port) :bin cli :read-timeout-seconds 3}
    :titles {:command pi :timeout-seconds 10}
    :chats {"owner" {:thread-id thread-id}}})
 
@@ -2169,7 +2205,8 @@
     (testing "an ended child is read once"
       (sheet! phone {:run "run-s"})
       (is (= 1 (count (filter #(= "child-d" (:threadId %)) (:subscriptions (t3-state))))))
-      (is (eventually #(= #{"child-d" "child-n"} (set (:interrupted-streams (t3-state)))))))
+      (is (eventually #(= #{"child-d" "child-n"} (disj (set (:interrupted-streams (t3-state))) thread-id)))
+          "each read is a one-time snapshot; the main thread was read once for its history"))
     (close! phone)))
 
 (deftest earlier-steps-come-a-page-at-a-time
@@ -2274,6 +2311,254 @@
     (send-frame! phone {:type "run_get" :client_id "r1"})
     (is (= {:type "error" :code "bad_run" :client_id "r1"} (await-frame phone (typed "error"))))
     (close! phone)))
+
+;; Review round 1 of the Activity tab: delegate follow-ups, history before T3's window, late
+;; snapshots, failed and slow child reads, run totals, titles and frame budgets.
+
+(defn- child-run!
+  "Report run `run-id` of child thread `child` in `status`: a follow-up of delegated task `task`, or
+  the thread's original task when nil, as T3 marks them (Orchestrator.ts:11106)."
+  [state child run-id task status]
+  (emit-in! state child "run.updated"
+            (cond-> {:id run-id :threadId child :ordinal 1 :status status :userMessageId (str "msg-" run-id)
+                     :modelSelection {:instanceId "claudeAgent" :model "claude-sonnet-5-5"}
+                     :requestedAt (clock state) :startedAt (clock state)
+                     :completedAt (when (= "completed" status) (clock state))}
+              task (assoc :delegatedTaskId task))))
+
+(defn- group-totals
+  "Map each subagent group of sheet `groups` to its step titles and its new input plus output."
+  [groups]
+  (into {} (for [{:keys [key steps tokens]} groups :when (not= "main" key)]
+             [key {:steps (mapv :title steps) :tokens (some-> tokens ((juxt :in :out)) (->> (apply +)))}])))
+
+(deftest a-delegate-follow-up-has-its-own-steps-and-tokens
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (run-in-t3! state "run-f" "review twice" "Reviewed."
+                #(do (usage! state thread-id "run-f" "turn-f" {:inputTokens 100 :outputTokens 1})
+                     (subagent! state "run-f" {:id "sub-a" :origin "app_owned" :childThreadId "child-r"
+                                               :title "Review" :status "completed"})
+                     (child-run! state "child-r" "cr-1" nil "completed")
+                     (item! state "child-r" "cr-1" {:id "r1" :type "command_execution" :title "Ran the review" :input "a"})
+                     (usage! state "child-r" "cr-1" "turn-r1" {:inputTokens 6 :outputTokens 4})
+                     (subagent! state "run-f" {:id "sub-b" :origin "app_owned" :childThreadId "child-r"
+                                               :title "Review" :status "completed"})
+                     (child-run! state "child-r" "cr-2" "sub-b" "completed")
+                     (item! state "child-r" "cr-2" {:id "r2" :type "command_execution" :title "Ran the follow-up" :input "b"})
+                     (usage! state "child-r" "cr-2" "turn-r2" {:inputTokens 20 :outputTokens 10})))
+    (await-frame phone (titled "run-f"))
+    (let [{:keys [run groups]} (sheet! phone {:run "run-f"})]
+      (is (= {"sub-a" {:steps ["Ran the review"] :tokens 10} "sub-b" {:steps ["Ran the follow-up"] :tokens 30}}
+             (group-totals groups)))
+      (is (= 40 (get-in run [:tokens :subagents]))))
+    (testing "a running follow-up's live steps reach its own group"
+      (subagent! state "run-f" {:id "sub-c" :origin "app_owned" :childThreadId "child-r" :title "Review"})
+      (child-run! state "child-r" "cr-3" "sub-c" "running")
+      (send-frame! phone {:type "run_watch" :run "run-f"})
+      (is (eventually #(some (comp #{"child-r"} :threadId) (:subscriptions (t3-state)))))
+      (Thread/sleep 300)
+      (item! state "child-r" "cr-3" {:id "r3" :type "command_execution" :title "Ran the third" :input "c" :status "running"})
+      (is (= "sub-c" (:group (await-frame phone #(and (= "run_steps" (:type %)) (= "r3" (get-in % [:steps 0 :id]))))))))
+    (close! phone)))
+
+(defn- drop-activity-tables!
+  "Drop every table but those the bridge kept before it served the Activity tab, as an existing
+  bridge's state looks when this version first starts on it."
+  []
+  (let [db (sqlite/open (str (fs/path (:dir *env*) "state" "bridge.sqlite")) {})]
+    (try
+      (doseq [{:keys [name]} (sqlite/query db "SELECT name FROM sqlite_master WHERE type = 'table'")
+              :when (not (#{"events" "kv" "outbox" "uploads" "sqlite_sequence"} name))]
+        (sqlite/execute! db (str "DROP TABLE " name)))
+      (sqlite/execute! db "DELETE FROM kv WHERE k NOT LIKE 'cursor:%'")
+      (finally (sqlite/close! db)))))
+
+(deftest an-existing-bridge-reads-the-runs-before-t3s-window
+  (let [state (:state *env*)
+        phone (connect!)
+        old (str (java.time.Instant/ofEpochMilli (- (System/currentTimeMillis) (* 40 day-ms))))]
+    (hello! phone 0)
+    (run-event! state "run.created" "run-old" "msg-old" "completed" {:requestedAt old :startedAt old :completedAt old})
+    (doseq [i (range 1 6)]
+      (run-in-t3! state (str "run-" i) (str "task " i) "Done." #(item! state (str "run-" i) {:id (str "h" i) :type "web_search" :patterns ["x"]})))
+    (await-frame phone (titled "run-5"))
+    (close! phone)
+    (restart-bridge! #(do (drop-activity-tables!) (swap! state assoc :projection-window 2)))
+    (let [phone (connect!)]
+      (is (eventually #(= (conj (mapv (partial str "task ") (range 5 0 -1)) nil) (mapv :title (:runs (runs! phone {})))))
+          "the runs of the last 30 days, with their text, those before T3's window too; the older
+          run only as T3's window has it")
+      (is (= [{:kind "web" :status "completed" :title "Searched the web" :detail "x"}]
+             (mapv step-view (:steps (first (:groups (sheet! phone {:run "run-1"})))))))
+      (close! phone))))
+
+(deftest a-late-history-read-never-undoes-a-newer-subagent
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (user-types-in-t3! state "fan out" "msg-r" "run-r")
+    (run-event! state "run.created" "run-r" "msg-r" "starting")
+    (run-event! state "run.updated" "run-r" "msg-r" "running")
+    (subagent! state "run-r" {:id "sub-r" :title "Look around"})
+    (await-frame phone (run-update "run-r" #(= "running" (:status %))))
+    (close! phone)
+    (restart-bridge! #(do (drop-activity-tables!) (swap! state update :hold-reads-of conj thread-id)))
+    (is (eventually #(seq (:held-reads (t3-state)))) "T3 has the history read, as of a running subagent")
+    (let [phone (connect!)
+          sub-status #(get-in (vec (:groups (sheet! phone {:run "run-r"}))) [1 :status])]
+      (subagent! state "run-r" {:id "sub-r" :title "Look around" :status "completed" :completedAt (clock state)})
+      (is (eventually #(= "completed" (sub-status))))
+      (release-reads! state)
+      (Thread/sleep 1000)
+      (is (= "completed" (sub-status)))
+      (close! phone))))
+
+(deftest a-late-child-snapshot-never-undoes-a-newer-step
+  (let [state (:state *env*)
+        phone (connect!)
+        started (clock state)
+        step {:id "l1" :type "command_execution" :title "Ran nix build" :input "nix build" :startedAt started}]
+    (hello! phone 0)
+    (user-types-in-t3! state "build it" "msg-l" "run-l")
+    (run-event! state "run.created" "run-l" "msg-l" "starting")
+    (run-event! state "run.updated" "run-l" "msg-l" "running")
+    (subagent! state "run-l" {:id "sub-l" :origin "app_owned" :childThreadId "child-l" :title "Build"})
+    (child-run! state "child-l" "cr-l" nil "running")
+    (item! state "child-l" "cr-l" (assoc step :status "running" :completedAt nil))
+    (await-frame phone (run-update "run-l" #(= "running" (:status %))))
+    (send-frame! phone {:type "run_watch" :run "run-l"})
+    (is (eventually #(some (comp #{"child-l"} :threadId) (:subscriptions (t3-state)))))
+    (Thread/sleep 300)
+    (swap! state update :hold-reads-of conj "child-l")
+    (send-frame! phone {:type "run_get" :run "run-l"})
+    (is (eventually #(seq (:held-reads (t3-state)))) "T3 has the sheet's read, as of a running step")
+    (item! state "child-l" "cr-l" (assoc step :status "completed"))
+    (await-frame phone #(and (= "sub-l" (:group %)) (= "completed" (get-in % [:steps 0 :status]))))
+    (agent-says! state "Built." "run-l")
+    (run-event! state "run.updated" "run-l" "msg-l" "completed")
+    (await-frame phone (run-update "run-l" #(= "completed" (:status %))))
+    (release-reads! state)
+    (let [{:keys [run groups]} (await-frame phone (typed "run"))]
+      (is (= {:run "completed" :step "completed"}
+             {:run (:status run) :step (get-in (vec groups) [1 :steps 0 :status])})))
+    (is (= "completed" (get-in (vec (:groups (sheet! phone {:run "run-l"}))) [1 :steps 0 :status])))
+    (close! phone)))
+
+(deftest a-subagent-t3-cannot-read-says-so
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (swap! state update :refuse-reads-of conj "child-x")
+    (run-in-t3! state "run-x" "delegate it" "Delegated."
+                #(do (usage! state thread-id "run-x" "turn-x" {:inputTokens 100 :outputTokens 1})
+                     (subagent! state "run-x" {:id "sub-x" :origin "app_owned" :childThreadId "child-x"
+                                               :title "Work" :status "completed"})
+                     (item! state "child-x" "cr-x" {:id "x1" :type "command_execution" :input "true"})))
+    (await-frame phone (titled "run-x"))
+    (let [{:keys [run groups]} (sheet! phone {:run "run-x"})
+          group (second groups)]
+      (is (= {:key "sub-x" :steps []} (select-keys group [:key :steps])))
+      (is (string? (:error group)) "not an empty, complete group")
+      (is (true? (get-in run [:tokens :partial])) "the delegate's tokens are missing from the total"))
+    (testing "a slow read ends with the sheet's wait, and T3 is told to stop it"
+      (swap! state assoc :refuse-reads-of #{})
+      (subagent! state "run-x" {:id "sub-y" :origin "app_owned" :childThreadId "child-y" :title "Slow"})
+      (is (eventually #(= 2 (:subagents (first (:runs (runs! phone {})))))))
+      (swap! state update :hold-reads-of conj "child-y")
+      (let [{:keys [groups]} (sheet! phone {:run "run-x"})]
+        (is (= [["sub-x" false] ["sub-y" true]] (mapv (juxt :key (comp string? :error)) (rest groups)))
+            "the refused read is tried again, and the slow one reported"))
+      (is (eventually #(some #{"child-y"} (:interrupted-streams (t3-state))))))
+    (close! phone)))
+
+(deftest run-totals-count-every-delegate-without-opening-a-sheet
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (run-in-t3! state "run-n" "fan out" "Done."
+                #(do (usage! state thread-id "run-n" "turn-n" {:inputTokens 100 :outputTokens 1})
+                     (doseq [n (range 9)
+                             :let [child (str "child-" n)]]
+                       (subagent! state "run-n" {:id (str "sub-" n) :origin "app_owned" :childThreadId child
+                                                 :title (str "agent " n) :status "completed"})
+                       (usage! state child (str "cr-" n) (str "turn-c" n) {:inputTokens 6 :outputTokens 4}))))
+    (is (eventually #(= {:subagents 90 :partial false}
+                        (select-keys (:tokens (first (:runs (runs! phone {})))) [:subagents :partial]))))
+    (close! phone)))
+
+(deftest a-run-is-titled-only-once-its-text-is-in
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (run-event! state "run.created" "run-t" "msg-t" "starting")
+    (run-event! state "run.updated" "run-t" "msg-t" "completed")
+    (Thread/sleep 1000)
+    (user-types-in-t3! state "deploy dewey" "msg-t" "run-t")
+    (agent-says! state "Deployed." "run-t")
+    (is (= {:title "deploy dewey" :summary "The agent handled deploy dewey."}
+           (select-keys (:run (await-frame phone (titled "run-t"))) [:title :summary])))
+    (is (every? #(str/includes? (slurp (str %)) "deploy dewey")
+                (fs/glob (fs/path (:dir *env*) "pi-calls") "*.prompt"))
+        "pi never titles a run from an empty prompt")
+    (close! phone)))
+
+(deftest the-header-label-is-cut-to-120-characters
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (user-types-in-t3! state "deploy" "msg-live" "run-live")
+    (run-is! state "running")
+    (emit! state "turn-item.updated" {:id "item-long" :type "command_execution" :runId "run-live" :title nil
+                                      :input (apply str (repeat 66000 "a")) :status "running"
+                                      :startedAt (clock state) :updatedAt (clock state)})
+    (let [{:keys [label]} (await-frame phone #(and (= "activity" (:type %)) (= "working" (:state %))))]
+      (is (= 120 (count label))))
+    (close! phone)))
+
+(deftest a-sheet-with-hundreds-of-subagents-fits-in-64-kib
+  (let [state (:state *env*)]
+    ;; The bridge reads them in one snapshot, as it would the history of a long run.
+    (restart-bridge! #(do (swap! state assoc :snapshot-on-resume? true)
+                          (run-in-t3! state "run-h" "fan out wide" (apply str (repeat 4000 "y"))
+                                      (fn [] (dotimes [n 320]
+                                               (subagent! state "run-h" {:id (format "sub-%03d" n)
+                                                                         :title (apply str (repeat 300 "é"))
+                                                                         :status "completed"}))))))
+    (let [phone (connect!)]
+      (hello! phone 0)
+      (is (eventually #(= 320 (:subagents (first (:runs (runs! phone {})))))))
+      (let [{:keys [more_groups more_groups_omitted] :as reply} (sheet! phone {:run "run-h"})]
+        (is (<= (count (.getBytes ^String (json/generate-string reply) "UTF-8")) (* 64 1024)))
+        (is (pos? more_groups_omitted))
+        (is (= 312 (+ (count more_groups) more_groups_omitted)) "the headers left out are counted"))
+      (close! phone))))
+
+(deftest a-queued-delegate-is-not-shown-done
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (user-types-in-t3! state "queue it" "msg-q" "run-q")
+    (run-event! state "run.created" "run-q" "msg-q" "starting")
+    (run-event! state "run.updated" "run-q" "msg-q" "running")
+    (subagent! state "run-q" {:id "sub-q" :origin "app_owned" :childThreadId "child-q" :title "Follow-up"
+                              :status "idle" :completedAt nil})
+    (await-frame phone (run-update "run-q" #(= "running" (:status %))))
+    (is (eventually #(= "queued" (get-in (vec (:groups (sheet! phone {:run "run-q"}))) [1 :status]))))
+    (close! phone)))
+
+(deftest a-one-line-title-keeps-the-answer-as-summary-and-is-asked-again
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (run-in-t3! state "run-o" "one-line sort the list" "Sorted the list.\nMore." #())
+    (is (= {:title "one-line sort the list" :summary "Sorted the list."}
+           (select-keys (:run (await-frame phone (titled "run-o"))) [:title :summary])))
+    (is (= 1 (count (pi-calls))))
+    (close! phone)
+    (restart-bridge!)
+    (is (eventually #(= 2 (count (pi-calls)))) "the model is asked for the summary again")))
 
 (deftest expired-t3-token-is-replaced
   (let [phone (connect!)]

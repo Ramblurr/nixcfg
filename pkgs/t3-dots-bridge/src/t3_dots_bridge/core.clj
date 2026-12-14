@@ -40,6 +40,10 @@
   []
   (str (fs/path (dirs/config-home app-name) "config.edn")))
 
+(def ^:private read-timeout-seconds
+  "How long a run's sheet waits for T3 to send a subagent's thread."
+  20)
+
 (defn- defaults []
   {:listen {:ip "127.0.0.1" :port 8787}
    :phone-token-file (str (fs/path (dirs/config-home app-name) "phone-token"))
@@ -47,7 +51,7 @@
    :agent-name "T3"
    :agent-id "t3"
    :agent-mcp {:port 8788}
-   :t3 {:url "http://127.0.0.1:3773" :bin "t3" :token-ttl "24h"}
+   :t3 {:url "http://127.0.0.1:3773" :bin "t3" :token-ttl "24h" :read-timeout-seconds read-timeout-seconds}
    :titles titles/defaults})
 
 (defn- gateway-url?
@@ -75,7 +79,7 @@
   | `:state-dir` | Directory for the database and files, by default `$XDG_STATE_HOME/t3-dots-bridge`. |
   | `:agent-name`, `:agent-id` | Name and stable id the app shows. |
   | `:agent-mcp` | `{:port}` of the loopback agent MCP server; 0 picks a free one. |
-  | `:t3` | `{:url :bin :token-ttl}`: T3 base URL, `t3` CLI, token lifetime. |
+  | `:t3` | `{:url :bin :token-ttl :read-timeout-seconds}`: T3 base URL, `t3` CLI, token lifetime, and how long a run's sheet waits for T3 to send a subagent's thread. |
   | `:chats` | Map of Dots chat to `{:thread-id}`; must hold `\"owner\"`. |
   | `:push` | Optional `{:subject}`: the VAPID contact, a `mailto:` or `https:` URI. Web Push is off without it, or with `{}`. |
   | `:titles` | `{:command :provider :model :timeout-seconds}`: the `pi` command that titles runs, the provider and model it asks, and how long a call may take; see [[titles/defaults]]. |"
@@ -464,7 +468,7 @@
     (doseq [{:keys [kind] :as event} events]
       (cond
         (activity-kinds kind) (when (= dots/main-chat chat)
-                                (store/transaction store #(runs/import! runs thread-id event now)))
+                                (store/transaction store #(runs/import! runs thread-id event)))
         :else (case kind
                 :message (import-message! bridge chat event)
                 :receipt (follow-receipt! bridge event)
@@ -475,16 +479,17 @@
                 :synchronized (drop-ended-offers! bridge chat (:runs event))
                 :failed (notice! bridge chat (:message event))
                 nil)))
+    (when (= dots/main-chat chat)
+      (runs/flush-titles! runs now))
     (when cursor
       (store/kv-put! store (str "cursor:" thread-id) cursor))))
 
 (defn- import-child-events!
   "Store the activity records of child thread `child`, a subagent's, which the bridge follows live."
   [{:keys [store runs]} child events]
-  (let [now (System/currentTimeMillis)]
-    (store/transaction store
-                       #(doseq [{:keys [kind] :as event} events :when (activity-kinds kind)]
-                          (runs/import! runs child event now)))))
+  (store/transaction store
+                     #(doseq [{:keys [kind] :as event} events :when (activity-kinds kind)]
+                        (runs/import! runs child event))))
 
 ;; Phone to T3, run by the chat worker
 
@@ -757,8 +762,7 @@
       :run-get
       (future
         (refusing ch command
-                  #(dots/send! ch (or (runs/run-reply runs (:run command) (:group command) (:before command)
-                                                      (System/currentTimeMillis))
+                  #(dots/send! ch (or (runs/run-reply runs (:run command) (:group command) (:before command))
                                       (dots/error "unknown_run" (:frame-ids command))))))
 
       :run-watch
@@ -995,7 +999,9 @@
                                :ttl (get-in config [:t3 :token-ttl]) :log log})
          runs-ctx {:store store :t3 t3-client :thread (thread-of config dots/main-chat)
                    :titles-config (:titles config) :title-dir (titles/work-dir! (:state-dir config))
-                   :watching (atom {}) :children (atom #{}) :log log
+                   :reader (runs/reader log)
+                   :read-timeout-ms (* 1000 (or (get-in config [:t3 :read-timeout-seconds]) read-timeout-seconds))
+                   :watching (atom {}) :children (atom #{}) :touched (atom #{}) :log log
                    :broadcast! #(broadcast! {:store store :clients clients} % nil)
                    :send! dots/send!
                    :on-child-events #(.put ^LinkedBlockingQueue (get queues dots/main-chat) [:child-events %1 %2])}
@@ -1029,6 +1035,7 @@
                          (catch Exception e
                            (t3/close! (:t3 bridge))
                            (titles/stop! (:titles runs-ctx))
+                           (runs/stop-reader! (:reader runs-ctx))
                            (some-> (:pusher bridge) push/stop!)
                            (store/close! store)
                            (throw e)))
@@ -1041,7 +1048,7 @@
          phone-port (:local-port (meta stop-phone))
          agent-mcp-port (:local-port (meta stop-agent))
          workers (mapv (fn [chat] (future (run-worker! bridge chat))) (keys (:chats config)))]
-     (runs/title-backlog! runs-ctx (System/currentTimeMillis))
+     (runs/catch-up! runs-ctx (System/currentTimeMillis))
      (log "Dots gateway on" (phone-url (cond-> listen phone-port (assoc :port phone-port)))
           "agent MCP on" (str "http://127.0.0.1:" agent-mcp-port "/mcp"))
      (assoc bridge :stop-servers [stop-phone stop-agent] :workers workers
@@ -1053,6 +1060,7 @@
   (reset! running false)
   (doseq [stop stop-servers] (stop :timeout 1000))
   (titles/stop! (:titles runs))
+  (runs/stop-reader! (:reader runs))
   (t3/close! t3)
   (doseq [worker workers] (deref worker 10000 nil))
   (some-> pusher push/stop!)

@@ -114,7 +114,8 @@ One EDN file:
  :agent-mcp {:port 8788}                      ; loopback MCP server for agents
  :t3 {:url "http://127.0.0.1:3773"            ; T3 server
       :bin "t3"                               ; T3 CLI, used to mint tokens
-      :token-ttl "24h"}
+      :token-ttl "24h"
+      :read-timeout-seconds 20}               ; how long a run's sheet waits for a subagent
  :chats {"owner" {:thread-id "mcp:..."}}      ; the app's main chat
  :titles {:command "pi"                       ; the pi CLI that titles runs
           :provider "cliproxy" :model "claude-haiku-5-5"
@@ -235,7 +236,7 @@ as `activities`, a map from chat to state:
 ```
 
 `label` is the title of the tool call that started last while the state is
-`working`, else `null`. `needs` says what the agent waits for from the user:
+`working`, at most 120 characters, else `null`. `needs` says what the agent waits for from the user:
 `approval` while an approval request, or a secret, link, handoff or feedback
 request, waits in T3, `answer` while a question waits, else `null`. The app's
 header reads its status line from these fields.
@@ -295,9 +296,13 @@ frame's `client_id` when it carried one: the bridge serves no scheduled tasks.
 The Activity tab lists the runs of the main chat's thread: one per turn the
 agent took, whoever sent the message that started it. The bridge keeps them,
 their steps and their token counts in its state directory, so the list
-survives restarts. A bridge that starts with no state reads the thread's whole
-history from T3; one that starts on existing state gets the runs T3 sends from
-then on, and those of T3's latest projection window.
+survives restarts. On its first start, also on the state of a bridge from
+before the Activity tab, the bridge reads the thread's history from T3 once,
+in the background: the runs of the last 30 days, at most 500, newest first.
+T3's history pages carry turn items without runs or token counts, so the
+bridge reads T3's whole snapshot of the thread for this. A read that fails is
+tried again a minute later; one cut short by a stop is redone on the next
+start, keeping the runs it stored.
 
 `{"type": "runs_get", "before": <cursor>, "limit": <n>}` gets a page of runs,
 newest first: `limit` runs, at most 30 and 30 when left out. Leave out
@@ -332,10 +337,13 @@ A run:
 - `tokens` counts the main agent's provider turns: `in` is new input, the
   input the provider did not read from its cache (cache writes count as new),
   `out` is output, `cached` is cache reads, and `cache_hit` is `cached` over
-  all input, as T3 shows it. `partial` is true when T3 counted some turn only
-  in part. `subagents` is there when a delegated task or a workflow counted
-  its own tokens: their new input plus output. `tokens` is `null` before T3
-  counts any turn. The bridge counts no cost.
+  all input, as T3 shows it. `subagents` is there when a delegated task or a
+  workflow counted its own tokens: their new input plus output, over all the
+  run's subagents. `partial` is true when T3 counted some turn only in part,
+  or when the bridge does not have a delegated task's counts yet: while it
+  runs, and until the bridge has read its thread after it ended, which it does
+  in the background as each task ends. `tokens` is `null` before T3 counts any
+  turn. The bridge counts no cost.
 - `message_id` is the phone event of the message that started the run, for
   the app's Show in chat, or `null`.
 
@@ -359,14 +367,24 @@ run starts or ends, and when it gets its title and summary.
 `result` is the agent's last message of the run, at most 4,000 characters.
 The groups are the main agent's steps, then one group per subagent, the first
 launched first, titled with the subagent's title, or the start of its prompt
-when it has none. A sheet carries 8 subagent groups at most; `more_groups`,
-there only when the run has more, holds the headers of the rest, without
-steps.
+when it has none. A follow-up message to a delegated task is a subagent of its
+own, with the steps and tokens of that follow-up's work. A subagent's `status`
+is a run's, and `queued` while T3 holds it in a queue. A sheet carries 8
+subagent groups at most; `more_groups`, there only when the run has more,
+holds the headers of the rest, without steps. When those headers would not
+fit, it holds the first that do, and `more_groups_omitted` says how many it
+leaves out.
 
 A subagent group's `tokens` has the shape of a run's for a delegated task,
 which T3 runs in a thread of its own; it is `{"total": n}` for a workflow, as
 the workflow counts it, and `null` for a native subagent, whose tokens T3
 counts only together with its parent's.
+
+The bridge reads a subagent's thread from T3 when a sheet first shows it, and
+waits up to `:read-timeout-seconds` of the `:t3` config for it. When T3 fails
+the read or does not answer in time, the group has `error`, a line saying so,
+and the steps the bridge has, which may be none; the next `run_get` reads
+again.
 
 Each group holds its newest 40 steps, oldest first, and `earlier`, a cursor
 for the steps before them, or `null` when there are none.
@@ -409,14 +427,16 @@ step:
 
 `header` is the group's current header; a new or changed subagent arrives as
 a `run_steps` with its header and no steps. A subagent's steps are the turn
-items of its own T3 thread. The bridge follows that thread while some app
-watches the run and the subagent runs, and reads an ended subagent's thread
-once, when a sheet first shows it.
+items of its own T3 thread, for a delegated task those of the thread's runs
+that work on it. The bridge follows that thread while some app watches the
+run and the subagent runs. A step T3 updated later is never replaced by an
+earlier read of it.
 
 ### Titles
 
-When a run ends, the bridge asks a model for its title and a one-line summary
-with a headless `pi` call, and keeps them with the run:
+When a run has ended and the bridge has its message, and the agent's answer
+when it completed, the bridge asks a model for its title and a one-line
+summary with a headless `pi` call, and keeps them with the run:
 
 ```sh
 pi -p --no-session --provider <provider> --model <model> --thinking off --system-prompt '...' \
@@ -430,8 +450,9 @@ empty directory `pi` of the state directory and saves no session. The calls
 run one at a time on a thread of their own, newest run first, and each may
 take `:timeout-seconds`. A call that fails, runs out of time or prints no title
 gives the run the first line of its message as title and the first line of the
-agent's last message as summary; the bridge asks the model again for those
-runs when it next starts. The model titles only runs that ended in the last 30
+agent's last message as summary; one that prints a title without a summary
+keeps that title with the same summary. The bridge asks the model again for
+those runs when it next starts. The model titles only runs that ended in the last 30
 days. Run the bridge as a user whose pi can reach the provider.
 
 ## Push notifications

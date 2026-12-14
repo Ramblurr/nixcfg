@@ -35,11 +35,14 @@
     (sqlite/execute! db "CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, size INTEGER NOT NULL, sha256 TEXT NOT NULL, t3 TEXT)")
     (sqlite/execute! db "CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, thread TEXT NOT NULL, ordinal INTEGER NOT NULL, data TEXT NOT NULL)")
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS runs_thread ON runs(thread, ordinal)")
-    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS steps (id TEXT PRIMARY KEY, thread TEXT NOT NULL, run TEXT NOT NULL, at INTEGER NOT NULL, ordinal INTEGER NOT NULL, data TEXT NOT NULL)")
+    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS steps (id TEXT PRIMARY KEY, thread TEXT NOT NULL, run TEXT NOT NULL, at INTEGER NOT NULL, ordinal INTEGER NOT NULL, updated INTEGER NOT NULL, data TEXT NOT NULL)")
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS steps_thread ON steps(thread, at, ordinal, id)")
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS steps_run ON steps(run, at, ordinal, id)")
-    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS subagents (id TEXT PRIMARY KEY, run TEXT NOT NULL, data TEXT NOT NULL)")
+    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS subagents (id TEXT PRIMARY KEY, run TEXT NOT NULL, thread TEXT, data TEXT NOT NULL)")
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS subagents_run ON subagents(run)")
+    (sqlite/execute! db "CREATE INDEX IF NOT EXISTS subagents_thread ON subagents(thread)")
+    (sqlite/execute! db "CREATE TABLE IF NOT EXISTS child_runs (run TEXT PRIMARY KEY, thread TEXT NOT NULL, task TEXT)")
+    (sqlite/execute! db "CREATE INDEX IF NOT EXISTS child_runs_task ON child_runs(task)")
     (sqlite/execute! db "CREATE TABLE IF NOT EXISTS turn_usage (turn TEXT PRIMARY KEY, thread TEXT NOT NULL, run TEXT NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL, cached INTEGER NOT NULL, partial INTEGER NOT NULL)")
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS turn_usage_run ON turn_usage(run)")
     (sqlite/execute! db "CREATE INDEX IF NOT EXISTS turn_usage_thread ON turn_usage(thread)")
@@ -247,6 +250,22 @@
 
 ;; Activity: the runs of each followed T3 thread, their steps, subagents and token counts, as
 ;; `t3-dots-bridge.runs` keeps them. Each record is a JSON map; the columns are keys and sort keys.
+;;
+;; Steps and token counts are read by scope: `[:run id]`, the main thread's run `id`; `[:thread t]`,
+;; every one of child thread `t`, a native subagent's; or `[:task t id original?]`, those of the runs of
+;; child thread `t` that work on delegated task `id`. A follow-up to a delegated task runs in the same
+;; child thread as the task, under a task of its own; `child_runs` maps each child run to its task, or
+;; to none for a run of the thread's original task, which is `original?`.
+
+(defn- scope-sql
+  "Return `[where params]`, the SQL condition on table `steps` or `turn_usage` of `scope`."
+  [[kind a b original?]]
+  (case kind
+    :run ["run = ?" [a]]
+    :thread ["thread = ?" [a]]
+    :task [(str "thread = ? AND (run IN (SELECT run FROM child_runs WHERE task = ?)"
+                " OR (? AND run NOT IN (SELECT run FROM child_runs WHERE thread = ? AND task IS NOT NULL)))")
+           [a b (if original? 1 0) a]]))
 
 (defn run
   "Return run `id`, or nil."
@@ -280,29 +299,31 @@
                                    thread since]))))
 
 (defn put-step!
-  "Store `step`, a map with `:id`, of `run` in `thread`, sorted by `at` then `ordinal`. Return true
-  when it changed."
-  [{:keys [db lock]} thread run at ordinal step]
+  "Store `step`, a map with `:id`, of `run` in `thread`, sorted by `at` then `ordinal`, as T3 last
+  updated it at `updated`, in ms since the epoch. A step stored from a later update stays. Return
+  true when it changed."
+  [{:keys [db lock]} thread run at ordinal updated step]
   (locking lock
     (let [data (json/generate-string step)
-          old (first (sqlite/query db ["SELECT thread, run, at, ordinal, data FROM steps WHERE id = ?" (:id step)]))]
-      (when (not= old {:thread thread :run run :at at :ordinal ordinal :data data})
-        (sqlite/execute! db ["INSERT INTO steps (id, thread, run, at, ordinal, data) VALUES (?, ?, ?, ?, ?, ?)
+          old (first (sqlite/query db ["SELECT thread, run, at, ordinal, updated, data FROM steps WHERE id = ?" (:id step)]))]
+      (when (and (not= old {:thread thread :run run :at at :ordinal ordinal :updated updated :data data})
+                 (or (nil? old) (<= (:updated old) updated)))
+        (sqlite/execute! db ["INSERT INTO steps (id, thread, run, at, ordinal, updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)
                               ON CONFLICT(id) DO UPDATE SET thread = excluded.thread, run = excluded.run, at = excluded.at,
-                              ordinal = excluded.ordinal, data = excluded.data"
-                             (:id step) thread run at ordinal data])
+                              ordinal = excluded.ordinal, updated = excluded.updated, data = excluded.data"
+                             (:id step) thread run at ordinal updated data])
         true))))
 
 (defn steps-page
-  "Return `[steps more?]`: the newest `limit` steps whose `column`, `:thread` or `:run`, is `value`
-  and that sort before `before` (`[at ordinal id]`, nil for none), oldest first. Each step has its
-  sort key as `::key`."
-  [{:keys [db lock]} column value before limit]
+  "Return `[steps more?]`: the newest `limit` steps of `scope` that sort before `before`
+  (`[at ordinal id]`, nil for none), oldest first. Each step has its sort key as `::key`."
+  [{:keys [db lock]} scope before limit]
   (locking lock
     (let [[at ordinal id] (or before [Long/MAX_VALUE 0 ""])
-          rows (sqlite/query db [(str "SELECT data, at, ordinal, id FROM steps WHERE " (case column :thread "thread" :run "run")
-                                      " = ? AND (at, ordinal, id) < (?, ?, ?) ORDER BY at DESC, ordinal DESC, id DESC LIMIT ?")
-                                 value at ordinal id (inc limit)])]
+          [where params] (scope-sql scope)
+          rows (sqlite/query db (into [(str "SELECT data, at, ordinal, id FROM steps WHERE " where
+                                            " AND (at, ordinal, id) < (?, ?, ?) ORDER BY at DESC, ordinal DESC, id DESC LIMIT ?")]
+                                      (concat params [at ordinal id (inc limit)])))]
       [(mapv #(assoc (decode %) ::key [(:at %) (:ordinal %) (:id %)]) (reverse (take limit rows)))
        (> (count rows) limit)])))
 
@@ -314,12 +335,13 @@
                               FROM steps WHERE thread = ? AND run = ?" thread run]))))
 
 (defn put-subagent!
-  "Store `subagent`, a map with `:id` and `:run`, in place of subagent `(:id subagent)`."
+  "Store `subagent`, a map with `:id`, `:run` and its `:child-thread` or nil, in place of subagent
+  `(:id subagent)`."
   [{:keys [db lock]} subagent]
   (locking lock
-    (sqlite/execute! db ["INSERT INTO subagents (id, run, data) VALUES (?, ?, ?)
-                          ON CONFLICT(id) DO UPDATE SET run = excluded.run, data = excluded.data"
-                         (:id subagent) (:run subagent) (json/generate-string subagent)])))
+    (sqlite/execute! db ["INSERT INTO subagents (id, run, thread, data) VALUES (?, ?, ?, ?)
+                          ON CONFLICT(id) DO UPDATE SET run = excluded.run, thread = excluded.thread, data = excluded.data"
+                         (:id subagent) (:run subagent) (:child-thread subagent) (json/generate-string subagent)])))
 
 (defn subagent
   "Return subagent `id`, or nil."
@@ -333,6 +355,40 @@
   (locking lock
     (mapv decode (sqlite/query db ["SELECT data FROM subagents WHERE run = ? ORDER BY json_extract(data, '$.at'), id" run]))))
 
+(defn subagents-in
+  "Return the subagents whose child thread is `thread`, the first launched first: a delegated task,
+  then its follow-ups."
+  [{:keys [db lock]} thread]
+  (locking lock
+    (mapv decode (sqlite/query db ["SELECT data FROM subagents WHERE thread = ? ORDER BY json_extract(data, '$.at'), id" thread]))))
+
+(defn unread-delegates
+  "Return the ended delegated tasks launched after `since`, in ms since the epoch, whose child thread
+  the bridge has not read since they ended."
+  [{:keys [db lock]} since]
+  (locking lock
+    (mapv decode (sqlite/query db ["SELECT data FROM subagents WHERE thread IS NOT NULL
+                                    AND json_extract(data, '$.origin') = 'delegated'
+                                    AND json_extract(data, '$.status') IN ('completed', 'failed', 'stopped')
+                                    AND json_extract(data, '$.\"read?\"') IS NOT 1
+                                    AND json_extract(data, '$.at') > ?" since]))))
+
+(defn put-child-run!
+  "Keep that run `run` of child thread `thread` works on delegated task `task`, or on the thread's
+  original task when nil. A task once known stays."
+  [{:keys [db lock]} thread run task]
+  (locking lock
+    (sqlite/execute! db ["INSERT INTO child_runs (run, thread, task) VALUES (?, ?, ?)
+                          ON CONFLICT(run) DO UPDATE SET task = COALESCE(excluded.task, child_runs.task)"
+                         run thread task])))
+
+(defn child-run-task
+  "Return the delegated task child run `run` works on, nil for the thread's original task or a run
+  the store does not know."
+  [{:keys [db lock]} run]
+  (locking lock
+    (:task (first (sqlite/query db ["SELECT task FROM child_runs WHERE run = ?" run])))))
+
 (defn put-turn-usage!
   "Store the token counts of provider turn `turn` of `run` in `thread`."
   [{:keys [db lock]} {:keys [turn thread run input output cached partial?]}]
@@ -343,14 +399,13 @@
                          turn thread run input output cached (if partial? 1 0)])))
 
 (defn usage-sum
-  "Return `{:input :output :cached :partial? :turns}` summed over the turns whose `column`, `:run` or
-  `:thread`, is `value`."
-  [{:keys [db lock]} column value]
+  "Return `{:input :output :cached :partial? :turns}` summed over the turns of `scope`."
+  [{:keys [db lock]} scope]
   (locking lock
-    (let [{:keys [input output cached partial turns]}
-          (first (sqlite/query db [(str "SELECT COALESCE(SUM(input), 0) AS input, COALESCE(SUM(output), 0) AS output,
-                                         COALESCE(SUM(cached), 0) AS cached, COALESCE(MAX(partial), 0) AS partial,
-                                         COUNT(*) AS turns FROM turn_usage WHERE "
-                                        (case column :run "run" :thread "thread") " = ?")
-                                   value]))]
+    (let [[where params] (scope-sql scope)
+          {:keys [input output cached partial turns]}
+          (first (sqlite/query db (into [(str "SELECT COALESCE(SUM(input), 0) AS input, COALESCE(SUM(output), 0) AS output,
+                                               COALESCE(SUM(cached), 0) AS cached, COALESCE(MAX(partial), 0) AS partial,
+                                               COUNT(*) AS turns FROM turn_usage WHERE " where)]
+                                        params)))]
       {:input input :output output :cached cached :partial? (= 1 partial) :turns turns})))

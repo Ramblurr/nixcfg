@@ -83,24 +83,34 @@
 (defn- first-line [s]
   (some-> s str str/trim not-empty str/split-lines first str/trim not-empty))
 
+(def max-title
+  "The most characters of a step's title: the header's `label` and the Activity tab's steps."
+  120)
+
+(defn- cut [s n]
+  (when s
+    (if (<= (count s) n) s (str (str/trim (subs s 0 (dec n))) "…"))))
+
 ;; Activity records: T3's runs, their texts, steps, subagents and token counts, in the bridge's terms.
 
 (def ^:private run-states
   {"preparing" "queued" "queued" "queued" "starting" "queued" "running" "running" "waiting" "running"
    "completed" "completed" "failed" "failed" "interrupted" "stopped" "cancelled" "stopped" "rolled_back" "stopped"})
 
+;; T3 keeps a delegated task `idle` while its run waits in a held queue (Orchestrator.ts:11030).
 (def ^:private work-states
-  {"idle" "completed" "pending" "running" "running" "running" "waiting" "running" "completed" "completed"
+  {"idle" "queued" "pending" "running" "running" "running" "waiting" "running" "completed" "completed"
    "failed" "failed" "cancelled" "stopped" "interrupted" "stopped"})
 
 (def ^:private step-kinds
   {"command_execution" "command" "file_change" "edit" "file_search" "search" "web_search" "web"
    "dynamic_tool" "tool" "subagent" "subagent"})
 
-(defn- run-record [{:keys [id ordinal status requestedAt startedAt completedAt userMessageId modelSelection]}]
+(defn- run-record [{:keys [id ordinal status requestedAt startedAt completedAt userMessageId modelSelection
+                           delegatedTaskId]}]
   {:kind :run :id id :ordinal ordinal :status (run-states status "running")
    :requested-at (epoch-ms requestedAt) :started-at (epoch-ms startedAt) :ended-at (epoch-ms completedAt)
-   :message-id userMessageId :model (:model modelSelection)})
+   :message-id userMessageId :model (:model modelSelection) :task delegatedTaskId})
 
 (defn- origin
   "Who sent user message `message`: a scheduled task, T3 waking the agent (a delegated task's
@@ -125,14 +135,15 @@
     (if (and (= "completed" state) (failed-exit? item)) "failed" state)))
 
 (defn- step-title [{:keys [type title input fileName toolName]}]
-  (or (first-line title)
-      (case type
-        "command_execution" (str "Ran " (first-line input))
-        "file_change" (str "Edited " fileName)
-        "file_search" "Searched files"
-        "web_search" "Searched the web"
-        "dynamic_tool" (str "Used " (or toolName "a tool"))
-        "subagent" "Launched a subagent")))
+  (cut (or (first-line title)
+           (case type
+             "command_execution" (str "Ran " (first-line input))
+             "file_change" (str "Edited " fileName)
+             "file_search" "Searched files"
+             "web_search" "Searched the web"
+             "dynamic_tool" (str "Used " (or toolName "a tool"))
+             "subagent" "Launched a subagent"))
+       max-title))
 
 (defn- step-detail [{:keys [type input exitCode fileName additions deletions pattern results patterns toolName prompt]}]
   (case type
@@ -146,7 +157,7 @@
 ;; A native subagent's child thread has no runs, so its items carry no `runId`.
 (defn- step-record [{:keys [id type runId ordinal startedAt updatedAt] :as item}]
   (when-let [kind (step-kinds type)]
-    {:kind :step :run runId :id id :ordinal (or ordinal 0)
+    {:kind :step :run runId :id id :ordinal (or ordinal 0) :updated (or (epoch-ms updatedAt) 0)
      :step {:id id :kind kind :status (step-status item) :title (step-title item)
             :detail (not-empty (step-detail item)) :at (epoch-ms (or startedAt updatedAt))}}))
 
@@ -164,6 +175,7 @@
   {:kind :subagent :run runId :id id :origin (if (= "app_owned" origin) "delegated" "native")
    :child-thread childThreadId :title (or (first-line title) (prompt-title prompt))
    :model (or executedModel model) :status (work-states status "running") :at (epoch-ms (or startedAt updatedAt))
+   :updated (or (epoch-ms updatedAt) 0)
    :workflow-tokens (:totalTokens workflow)})
 
 ;; T3 counts cache reads and writes in `inputTokens`. New input is what the provider did not read from
@@ -654,10 +666,10 @@
 
   | Record | Meaning |
   |--------|---------|
-  | `{:kind :run :id :ordinal :status :requested-at :started-at :ended-at :message-id :model}` | A run. `:status` is `queued`, `running`, `completed`, `failed` or `stopped`; times are epoch ms; `:message-id` is the T3 user message that started it. |
+  | `{:kind :run :id :ordinal :status :requested-at :started-at :ended-at :message-id :model :task}` | A run. `:status` is `queued`, `running`, `completed`, `failed` or `stopped`; times are epoch ms; `:message-id` is the T3 user message that started it. In a delegated task's thread, `:task` is the follow-up task the run works on, or nil for the thread's original task. |
   | `{:kind :run-text :run :message-id :role :text :at :origin}` | A finished user or agent message of run `:run`. A user message has `:origin`: `you`, `scheduled`, `wake` (T3 or a finished task woke the agent) or `agent`. |
-  | `{:kind :step :run :id :ordinal :step}` | A tool call. `:step` is `{:id :kind :status :title :detail :at}`; `:kind` is `command`, `edit`, `search`, `web`, `tool` or `subagent`; `:status` as for a run, but `running` while in progress. `:run` is nil in a native subagent's thread. |
-  | `{:kind :subagent :run :id :origin :child-thread :title :model :status :at :workflow-tokens}` | A subagent of run `:run`: `:origin` `native` or `delegated`; its steps are the steps of `:child-thread`. |
+  | `{:kind :step :run :id :ordinal :updated :step}` | A tool call, as T3 last updated it at `:updated`. `:step` is `{:id :kind :status :title :detail :at}`; `:kind` is `command`, `edit`, `search`, `web`, `tool` or `subagent`; `:status` as for a run, but `running` while in progress; `:title` has at most [[max-title]] characters. `:run` is nil in a native subagent's thread. |
+  | `{:kind :subagent :run :id :origin :child-thread :title :model :status :at :updated :workflow-tokens}` | A subagent of run `:run`, as T3 last updated it at `:updated`: `:origin` `native` or `delegated`; `:status` as for a run; its steps are the steps of `:child-thread`, for a delegated task those of the runs that work on it. |
   | `{:kind :usage :run :turn :input :output :cached :partial?}` | The tokens of one provider turn: new input (cache writes count as new), output and cache reads. |"
   [{:keys [state]} thread-id cursor on-events]
   (swap! state assoc-in [:subs thread-id] {:cursor cursor :model nil :on-events on-events}))
@@ -687,9 +699,10 @@
 
 (defn thread-records
   "Return the activity records of thread `thread-id`, as [[subscribe!]] describes them, read once from
-  T3's whole snapshot of the thread. Throw ex-info when T3 refuses or does not answer."
-  [{:keys [state ids] :as c} thread-id]
-  (let [deadline (+ (now) request-timeout-ms)]
+  T3's whole snapshot of the thread. Throw ex-info when T3 refuses or does not answer within
+  `timeout-ms`; T3 is then told to drop the read."
+  [{:keys [state ids] :as c} thread-id timeout-ms]
+  (let [deadline (+ (now) timeout-ms)]
     (loop []
       (let [{:keys [socket]} (await! c "orchestration.subscribeThread" deadline :socket)
             id (str (swap! ids inc))
@@ -700,7 +713,8 @@
             result (if sent? (deref values (max 1 (- deadline (now))) ::timeout) ::lost)]
         (swap! state update :streams dissoc id)
         (cond
-          (= ::timeout result) (throw (ex-info (str "Reading " thread-id ": T3 did not answer") {}))
+          (= ::timeout result) (do (interrupt! c socket id)
+                                   (throw (ex-info (str "Reading " thread-id ": T3 did not answer in time") {})))
           (= ::lost result) (do (Thread/sleep 200) (recur))
           (map? result) (throw (ex-info (str "Reading " thread-id ": " (or (:failure result) (:unknown result))) {:refused true}))
           :else (if-let [{:keys [projection]} (some #(when (= "snapshot" (:kind %)) %) result)]
