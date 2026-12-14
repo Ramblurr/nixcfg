@@ -19,13 +19,13 @@
   (* 4 html/max-bytes))
 
 (def instructions
-  "Tools that reach Casey's phone in the Dots app. Your normal replies already reach the phone; use these only to send a file or a voice note, to show rendered HTML in the chat, to react to his latest message, or to suggest replies he can send with one tap.")
+  "Tools that reach the user's phone in the Dots app. Your normal replies already reach the phone; use these only to send a file or a voice note, to show rendered HTML in the chat, to react to the user's latest message, or to suggest replies the user can send with one tap.")
 
 (defn- tool-text [text] {:content [{:type "text" :text text}]})
 (defn- tool-error [text] {:is-error true :content [{:type "text" :text text}]})
 
 (defn- render-description [viewport]
-  (str "Show HTML you write (a card, chart, table, checklist, small report) inline in Casey's Mycroft chat on his phone, "
+  (str "Show HTML you write (a card, chart, table, checklist, small report) inline in the user's Mycroft chat on their phone, "
        "as its own message. Your text replies still reach the phone as usual; T3's html_render shows only in T3.\n\n"
        (html/viewport-text viewport) " The viewport can change; every result of this tool repeats the latest, errors included.\n\n"
        "Preview first: call T3's html_preview at that width and appearance with the kit inlined: put the contents of "
@@ -50,9 +50,9 @@
        "in its place."))
 
 (def ^:private suggest-description
-  (str "Offer Casey one-tap replies under your last message of this turn in his Mycroft chat on his phone. "
-       "A tap sends the reply's text as his next message. The phone shows them once the turn completes. "
-       "They are dropped if he writes to you during the turn, if the turn fails or is stopped, or if it has "
+  (str "Offer the user one-tap replies under your last message of this turn in their Mycroft chat on their phone. "
+       "A tap sends the reply's text as the user's next message. The phone shows them once the turn completes. "
+       "They are dropped if the user writes to you during the turn, if the turn fails or is stopped, or if it has "
        "no text message from you. A later call in the same turn replaces the earlier list.\n\n"
        "Make this your final tool call, and write your substantive answer after it, as your final chat "
        "message: the replies go under that message. If you already gave the answer, end the turn without "
@@ -60,7 +60,7 @@
        "Offer replies only at the end of a turn that leaves a likely next step or a short either-or. "
        "Never offer them with an open question, or while a T3 question is pending.\n\n"
        "Give 1 to " dots/max-replies " replies, the likeliest first, each one line of at most "
-       dots/max-reply-length " characters. Write each in Casey's own first-person voice, as the text he "
+       dots/max-reply-length " characters. Write each in the user's own first-person voice, as the text they "
        "would send, such as \"Deploy it to dewey\". Never offer \"Other\", \"Not sure\" or \"Not now\": "
        "ignoring the replies already says that. Never make a reply a confirmation: a tap only starts the "
        "step, and any approval the step needs still happens at that step. Your message must read correctly "

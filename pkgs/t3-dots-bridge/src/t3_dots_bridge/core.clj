@@ -208,7 +208,7 @@
            run-id (or (t3/running-run t3 thread-id)
                       (throw (ex-info "No turn is running, so there is no turn to end with these replies." {})))]
        (when (:void (store/kv store (offer-key run-id)))
-         (throw (ex-info (str "Casey wrote to you during this turn, so these replies were not offered: "
+         (throw (ex-info (str "The user wrote to you during this turn, so these replies were not offered: "
                               "they would answer a conversation that has moved on.")
                          {})))
        (store/kv-put! store (offer-key run-id) {:replies replies})))))
