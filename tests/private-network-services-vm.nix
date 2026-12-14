@@ -141,7 +141,6 @@ pkgs.testers.runNixOSTest {
           modules.services.onepassword-systemd-credentials.enable = true;
           modules.services.caddy.edge = {
             certificateDomains = [ "example.test" ];
-            certificateHosts = [ "src-https.other.test" ];
             acmeEmail = "admin@example.test";
             certificateIssuer = "internal";
           };
@@ -161,7 +160,7 @@ pkgs.testers.runNixOSTest {
             enable = true;
             domain = "src.example.test";
           };
-          modules.services.caddy.routes.dependency-mirror.publicHost = "src-https.other.test";
+          modules.services.caddy.routes.dependency-mirror.publicHost = "src-https.example.test";
           modules.services.neogrok.enable = true;
           modules.services.code-search-mcp.enable = true;
           modules.services.immich-ml-proxy = {

@@ -444,9 +444,11 @@ let
         lib.filter (route: route.requestBodyMaxSize != null) (builtins.attrValues routeAttrs)
       );
       errorHandlerConfig = lib.concatStringsSep "\n" (
-        lib.mapAttrsToList (
-          _: route: lib.optionalString (route.errorHandlerConfig != null) route.errorHandlerConfig
-        ) routeAttrs
+        lib.filter (value: lib.trim value != "") (
+          lib.mapAttrsToList (
+            _: route: lib.optionalString (route.errorHandlerConfig != null) route.errorHandlerConfig
+          ) routeAttrs
+        )
       );
     in
     ''
