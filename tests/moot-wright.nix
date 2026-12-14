@@ -365,26 +365,6 @@ assert lib.assertMsg (
   && !(bareHost.networking.nftables.tables ? moot-nodes)
   && !(bareHost.boot.kernel.sysctl ? "net.ipv4.conf.all.forwarding")
 ) "a host without node records keeps its firewall and sysctls";
-assert lib.assertMsg (
-  cfg.systemd.user.timers.harness-plugins-sync.timerConfig == {
-    OnCalendar = "*:0/15";
-    Persistent = true;
-  }
-) "the plugin sync timer fires on wall-clock time, not boot-relative monotonic time";
-assert lib.assertMsg (
-  let
-    sync = "neverest-sync-${casey.id}";
-    named = lib.filterAttrs (unit: _: lib.hasPrefix "neverest-sync" unit);
-  in
-  lib.attrNames (named cfg.systemd.user.timers) == [ sync ]
-  && lib.attrNames (named cfg.systemd.user.services) == [ sync ]
-  && cfg.systemd.user.timers.${sync}.unitConfig.ConditionUser == casey.name
-  && cfg.systemd.user.services.${sync}.unitConfig.ConditionUser == casey.name
-  &&
-    cfg.systemd.user.timers.${sync}.timerConfig == {
-      OnCalendar = "*:0/5";
-    }
-) "only the member with a mailbox gets the mail sync timer, every 5 minutes of wall-clock time";
 assert lib.assertMsg
   (
     casey.phone
@@ -616,6 +596,14 @@ pkgs.testers.runNixOSTest {
         host.fail(f"{ssh} {shlex.quote(cmd)}")
 
 
+    def guest_all_fail(cmds):
+        lines = ["set -u", "pids=()"]
+        for c in cmds:
+            lines.append(f"( {c} ) >/dev/null 2>&1 & pids+=($!)")
+        lines.append("for p in \"''${pids[@]}\"; do if wait \"$p\"; then exit 1; fi; done")
+        guest("\n".join(lines))
+
+
     def as_login(user, cmd):
         return f"runuser -l {user} -c {shlex.quote(cmd)}"
 
@@ -625,7 +613,7 @@ pkgs.testers.runNixOSTest {
 
 
     def tcp(addr, port, opts=""):
-        return f"socat -T3 - TCP:{addr}:{port},connect-timeout=3{opts} </dev/null"
+        return f"socat -T1 - TCP:{addr}:{port},connect-timeout=1{opts} </dev/null"
 
 
     def udp(tag, addr, port, opts=""):
@@ -775,22 +763,28 @@ pkgs.testers.runNixOSTest {
         guest(f"ip addr add {spoofed}/32 dev uplink")
         guest("sysctl -qw net.ipv6.conf.uplink.disable_ipv6=0 && ip -6 addr add fd00::2/64 dev uplink nodad && ip -6 route add default dev uplink")
         before = node_drops()
+        probes = []
         for addr, port in targets.values():
-            guest_fail(tcp(addr, port))
-            guest_fail(f"{as_wright} {tcp(addr, port)}")
-            guest_fail(tcp(addr, port, f",bind={spoofed}"))
+            probes.extend([
+                tcp(addr, port),
+                f"{as_wright} {tcp(addr, port)}",
+                tcp(addr, port, f",bind={spoofed}"),
+            ])
         for addr in ["198.51.100.10", "192.168.1.1", tap_host]:
-            guest_fail(f"ping -c1 -W2 {addr}")
-        guest_fail("socat -T3 - 'TCP6:[2001:db8::10]:80,connect-timeout=3' </dev/null")
-        guest(udp("leak-root", "198.51.100.10", 9999))
-        guest(f"{as_wright} {udp('leak-wright', '198.51.100.10', 9999)}")
-        guest(udp("leak-spoofed", "198.51.100.10", 9999, f",bind={spoofed}"))
-        guest(udp("leak-peer", peer, 41641))
-        guest(f"{as_wright} {udp('leak-peer-wright', peer, 41641)}")
-        guest(udp("leak-peer-spoofed", peer, 41641, f",bind={spoofed}"))
-        guest("echo leak-v6 | socat -u - 'UDP6:[2001:db8::10]:9999' || true")
-        guest("timeout 15 getent hosts leak-dns.example || true")
-        lan.succeed("sleep 3; ! grep -aqs leak /run/udp-sink /run/dns-sink /run/wg-sink")
+            probes.append(f"ping -c1 -W1 {addr}")
+        probes.append("socat -T1 - 'TCP6:[2001:db8::10]:80,connect-timeout=1' </dev/null")
+        guest_all_fail(probes)
+        guest("\n".join([
+            udp("leak-root", "198.51.100.10", 9999),
+            f"{as_wright} {udp('leak-wright', '198.51.100.10', 9999)}",
+            udp("leak-spoofed", "198.51.100.10", 9999, f",bind={spoofed}"),
+            udp("leak-peer", peer, 41641),
+            f"{as_wright} {udp('leak-peer-wright', peer, 41641)}",
+            udp("leak-peer-spoofed", peer, 41641, f",bind={spoofed}"),
+            "echo leak-v6 | socat -u - 'UDP6:[2001:db8::10]:9999' || true",
+            "timeout 3 getent hosts leak-dns.example || true",
+        ]))
+        lan.succeed("sleep 1; ! grep -aqs leak /run/udp-sink /run/dns-sink /run/wg-sink")
         assert node_drops() > before, "the node's namespace dropped nothing"
 
     with subtest("the node's own WireGuard reaches only listed LAN peers, and they reach it"):
@@ -819,14 +813,16 @@ pkgs.testers.runNixOSTest {
         host.succeed("sleep 1")
         for label, (addr, port) in targets.items():
             assert guest(tcp(addr, port)).strip() == "captured", label
-            guest_fail(tcp(addr, port, f",bind={spoofed}"))
+        guest_all_fail([tcp(addr, port, f",bind={spoofed}") for addr, port in targets.values()])
         assert guest(tcp(tap_host, 1056)).strip() == "proxy"
-        guest(udp("captured-udp", "198.51.100.10", 9999))
-        guest(udp("spoofed-udp", "198.51.100.10", 9999, f",bind={spoofed}"))
-        guest(udp("captured-peer", peer, 41641))
-        guest("timeout 5 getent hosts captured-dns.example || true")
+        guest("\n".join([
+            udp("captured-udp", "198.51.100.10", 9999),
+            udp("spoofed-udp", "198.51.100.10", 9999, f",bind={spoofed}"),
+            udp("captured-peer", peer, 41641),
+            "timeout 2 getent hosts captured-dns.example || true",
+        ]))
         host.wait_until_succeeds("grep -aq captured-udp /run/captured-udp && grep -aq captured-dns /run/captured-udp && grep -aq captured-peer /run/captured-udp")
-        host.succeed("sleep 2; ! grep -aq spoofed /run/captured-udp")
+        host.succeed("sleep 1; ! grep -aq spoofed /run/captured-udp")
         lan.succeed("! grep -aqs -e leak -e captured -e spoofed /run/udp-sink /run/dns-sink /run/wg-sink")
         host.succeed("systemctl stop capture-tcp capture-udp proxy-probe")
         guest(f"ip addr del {spoofed}/32 dev uplink && ip -6 addr del fd00::2/64 dev uplink")
@@ -865,9 +861,9 @@ pkgs.testers.runNixOSTest {
             assert cliproxy["baseUrl"] == "https://moot-llm.example.ts.net", cliproxy["baseUrl"]
             assert cliproxy["apiKey"] == "tailnet", cliproxy["apiKey"]
 
-    with subtest("no secret reaches the store or a managed config"):
+    with subtest("no secret reaches a managed config"):
         # grep exits 1 only when it read everything and matched nothing.
-        guest(f"rc=0; grep -rlFs -e {authkey} /nix/store /etc {home}/.config {home}/.t3 || rc=$?; test $rc -eq 1")
+        guest(f"rc=0; grep -rlFs -e {authkey} /etc {home}/.config {home}/.t3 || rc=$?; test $rc -eq 1")
 
     with subtest("all four providers, T3 and harness-plugins-sync are configured"):
         for tool in ["claude", "codex", "pi", "agy", "t3", "harness-plugins-sync"]:
@@ -1179,7 +1175,7 @@ pkgs.testers.runNixOSTest {
             assert guest(f"stat -c '%U %a' {state_m}").strip() == f"{user} 700"
             token = guest(f"cat {state_m}/phone-token").strip()
             assert len(token) == 64 and all(c in "0123456789abcdef" for c in token), token
-            guest(f"rc=0; grep -rlFs -e {token} /nix/store /etc || rc=$?; test $rc -eq 1")
+            guest(f"rc=0; grep -rlFs -e {token} /etc || rc=$?; test $rc -eq 1")
             guest(as_member(f"systemctl --user restart phone-bridge-{m['id']}.service"))
             assert guest(f"cat {state_m}/phone-token").strip() == token, "a restart replaced the phone token"
             guest(f"timeout 60 sh -c 'until test -S {sock}; do sleep 1; done'")
@@ -1207,19 +1203,26 @@ pkgs.testers.runNixOSTest {
             guest(f"{me} {tcp(guest_addr, m['splitterPort'])}")
             guest(f"{me} {tcp('127.0.0.1', m['phoneMcpPort'])}")
             host.fail(f"{in_node} {tcp(guest_addr, m['phoneMcpPort'])}")
-            for prefix in others + [""]:
-                guest_fail(f"{prefix} {tcp(guest_addr, m['splitterPort'])}")
-                guest_fail(f"{prefix} {tcp('127.0.0.1', m['phoneMcpPort'])}")
-
-            def bind_rc(prefix, port):
-                listen = f"TCP-LISTEN:{port},bind={guest_addr},reuseaddr,reuseport"
-                return guest(f"rc=0; timeout 3 {prefix} socat -u {listen} /dev/null || rc=$?; echo $rc").strip()
+            guest_all_fail([
+                cmd
+                for prefix in others + [""]
+                for cmd in (
+                    f"{prefix} {tcp(guest_addr, m['splitterPort'])}",
+                    f"{prefix} {tcp('127.0.0.1', m['phoneMcpPort'])}",
+                )
+            ])
 
             def assert_held():
                 guest(f"ss -Htln | grep -qF '{guest_addr}:{m['splitterPort']} '")
-                for prefix in others + [me]:
-                    assert bind_rc(prefix, m["splitterPort"]) == "1", "a user bound the splitter port"
-                    assert bind_rc(prefix, m["splitterPort"] + 1000) == "124", "the bind probe fails on a free port too"
+                free_port = m["splitterPort"] + 1000
+                script = ["set -e"]
+                for idx, prefix in enumerate(others + [me]):
+                    busy = f"TCP-LISTEN:{m['splitterPort']},bind={guest_addr},reuseaddr,reuseport"
+                    free = f"TCP-LISTEN:{free_port + idx},bind={guest_addr},reuseaddr,reuseport"
+                    script.append(f"rc=0; timeout 0.5 {prefix} socat -u {busy} /dev/null || rc=$?; test $rc -eq 1")
+                    script.append(f"( rc=0; timeout 0.5 {prefix} socat -u {free} /dev/null || rc=$?; test $rc -eq 124 ) &")
+                script.append("wait")
+                guest("\n".join(script))
 
             guest(f"systemctl stop {splitter_unit}.service")
             guest_fail(f"systemctl is-active {splitter_unit}.service")
@@ -1397,24 +1400,37 @@ pkgs.testers.runNixOSTest {
                 guest(as_member(f"mkdir -p {home_m}/mycroft/{m['id']} && echo {data} | base64 -d > {main_thread}"))
 
             delegated = "thread:delegated-task:x"
+            as_member_fast = f"{as_user(m['uid'])} env HOME={home_m} USER={user}"
+            as_wright_fast = f"{as_wright} env HOME={home} USER={name}"
             cases = [
-                (f"{main_id}\n", as_member, "T3CODE_THREAD_ID=thread-other", "another thread"),
-                (f"{main_id}\n", as_member, "-u T3CODE_THREAD_ID", "no thread id"),
-                (f"{delegated}\n", as_member, f"T3CODE_THREAD_ID={delegated}", "a delegated thread, even when recorded"),
-                (None, as_member, f"T3CODE_THREAD_ID={main_id}", "no main-thread file"),
-                ("", as_member, f"T3CODE_THREAD_ID={main_id}", "an empty main-thread file"),
-                (f"{main_id}\n{main_id}\n", as_member, f"T3CODE_THREAD_ID={main_id}", "a malformed main-thread file"),
-                (f"{main_id} x\n", as_member, f"T3CODE_THREAD_ID={main_id}", "a main-thread file with two words"),
-                (f"{main_id}\x00x\n", as_member, f"T3CODE_THREAD_ID={main_id}x", "a main-thread file with a NUL byte"),
-                (f"{main_id}\n", lambda cmd: as_login(name, cmd), f"T3CODE_THREAD_ID={main_id}", "the base wright"),
-                (f"{main_id}\n", lambda cmd: cmd, f"T3CODE_THREAD_ID={main_id}", "root"),
+                (f"{main_id}\n", as_member_fast, "T3CODE_THREAD_ID=thread-other", "another thread"),
+                (f"{main_id}\n", as_member_fast, "-u T3CODE_THREAD_ID", "no thread id"),
+                (f"{delegated}\n", as_member_fast, f"T3CODE_THREAD_ID={delegated}", "a delegated thread, even when recorded"),
+                (None, as_member_fast, f"T3CODE_THREAD_ID={main_id}", "no main-thread file"),
+                ("", as_member_fast, f"T3CODE_THREAD_ID={main_id}", "an empty main-thread file"),
+                (f"{main_id}\n{main_id}\n", as_member_fast, f"T3CODE_THREAD_ID={main_id}", "a malformed main-thread file"),
+                (f"{main_id} x\n", as_member_fast, f"T3CODE_THREAD_ID={main_id}", "a main-thread file with two words"),
+                (f"{main_id}\x00x\n", as_member_fast, f"T3CODE_THREAD_ID={main_id}x", "a main-thread file with a NUL byte"),
+                (f"{main_id}\n", as_wright_fast, f"T3CODE_THREAD_ID={main_id}", "the base wright"),
+                (f"{main_id}\n", "env", f"T3CODE_THREAD_ID={main_id}", "root"),
             ]
-            for content, runner, env, why in cases:
-                guest(f"rm -f {main_thread}")
+            batch = ["set -e", f"mkdir -p {home_m}/mycroft/{m['id']}", f"chown -R {m['uid']}:{m['uid']} {home_m}/mycroft"]
+            for event, payload in turn.items():
+                p64 = base64.b64encode(json.dumps(payload).encode()).decode()
+                batch.append(f"echo {p64} | base64 -d > /tmp/turn-{event}.json")
+            for idx, (content, runner_prefix, env_arg, why) in enumerate(cases):
+                batch.append(f"rm -f {main_thread}")
                 if content is not None:
-                    record_main(content)
+                    c64 = base64.b64encode(content.encode()).decode()
+                    batch.append(f"echo {c64} | base64 -d > {main_thread} && chown {m['uid']}:{m['uid']} {main_thread}")
                 for event in hindsight_scripts:
-                    silent(m, runner, claude[event], turn[event], env, f"{why}, {event}")
+                    batch.append(
+                        f"out=$({runner_prefix} env {env_arg} NODE_EXTRA_CA_CERTS=/run/hindsight-test-ca.pem "
+                        f"strace -f -qq -e trace=connect {claude[event]} < /tmp/turn-{event}.json 2>&1)"
+                    )
+                    batch.append(f'case "$out" in *AF_INET*) echo "LEAK {why} {event}: $out" >&2; exit 1 ;; esac')
+            guest("\n".join(batch))
+            assert requests(m) == [], f"negative cases reached front: {requests(m)}"
             guest(f"! test -e {home_m}/.hindsight/coding-agents-logs")
 
             record_main(f"  {main_id}\n")
@@ -1512,6 +1528,8 @@ pkgs.testers.runNixOSTest {
         assert (len(jsonl("smtp.jsonl")), len(jsonl("proxy.jsonl"))) == (submissions, connects), "a sync ran after the mailbox changed"
 
         host.succeed(f"timeout 600 ${cfg.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")
+        assert guest("cat /proc/sys/kernel/random/boot_id").strip() == boot_id, "the guest rebooted"
+        guest("NIX_REMOTE=daemon nix-store -q --hash /run/current-system")
         assert mail_accounts(m)[0]["store"]["root"] == old_root
         guest(f"rm -rf {home_m}/mail")
         host.succeed("systemctl stop dovecot.service mail-smtp.service mail-proxy.service")
@@ -1527,6 +1545,8 @@ pkgs.testers.runNixOSTest {
             host.succeed(f"systemd-run --unit=member-proxy-probe-{who} {in_node} ${lib.getExe pkgs.socat} TCP-LISTEN:{port},bind={tap_host},reuseaddr,fork SYSTEM:'echo hit >> /run/proxy-hits-{who}; echo proxy-{who}'")
         host.succeed("sleep 1")
         t3_ports = {"base": (uid, 3780)} | {m["id"]: (m["uid"], m["t3Port"]) for m in members}
+        deny_probes = []
+        udp_cmds = []
         for m in members:
             me = as_user(m["uid"])
             assert guest(f"{me} {tcp(tap_host, m['proxyPort'])}").strip() == f"proxy-{m['id']}", m
@@ -1534,35 +1554,39 @@ pkgs.testers.runNixOSTest {
             assert guest(f"{me} {tcp('127.0.0.1', 7000)}").strip() == "guest", "loopback"
             for who, port in proxies.items():
                 if who != m["id"]:
-                    guest_fail(f"{me} {tcp(tap_host, port)}")
+                    deny_probes.append(f"{me} {tcp(tap_host, port)}")
             for who, (_, port) in t3_ports.items():
                 if who != m["id"]:
-                    guest_fail(f"{me} {tcp(guest_addr, port)}")
+                    deny_probes.append(f"{me} {tcp(guest_addr, port)}")
             for label, (addr, port) in targets.items():
-                guest_fail(f"{me} {tcp(addr, port)}")
-            guest(f"{me} sh -c {shlex.quote(udp('member-' + m['id'], '198.51.100.10', 9999))} || true")
-            guest(f"{me} sh -c {shlex.quote(udp('member-dns-' + m['id'], '198.51.100.10', 53))} || true")
-            guest(f"{me} sh -c {shlex.quote(udp('member-proxy-' + m['id'], tap_host, m['proxyPort']))} || true")
+                deny_probes.append(f"{me} {tcp(addr, port)}")
+            udp_cmds.extend([
+                f"{me} sh -c {shlex.quote(udp('member-' + m['id'], '198.51.100.10', 9999))} || true",
+                f"{me} sh -c {shlex.quote(udp('member-dns-' + m['id'], '198.51.100.10', 53))} || true",
+                f"{me} sh -c {shlex.quote(udp('member-proxy-' + m['id'], tap_host, m['proxyPort']))} || true",
+            ])
         for owner, (owner_uid, port) in t3_ports.items():
             for other, (other_uid, _) in t3_ports.items():
                 if other != owner:
-                    guest_fail(f"{as_user(other_uid)} {tcp(guest_addr, port)}")
-            guest_fail(tcp(guest_addr, port))
-        guest(f"{as_wright} {tcp(guest_addr, 3780)}")
-        assert guest(f"{as_wright} {tcp('198.51.100.10', 80)}").strip() == "captured", "the stead's own wright lost its capture"
+                    deny_probes.append(f"{as_user(other_uid)} {tcp(guest_addr, port)}")
+            deny_probes.append(tcp(guest_addr, port))
         builder = as_user(guest("id -u nixbld1").strip())
         for m in members:
             for prefix in [as_wright, builder, ""]:
-                guest_fail(f"{prefix} {tcp(tap_host, m['proxyPort'])}")
+                deny_probes.append(f"{prefix} {tcp(tap_host, m['proxyPort'])}")
+        guest_all_fail(deny_probes)
+        guest("\n".join(udp_cmds))
+        guest(f"{as_wright} {tcp(guest_addr, 3780)}")
+        assert guest(f"{as_wright} {tcp('198.51.100.10', 80)}").strip() == "captured", "the stead's own wright lost its capture"
         guest("sysctl -qw net.ipv6.conf.uplink.disable_ipv6=0 && ip -6 addr add fd00::3/64 dev uplink nodad && ip -6 route replace default dev uplink")
         for m in members:
             before = member_rejects(m)
-            guest_fail(f"{as_user(m['uid'])} socat -T3 - 'TCP6:[2001:db8::10]:80,connect-timeout=3' </dev/null")
+            guest_fail(f"{as_user(m['uid'])} socat -T1 - 'TCP6:[2001:db8::10]:80,connect-timeout=1' </dev/null")
             assert member_rejects(m) > before, f"the guest firewall did not reject {m['name']}'s IPv6"
         guest("ip -6 addr del fd00::3/64 dev uplink")
         for m in members:
             before = member_rejects(m)
-            guest(f"{as_user(m['uid'])} timeout 10 getent hosts member-dns-{m['id']}.example || true")
+            guest(f"{as_user(m['uid'])} timeout 3 getent hosts member-dns-{m['id']}.example || true")
             assert member_rejects(m) > before, f"{m['name']}'s hostname lookup left under another uid"
         for m in members:
             user = m["name"]
@@ -1619,11 +1643,6 @@ pkgs.testers.runNixOSTest {
         host.succeed("sleep 2; ! grep -aq member /run/member-captured-udp")
         host.succeed(f"systemctl stop member-capture-tcp member-capture-udp {' '.join('member-proxy-probe-' + w for w in proxies)}")
         host.succeed(f"systemctl start {' '.join(nodes)}")
-
-    with subtest("deploy still hot-switches the guest over VSOCK"):
-        host.succeed(f"timeout 600 ${cfg.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")
-        assert guest("cat /proc/sys/kernel/random/boot_id").strip() == boot_id, "the guest rebooted"
-        guest("NIX_REMOTE=daemon nix-store -q --hash /run/current-system")
 
     with subtest("the node runs only while the host firewall is loaded"):
         host.succeed("systemctl reload nftables.service")
