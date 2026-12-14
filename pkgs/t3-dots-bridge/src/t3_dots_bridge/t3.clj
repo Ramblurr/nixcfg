@@ -221,6 +221,10 @@
         :when (and old (not (ended-run-statuses old)) (ended-run-statuses status))]
     (run-ended-event id status)))
 
+(defn- synchronized-event [{:keys [runs]}]
+  {:kind :synchronized
+   :runs (update-vals runs (comp boolean ended-run-statuses :status))})
+
 (defn- event-items
   "Return the bridge events of T3 event `event` of `model`, the model after it."
   [model {:keys [type payload]}]
@@ -331,7 +335,9 @@
         synced? (some #(= "synchronized" (:kind %)) values)]
     (swap! state #(cond-> (update-in % [:subs thread-id] assoc :model model :cursor cursor)
                     synced? (update :synced conj thread-id)))
-    (on-events (-> events (into (receipt-events before model)) (into (status-events model))) cursor)))
+    (on-events (cond-> (-> events (into (receipt-events before model)) (into (status-events model)))
+                 synced? (conj (synchronized-event model)))
+               cursor)))
 
 (defn- on-message [{:keys [state log] :as c} socket raw]
   (swap! state assoc :heard (now))
@@ -459,7 +465,8 @@
   | `{:kind :receipt :id :read?}` | User message `:id` is in the thread; `:read?` once the agent has it, false while it waits in T3's queue or as a steer the agent has not taken. Sent when it changes. |
   | `{:kind :activity :state}` | What the agent does: `:thinking`, `:working` in a tool call, `:failed` after a failed run until the next run starts, or `:idle`. Sent after every batch. |
   | `{:kind :questions :pending}` | Every pending question request, each `{:id :questions}`; each question has `:id`, `:question`, `:options` (`:label`, `:value`) and `:multi-select?`. Sent after every batch. A request missing from it is resolved, expired or cancelled. |
-  | `{:kind :run-ended :run :completed?}` | Run `:run` ended, `:completed?` or else failed, interrupted or cancelled. It comes after the run's messages. It can come again, and does not come for a run that ended before the client followed it. |
+  | `{:kind :run-ended :run :completed?}` | Run `:run` ended, `:completed?` or else failed, interrupted or cancelled. It comes after the run's messages. It can come again, and does not come for a run that ended before the client followed it, or while a snapshot replaced the events it missed. |
+  | `{:kind :synchronized :runs}` | The client caught the thread up with T3, as of the events before it. `:runs` maps each run of the thread to whether it has ended. |
   | `{:kind :failed :message}` | The client gave up on T3 for good; `cursor` is nil. |"
   [{:keys [state]} thread-id cursor on-events]
   (swap! state assoc-in [:subs thread-id] {:cursor cursor :model nil :on-events on-events}))
@@ -576,6 +583,11 @@
   [{:keys [state]} thread-id]
   (let [{:keys [socket synced]} @state]
     (boolean (and socket (contains? synced thread-id)))))
+
+(defn known-run?
+  "Return true when the client has seen run `run-id` in thread `thread-id`."
+  [{:keys [state]} thread-id run-id]
+  (contains? (get-in @state [:subs thread-id :model :runs]) run-id))
 
 (defn running-run
   "Return the id of the run thread `thread-id` runs now and that has started, so its agent works,

@@ -178,9 +178,11 @@
 ;; reached R while it ran: replies then would answer a conversation that moved on. Writing an offer
 ;; and voiding it share the store lock, so either the call sees the message, or the message voids
 ;; the call's offer. `last-text:<chat>` is `{:run :id}`, the agent text T3 sent the chat last, which
-;; carries the replies when its run completes.
+;; carries the replies when its run completes. Each time T3 catches the thread up, the offers and
+;; the pointer of runs that are over go, also those whose end the bridge never saw.
 
-(defn- offer-key [run-id] (str "offer:" run-id))
+(def ^:private offer-prefix "offer:")
+(defn- offer-key [run-id] (str offer-prefix run-id))
 (defn- text-key [chat] (str "last-text:" chat))
 
 (defn- void-offer!
@@ -225,6 +227,24 @@
        (when (and completed? replies (= run (:run last-text)))
          (when-let [event (store/update-event! store (:id last-text) assoc :replies replies)]
            (broadcast! bridge event nil)))))))
+
+(defn- drop-ended-offers!
+  "Remove the offers, and the last-text pointer of `chat`, whose run is over, now that T3 caught
+  `chat`'s thread up. `runs` maps each run of the thread then to whether it ended. A run the thread
+  has neither then nor now belongs to another thread, such as a former main thread. A run that
+  started since is left to its own end."
+  [{:keys [store t3 config]} chat runs]
+  (let [thread-id (thread-of config chat)
+        over? (fn [run] (if (contains? runs run) (get runs run) (not (t3/known-run? t3 thread-id run))))]
+    (store/transaction
+     store
+     (fn []
+       (when (= dots/main-chat chat)
+         (doseq [k (store/kv-keys store offer-prefix)
+                 :when (over? (subs k (count offer-prefix)))]
+           (store/kv-put! store k nil)))
+       (when (some-> (store/kv store (text-key chat)) :run over?)
+         (store/kv-put! store (text-key chat) nil))))))
 
 ;; T3 to phone
 
@@ -421,6 +441,7 @@
         :questions (sync-questions! bridge chat thread-id (:pending event))
         :activity (set-activity! bridge chat (name (:state event)))
         :run-ended (end-run! bridge chat event)
+        :synchronized (drop-ended-offers! bridge chat (:runs event))
         :failed (notice! bridge chat (:message event))))
     (when cursor
       (store/kv-put! store (str "cursor:" thread-id) cursor))))

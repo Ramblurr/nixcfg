@@ -135,6 +135,12 @@
        (json/parse-string (:v row) true)
        default))))
 
+(defn kv-keys
+  "Return the keys that start with `prefix`."
+  [{:keys [db lock]} prefix]
+  (locking lock
+    (mapv :k (sqlite/query db ["SELECT k FROM kv WHERE substr(k, 1, ?) = ?" (count prefix) prefix]))))
+
 (defn kv-put!
   "Store `v`, any JSON value, under `k`. A nil `v` removes `k`."
   [{:keys [db lock]} k v]

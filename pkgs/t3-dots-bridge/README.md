@@ -439,8 +439,11 @@ reaches the run after it started, from the phone or typed in T3, drops the list
 too, and the tool refuses a call that comes after such a message. A question
 T3 asks during the run does not end it. The bridge follows the run's end in
 T3's event order, so after a restart it still puts the list on the run's last
-text, also when that text came while the bridge was down. An app taps a reply
-by sending its text as an ordinary `message` frame.
+text, also when that text came while the bridge was down. When T3 resumes the
+bridge with a snapshot instead of the events it missed, as it does after many
+events, the bridge does not see the run end and drops the list: once caught up,
+it deletes the lists of runs that are over or not in the main chat's thread. An
+app taps a reply by sending its text as an ordinary `message` frame.
 
 ## Tests
 

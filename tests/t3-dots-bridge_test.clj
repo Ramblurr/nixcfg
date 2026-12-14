@@ -314,9 +314,10 @@
           (swap! state update :subscriptions conj payload)
           (let [{:keys [events]} @state
                 after (:afterSequence payload)]
-            ;; Like T3, end the first chunk with the marker the client asked for.
+            ;; Like T3, end the first chunk with the marker the client asked for. T3 also answers a
+            ;; resume with a snapshot when the client missed too much, which `:snapshot-on-resume?` forces.
             (frame! ch {:_tag "Chunk" :requestId id
-                        :values (cond-> (if after
+                        :values (cond-> (if (and after (not (:snapshot-on-resume? @state)))
                                           (filterv #(> (:sequence %) after) events)
                                           [{:kind "snapshot" :snapshotSequence (:sequence @state) :projection (projection events)}])
                                   (:requestCompletionMarker payload) (conj {:kind "synchronized"}))})
@@ -1431,6 +1432,32 @@
       (is (= ["Deploy it"] (:replies (await-frame phone (with-replies id))))
           "the refused call changed nothing"))
     (close! phone)))
+
+(defn- offer-keys []
+  (mapv :k (sqlite/query (str (fs/path (:dir *env*) "state" "bridge.sqlite"))
+                         "SELECT k FROM kv WHERE k LIKE 'offer:%' ORDER BY k")))
+
+(deftest an-offer-whose-run-ended-unseen-is-dropped-once-caught-up
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (turn-says! phone ["Progress"])
+    (suggest! ["Deploy it"])
+    (close! phone)
+    (is (= ["offer:run-live"] (offer-keys)))
+    ;; T3 answers the resume with a snapshot that already has the run completed, so the bridge
+    ;; never sees it end. An offer of a run the thread does not have, such as one of a former
+    ;; main thread, is left from before.
+    (restart-bridge! #(do (agent-says! state "Final answer" "run-live")
+                          (run-is! state "completed")
+                          (swap! state assoc :snapshot-on-resume? true)
+                          (sqlite/execute! (str (fs/path (:dir *env*) "state" "bridge.sqlite"))
+                                           ["INSERT INTO kv (k, v) VALUES ('offer:run-elsewhere', '{\"void\":true}')"])))
+    (let [phone (connect!)]
+      (hello! phone 0)
+      (caught-up! phone)
+      (is (empty? (offer-keys)))
+      (close! phone))))
 
 (defn- delivery-after
   "The `delivery` of phone message `id` as a phone reconnecting after `last-seq` sees it."
