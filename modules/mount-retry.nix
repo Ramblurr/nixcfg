@@ -9,10 +9,22 @@ let
   unitName = path: "${utils.escapeSystemdPath path}.mount";
 in
 {
-  options.modules.mount-retry.mountPoints = lib.mkOption {
-    type = lib.types.listOf lib.types.str;
-    default = [ ];
-    description = "nofail mounts whose mount and unmount give up after 30 s and whose failed start is retried every 30 s until it succeeds, for servers that may be away while this host boots.";
+  options.modules.mount-retry = {
+    mountPoints = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "nofail mounts whose mount and unmount give up after timeoutSec and whose failed start is retried every retryInterval until it succeeds, for servers that may be away while this host boots.";
+    };
+    timeoutSec = lib.mkOption {
+      type = lib.types.str;
+      default = "30s";
+      description = "Mount and unmount timeout applied to each managed mount unit.";
+    };
+    retryInterval = lib.mkOption {
+      type = lib.types.str;
+      default = "30s";
+      description = "Delay between mount-retry attempts after a failed mount.";
+    };
   };
   config = lib.mkIf (mountPoints != [ ]) {
     assertions = map (path: {
@@ -28,7 +40,7 @@ in
             [Unit]
             OnFailure=mount-retry@${unitName path}.service
             [Mount]
-            TimeoutSec=30s
+            TimeoutSec=${config.modules.mount-retry.timeoutSec}
           '';
         }
       ) mountPoints
@@ -39,7 +51,7 @@ in
       serviceConfig = {
         ExecStart = "${config.systemd.package}/bin/systemctl start %i";
         Restart = "on-failure";
-        RestartSec = "30s";
+        RestartSec = config.modules.mount-retry.retryInterval;
       };
     };
   };

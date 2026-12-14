@@ -197,6 +197,8 @@ pkgs.testers.runNixOSTest {
         ];
         connectCertificate = "${certificates}/connect.crt";
         bootstrapTokenFile = "/run/onepassword-provider-test-token";
+        lookupRetrySeconds = 5;
+        lookupTimeoutSeconds = 2;
         consumers = {
           credential-success.password = "op://test/Example/password";
           credential-old-clock.password = "op://test/Example/password";
@@ -371,7 +373,7 @@ pkgs.testers.runNixOSTest {
     start = time.monotonic()
     machine.fail("systemctl start credential-hang.service")
     elapsed = time.monotonic() - start
-    assert 14.5 <= elapsed < 15.7, f"hanging lookup took {elapsed:.2f}s"
+    assert 4.5 <= elapsed < 6.5, f"hanging lookup took {elapsed:.2f}s"
     machine.fail("test -e /run/credential-hang-unexpected")
 
     for unit in [

@@ -27,11 +27,11 @@ pkgs.testers.runNixOSTest {
         networking.useNetworkd = true;
         system.switch.enable = true;
         specialisation.changed.configuration.environment.etc.changed.text = "1";
-        systemd.settings.Manager.DefaultDeviceTimeoutSec = lib.mkForce 90;
+        systemd.settings.Manager.DefaultDeviceTimeoutSec = lib.mkForce 25;
         systemd.network = {
           wait-online = {
             anyInterface = false;
-            timeout = 15;
+            timeout = 5;
           };
           netdevs = {
             "20-vlan-svc" = {

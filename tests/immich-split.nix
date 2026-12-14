@@ -63,6 +63,10 @@ pkgs.testers.runNixOSTest {
         site.net = lib.mkOption { type = lib.types.attrs; };
       };
       config = {
+        modules.mount-retry = {
+          timeoutSec = "5s";
+          retryInterval = "2s";
+        };
         modules.services.immich-ml-proxy.enable = lib.mkForce false;
         services.immich.secretsFile = lib.mkForce "/etc/immich-test/environment";
         services.redis.servers.immich.requirePassFile = lib.mkForce "/etc/immich-test/redis-password";
@@ -87,6 +91,10 @@ pkgs.testers.runNixOSTest {
         ../modules/services/immich-worker.nix
       ];
       modules.services.immich-worker.enable = true;
+      modules.mount-retry = {
+        timeoutSec = "5s";
+        retryInterval = "2s";
+      };
       services.immich = {
         # Exercise real non-GPU jobs without CUDA builds or model downloads.
         package = pkgs.immich;

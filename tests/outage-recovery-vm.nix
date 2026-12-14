@@ -58,6 +58,8 @@ pkgs.testers.runNixOSTest {
       modules.services.onepassword-systemd-credentials = {
         package = fakeOp;
         bootstrapTokenFile = "/run/provider-token";
+        lookupRetrySeconds = 2;
+        lookupTimeoutSeconds = 1;
         consumers = {
           app-env-setup.password = "op://test/App/password";
           status-env-setup.password = "op://test/Status/password";
@@ -80,11 +82,11 @@ pkgs.testers.runNixOSTest {
 
       systemd.services = {
         app-env-setup = envSetup "app";
-        app = envConsumer "app" "5s";
+        app = envConsumer "app" "3s";
         status-env-setup = envSetup "status";
-        status = envConsumer "status" "30s";
+        status = envConsumer "status" "5s";
         kept-env-setup = envSetup "kept";
-        kept = envConsumer "kept" "5s";
+        kept = envConsumer "kept" "3s";
 
         role = {
           wantedBy = [ "multi-user.target" ];
@@ -92,7 +94,7 @@ pkgs.testers.runNixOSTest {
             Type = "oneshot";
             RemainAfterExit = true;
             Restart = "on-failure";
-            RestartSec = "30s";
+            RestartSec = "5s";
           };
           script = checkCredential;
         };
@@ -103,7 +105,7 @@ pkgs.testers.runNixOSTest {
           serviceConfig = {
             ExecStart = sleeper;
             Restart = "always";
-            RestartSec = "5s";
+            RestartSec = "3s";
           };
         };
         "microvm-virtiofsd@" = {
@@ -111,7 +113,7 @@ pkgs.testers.runNixOSTest {
           serviceConfig = {
             ExecStart = sleeper;
             Restart = "always";
-            RestartSec = "5s";
+            RestartSec = "3s";
           };
         };
         "microvm@ward".overrideStrategy = "asDropin";
@@ -176,7 +178,7 @@ pkgs.testers.runNixOSTest {
             machine.wait_until_succeeds(f"systemctl is-active {unit}.service", timeout=150)
 
     with subtest("units stopped by hand stay stopped"):
-        time.sleep(40)
+        time.sleep(8)
         for unit in ["kept", "kept-env-setup", "microvm@parked", "microvm-secrets-parked"]:
             assert state(unit) == "inactive", f"{unit} came back after an explicit stop: {state(unit)}"
         for unit, count in stopped.items():

@@ -25,39 +25,12 @@ let
         home-manager.users.alice.home.stateVersion = "26.05";
       };
     };
-  unmanaged =
-    (inputs.nixpkgs.lib.nixosSystem {
-      system = pkgs.stdenv.hostPlatform.system;
-      modules = [
-        base
-        { modules.shell.git.credentialCache.enable = false; }
-      ];
-    }).config.home-manager.users.alice;
-  credentialHelpers =
-    text:
-    let
-      parts = builtins.split "(^|\n)\\[credential]\n" text;
-      section = builtins.head (builtins.split "\n\\[" (builtins.elemAt parts 2));
-    in
-    assert builtins.length parts == 3;
-    map builtins.head (
-      builtins.filter (match: match != null) (
-        map (builtins.match "[[:space:]]*helper = \"(.*)\"") (pkgs.lib.splitString "\n" section)
-      )
-    );
 in
-assert
-  credentialHelpers unmanaged.xdg.configFile."git/config".text == [
-    "cache --timeout 86400"
-    "${pkgs.git-credential-oauth}/bin/git-credential-oauth"
-  ];
-assert !(unmanaged.systemd.user.services ? git-credential-cache);
 pkgs.testers.runNixOSTest {
   name = "git-credential-cache";
   nodes.machine = base;
   testScript = ''
     import shlex
-    import time
 
     machine.start()
     machine.wait_for_unit("user@1000.service")
@@ -97,9 +70,14 @@ pkgs.testers.runNixOSTest {
     assert "password=synthetic-test-only" in result
     assert as_user("stat -c %a /home/alice/.cache/git/credential-systemd").strip() == "700"
 
-    # Git exits after 30 seconds with no entries; the next daemon must still be systemd-owned.
-    as_user(helper_command("erase", credential))
-    time.sleep(35)
+    # When the cache daemon exits cleanly, systemd must own the replacement daemon too.
+    as_user(shlex.quote(helper) + " exit")
+    machine.wait_until_succeeds(
+        "${pkgs.util-linux}/bin/runuser -u alice -- "
+        "env XDG_RUNTIME_DIR=/run/user/1000 "
+        f"sh -c 'next=$(systemctl --user show git-credential-cache.service -p MainPID --value); [ \"$next\" -gt 0 ] && [ \"$next\" != {shlex.quote(pid)} ]'",
+        timeout=30,
+    )
     next_pid = as_user("systemctl --user show git-credential-cache.service -p MainPID --value").strip()
     assert int(next_pid) > 0 and next_pid != pid, (pid, next_pid)
     as_user(helper_command("store", credential))

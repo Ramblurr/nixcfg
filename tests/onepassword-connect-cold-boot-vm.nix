@@ -72,6 +72,7 @@ pkgs.testers.runNixOSTest {
         networking.interfaces = lib.mkForce { };
         networking.nftables.enable = true;
         services.timesyncd.enable = lib.mkForce false;
+        systemd.user.services.podman-user-wait-network-online.serviceConfig.TimeoutStartSec = "5s";
 
         systemd.network = {
           netdevs = {

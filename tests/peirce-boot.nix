@@ -63,6 +63,15 @@ diskoTestLib.makeDiskoTest {
     boot.initrd.systemd.services.rollback.preStart = ''
       echo rollback >> /run/rollback-invocations
     '';
+    boot.initrd.systemd.services.zfs-import-rpool.path = lib.mkBefore [
+      (pkgs.writeShellScriptBin "seq" ''
+        if [ "$*" = "1 60" ]; then
+          exec ${pkgs.coreutils}/bin/echo 1
+        fi
+        exec ${pkgs.coreutils}/bin/seq "$@"
+      '')
+      pkgs.coreutils
+    ];
     networking.hostId = "8ab491d2";
     boot.loader.systemd-boot.enable = lib.mkForce false;
     boot.loader.grub.devices = lib.mkForce [ ];

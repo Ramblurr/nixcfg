@@ -109,8 +109,8 @@ let
       import sys
       import time
 
-      LOOKUP_RETRY_SECONDS = 15
-      LOOKUP_TIMEOUT_SECONDS = 5
+      LOOKUP_RETRY_SECONDS = ${toString cfg.lookupRetrySeconds}
+      LOOKUP_TIMEOUT_SECONDS = ${toString cfg.lookupTimeoutSeconds}
       MAX_CREDENTIAL_SIZE = 1024 * 1024
       CONNECT_HOSTS = json.loads(${builtins.toJSON (builtins.toJSON cfg.connectHosts)})
 
@@ -269,6 +269,18 @@ in
         Host-local Connect token file, placed over SSH outside Nix and replaced
         on rotation. Each lookup reads it afresh, so a new token needs no deploy.
       '';
+    };
+
+    lookupRetrySeconds = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 15;
+      description = "Total seconds the credential provider retries failed Connect lookups before failing.";
+    };
+
+    lookupTimeoutSeconds = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 5;
+      description = "Per-attempt timeout in seconds for a single Connect lookup.";
     };
 
     consumers = lib.mkOption {
