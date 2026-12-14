@@ -1,11 +1,16 @@
 diff -ruN a/nixbot/build_run.py b/nixbot/build_run.py
 --- a/nixbot/build_run.py	2026-12-14 20:38:16.947681237 +0100
 +++ b/nixbot/build_run.py	2026-12-14 20:38:16.947681237 +0100
-@@ -206,6 +206,7 @@
+@@ -206,6 +206,12 @@
          netrc_file = credentials.netrc_file
++    cache_dir = (
++        o.config.state_dir / "cache" / "eval" / str(build.project_id)
++        if event.pr_number is None
++        else None
++    )
      return EvalSettings(
          gc_roots_dir=o.gcroots_dir(build),
-+        cache_dir=o.config.state_dir / "cache" / "eval" / str(build.project_id),
++        cache_dir=cache_dir,
          timeout=o.config.eval_timeout,
          worker_count=worker_count,
          max_memory_size_mib=eval_max_memory,
@@ -17,8 +22,8 @@ diff -ruN a/nixbot/nix_eval.py b/nixbot/nix_eval.py
      # Repo-scoped credential file mounted as $HOME/.netrc in the sandbox.
      netrc_file: Path | None = None
 +    # Persistent per-project NIX_CACHE_HOME (fetcher/tarball cache) mounted
-+    # read-write into the sandbox so builtins.fetchTree does not re-download
-+    # every eval-time source on every build.
++    # read-write into the sandbox for non-PR builds so builtins.fetchTree
++    # does not re-download eval-time sources on every build.
 +    cache_dir: Path | None = None
      nix_daemon_socket: Path = Path("/nix/var/nix/daemon-socket/socket")
      extra_ro_paths: list[Path] = field(default_factory=list)
