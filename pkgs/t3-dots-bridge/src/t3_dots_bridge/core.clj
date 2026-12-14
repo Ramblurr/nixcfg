@@ -469,6 +469,8 @@
       (cond
         (activity-kinds kind) (when (= dots/main-chat chat)
                                 (store/transaction store #(runs/import! runs thread-id event)))
+        (= :snapshot kind) (when (= dots/main-chat chat)
+                             (runs/import-snapshot! runs @(:records event) (:whole? event) now))
         :else (case kind
                 :message (import-message! bridge chat event)
                 :receipt (follow-receipt! bridge event)
@@ -476,7 +478,8 @@
                 :activity (set-activity! bridge chat event)
                 :queue (follow-queue! bridge chat event)
                 :run-ended (end-run! bridge chat event)
-                :synchronized (drop-ended-offers! bridge chat (:runs event))
+                :synchronized (do (drop-ended-offers! bridge chat (:runs event))
+                                  (when (= dots/main-chat chat) (runs/synchronized! runs now)))
                 :failed (notice! bridge chat (:message event))
                 nil)))
     (when (= dots/main-chat chat)
@@ -488,8 +491,10 @@
   "Store the activity records of child thread `child`, a subagent's, which the bridge follows live."
   [{:keys [store runs]} child events]
   (store/transaction store
-                     #(doseq [{:keys [kind] :as event} events :when (activity-kinds kind)]
-                        (runs/import! runs child event))))
+                     #(doseq [{:keys [kind] :as event} events
+                              record (cond (activity-kinds kind) [event]
+                                           (= :snapshot kind) @(:records event))]
+                        (runs/import! runs child record))))
 
 ;; Phone to T3, run by the chat worker
 

@@ -16,6 +16,7 @@
             [t3-dots-bridge.dots :as dots]
             [t3-dots-bridge.html :as html]
             [t3-dots-bridge.push :as push]
+            [t3-dots-bridge.runs :as runs]
             [t3-dots-bridge.store :as store]
             [t3-dots-bridge.t3 :as t3])
   (:import [java.net ServerSocket StandardProtocolFamily URI URLDecoder UnixDomainSocketAddress]
@@ -2387,9 +2388,8 @@
     (close! phone)
     (restart-bridge! #(do (drop-activity-tables!) (swap! state assoc :projection-window 2)))
     (let [phone (connect!)]
-      (is (eventually #(= (conj (mapv (partial str "task ") (range 5 0 -1)) nil) (mapv :title (:runs (runs! phone {})))))
-          "the runs of the last 30 days, with their text, those before T3's window too; the older
-          run only as T3's window has it")
+      (is (eventually #(= (mapv (partial str "task ") (range 5 0 -1)) (mapv :title (:runs (runs! phone {})))))
+          "the runs of the last 30 days, with their text, those before T3's window too")
       (is (= [{:kind "web" :status "completed" :title "Searched the web" :detail "x"}]
              (mapv step-view (:steps (first (:groups (sheet! phone {:run "run-1"})))))))
       (close! phone))))
@@ -2536,6 +2536,70 @@
     (is (eventually #(= {:subagents 30 :partial true}
                         (select-keys (:tokens (first (:runs (runs! phone {})))) [:subagents :partial]))))
     (close! phone)))
+
+(deftest a-delegate-read-lost-to-a-t3-outage-is-read-once-t3-is-back
+  (with-redefs [t3/request-timeout-ms 1000
+                runs/read-retry-ms 60000]
+    (let [state (:state *env*)
+          phone (connect!)]
+      (hello! phone 0)
+      (swap! state update :hold-reads-of conj "child-o")
+      (run-in-t3! state "run-o" "delegate it" "Done."
+                  #(do (usage! state thread-id "run-o" "turn-o" {:inputTokens 100 :outputTokens 1})
+                       (usage! state "child-o" "cr-o" "turn-co" {:inputTokens 6 :outputTokens 4})
+                       (subagent! state "run-o" {:id "sub-o" :origin "app_owned" :childThreadId "child-o"
+                                                 :title "Work" :status "completed"})))
+      (is (eventually #(seq (:held-reads (t3-state)))) "T3 has the delegate's read when it goes down")
+      (swap! state assoc :down? true :held-reads {})
+      (drop-sockets! state)
+      (Thread/sleep 2000)
+      (swap! state assoc :down? false)
+      (is (eventually #(= {:subagents 10 :partial false}
+                          (select-keys (:tokens (first (:runs (runs! phone {})))) [:subagents :partial]))))
+      (close! phone))))
+
+(deftest a-failed-delegate-read-is-tried-again-later
+  (with-redefs [runs/read-retry-ms 200]
+    (let [state (:state *env*)
+          phone (connect!)]
+      (hello! phone 0)
+      (swap! state update :refuse-reads-of conj "child-b")
+      (run-in-t3! state "run-b" "delegate it" "Done."
+                  #(do (usage! state thread-id "run-b" "turn-b" {:inputTokens 100 :outputTokens 1})
+                       (usage! state "child-b" "cr-b" "turn-cb" {:inputTokens 6 :outputTokens 4})
+                       (subagent! state "run-b" {:id "sub-b" :origin "app_owned" :childThreadId "child-b"
+                                                 :title "Work" :status "completed"})))
+      (is (eventually #(some (comp #{"child-b"} :threadId) (:subscriptions (t3-state)))) "T3 refused the first read")
+      (swap! state assoc :refuse-reads-of #{})
+      (is (eventually #(= {:subagents 10 :partial false}
+                          (select-keys (:tokens (first (:runs (runs! phone {})))) [:subagents :partial]))))
+      (close! phone))))
+
+(deftest a-fresh-bridge-keeps-the-newest-recent-runs-of-t3s-snapshot
+  (with-redefs [runs/max-history-runs 3]
+    (let [state (:state *env*)
+          old (str (java.time.Instant/ofEpochMilli (- (System/currentTimeMillis) (* 40 day-ms))))
+          run! #(run-in-t3! state (str "run-" %) (str "task " %) "Done." (fn []))]
+      (restart-bridge! #(do (run! 1)
+                            (run! 2)
+                            (user-types-in-t3! state "task old" "msg-old" "run-old")
+                            (run-event! state "run.created" "run-old" "msg-old" "completed"
+                                        {:requestedAt old :startedAt old :completedAt old})
+                            (run! 3)
+                            (run! 4)
+                            (fs/delete-tree (fs/path (:dir *env*) "state"))
+                            (swap! state assoc :subscriptions [])))
+      (let [phone (connect!)]
+        (is (eventually #(<= 3 (count (pi-calls)))))
+        (Thread/sleep 1000)
+        (is (= ["run-4" "run-3" "run-2"] (mapv :id (:runs (runs! phone {}))))
+            "the newest runs of the last 30 days, at most as many as the history keeps")
+        (is (= #{"task 2" "task 3" "task 4"} (set (map #(second (str/split-lines %)) (pi-prompts))))
+            "pi titles only the runs the bridge keeps")
+        (is (= 1 (count (filter #(and (= thread-id (:threadId %)) (nil? (:afterSequence %)))
+                                (:subscriptions (t3-state)))))
+            "the bridge reads the whole thread once")
+        (close! phone)))))
 
 (deftest the-header-label-is-cut-to-120-characters
   (let [state (:state *env*)

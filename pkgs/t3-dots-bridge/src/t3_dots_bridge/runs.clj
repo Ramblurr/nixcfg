@@ -35,9 +35,14 @@
   "How far back the model titles runs, and the bridge reads history: runs of the last 30 days."
   (* 30 24 3600 1000))
 (def max-history-runs
-  "The most runs the bridge reads from T3's history of the main thread."
+  "The most runs the bridge keeps from a snapshot of the main thread, its history from T3."
   500)
 (def ^:private history-retry-ms 60000)
+(def read-retry-ms
+  "How long the bridge waits before it reads a delegated task's child thread again after a failed
+  read; it doubles the wait for each failure, up to [[max-read-retries]] tries."
+  5000)
+(def ^:private max-read-retries 6)
 
 (def ^:private ended-states #{"completed" "failed" "stopped"})
 
@@ -309,13 +314,19 @@
 
 (defn- read-later!
   "Read on the reader the child thread of ended delegated task `id` for its token counts, and tell
-  the apps its run's new totals."
-  [{:keys [store] :as ctx} id]
-  (later! ctx [:task id]
-          #(let [sa (store/subagent store id)]
-             (when (and sa (ended-states (:status sa)) (not (tokens-in? sa))
-                        (nil? (read-child! ctx sa t3/request-timeout-ms)))
-               (some->> (store/run store (:run sa)) (run-update! ctx))))))
+  the apps its run's new totals. A failed read is tried again after [[read-retry-ms]], then twice as
+  long, `failures` counting the failed reads so far; [[synchronized!]] tries once T3 is back."
+  ([ctx id] (read-later! ctx id 0))
+  ([{:keys [store reader] :as ctx} id failures]
+   (later! ctx [:task id]
+           #(let [sa (store/subagent store id)]
+              (when (and sa (ended-states (:status sa)) (not (tokens-in? sa)))
+                (if (nil? (read-child! ctx sa t3/request-timeout-ms))
+                  (some->> (store/run store (:run sa)) (run-update! ctx))
+                  (when (< (inc failures) max-read-retries)
+                    (let [wait (* read-retry-ms (bit-shift-left 1 failures))]
+                      (future (Thread/sleep wait)
+                              (when @(:running reader) (read-later! ctx id (inc failures))))))))))))
 
 (defn- read-children!
   "Read in parallel each child thread of `subagents` not read yet, each within the sheet's wait.
@@ -372,36 +383,52 @@
 
 ;; History
 
-(defn- read-history!
-  "Read the main thread from T3 and store the runs of the last [[title-window-ms]], at most
-  [[max-history-runs]], newest first, each in one transaction. T3's history pages hold turn items
-  only, so the bridge reads its whole snapshot, the thread's runs and token counts with them. A run
-  the store has keeps its record, which the live events keep current; its texts, steps, subagents
-  and token counts are filled in, since T3's window can carry a run without them. The apps are not
-  told: they read the runs when they show them."
-  [{:keys [store t3 thread] :as ctx} now]
-  (let [records (t3/thread-records t3 thread t3/request-timeout-ms)
-        by-run (group-by :run (remove #(= :run (:kind %)) records))
-        quiet (assoc ctx :broadcast! (fn [_]))]
+(defn- history-key [thread] (str "history:" thread))
+
+(defn- import-runs!
+  "Store the runs among activity records `records` of the main thread of the last [[title-window-ms]]
+  before `now`, at most [[max-history-runs]], newest first, each with its texts, steps, subagents and
+  token counts in one transaction. With `fill?`, a run the store has keeps its record and is only
+  filled in."
+  [{:keys [store thread] :as ctx} records now fill?]
+  (let [by-run (group-by :run (remove #(= :run (:kind %)) records))]
     (doseq [{:keys [id] :as run} (->> records
                                       (filter #(and (= :run (:kind %))
                                                     (> (or (:ended-at %) (:requested-at %) 0) (- now title-window-ms))))
                                       (sort-by :ordinal >)
                                       (take max-history-runs))]
       (store/transaction store
-                         #(doseq [record (cond->> (by-run id) (nil? (store/run store id)) (cons run))]
-                            (import! quiet thread record))))))
+                         #(doseq [record (cond->> (by-run id) (not (and fill? (store/run store id))) (cons run))]
+                            (import! ctx thread record))))))
+
+(defn import-snapshot!
+  "Store T3's snapshot of the main thread, activity records `records`, as [[import-runs!]] does, and
+  tell the apps what changed. Call it in order with the thread's other events. A `whole?` snapshot
+  holds the thread's history, so the bridge reads it from T3 no more."
+  [{:keys [store thread] :as ctx} records whole? now]
+  (import-runs! ctx records now false)
+  (when whole? (store/kv-put! store (history-key thread) true)))
+
+(defn- read-history!
+  "Read the main thread from T3 and store its runs, as [[import-runs!]] does. T3's history pages hold
+  turn items only, so the bridge reads its whole snapshot, the thread's runs and token counts with
+  them. The read runs beside the live events, so a run the store has keeps its record, which those
+  events keep current; its texts, steps, subagents and token counts are filled in, since T3's window
+  can carry a run without them. The apps are not told: they read the runs when they show them."
+  [{:keys [t3 thread] :as ctx} now]
+  (import-runs! (assoc ctx :broadcast! (fn [_])) (t3/thread-records t3 thread t3/request-timeout-ms) now true))
 
 (defn- history-later!
   "Read the main thread's history on the reader once, see [[read-history!]], then title its runs and
   count its delegated tasks. A failed read is tried again after a minute."
   [{:keys [store thread reader log] :as ctx}]
-  (let [k (str "history:" thread)]
+  (let [k (history-key thread)]
     (when-not (store/kv store k)
       (later! ctx [:history]
               #(let [now (System/currentTimeMillis)]
                  (try
-                   (read-history! ctx now)
+                   (when-not (store/kv store k)
+                     (read-history! ctx now))
                    (store/kv-put! store k true)
                    (flush-titles! ctx now)
                    (doseq [{:keys [id]} (store/unread-delegates store (- now title-window-ms))]
@@ -414,11 +441,17 @@
 (defn catch-up!
   "On start: hand the title worker every run of the main thread that ended within
   [[title-window-ms]], is ready for a title and has none from the model, such as one whose call
-  failed; read the delegated tasks that ended unread; and read the thread's history once."
-  [{:keys [store thread titles] :as ctx} now]
+  failed."
+  [{:keys [store thread titles]} now]
   (doseq [{:keys [id ordinal] :as run} (store/untitled-runs store thread (- now title-window-ms))
           :when (titleable? run now)]
-    (titles/title! titles id ordinal))
+    (titles/title! titles id ordinal)))
+
+(defn synchronized!
+  "Once the bridge has caught up with the main thread, after each connect to T3: read the delegated
+  tasks that ended unread, such as those whose read T3 dropped while it was away, and read the
+  thread's history once, unless T3's whole snapshot of it came."
+  [{:keys [store] :as ctx} now]
   (doseq [{:keys [id]} (store/unread-delegates store (- now title-window-ms))]
     (read-later! ctx id))
   (history-later! ctx))

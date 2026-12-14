@@ -390,6 +390,13 @@
         :when (and old (not (ended-run-statuses old)) (ended-run-statuses status))]
     (run-ended-event id status)))
 
+(defn- snapshot-event
+  "Return the event of T3's snapshot `projection` of a thread, folded into `model`: the whole thread
+  when `whole?`, else T3's window of it. Its records are built when the consumer reads them, not on
+  the socket's thread."
+  [model projection whole?]
+  {:kind :snapshot :whole? whole? :records (delay (vec (projection-records model projection)))})
+
 (defn- synchronized-event [{:keys [runs]}]
   {:kind :synchronized
    :runs (update-vals runs (comp boolean ended-run-statuses :status))})
@@ -417,7 +424,7 @@
                   :cursor snapshotSequence
                   :events (-> (:events acc)
                               (into (keep #(message-event model %)) (:messages projection))
-                              (into (projection-records model projection))
+                              (conj (snapshot-event model projection true))
                               (into (snapshot-ends (:model acc) model)))})
     "event" (if (and cursor (<= sequence cursor))
               acc
@@ -584,7 +591,7 @@
             model (projection-model projection)]
         (swap! state assoc-in [:subs thread-id :model] model)
         ((get-in @state [:subs thread-id :on-events])
-         (-> (vec (receipt-events empty-model model)) (into (projection-records model projection)) (into (status-events model)))
+         (-> (vec (receipt-events empty-model model)) (conj (snapshot-event model projection false)) (into (status-events model)))
          cursor)))
     (let [id (str (swap! ids inc))]
       (swap! state assoc-in [:streams id] thread-id)
@@ -659,10 +666,12 @@
   | `{:kind :questions :pending}` | Every pending question request, each `{:id :questions}`; each question has `:id`, `:question`, `:options` (`:label`, `:value`) and `:multi-select?`. Sent after every batch. A request missing from it is resolved, expired or cancelled. |
   | `{:kind :queue :held? :failed?}` | Whether T3 holds queued runs until the user sends a message, and whether the run that ran last failed. Sent after every batch. |
   | `{:kind :run-ended :run :completed?}` | Run `:run` ended, `:completed?` or else failed, interrupted or cancelled. It comes after the run's messages. It can come again, and does not come for a run that ended before the client followed it, or while a snapshot replaced the events it missed. |
-  | `{:kind :synchronized :runs}` | The client caught the thread up with T3, as of the events before it. `:runs` maps each run of the thread to whether it has ended. |
+  | `{:kind :snapshot :whole? :records}` | T3's snapshot of the thread: the whole thread when `:whole?`, else the window T3 shows of it on a resume. `:records` is a delay of its activity records, below; dereference it off the socket's thread. |
+  | `{:kind :synchronized :runs}` | The client caught the thread up with T3, as of the events before it, once after each connect. `:runs` maps each run of the thread to whether it has ended. |
   | `{:kind :failed :message}` | The client gave up on T3 for good; `cursor` is nil. |
 
-  The activity records, which describe the thread's runs. Each can come again, also unchanged:
+  The activity records, which describe the thread's runs, come one at a time as T3 changes them, and
+  all at once in a `:snapshot`. Each can come again, also unchanged:
 
   | Record | Meaning |
   |--------|---------|
