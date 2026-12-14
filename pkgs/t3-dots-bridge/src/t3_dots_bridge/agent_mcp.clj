@@ -19,7 +19,7 @@
   (* 4 html/max-bytes))
 
 (def instructions
-  "Tools that reach the user's phone in the Dots app. Your normal replies already reach the phone; use these only to send a file or a voice note, to show rendered HTML in the chat, to react to the user's latest message, or to suggest replies the user can send with one tap.")
+  "Tools that reach the user's phone in the Dots app. Your normal replies already reach the phone; use these only to send a file or a voice note, to show rendered HTML in the chat, to react to the user's latest message, or to suggest replies the user can send with one tap.\n\nNever start native subagents (the Agent or Task tool, Codex workers); when you need a subagent, use T3's delegate_task so the user can see it on their phone.")
 
 (defn- tool-text [text] {:content [{:type "text" :text text}]})
 (defn- tool-error [text] {:is-error true :content [{:type "text" :text text}]})

@@ -2183,6 +2183,11 @@
     (is (= "from the main thread" (:text (await-frame phone #(= "file" (:kind %))))))
     (close! phone)))
 
+(deftest the-server-tells-agents-to-delegate-through-t3
+  (let [[init] (stdio-session thread-id stdio-handshake)]
+    (is (str/includes? (get-in init [:result :instructions])
+                       "Never start native subagents (the Agent or Task tool, Codex workers); when you need a subagent, use T3's delegate_task so the user can see it on their phone."))))
+
 (deftest the-stdio-server-answers-a-request-the-bridge-cannot-take
   (let [down (free-port)
         proc (process/process [(System/getenv "T3_DOTS_BRIDGE_BIN") "mcp" "--port" (str down)]

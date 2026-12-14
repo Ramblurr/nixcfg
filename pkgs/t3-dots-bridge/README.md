@@ -466,6 +466,12 @@ Tools:
 
 The server takes requests of up to 1 MiB.
 
+The server's instructions tell every agent that uses the tools never to start
+native subagents (Claude Code's `Agent` or `Task` tool, Codex workers) and to
+use T3's `delegate_task` instead. A delegate runs in a T3 thread of its own,
+with its own title and token count, so it shows in the phone's Activity
+screen; a native subagent does not.
+
 ## Rendered HTML
 
 `render_html` takes a fragment or a whole page, inline as `html` or as the
