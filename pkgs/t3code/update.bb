@@ -9,6 +9,10 @@
 (def package-file "pkgs/t3code/unwrapped.nix")
 (def releases-url "https://api.github.com/repos/pingdotgg/t3code/releases?per_page=50")
 (def nightly-tag #"^v(\d+\.\d+\.\d+-nightly\.\d{8}\.\d+)$")
+(def version-binding
+  "The package's own version, not the pnpm override's, which is indented deeper."
+  #"(?m)(^  version = \")([^\"]+)(\";)")
+
 (def fake-hash "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 
 (def hashes
@@ -16,7 +20,7 @@
   {:src {:pattern #"(tag = \"v\$\{version\}\";\s+hash = \")[^\"]+(\")"}
    :pnpm-deps {:pattern #"(fetcherVersion = \d+;\s+hash = \")[^\"]+(\")"
                :attr "t3code.pnpmDeps"}
-   :cargo-deps {:pattern #"(cargoHash = \")[^\"]+(\")"
+   :cargo-deps {:pattern #"(?m)(^    cargoHash = \")[^\"]+(\")"
                 :attr "t3code.resourceMonitor.cargoDeps"}})
 
 (defn repo-root []
@@ -62,13 +66,13 @@
 (defn -main [& _args]
   (let [root (repo-root)
         file (str root "/" package-file)
-        current (second (re-find #"version = \"([^\"]+)\";" (slurp file)))
+        current (nth (re-find version-binding (slurp file)) 2)
         version (latest-nightly)]
     (if (= current version)
       (println (str "t3code is already at " version))
       (do
         (println (str "Updating t3code " current " -> " version))
-        (spit file (replace-once (slurp file) #"version = \"[^\"]+\";" (str "version = \"" version "\";")))
+        (spit file (replace-once (slurp file) version-binding (str "$1" version "$3")))
         (set-hash! file :src (source-hash version))
         (doseq [key [:pnpm-deps :cargo-deps]]
           (set-hash! file key fake-hash)

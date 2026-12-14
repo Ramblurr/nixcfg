@@ -3,7 +3,8 @@
   stdenv,
   fetchFromGitHub,
   fetchPnpmDeps,
-  pnpm_11,
+  pnpm_12,
+  zstd,
   pnpmConfigHook,
   pnpmBuildHook,
   nodejs_24,
@@ -29,14 +30,23 @@
 
 let
   pname = "t3code";
-  version = "0.1.15-nightly.20261206.5812";
-  pnpm = pnpm_11;
+  version = "0.1.17-nightly.20261214.6195";
+  pnpm =
+    (pnpm_12.override {
+      version = "12.26.0";
+      srcHash = "sha256-2tfLwn9otsByuIEozksOVV9f7jcPhIkVveMd6CfkQdc=";
+      cargoHash = "sha256-VIwECY9es+86zTHN6nI+E8AakBn+1aB1+U0jbcV2H88=";
+      cargoPatches = [ ];
+    }).overrideAttrs
+      (old: {
+        buildInputs = old.buildInputs ++ [ zstd ];
+      });
 
   src = fetchFromGitHub {
     owner = "pingdotgg";
     repo = "t3code";
     tag = "v${version}";
-    hash = "sha256-GbxaAAQYQtkGF35H8gQQ1EVEHfs8O6vRSmzFeVUMBKY=";
+    hash = "sha256-ecCqjt7xgI/PcpOeuY+PlGuwi+AuCovET27VXbR27T0=";
   };
 
   # The web build's third-party-licenses vite plugin downloads SPDX license
@@ -129,7 +139,7 @@ stdenv.mkDerivation {
       pnpmWorkspaces
       ;
     fetcherVersion = 4;
-    hash = "sha256-K7j5WuvXwTOWtK1o17e1Eh540BZtIm/8tvA8g1FHDnM=";
+    hash = "sha256-1XoFlocX3y1ooVNEarvs5JI2STwzPNSq1b9RnJT9m84=";
   };
 
   nativeBuildInputs = [
