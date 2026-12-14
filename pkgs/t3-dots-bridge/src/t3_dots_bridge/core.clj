@@ -721,8 +721,6 @@
       :usage-get
       (dots/send! ch (dots/usage (:from command) (:to command)))
 
-      :ignored nil
-
       :unsupported
       (dots/send! ch (dots/error "unknown_type" (:frame-ids command)))
 

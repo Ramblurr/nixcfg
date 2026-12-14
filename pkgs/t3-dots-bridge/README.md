@@ -214,7 +214,7 @@ nix build .#t3-dots-bridge
 
 The bridge sends the main chat's state as
 `{"type": "activity", "chat": "owner", "state": ...}` whenever it changes, and
-in `welcome` as `activity` and `activities`:
+in `welcome` as `activities`, a map from chat to state:
 
 | State      | When                                                                                     |
 |------------|------------------------------------------------------------------------------------------|
@@ -226,8 +226,7 @@ in `welcome` as `activity` and `activities`:
 A run goes `thinking`, then `working` for each tool call and back to
 `thinking` while the agent writes its reply, and ends `idle` or `failed`. A
 run you stop ends `idle`: T3 marks it interrupted, not failed. `failed` holds
-across reconnects and restarts until the next run starts. An app that does
-not know `working` or `failed` shows them as `idle`.
+across reconnects and restarts until the next run starts.
 
 The states follow T3's own reading of a thread: a tool call is a
 `command_execution`, `file_change`, `file_search`, `web_search` or
@@ -300,7 +299,8 @@ one. An endpoint that is not `https`, or broken keys, get `{"type": "error",
 for a local push server. Without `:push` both frames get `push_disabled`.
 
 The app reports whether it is in the foreground as `foreground` in `hello`
-and in `{"type": "presence", "foreground": false}`. The phone is away while
+and in `{"type": "presence", "foreground": false}`; only `true` counts as the
+foreground. The phone is away while
 none of its connections is in the foreground, even when one is still open.
 Then each agent message, bridge notices included, each question card and each
 agent reaction is noted for a push:
@@ -487,14 +487,14 @@ The page reaches the phone as a message:
 
 ```json
 {"type": "message", "kind": "html", "id": "...", "chat": "owner", "role": "agent",
- "ts": 1765660000000, "final": true, "text": "Backups this week", "title": "Backups this week",
+ "ts": 1765660000000, "final": true, "title": "Backups this week",
  "html": "<blob name>", "mime": "text/html", "size": 18321, "rev": 1}
 ```
 
 The app fetches the page with `{"type": "file_get", "id": <message id>}` and
 gets it in a `file_data` reply. A replaced page arrives as the same message,
 same `id` and `seq`, with the next `rev`; a phone that was away gets it in its
-replay. An app that does not know `kind: html` shows `text`, the title.
+replay.
 
 The `file_data` reply for a page carries the `rev` of the page it holds:
 

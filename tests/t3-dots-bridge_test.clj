@@ -2275,7 +2275,7 @@
           [mime stored] (fetch-html phone (:id message))]
       (is (shown? result))
       (is (str/includes? (result-text result) (:id message)) "the result names the id that replaces it")
-      (is (= ["agent" "Backups this week" "Backups this week" 1] ((juxt :role :title :text :rev) message)))
+      (is (= ["agent" "Backups this week" 1] ((juxt :role :title :rev) message)))
       (is (= "text/html" mime))
       (is (str/includes? stored page))
       (is (str/includes? stored "--mc-accent:") "the kit comes with the page"))
@@ -2362,7 +2362,7 @@
     (is (str/includes? (:description (render-tool)) "has not reported its viewport")))
   (let [phone (connect!)
         said "383 x 780 CSS px, density 2.75, dark"]
-    (send-frame! phone {:type "hello" :last_seq 0 :viewport dark-phone})
+    (send-frame! phone {:type "hello" :last_seq 0 :foreground true :viewport dark-phone})
     (await-frame phone (typed "welcome"))
     (is (str/includes? (:description (render-tool)) said))
     (is (str/includes? (result-text (agent-mcp-call "render_html" {:html "<p>hi</p>" :title "Hi"})) said))
@@ -2371,11 +2371,11 @@
         (is (:isError result))
         (is (str/includes? (result-text result) said))))
     (testing "a hello with a broken viewport keeps the last one"
-      (send-frame! phone {:type "hello" :last_seq 0 :viewport {:width "wide"}})
+      (send-frame! phone {:type "hello" :last_seq 0 :foreground true :viewport {:width "wide"}})
       (await-frame phone (typed "welcome"))
       (is (str/includes? (:description (render-tool)) said)))
     (testing "the latest hello wins and outlives a restart"
-      (send-frame! phone {:type "hello" :last_seq 0 :viewport (assoc dark-phone :width 411 :appearance "light")})
+      (send-frame! phone {:type "hello" :last_seq 0 :foreground true :viewport (assoc dark-phone :width 411 :appearance "light")})
       (await-frame phone (typed "welcome"))
       (close! phone)
       (restart-bridge!)
@@ -2545,6 +2545,11 @@
                               (unb64url "8pfeW0KbunFT06SuDKoJH9Ql87S1QUrdirN6GcG7sFz1y1sqLgVi1VhjVkHsUoEsbI_0LpXMuGvnzQ")))
            (b64url body))
         "RFC 8291 Appendix A: header, then the ciphertext")))
+
+(deftest a-rendered-page-is-pushed-by-its-title
+  (is (= "Backups this week"
+         (:body (dots/push-summary (dots/html-message {:id "h1" :chat "owner" :title "Backups this week"
+                                                       :blob-name "b1" :size 10 :rev 1}))))))
 
 (deftest a-push-payload-is-cut-to-its-budget
   (let [config {:agent-id "t3" :agent-name "T3"}

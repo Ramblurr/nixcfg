@@ -39,12 +39,10 @@
   (let [chat (:chat frame)]
     (if (and (string? chat) (seq chat)) chat main-chat)))
 
-(def ^:private ignored-types #{"push_token"})
-
 (defn- foreground
-  "Whether `frame` says the app is in the foreground. An app that does not say is."
+  "Whether `frame` says the app is in the foreground."
   [frame]
-  (let [f (:foreground frame)] (if (boolean? f) f true)))
+  (true? (:foreground frame)))
 
 (defn- loopback?
   "Whether `host` names the loopback interface, without a DNS lookup."
@@ -168,9 +166,7 @@
                                       {:type :invalid :code "bad_batch_item" :frame-ids (if (map? %) (frame-ids %) {})})
                                    items)}
                      {:type :invalid :code "bad_batch"}))
-         (if (ignored-types (:type frame))
-           {:type :ignored}
-           {:type :unsupported :frame-type (:type frame)}))
+         {:type :unsupported :frame-type (:type frame)})
        :frame-ids (frame-ids frame)))))
 
 (defn parse
@@ -215,7 +211,7 @@
   "Return a rendered HTML event from the agent: revision `rev` of the page
   titled `title`, kept as blob `blob-name` of `size` bytes."
   [{:keys [id chat title blob-name size rev]}]
-  {:type "message" :id id :chat chat :role "agent" :kind "html" :text title :title title :ts (now-ms) :final true
+  {:type "message" :id id :chat chat :role "agent" :kind "html" :title title :ts (now-ms) :final true
    :html blob-name :mime "text/html" :size size :rev rev})
 
 (defn clarify
@@ -248,7 +244,7 @@
   (let [replay (when (pos? last-seq) (events-since last-seq replay-limit))
         [history has-more] (if replay [replay false] (newest-page initial-page))]
     (cond-> {:type "welcome" :agent agent-name :agent_id agent-id :seq seq
-             :activity (get activities main-chat "idle") :activities activities :speakers {}
+             :activities activities :speakers {}
              :history history :reset (nil? replay) :has_more has-more :dots []}
       vapid (assoc :push {:vapid vapid}))))
 
@@ -266,13 +262,14 @@
   "What a push says about stored `event`, `{:kind :id :seq :body}`, when it is
   push-worthy: an agent message, bridge notices included, or a question card.
   Else nil."
-  [{:keys [type role id seq kind text name question]}]
+  [{:keys [type role id seq kind text name title question]}]
   (let [summary (fn [kind body] {:kind kind :id id :seq seq :body (cut (str body) preview-length)})]
     (cond
       (= "clarify" type) (summary "clarify" question)
       (and (= "message" type) (= "agent" role))
       (summary "message" (cond (not (str/blank? text)) text
                                (= "voice" kind) "Voice note"
+                               (= "html" kind) title
                                :else name)))))
 
 (defn reaction-summary
