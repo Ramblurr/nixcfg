@@ -1086,7 +1086,7 @@ pkgs.testers.runNixOSTest {
                 guest(as_login(user, f"systemctl --user is-active {unit}"))
             guest(as_login(user, "command -v bb"))
             timer = guest(as_login(user, "systemctl --user show -p Persistent -p TimersCalendar mycroft-sync.timer"))
-            assert "Persistent=yes" in timer and "OnCalendar=*-*-* 02:30:00" in timer, timer
+            assert "Persistent=yes" in timer and "OnCalendar=*-*-* *:00/5:00" in timer, timer
             env = guest(f"runuser -l {user} -c 'echo $HTTPS_PROXY $MOOT_MATRIX_ID'").split()
             assert env == [f"http://{tap_host}:{m['proxyPort']}", f"@{user}:moot.land"], env
 

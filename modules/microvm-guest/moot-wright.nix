@@ -1156,11 +1156,11 @@ in
           };
         };
         systemd.user.timers.mycroft-sync = {
-          description = "Nightly Mycroft kernel sync";
+          description = "Mycroft kernel and family repo sync every 5 minutes";
           wantedBy = [ "timers.target" ];
           unitConfig.ConditionUser = map (user: "|${user.name}") members;
           timerConfig = {
-            OnCalendar = "*-*-* 02:30:00";
+            OnCalendar = "*:0/5";
             Persistent = true;
           };
         };
