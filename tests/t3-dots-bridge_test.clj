@@ -2606,6 +2606,21 @@
     (is (= 3 (reads-of "child-b")))
     (close! phone)))
 
+(deftest a-run-restarted-on-another-message-is-titled-from-that-message
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (user-types-in-t3! state "Old model task" "msg-old" "run-m")
+    (run-event! state "run.created" "run-m" "msg-old" "starting")
+    (run-event! state "run.updated" "run-m" "msg-old" "running")
+    (agent-says! state "Done." "run-m")
+    (run-event! state "run.updated" "run-m" "msg-new" "completed")
+    (Thread/sleep 1000)
+    (user-types-in-t3! state "New model task" "msg-new" "run-m")
+    (is (= "New model task" (:title (:run (await-frame phone (titled "run-m"))))))
+    (is (not-any? #(str/includes? % "Old model task") (pi-prompts)) "pi never titles from the replaced message")
+    (close! phone)))
+
 (deftest a-fresh-bridge-keeps-the-newest-recent-runs-of-t3s-snapshot
   (with-redefs [runs/max-history-runs 3]
     (let [state (:state *env*)

@@ -348,10 +348,10 @@
 
 (defn- titleable?
   "Whether the model may title run `run` at `now`: it ended within [[title-window-ms]] and its message
-  is in, and, when it completed, the agent's answer too."
-  [{:keys [status ended-at prompt answer]} now]
+  is in, the one T3 names as its start now, and, when it completed, the agent's answer too."
+  [{:keys [status ended-at prompt prompt-id message-id answer]} now]
   (boolean (and (ended-states status) ended-at (> ended-at (- now title-window-ms))
-                (not (str/blank? prompt))
+                (not (str/blank? prompt)) (= prompt-id message-id)
                 (or (not (str/blank? answer)) (not= "completed" status)))))
 
 (defn flush-titles!
@@ -383,10 +383,12 @@
                    (catch Exception e
                      (log "The model gave run" id "no title:" (ex-message e))
                      (assoc fallback :titled "fallback")))
-              ;; The record may have changed while the model wrote.
-              new (assoc (store/run store id) :title title :summary summary :titled titled)]
-          (store/put-run! store new)
-          (run-update! ctx new))))))
+              now (store/run store id)]
+          ;; The record may have changed while the model wrote, even to start from another message.
+          (when (= (:prompt-id run) (:prompt-id now) (:message-id now))
+            (let [new (assoc now :title title :summary summary :titled titled)]
+              (store/put-run! store new)
+              (run-update! ctx new))))))))
 
 ;; History
 
