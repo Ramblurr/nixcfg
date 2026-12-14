@@ -67,12 +67,13 @@ pkgs.testers.runNixOSTest {
           pubKeys = [ ];
         };
 
+        virtualisation.cores = 4;
         virtualisation.memorySize = 2048;
         virtualisation.vlans = [ ];
         networking.interfaces = lib.mkForce { };
         networking.nftables.enable = true;
         services.timesyncd.enable = lib.mkForce false;
-        systemd.user.services.podman-user-wait-network-online.serviceConfig.TimeoutStartSec = "5s";
+        systemd.user.services.podman-user-wait-network-online.serviceConfig.TimeoutStartSec = "2s";
 
         systemd.network = {
           netdevs = {

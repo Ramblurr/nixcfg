@@ -185,6 +185,7 @@ pkgs.testers.runNixOSTest {
         oneshot = nodes.target.specialisation.oneshot.configuration.system.build.toplevel;
       in
       {
+        virtualisation.cores = 2;
         environment.systemPackages = [
           pkgs.fleet-deploy
           pkgs.git
@@ -201,6 +202,7 @@ pkgs.testers.runNixOSTest {
         '';
       };
     target = {
+      virtualisation.cores = 4;
       services.openssh.enable = true;
       users.users.root.openssh.authorizedKeys.keys = [ sshKeys.snakeOilEd25519PublicKey ];
       nix.settings.experimental-features = [ "nix-command" ];
@@ -292,6 +294,7 @@ pkgs.testers.runNixOSTest {
         overrideStrategy = "asDropin";
         wantedBy = [ "multi-user.target" ];
       };
+      virtualisation.cores = 2;
     };
   };
 
@@ -618,8 +621,10 @@ pkgs.testers.runNixOSTest {
         deployer.succeed("rm -f /tmp/ssh.log")
         use_target("target", targets["heldManager"])
         deploy("test target", background=True)
-        target.wait_until_succeeds("systemctl show -p Job --value user@1000.service | grep -q .", timeout=120)
-        assert target.succeed("systemctl show -p ActiveState --value user@1000.service").strip() == "inactive"
+        target.wait_until_succeeds(
+            "test -n \"$(systemctl show -p Job --value user@1000.service)\" && test \"$(systemctl show -p ActiveState --value user@1000.service)\" = inactive",
+            timeout=120,
+        )
         reads = int(deployer.succeed("grep -c systemd/linger /tmp/ssh.log").strip())
         deployer.wait_until_succeeds(
             f"! pgrep -f 'nixcfg[.]deploy[.]main' || [ $(grep -c systemd/linger /tmp/ssh.log) -ge {reads + 2} ]", timeout=120)
