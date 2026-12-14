@@ -376,22 +376,39 @@ became of the card since.
 
 ## Agent tools
 
-The tools act only for the agent of the main chat's thread. Register them
-in the agent's harness, or in T3, as a stdio MCP server:
+The tools act only for the agent of the main chat's thread. Register them as
+a stdio MCP server:
 
 ```sh
-t3-dots-bridge mcp --port <agent-mcp port>
+t3-dots-bridge mcp --port <agent-mcp port> [--timeout <seconds>]
 ```
 
 It forwards each request to the bridge's Streamable HTTP server at
 `http://127.0.0.1:<agent-mcp port>/mcp` and names the calling T3 thread in a
 `t3-thread-id` header. It takes the thread from `T3CODE_THREAD_ID`, which T3
-sets for every agent it runs. Claude Code and pi-mcp-adapter pass it on to the
-stdio servers they start. Codex runs one process for many threads, so T3 sets
-it per thread on the stdio servers in Codex's own `config.toml`; register the
-server there for Codex, since one registered in T3's settings gets no thread
-in Codex. A Claude Code subagent runs inside its thread's agent, so it counts
-as that thread. A thread T3 starts for a delegated task is a thread of its own.
+sets for every agent it runs. Where you register the server depends on the
+harness:
+
+- Claude Code: in its own config, or in T3's settings. Claude Code passes
+  `T3CODE_THREAD_ID` on to the stdio servers it starts.
+- Codex: in its own `config.toml`. Codex runs one process for many threads,
+  so T3 sets `T3CODE_THREAD_ID` per thread only on the stdio servers in that
+  file. A server registered in T3's settings gets no thread in Codex.
+- Pi: in its pi-mcp-adapter config, `mcp.json` in the agent directory. Do this
+  for every Pi profile, including the one T3 runs. T3 does not pass the MCP
+  servers in its settings on to Pi.
+
+Each request waits at most `--timeout` seconds, 60 by default, for the
+bridge's whole reply. A request that runs out of time gets a JSON-RPC error,
+and the server never sends it again, since the phone may already have acted.
+The server exits when its stdin closes, once its last request is answered or
+has run out of time.
+
+Delegated T3 threads are refused. Native subagents of the main conversation
+count as the main thread. A Claude Code `Agent` or a Codex worker that the main
+conversation starts runs under the main thread's registration and environment,
+so its calls carry the main thread's ID and reach the phone. A thread that T3
+starts for a delegated task is a thread of its own, and the bridge refuses it.
 
 The bridge refuses a tool call from any other thread with a tool error:
 "These phone tools belong to the main conversation; this thread cannot use

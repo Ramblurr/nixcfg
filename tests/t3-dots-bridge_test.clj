@@ -2152,6 +2152,38 @@
     (is (str/includes? (get-in unreachable [:error :message]) "not reachable"))
     (is (= -32700 (get-in unparsed [:error :code])))))
 
+(deftest the-stdio-server-gives-up-on-a-bridge-that-stalls
+  (doseq [[stall respond] {"accepts the connection and never answers" (fn [_])
+                           "starts its event stream and never finishes it"
+                           (fn [^java.net.Socket socket]
+                             (doto (.getOutputStream socket)
+                               (.write (.getBytes "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n"))
+                               (.flush)))}]
+    (testing stall
+      (with-open [listener (ServerSocket. 0)]
+        (let [accepted (future (let [socket (.accept listener)] (respond socket) socket))
+              proc (process/process [(System/getenv "T3_DOTS_BRIDGE_BIN") "mcp" "--port" (str (.getLocalPort listener))
+                                     "--timeout" "1"]
+                                    {:env {"PATH" (System/getenv "PATH")
+                                           "LD_LIBRARY_PATH" (str (System/getenv "LD_LIBRARY_PATH"))
+                                           "HOME" (str (fs/path (:dir *env*) "home"))
+                                           "T3CODE_THREAD_ID" thread-id}
+                                     :in (str (json/generate-string (first stdio-handshake)) "\n")
+                                     :out :string :err :inherit})
+              done (deref proc 20000 ::running)]
+          (some-> ^java.net.Socket (deref accepted 0 nil) .close)
+          (.setSoTimeout listener 500)
+          (is (thrown? java.net.SocketTimeoutException (.close (.accept listener)))
+              "the proxy never sends the request again")
+          (if (= ::running done)
+            (do (process/destroy-tree proc)
+                (is false "the proxy kept running after its stdin closed"))
+            (let [[reply & more] (map #(json/parse-string % true) (str/split-lines (:out done)))]
+              (is (= 0 (:exit done)))
+              (is (= 1 (:id reply)))
+              (is (str/includes? (get-in reply [:error :message]) "did not answer within 1 s"))
+              (is (nil? more)))))))))
+
 (deftest agent-reacts-to-the-phone-not-to-the-desk
   (let [phone (connect!)]
     (hello! phone 0)

@@ -24,9 +24,11 @@
 (defn- forward
   "Send the JSON-RPC message `line` to the agent MCP server at `url` as the
   agent of `thread`, nil when unknown, with the negotiated protocol `version`,
-  nil before `initialize`. Return the lines to write back: the server's replies,
-  or one JSON-RPC error for a request it refused or could not take."
-  [url thread version line]
+  nil before `initialize`, and wait at most `timeout` seconds for the whole
+  reply. Return the lines to write back: the server's replies, or one JSON-RPC
+  error for a request it refused, could not take, or did not answer in time. A
+  request that timed out is never sent again, since the phone may have acted."
+  [{:keys [url thread timeout]} version line]
   (let [id (try (:id (json/parse-string line true)) (catch Exception _ ::unparsed))]
     (if (= ::unparsed id)
       [(error-line nil -32700 "Parse error")]
@@ -34,40 +36,55 @@
                       version (assoc "mcp-protocol-version" version)
                       thread (assoc agent-mcp/thread-header thread))
             {:keys [status body] :as response}
-            (try (http/post url {:headers headers :body line :throw false})
-                 (catch Exception e {:failure (or (ex-message e) (str e))}))]
+            (try (deref (http/post url {:headers headers :body line :throw false :async true})
+                        (* 1000 timeout)
+                        {:failure ::timeout})
+                 (catch Exception e {:failure (or (ex-message (or (ex-cause e) e)) (str e))}))]
         (cond
+          (and (:failure response) (nil? id)) []
+          (= ::timeout (:failure response))
+          [(error-line id -32603 (str "The phone bridge did not answer within " timeout " s. The action may still"
+                                      " have reached the phone, so check before you try it again."))]
           (:failure response)
-          (if (some? id) [(error-line id -32603 (str "The phone bridge is not reachable at " url ": " (:failure response)))] [])
+          [(error-line id -32603 (str "The phone bridge is not reachable at " url ": " (:failure response)))]
           (= 200 status) (vec (sse-data body))
           (or (nil? id) (= 202 status)) []
           :else [(error-line id -32603 (str "The phone bridge refused the request (" status "): " body))])))))
 
 (defn- serve!
-  "Forward each line of `in` to `url` as the agent of `thread` until `in` ends,
-  writing the replies to `out`."
-  [url thread ^BufferedReader in ^Writer out]
+  "Forward each line of `in` to the `upstream` bridge until `in` ends, writing
+  the replies to `out`."
+  [upstream ^BufferedReader in ^Writer out]
   (loop [version nil]
     (when-let [line (.readLine in)]
       (if (str/blank? line)
         (recur version)
-        (let [replies (forward url thread version line)]
+        (let [replies (forward upstream version line)]
           (doseq [reply replies] (.write out (str reply "\n")))
           (.flush out)
           (recur (or (some #(get-in (json/parse-string % true) [:result :protocolVersion]) replies) version)))))))
 
-(def ^:private usage "Usage: t3-dots-bridge mcp --port PORT")
+(def ^:private usage "Usage: t3-dots-bridge mcp --port PORT [--timeout SECONDS]")
+
+(def ^:private default-timeout
+  "Seconds to wait for the bridge's reply to one request: room for it to deliver
+  the largest render_html to a slow phone."
+  60)
 
 (defn -main
-  "Run `t3-dots-bridge mcp --port PORT` on stdin and stdout, for the agent MCP
-  server on 127.0.0.1:PORT."
+  "Run `t3-dots-bridge mcp --port PORT [--timeout SECONDS]` on stdin and stdout,
+  for the agent MCP server on 127.0.0.1:PORT, waiting at most SECONDS for each
+  reply."
   [args]
-  (let [{:keys [args opts]} (try (cli/parse-args args {:spec {:port {:coerce :long}} :restrict [:port]})
-                                 (catch clojure.lang.ExceptionInfo _ {:args [::bad]}))]
-    (if (or (seq args) (not (pos-int? (:port opts))))
+  (let [{:keys [args opts]} (try (cli/parse-args args {:spec {:port {:coerce :long} :timeout {:coerce :long}}
+                                                       :restrict [:port :timeout]})
+                                 (catch clojure.lang.ExceptionInfo _ {:args [::bad]}))
+        {:keys [port timeout] :or {timeout default-timeout}} opts]
+    (if (or (seq args) (not (pos-int? port)) (not (pos-int? timeout)))
       (do (binding [*out* *err*] (println usage))
           (System/exit 2))
-      (serve! (str "http://127.0.0.1:" (:port opts) "/mcp")
-              (not-empty (str/trim (str (System/getenv thread-env))))
+      (serve! {:url (str "http://127.0.0.1:" port "/mcp")
+               :thread (not-empty (str/trim (str (System/getenv thread-env))))
+               :timeout timeout}
               (BufferedReader. *in*)
               *out*))))
