@@ -177,7 +177,7 @@
                             {:type :approval-get :approval-id approval_id}
                             {:type :invalid :code "bad_approval"}))
          "approval" (let [{:keys [approval_id choice scope_id]} frame]
-                      (if (and (string? approval_id) (#{"once" "session" "always" "deny"} choice) (string? scope_id))
+                      (if (and (string? approval_id) (#{"once" "deny"} choice) (string? scope_id))
                         {:type :approval :approval-id approval_id :choice choice :scope-id scope_id}
                         {:type :invalid :code "bad_approval"}))
          "cron_action" (let [{:keys [id action]} frame]

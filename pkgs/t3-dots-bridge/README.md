@@ -100,7 +100,7 @@ The codes:
 | `bad_cron`         | a `cron_action` without an `id` or a known `action`               | `client_id`, `id`                                |
 | `unknown_cron`     | a `cron_action` naming a task the main chat does not have         | `client_id`, `id`                                |
 | `cron_refused`     | a `cron_action` T3 refused or did not answer; `message` says why  | `client_id`, `id`                                |
-| `bad_approval`     | an `approval` without an `approval_id`, a valid `choice` or a `scope_id`, or an `approval_get` without an `approval_id` | `client_id`, `approval_id` |
+| `bad_approval`     | an `approval` without an `approval_id`, a `choice` of `once` or `deny`, or a `scope_id`, or an `approval_get` without an `approval_id` | `client_id`, `approval_id` |
 | `unknown_approval` | an `approval` or `approval_get` naming a request the bridge does not have | `client_id`, `approval_id`               |
 | `approval_in_t3`   | an `approval` for a request only T3 answers                       | `client_id`, `approval_id`                       |
 | `approval_closed`  | an `approval` for a request no longer pending                     | `client_id`, `approval_id`                       |
@@ -607,15 +607,19 @@ An approval:
 - `status` is `pending`, `allowed`, `denied`, `cancelled` or `expired`; a
   secret, link, handoff or feedback request ends `saved`, `linked`,
   `accepted`, `sent`, `denied`, `cancelled` or `failed`. `choice` is the
-  choice that allowed or denied it, from the phone or in T3, else `null`.
+  choice that allowed or denied it, from the phone or in T3, else `null`:
+  `once`, `deny`, or a standing choice made in T3, `session` (allow for the
+  session) or `always`.
 - `created_at` and `decided_at` are ms since the epoch; `decided_at` is `null`
   while it is pending.
 - `answerable` is true for a pending command, push hooks, an MCP confirmation
   or a file change while T3 can pass the answer on and its whole scope fits in
   a 64 KiB frame. The rest are answered in T3 only, so a secret never crosses
-  the bridge. `choices` lists what T3 offers for an answerable request, out of
-  `once`, `session` (allow for the session), `always` and `deny`, each with
-  T3's label, and is empty otherwise.
+  the bridge. `choices` lists the one-off choices T3 offers for an answerable
+  request, out of `once` and `deny`, each with T3's label, and is empty
+  otherwise. The phone makes no standing choice: T3 grants one to every later
+  request of the kind, more than the approval shows, so such a grant is made
+  in T3.
 
 `{"type": "approvals_get", "before": <cursor>}` gets the pending approvals
 and a page of the others. Leave out `before` for the newest page:
@@ -664,9 +668,9 @@ The phone answers with:
 {"type": "approval", "approval_id": "...", "choice": "once", "scope_id": "k3VbW0aQ2hYdFz1nC8xR4e"}
 ```
 
-`choice` is one of the approval's `choices`, and `scope_id` names the scope the
-phone showed: the approval's own when it is `complete`, else the one
-`approval_get` gave. The bridge passes the answer to T3 only while the
+`choice` is one of the approval's `choices`, `once` or `deny`, and `scope_id`
+names the scope the phone showed: the approval's own when it is `complete`,
+else the one `approval_get` gave. The bridge passes the answer to T3 only while the
 request's scope still has that id, and sends nothing until T3 reports the
 outcome as `approval_resolved`. An answer it cannot pass on gets an `error`
 naming the `approval_id`; see [Errors](#errors). An answer sent again with

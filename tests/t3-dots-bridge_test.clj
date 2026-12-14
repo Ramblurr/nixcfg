@@ -4345,8 +4345,7 @@
       (is (= {:id "req-cmd" :chat "owner" :kind "command" :title "Run rm -rf build/cache?"
               :explanation "Dangerous rm: path not verified" :details [["Command" "rm -rf build/cache"]] :complete true
               :why "provider_check" :run "run-live" :status "pending" :choice nil :decided_at nil :answerable true
-              :choices [{:choice "once" :label "Approve"} {:choice "session" :label "Always allow this session"}
-                        {:choice "deny" :label "Decline"}]}
+              :choices [{:choice "once" :label "Approve"} {:choice "deny" :label "Decline"}]}
              (select-keys card [:id :chat :kind :title :explanation :details :complete :why :run :status :choice
                                 :decided_at :answerable :choices]))
           "the chat shows it with T3's default choices")
@@ -4397,9 +4396,9 @@
              (select-keys mcp [:title :details])))
       (is (= {:kind "edit" :details [["File" "tool-file"] ["Request" "Edit hosts/mali/zrepl.nix"]]}
              (select-keys edit [:kind :details])))
-      (answer! phone mcp "session")
+      (answer! phone mcp "deny")
       (answer! phone edit "once"))
-    (is (eventually #(= #{["req-mcp" "acceptForSession"] ["req-edit" "accept"]} (set (:decisions (t3-state))))))
+    (is (eventually #(= #{["req-mcp" "decline"] ["req-edit" "accept"]} (set (:decisions (t3-state))))))
     (close! phone)))
 
 (deftest a-file-change-card-names-the-whole-path
@@ -4423,6 +4422,30 @@
     (is (eventually #(= [["req-b" "accept"]] (:decisions (t3-state)))))
     (close! phone)))
 
+(deftest the-phone-grants-only-one-answer-at-a-time
+  (let [state (:state *env*)
+        phone (connect!)]
+    (hello! phone 0)
+    (live-run! state)
+    (approval-asked! state "req-cmd" "command" {:prompt "curl https://example.com"
+                                                :options [{:decision "decline" :label "Decline"}
+                                                          {:decision "acceptForSession" :label "Always allow this session"}
+                                                          {:decision "acceptAlways" :label "Always allow"}
+                                                          {:decision "accept" :label "Approve"}]})
+    (let [card (await-frame phone (approval-of "req-cmd"))]
+      (is (= [{:choice "once" :label "Approve"} {:choice "deny" :label "Decline"}] (:choices card)))
+      (doseq [standing ["session" "always"]]
+        (answer! phone card standing)
+        (is (= {:code "bad_approval" :approval_id "req-cmd"}
+               (select-keys (await-frame phone (typed "error")) [:code :approval_id]))
+            standing))
+      (is (empty? (:decisions (t3-state))) "T3 got no standing answer"))
+    (testing "a standing answer at the desk reaches the phone"
+      (approved-in-t3! state "req-cmd" "acceptForSession")
+      (is (= {:status "allowed" :choice "session"}
+             (select-keys (await-frame phone (resolved-of "req-cmd")) [:status :choice]))))
+    (close! phone)))
+
 (deftest approvals-the-phone-cannot-answer-are-refused-by-their-id
   (let [state (:state *env*)
         phone (connect!)
@@ -4437,7 +4460,7 @@
                                       :startedAt (clock state) :updatedAt (clock state)})
     (approval-asked! state "req-read" "file-read" {:prompt "Read ~/.ssh/config"})
     (approval-asked! state "req-cmd" "command" {:prompt "git push"
-                                                :options [{:decision "decline" :label "Decline"}
+                                                :options [{:decision "acceptForSession" :label "Always allow this session"}
                                                           {:decision "accept" :label "Approve"}]})
     (is (= {:kind "secret" :title "Paperless API token" :explanation "To file the inbox I need a token."
             :status "pending" :answerable false :choices []}
@@ -4454,7 +4477,7 @@
         "a secret is answered in T3")
     (is (= "approval_in_t3" (:code (refusal {:approval_id "req-read" :choice "once"}))) "so is a file read")
     (is (= "unknown_approval" (:code (refusal {:approval_id "req-none" :choice "once"}))))
-    (is (= "bad_choice" (:code (refusal {:approval_id "req-cmd" :choice "session"}))) "T3 does not offer it")
+    (is (= "bad_choice" (:code (refusal {:approval_id "req-cmd" :choice "deny"}))) "T3 does not offer it")
     (is (= "bad_approval" (:code (refusal {:approval_id "req-cmd" :choice "maybe"}))))
     (approved-in-t3! state "req-cmd" "accept")
     (is (= {:status "allowed" :choice "once"} (select-keys (await-frame phone (resolved-of "req-cmd")) [:status :choice]))
@@ -4538,7 +4561,7 @@
       (is (= [["Request" "write /w"] ["Request" "network"]] (:details write)) "the card shows every grant")
       (doseq [card [network write]]
         (send-frame! phone {:type "approval_get" :approval_id (:approval_id card)})
-        (answer! phone (await-frame phone (typed "approval_scope")) "session")
+        (answer! phone (await-frame phone (typed "approval_scope")) "once")
         (is (= {:code "approval_in_t3" :approval_id (:approval_id card)}
                (select-keys (await-frame phone (typed "error")) [:code :approval_id])))))
     (testing "a command whose tool call T3 sends after the request is answered once it comes"
