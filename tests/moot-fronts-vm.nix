@@ -777,6 +777,26 @@ pkgs.testers.runNixOSTest {
                 for header in ["cookie", "origin", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]:
                     assert header not in got["headers"], got
 
+        with subtest("swamp: each member node reaches WebSocket on / with its own token, never the caller's"):
+            for user, token in tokens.items():
+                for uri, want_path in [
+                    ("ws://moot-swamp/", "/"),
+                    ("ws://moot-swamp/?compress=gzip", "/?compress=gzip"),
+                ]:
+                    ws = debord.succeed(
+                        f"echo ping | {as_front} websocat -1 --ws-c-uri={uri} "
+                        f"-H='Tailscale-Node-User: {user}' "
+                        f"-H='Authorization: Bearer stolen' -H='Cookie: session=stolen' "
+                        f"- ws-c:unix:{sock}"
+                    ).strip()
+                    assert ws == "echo:ping", ws
+                    got = last()
+                    assert got["method"] == "GET" and got["path"] == want_path, got
+                    assert got["headers"]["authorization"] == f"Bearer {token}", got
+                    assert got["headers"]["host"] == "127.0.0.1:3414", got
+                    for header in ["cookie", "origin", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]:
+                        assert header not in got["headers"], got
+
         with subtest("swamp: a member's other methods on /mcp get 405, as the stateless endpoint answers, without reaching the server"):
             before = len(recorded())
             for method in ["GET", "DELETE", "PUT"]:
@@ -784,7 +804,7 @@ pkgs.testers.runNixOSTest {
                 assert "allow: post" in headers, headers
             assert len(recorded()) == before, recorded()[before:]
 
-        with subtest("swamp: the swamp API, WebSocket and every other route are refused, also to members"):
+        with subtest("swamp: the swamp API, plain HTTP on / and every other route are refused, also to members"):
             before = len(recorded())
             for args in [
                 f"'{front}/'",
@@ -801,7 +821,7 @@ pkgs.testers.runNixOSTest {
                 f"--path-as-is -X POST '{front}/api/v1/%2e%2e/%2e%2e/mcp'",
             ]:
                 call(403, "wright-casey", args)
-            for path in ["/", "/mcp"]:
+            for path in ["/mcp", "/dashboard", "/api/v1/health/stream"]:
                 debord.fail(f"echo ping | {as_front} websocat -1 --ws-c-uri=ws://moot-swamp{path} -H='Tailscale-Node-User: wright-viki' - ws-c:unix:{sock}")
             assert len(recorded()) == before, recorded()[before:]
 
@@ -809,12 +829,18 @@ pkgs.testers.runNixOSTest {
             before = len(recorded())
             for user in [None, "", "homestead", "wright-unknown"]:
                 call(403, user, f"-X POST {mcp_headers} -d '{{}}' '{front}/mcp'")
+                hdr = f"-H='Tailscale-Node-User: {user}'" if user is not None else ""
+                debord.fail(f"echo ping | {as_front} websocat -1 --ws-c-uri=ws://moot-swamp/ {hdr} - ws-c:unix:{sock}")
             assert len(recorded()) == before, recorded()[before:]
 
         with subtest("swamp: a request that carries an Origin is a browser's and is refused"):
             before = len(recorded())
             for origin in ["https://evil.example", "http://127.0.0.1:3414", "null"]:
                 call(403, "wright-casey", f"-X POST {mcp_headers} -d '{{}}' '{front}/mcp'", origin=origin)
+                debord.fail(
+                    f"echo ping | {as_front} websocat -1 --ws-c-uri=ws://moot-swamp/ "
+                    f"-H='Tailscale-Node-User: wright-casey' -H='Origin: {origin}' - ws-c:unix:{sock}"
+                )
             assert len(recorded()) == before, recorded()[before:]
 
         with subtest("swamp: the operator login reaches the dashboard, its API and WebSocket, with its session cookie"):

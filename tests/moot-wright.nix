@@ -989,7 +989,11 @@ pkgs.testers.runNixOSTest {
         assert "household" not in codex_config["mcp_servers"], codex_config
         assert "code_mode" not in codex_config.get("features", {}), codex_config
         guest_fail(as_login(name, "command -v swamp"))
-        assert "SWAMP_SERVE_URL" not in wright("env"), "the base wright has SWAMP_SERVE_URL"
+        base_login_env = wright("env")
+        base_env_file = guest(f"cat /etc/moot-wright/{name}.env")
+        for var in ["SWAMP_SERVE_URL", "SWAMP_API_KEY"]:
+            assert var not in base_login_env, f"the base wright has {var}"
+            assert var not in base_env_file, f"the base wright env file has {var}"
 
     with subtest("Home Assistant through moot-ha: MCP in every harness, REST URL, SSH key and route"):
         ha = "https://moot-ha.example.ts.net/api/webhook/mcp_workstead"
@@ -1079,9 +1083,14 @@ pkgs.testers.runNixOSTest {
             assert agent["autoInject"] == "recall" and agent["autoInjectEveryTurns"] == 1, agent
             assert agent["writeTools"] is False and agent["autoUpdate"] is False and agent["autoSeed"] is False, agent
             assert "HINDSIGHT" not in t3_env and "HINDSIGHT" not in guest(as_login(user, "env")), "member has Hindsight variables"
-            guest_fail(as_login(user, "command -v swamp"))
-            assert "SWAMP_SERVE_URL" not in t3_env, t3_env
-            assert "SWAMP_SERVE_URL" not in guest(as_login(user, "env")), "member has SWAMP_SERVE_URL"
+            guest(as_login(user, "command -v swamp"))
+            assert guest(as_login(user, "swamp --version")).strip().startswith("swamp ")
+            member_login_env = guest(as_login(user, "env"))
+            member_env_file = guest(f"cat /etc/moot-wright/{user}.env")
+            for env_text in [t3_env, member_login_env, member_env_file]:
+                assert "SWAMP_SERVE_URL=https://moot-swamp.example.ts.net" in env_text, env_text
+                assert "SWAMP_API_KEY=TS_EGRESS_PLACEHOLDER_SWAMP_API_KEY" in env_text, env_text
+                assert "DENO_CERT=/etc/ssl/certs/ca-certificates.crt" in env_text, env_text
             for unit in ["harness-plugins-sync.timer", "mycroft-sync.timer"]:
                 guest(as_login(user, f"systemctl --user is-active {unit}"))
             guest(as_login(user, "command -v bb"))

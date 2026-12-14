@@ -29,6 +29,7 @@ let
   caEnv = {
     SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
     NODE_EXTRA_CA_CERTS = "${egressCa}";
+    DENO_CERT = "/etc/ssl/certs/ca-certificates.crt";
   };
   exports =
     env:
@@ -371,6 +372,13 @@ let
         // caEnv
         // lib.genAttrs cfg.credentials (n: "TS_EGRESS_PLACEHOLDER_${n}")
         // lib.optionalAttrs user.homeAssistant { HASS_SERVER = fronts.ha; }
+        // lib.optionalAttrs (user.scope == "members") {
+          SWAMP_SERVE_URL = fronts.swamp;
+          SWAMP_API_KEY = "TS_EGRESS_PLACEHOLDER_SWAMP_API_KEY";
+          SWAMP_NO_TELEMETRY = "1";
+          SWAMP_NO_INBOX_NOTICE = "1";
+          SWAMP_NO_UPDATE_CHECK = "1";
+        }
         // {
           NODE_USE_ENV_PROXY = "1";
           XDG_RUNTIME_DIR = "/run/user/${toString uid}";
@@ -641,11 +649,14 @@ let
             "network-online.target"
             "user@${toString uid}.service"
           ];
-          path = providers ++ [
-            t3
-            pkgs.git
-            pkgs.bash
-          ];
+          path =
+            providers
+            ++ [
+              t3
+              pkgs.git
+              pkgs.bash
+            ]
+            ++ lib.optional (user.scope == "members") agents.swamp;
           environment = env // {
             HOME = home;
           };
@@ -1141,7 +1152,15 @@ in
 
       (lib.mkIf (members != [ ]) {
         users.users = lib.listToAttrs (
-          map (user: lib.nameValuePair user.name { packages = [ pkgs.babashka ]; }) members
+          map (
+            user:
+            lib.nameValuePair user.name {
+              packages = [
+                pkgs.babashka
+                agents.swamp
+              ];
+            }
+          ) members
         );
         systemd.user.services.mycroft-sync = {
           description = "Pull the Mycroft source and sync its kernel into the member's repo";

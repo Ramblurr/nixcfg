@@ -433,33 +433,51 @@ in
       handle @origin {
         respond 403
       }
-      ${lib.concatMapStrings (member: ''
-        @${member.id} {
-          header Tailscale-Node-User ${member.name}
-          method POST
-          path /mcp
-        }
-        handle @${member.id} {
-          reverse_proxy 127.0.0.1:${toString port} {
-            header_up Host {upstream_hostport}
-            header_up Authorization "Bearer {file./run/credentials/${proxyUnit}.service/token-${member.id}}"
-            header_up -Cookie
-            header_up -X-Forwarded-For
-            header_up -X-Forwarded-Proto
-            header_up -X-Forwarded-Host
-            header_down -Set-Cookie
-            flush_interval -1
+      ${lib.concatMapStrings (
+        member:
+        let
+          memberProxy = ''
+            reverse_proxy 127.0.0.1:${toString port} {
+              header_up Host {upstream_hostport}
+              header_up Authorization "Bearer {file./run/credentials/${proxyUnit}.service/token-${member.id}}"
+              header_up -Cookie
+              header_up -X-Forwarded-For
+              header_up -X-Forwarded-Proto
+              header_up -X-Forwarded-Host
+              header_down -Set-Cookie
+              flush_interval -1
+            }
+          '';
+        in
+        ''
+          @${member.id} {
+            header Tailscale-Node-User ${member.name}
+            method POST
+            path /mcp
           }
-        }
-        @${member.id}-stream {
-          header Tailscale-Node-User ${member.name}
-          path /mcp
-        }
-        handle @${member.id}-stream {
-          header Allow POST
-          respond 405
-        }
-      '') members}
+          handle @${member.id} {
+            ${memberProxy}
+          }
+          @${member.id}-ws {
+            header Tailscale-Node-User ${member.name}
+            method GET
+            path /
+            header Connection *Upgrade*
+            header_regexp Upgrade (?i)^websocket$
+          }
+          handle @${member.id}-ws {
+            ${memberProxy}
+          }
+          @${member.id}-stream {
+            header Tailscale-Node-User ${member.name}
+            path /mcp
+          }
+          handle @${member.id}-stream {
+            header Allow POST
+            respond 405
+          }
+        ''
+      ) members}
       handle {
         respond 403
       }
