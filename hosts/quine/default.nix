@@ -359,8 +359,8 @@ in
         enable = true;
         instances = {
           reranker = {
-            modelId = "cross-encoder/ms-marco-MiniLM-L6-v2";
-            modelRevision = "c5ee24cb16019beea0893ab7796b1df96625c6b8";
+            modelId = "Alibaba-NLP/gte-multilingual-reranker-base";
+            modelRevision = "8215cf04918ba6f7b6a62bb44238ce2953d8831c";
             listenAddress = serviceAddress;
             listenInterface = "svc";
             allowedIPv4Ranges = [ "${debordServiceAddress}/32" ];
