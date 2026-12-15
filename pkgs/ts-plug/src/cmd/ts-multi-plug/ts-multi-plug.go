@@ -6,6 +6,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"io"
@@ -426,42 +427,93 @@ func startHTTPListener(ctx context.Context, ts *tsnet.Server, lc *local.Client, 
 	return nil
 }
 
+const (
+	// HTTP/2 receive flow-control windows, kept under net/http.HTTP2Config's
+	// documented 4 MiB ceiling so tens-of-MiB uploads do not stall on tailnet RTT.
+	httpsMaxReceiveBufferPerConnection = 3 << 20
+	httpsMaxReceiveBufferPerStream     = 3 << 20
+)
+
+func httpsTLSConfig(getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)) *tls.Config {
+	return &tls.Config{
+		GetCertificate: getCert,
+		NextProtos:     []string{"h2", "http/1.1"},
+	}
+}
+
+func newHTTPSServer(handler http.Handler, tlsConfig *tls.Config) *http.Server {
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(true)
+	return &http.Server{
+		Handler:   handler,
+		Protocols: &protocols,
+		TLSConfig: tlsConfig,
+		HTTP2: &http.HTTP2Config{
+			MaxReceiveBufferPerConnection: httpsMaxReceiveBufferPerConnection,
+			MaxReceiveBufferPerStream:     httpsMaxReceiveBufferPerStream,
+		},
+	}
+}
+
+func serveHTTPS(ctx context.Context, srv *http.Server, ln net.Listener, useServeTLS bool) error {
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			srv.Close()
+		case <-done:
+		}
+	}()
+
+	var err error
+	if useServeTLS {
+		err = srv.ServeTLS(ln, "", "")
+	} else {
+		err = srv.Serve(ln)
+	}
+	if err != nil && err != http.ErrServerClosed {
+		return fmt.Errorf("HTTPS server error: %w", err)
+	}
+	return nil
+}
+
 // startHTTPSListener starts an HTTPS listener on the tailnet
 func startHTTPSListener(ctx context.Context, ts *tsnet.Server, lc *local.Client, hostname string, portMap *PortMapFlag, useFunnel bool) error {
-	var listener net.Listener
-	var err error
+	handler := createReverseProxy(portMap, lc.WhoIs)
 
 	if useFunnel {
-		listener, err = ts.ListenFunnel("tcp", ":443")
+		listener, err := ts.ListenFunnel("tcp", ":443")
 		if err != nil {
-			return fmt.Errorf("failed to listen to funnel port 443")
+			return fmt.Errorf("failed to listen to funnel port 443: %w", err)
 		}
 		defer listener.Close()
 		slog.Info(fmt.Sprintf("listening at (FUNNEL HTTPS): https://%s", hostname))
 
-	} else {
-		listener, err = ts.ListenTLS("tcp", fmt.Sprintf(":%d", portMap.In))
-		if err != nil {
-			return fmt.Errorf("failed to listen on HTTPS port %d: %w", portMap.In, err)
-		}
-		defer listener.Close()
-		slog.Info(fmt.Sprintf("listening at (HTTPS): https://%s:%d", hostname, portMap.In))
+		return serveHTTPS(ctx, &http.Server{Handler: handler}, listener, false)
 	}
 
-	httpServer := &http.Server{
-		Handler: createReverseProxy(portMap, lc.WhoIs),
+	st, err := ts.Up(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to listen on HTTPS port %d: %w", portMap.In, err)
+	}
+	if st.CurrentTailnet == nil || !st.CurrentTailnet.MagicDNSEnabled {
+		return fmt.Errorf("failed to listen on HTTPS port %d: MagicDNS must be enabled in the Tailscale admin panel", portMap.In)
+	}
+	if len(st.CertDomains) == 0 {
+		return fmt.Errorf("failed to listen on HTTPS port %d: HTTPS must be enabled in the Tailscale admin panel", portMap.In)
 	}
 
-	go func() {
-		<-ctx.Done()
-		httpServer.Close()
-	}()
-
-	if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
-		return fmt.Errorf("HTTPS server error: %w", err)
+	listener, err := ts.Listen("tcp", fmt.Sprintf(":%d", portMap.In))
+	if err != nil {
+		return fmt.Errorf("failed to listen on HTTPS port %d: %w", portMap.In, err)
 	}
+	defer listener.Close()
+	slog.Info(fmt.Sprintf("listening at (HTTPS): https://%s:%d", hostname, portMap.In))
 
-	return nil
+	httpServer := newHTTPSServer(handler, httpsTLSConfig(lc.GetCertificate))
+	return serveHTTPS(ctx, httpServer, listener, true)
 }
 
 // startDNSListener starts a DNS packet forwarder on the tailnet

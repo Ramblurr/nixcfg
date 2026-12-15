@@ -28,6 +28,8 @@ Later changes in this tree:
 - cmd/ts-multi-plug: proxy HTTP and HTTPS to an ip:port upstream
 - cmd/ts-multi-plug: add -node-user-tag and -node-users, which name listed
   callers with that tag in Tailscale-Node-User
+- cmd/ts-multi-plug: offer HTTP/2 (ALPN h2, http/1.1) and 3 MiB HTTP/2 receive
+  windows on HTTPS listeners using LocalClient.GetCertificate
 
 Upstream's docker/, cmd/examples/ and images/ were left out. Edit this tree
 directly from now on.
