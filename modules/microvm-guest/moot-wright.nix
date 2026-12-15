@@ -547,8 +547,9 @@ let
       '';
 
       rel = lib.removePrefix "${home}/";
-      ownPhone =
-        key: "if $managed[0].${key}.phone then .${key}.phone = $managed[0].${key}.phone else . end";
+      ownMcp =
+        key:
+        "del(.${key}.household) | if $managed[0].${key}.phone then .${key}.phone = $managed[0].${key}.phone else . end";
       mergeJson =
         absolute:
         {
@@ -578,7 +579,7 @@ let
           install -d -m 0700 "$(dirname ${path})"
           [ -s ${path} ] || : > ${path}
           ${remarshal} -if toml -of json < ${path} \
-            | ${jq} --slurpfile managed ${json.generate "config.json" settings} ${lib.escapeShellArg ". * $managed[0] | ${ownPhone "mcp_servers"}"} \
+            | ${jq} --slurpfile managed ${json.generate "config.json" settings} ${lib.escapeShellArg ". * $managed[0] | ${ownMcp "mcp_servers"}"} \
             | ${remarshal} -if json -of toml > ${path}.new
           mv ${path}.new ${path}
         '';
@@ -609,7 +610,7 @@ let
         }}
         ${mergeJson "${dirs.claude}/.claude.json" {
           managed = claudeState;
-          filter = ownPhone "mcpServers";
+          filter = ownMcp "mcpServers";
         }}
         ${mergeToml "${dirs.codex}/config.toml" codexSettings}
         ${mergeJson "${t3Home}/userdata/settings.json" {
@@ -630,7 +631,7 @@ let
             }
             + mergeJson "${dir}/mcp.json" {
               managed = piMcp;
-              filter = ownPhone "mcpServers";
+              filter = ownMcp "mcpServers";
             }
           )
           [
@@ -1165,11 +1166,6 @@ in
               scope = "all";
               url = "${fronts.ha}/api/webhook/mcp_${name}";
               description = "Inspect and control Home Assistant.";
-            };
-            household = lib.mkIf (members != [ ]) {
-              scope = "members";
-              url = "${fronts.swamp}/mcp";
-              description = "The household swamp server: your own and the household's calendars, contacts, school messages, documents and shop accounts. It acts for your person, within what they ask.";
             };
           };
           mootVm = {

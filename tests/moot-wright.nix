@@ -545,10 +545,6 @@ assert lib.assertMsg
             type = "http";
             url = "https://moot-ha.example.ts.net/api/webhook/mcp_${name}";
           };
-          household = {
-            type = "http";
-            url = "https://moot-swamp.example.ts.net/mcp";
-          };
           phone = {
             type = "stdio";
             command = lib.getExe mycroftPkgs.mycroft-mcp;
@@ -1301,19 +1297,18 @@ pkgs.testers.runNixOSTest {
             assert f"NO_PROXY=localhost,127.0.0.1,::1,{guest_addr}" in t3_env, t3_env
             assert guest(as_login(user, f"curl -s -o /dev/null -w '%{{http_code}}' http://{guest_addr}:{m['t3Port']}/")).strip() != "000"
             guest(f"! test -e {home_m}/.ssh/id_ed25519")
-            household = "https://moot-swamp.example.ts.net/mcp"
             ha = f"https://moot-ha.example.ts.net/api/webhook/mcp_{name}"
             claude_mcp = json.loads(guest(f"cat {home_m}/.config/claude/.claude.json"))["mcpServers"]
             assert "code-search" in claude_mcp, claude_mcp
             assert claude_mcp["home-assistant"] == {"type": "http", "url": ha}, claude_mcp
-            assert claude_mcp["household"] == {"type": "http", "url": household}, claude_mcp
+            assert "household" not in claude_mcp, claude_mcp
             for d in ["pi", "pi-t3"]:
                 pi_mcp = json.loads(guest(f"cat {home_m}/.config/{d}/agent/mcp.json"))["mcpServers"]
                 assert pi_mcp["home-assistant"]["url"] == ha and "scope" not in pi_mcp["home-assistant"], pi_mcp
-                assert pi_mcp["household"]["url"] == household and "scope" not in pi_mcp["household"], pi_mcp
+                assert "household" not in pi_mcp, pi_mcp
             codex_config = tomllib.loads(guest(f"cat {home_m}/.config/codex/config.toml"))
             assert codex_config["mcp_servers"]["home-assistant"] == {"url": ha}, codex_config
-            assert codex_config["mcp_servers"]["household"] == {"url": household}, codex_config
+            assert "household" not in codex_config["mcp_servers"], codex_config
             assert codex_config["features"] == {"code_mode": True}, codex_config
             groups = json.loads(guest(f"cat {home_m}/.config/claude/settings.json"))["hooks"]
             assert sorted(groups) == sorted(hindsight_scripts), groups
@@ -1351,6 +1346,7 @@ pkgs.testers.runNixOSTest {
             as_member = lambda cmd: as_login(user, cmd)
             mcp = f"http://127.0.0.1:{m['phoneMcpPort']}/mcp"
             if m["phone"]:
+                ha = f"https://moot-ha.example.ts.net/api/webhook/mcp_{name}"
                 household = "https://moot-swamp.example.ts.net/mcp"
 
                 def member_write(path, text):
@@ -1359,13 +1355,15 @@ pkgs.testers.runNixOSTest {
                 claude_path = f"{home_m}/.config/claude/.claude.json"
                 claude = json.loads(guest(f"cat {claude_path}"))
                 claude["mcpServers"]["phone"] = {"type": "http", "url": mcp}
+                claude["mcpServers"]["household"] = {"type": "http", "url": household}
                 member_write(claude_path, json.dumps(claude))
-                member_write(f"{home_m}/.config/codex/config.toml", f'[mcp_servers.phone]\nurl = "{mcp}"\n\n[mcp_servers.household]\nurl = "{household}"\nenabled = false\n')
+                member_write(f"{home_m}/.config/codex/config.toml", f'[mcp_servers.phone]\nurl = "{mcp}"\n\n[mcp_servers.home-assistant]\nurl = "{ha}"\nenabled = false\n\n[mcp_servers.household]\nurl = "{household}"\n')
                 for d in ["pi", "pi-t3"]:
                     pi_path = f"{home_m}/.config/{d}/agent/mcp.json"
                     pi = json.loads(guest(f"cat {pi_path}"))
                     pi["mcpServers"]["phone"] = {"url": mcp, "description": "old"}
-                    pi["mcpServers"]["household"]["disabled"] = True
+                    pi["mcpServers"]["home-assistant"]["disabled"] = True
+                    pi["mcpServers"]["household"] = {"url": household}
                     member_write(pi_path, json.dumps(pi))
                 for _ in range(2):
                     guest(f"systemctl restart moot-wright-config-{user}.service")
@@ -1384,11 +1382,14 @@ pkgs.testers.runNixOSTest {
 
             phone_mcp = {"command": "${lib.getExe bridgeStub}", "args": ["mcp", "--port", str(m["phoneMcpPort"])]}
             assert claude_mcp["phone"] == {"type": "stdio", **phone_mcp}, claude_mcp
+            assert "household" not in claude_mcp, claude_mcp
             assert codex_mcp["phone"] == phone_mcp, codex_mcp
-            assert codex_mcp["household"] == {"url": household, "enabled": False}, codex_mcp
+            assert codex_mcp["home-assistant"] == {"url": ha, "enabled": False}, codex_mcp
+            assert "household" not in codex_mcp, codex_mcp
             for pi in pi_mcps:
                 assert {k: pi["phone"][k] for k in phone_mcp} == phone_mcp and "Dots" in pi["phone"]["description"], pi
-                assert "url" not in pi["phone"] and pi["household"]["disabled"] is True, pi
+                assert "url" not in pi["phone"] and pi["home-assistant"]["disabled"] is True, pi
+                assert "household" not in pi, pi
             guest("! ss -Htln | grep -q ':2019 '")
 
             main_thread = f"{home_m}/mycroft/{m['id']}/main-thread"
