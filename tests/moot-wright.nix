@@ -614,12 +614,32 @@ assert lib.assertMsg
     && vikiUnit.environment.MYCROFT_T3_URL == "http://${network.guestAddress}:${toString viki.t3Port}"
     && lib.hasSuffix "/bin/t3" vikiUnit.environment.MYCROFT_T3_BIN
     && vikiUnit.environment.MYCROFT_TITLES_URL == "https://moot-llm.example.ts.net"
+    && vikiUnit.environment.MISTRAL_API_KEY == "TS_EGRESS_PLACEHOLDER_MISTRAL_API_KEY"
+    && vikiUnit.environment.MYCROFT_STT_PROVIDERS == "mistral"
+    && vikiUnit.environment.MYCROFT_STT_CA_BUNDLE_FILE == "/etc/ssl/certs/ca-certificates.crt"
+    && builtins.elem ../config/ts-egress-ca.pem mycroftCfg.security.pki.certificateFiles
     && lib.hasInfix "-Dhttps.proxyHost=${network.hostAddress}" vikiUnit.environment.JAVA_TOOL_OPTIONS
     && lib.hasInfix "-Dhttps.proxyPort=${toString viki.proxyPort}" vikiUnit.environment.JAVA_TOOL_OPTIONS
     && lib.hasInfix "-Dhttp.nonProxyHosts=localhost|127.0.0.1|::1|${network.guestAddress}" vikiUnit.environment.JAVA_TOOL_OPTIONS
     &&
       lib.hasInfix "T3CODE_HOME=${lib.escapeShellArg "/home/${viki.name}/.t3"}\n"
         mycroftCfg.environment.etc."moot-wright/${viki.name}.env".text
+    &&
+      lib.hasInfix "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"
+        mycroftCfg.environment.etc."moot-wright/${viki.name}.env".text
+    && !(lib.hasInfix "MISTRAL_API_KEY" mycroftCfg.environment.etc."moot-wright/${viki.name}.env".text)
+    && !(lib.hasInfix "MYCROFT_STT_" mycroftCfg.environment.etc."moot-wright/${viki.name}.env".text)
+    && !(lib.hasInfix "MISTRAL_API_KEY" mycroftCfg.environment.extraInit)
+    && !(lib.hasInfix "MYCROFT_STT_" mycroftCfg.environment.extraInit)
+    && !(mycroftCfg.systemd.services."t3-${viki.name}".environment ? MISTRAL_API_KEY)
+    && !(mycroftCfg.systemd.services."t3-${viki.name}".environment ? MYCROFT_STT_PROVIDERS)
+    && !(mycroftCfg.systemd.services."t3-${viki.name}".environment ? MYCROFT_STT_CA_BUNDLE_FILE)
+    && !(mycroftCfg.systemd.services."phone-splitter-${viki.id}".environment ? MISTRAL_API_KEY)
+    && !(mycroftCfg.systemd.services."phone-splitter-${viki.id}".environment ? MYCROFT_STT_PROVIDERS)
+    && !(mycroftCfg.systemd.user.services.mycroft-sync.environment ? MISTRAL_API_KEY)
+    && !(mycroftCfg.systemd.user.services.mycroft-sync.environment ? MYCROFT_STT_PROVIDERS)
+    && !(mycroftCfg.systemd.services."t3-${casey.name}".environment ? MISTRAL_API_KEY)
+    && !(mycroftCfg.systemd.services."t3-${name}".environment ? MISTRAL_API_KEY)
     && lib.elem mycroftPkgs.mycroft-server mycroftCfg.users.users.${viki.name}.packages
     && lib.hasInfix (builtins.unsafeDiscardStringContext (toString expectedVikiClaudeState)) (
       builtins.unsafeDiscardStringContext

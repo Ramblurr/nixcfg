@@ -952,7 +952,7 @@ in
           type = lib.types.nullOr lib.types.package;
           default = pkgs.mycroft-server or null;
           defaultText = lib.literalExpression "pkgs.mycroft-server or null";
-          description = "The Mycroft server that members with `phone` and `phoneBackend = \"mycroft\"` run, mycroft-server.";
+          description = "The Mycroft server that members with `phone` and `phoneBackend = \"mycroft\"` run, mycroft-server. Its system unit gets `MISTRAL_API_KEY=TS_EGRESS_PLACEHOLDER_MISTRAL_API_KEY`, `MYCROFT_STT_PROVIDERS=mistral`, and `MYCROFT_STT_CA_BUNDLE_FILE` pointing at the guest's CA bundle for ward's Mistral realtime transcription egress.";
         };
         mcpPackage = lib.mkOption {
           type = lib.types.nullOr lib.types.package;
@@ -1419,6 +1419,9 @@ in
                 MYCROFT_T3_URL = "http://${vm.network.guestAddress}:${toString user.t3Port}";
                 MYCROFT_T3_BIN = lib.getExe' t3 "t3";
                 MYCROFT_TITLES_URL = cfg.cliproxy.url;
+                MISTRAL_API_KEY = "TS_EGRESS_PLACEHOLDER_MISTRAL_API_KEY";
+                MYCROFT_STT_PROVIDERS = "mistral";
+                MYCROFT_STT_CA_BUNDLE_FILE = caEnv.SSL_CERT_FILE;
                 JAVA_TOOL_OPTIONS = lib.concatStringsSep " " [
                   "-Dhttps.proxyHost=${vm.network.hostAddress}"
                   "-Dhttps.proxyPort=${toString user.proxyPort}"
