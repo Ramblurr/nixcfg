@@ -1,13 +1,23 @@
-{ config, lib, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   inherit (import ../../config/moot-lan.nix) nodes;
   members = (import ../../config/moot-members.nix).homestead;
   proxyUnit = config.modules.services.mootLanFronts.hindsight.proxy.unit;
   api = "127.0.0.1:${toString config.modules.services.hindsight.ports.api}";
-  proxy = ''
+  householdUnit = "household-hindsight";
+  banks = lib.concatMapStringsSep "|" (member: member.bank) members;
+  socketGroup = "${householdUnit}-socket";
+  inherit (import ../../modules/services/moot-proxy.nix { inherit lib pkgs; }) proxyService;
+  credential = "api-key:${config.sops.secrets."hindsight/api-key".path}";
+  proxy = unit: ''
     reverse_proxy ${api} {
       header_up Host {upstream_hostport}
-      header_up Authorization "Bearer {file./run/credentials/${proxyUnit}.service/api-key}"
+      header_up Authorization "Bearer {file./run/credentials/${unit}.service/api-key}"
       header_up -Cookie
       header_up -X-Forwarded-For
       header_up -X-Forwarded-Proto
@@ -17,9 +27,31 @@ let
   '';
 in
 {
-  systemd.services.${proxyUnit}.serviceConfig.LoadCredential = [
-    "api-key:${config.sops.secrets."hindsight/api-key".path}"
+  users.groups.${socketGroup} = { };
+  systemd.services.household-swamp.serviceConfig.SupplementaryGroups = [ socketGroup ];
+
+  systemd.services.${householdUnit} = lib.mkMerge [
+    (proxyService {
+      unit = householdUnit;
+      group = socketGroup;
+      description = "Mycroft memory access for the household swamp server";
+      site = ''
+        @memory {
+          method POST
+          expression `{http.request.uri}.matches('^/v1/default/banks/(${banks})/(memories(/recall)?|reflect)$')`
+        }
+        handle @memory {
+          ${proxy householdUnit}
+        }
+        handle {
+          respond 403
+        }
+      '';
+    })
+    { serviceConfig.LoadCredential = [ credential ]; }
   ];
+
+  systemd.services.${proxyUnit}.serviceConfig.LoadCredential = [ credential ];
 
   modules.services.mootLanFronts.hindsight = {
     hostname = nodes.hindsight;
@@ -47,7 +79,7 @@ in
           path_regexp ^/(health|version|v1/version|v1/default/banks/${member.bank}/(config|pages/tree|operations/[^/]+))$
         }
         handle @${member.id}-read {
-          ${proxy}
+          ${proxy proxyUnit}
         }
         @${member.id}-write {
           header Tailscale-Node-User ${member.name}
@@ -55,7 +87,7 @@ in
           path_regexp ^/v1/default/banks/${member.bank}/memories(/recall)?$
         }
         handle @${member.id}-write {
-          ${proxy}
+          ${proxy proxyUnit}
         }
       '') members}
       handle {

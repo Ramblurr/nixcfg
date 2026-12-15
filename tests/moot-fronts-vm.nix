@@ -6,6 +6,7 @@ let
     default = { };
   };
   hindsightApiKey = "/run/hindsight-test/api-key";
+  householdSocket = "/run/household-hindsight/http.sock";
   haSecrets = "/run/moot-ha-test";
   swampSecrets = "/run/moot-swamp-test";
   ciAuthKey = "/run/moot-ci-test/ts-authkey";
@@ -34,6 +35,28 @@ let
         do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = reply
 
     ThreadingHTTPServer(("127.0.0.1", 8888), Recorder).serve_forever()
+  '';
+
+  householdClient = pkgs.writeText "household-hindsight.mjs" ''
+    import { request } from "node:http";
+    import assert from "node:assert/strict";
+
+    const [socketPath, calls] = Deno.args;
+    for (const [path, body] of JSON.parse(calls)) {
+      const response = await new Promise((resolve, reject) => {
+        const req = request({
+          socketPath, path, method: "POST", agent: false,
+          headers: { Host: "localhost", "Content-Type": "application/json" },
+        }, resolve);
+        req.on("error", reject);
+        req.end(JSON.stringify(body));
+      });
+      assert.equal(response.statusCode, 200, path);
+      assert.equal(response.headers["set-cookie"], undefined);
+      let result = "";
+      for await (const chunk of response) result += chunk;
+      assert.deepEqual(JSON.parse(result), { ok: true });
+    }
   '';
 
   homeAssistantServer = pkgs.writeText "home-assistant.py" ''
@@ -80,7 +103,7 @@ let
   '';
 
   swampServer = pkgs.writeText "swamp-serve.py" ''
-    import base64, hashlib, json, sys
+    import base64, hashlib, json, os, subprocess, sys
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     class Recorder(BaseHTTPRequestHandler):
@@ -113,6 +136,13 @@ let
             length = int(self.headers.get("content-length", 0))
             body = self.rfile.read(length).decode() if length else ""
             self.record(body)
+            if len(sys.argv) > 2 and self.path == "/test-hindsight":
+                assert not os.access("${hindsightApiKey}", os.R_OK)
+                assert not os.access("/run/credentials/household-hindsight.service/api-key", os.R_OK)
+                subprocess.run([
+                    "deno", "run", "-A", "--no-config", "--cached-only",
+                    "${householdClient}", "${householdSocket}", body,
+                ], env=dict(os.environ, NO_PROXY="localhost", DENO_DIR="/tmp/deno-household"), check=True)
             if self.headers.get("upgrade", "").lower() == "websocket":
                 return self.echo_frames()
             self.send_response(200)
@@ -251,6 +281,7 @@ pkgs.testers.runNixOSTest {
           caddy.wantedBy = lib.mkForce [ ];
           moot-lan-hindsight.wantedBy = lib.mkForce [ ];
           moot-hindsight-proxy.wantedBy = lib.mkForce [ ];
+          household-hindsight.wantedBy = lib.mkForce [ ];
           moot-lan-ha.wantedBy = lib.mkForce [ ];
           moot-ha-proxy = {
             wantedBy = lib.mkForce [ ];
@@ -278,6 +309,9 @@ pkgs.testers.runNixOSTest {
               "swamp-api-key:${swampSecrets}/swamp-api-key"
             ];
           };
+          household-swamp-sync.preStart = ''
+            id -G > "$STATE_DIRECTORY/probe-groups"
+          '';
           household-swamp-sync.serviceConfig.LoadCredential = lib.mkForce [
             "forgejo-token:${swampSecrets}/forgejo-token"
           ];
@@ -507,10 +541,72 @@ pkgs.testers.runNixOSTest {
             listening = debord.succeed(f"ss -Hltnp | awk '/pid={pid},/ {{print $4}}'").split()
             assert listening == [], listening
 
+        local_sock = "${householdSocket}"
+        with subtest("household hindsight: only the server can reach the socket, not sync or the fronts"):
+            debord.succeed("systemctl start household-hindsight")
+            debord.wait_for_file(local_sock)
+            pid = debord.succeed("systemctl show -P MainPID household-hindsight").strip()
+            assert not debord.succeed(f"ss -Hltnp | awk '/pid={pid},/ {{print $4}}'").strip()
+            gid = debord.succeed("getent group household-hindsight-socket | cut -d: -f3").strip()
+            server = debord.succeed("systemctl show -P MainPID household-swamp").strip()
+            groups = debord.succeed(f"grep '^Groups:' /proc/{server}/status").split()[1:]
+            assert gid in groups, groups
+            assert gid not in debord.succeed("cat /var/lib/household-swamp-sync/probe-groups").split()
+            debord.fail("runuser -u household-swamp -- test -r ${hindsightApiKey}")
+            debord.fail("runuser -u household-swamp -- test -r /run/credentials/household-hindsight.service/api-key")
+            for user in ["household-swamp", "household-swamp-sync", "moot-hindsight", "moot-swamp", "nobody"]:
+                assert gid not in debord.succeed(f"id -G {user}").split(), user
+                debord.fail(f"runuser -u {user} -- curl -s --unix-socket {local_sock} http://localhost/")
+
+        with subtest("household hindsight: the Deno client can retain, recall and reflect in each member bank"):
+            before = len(recorded())
+            calls = [
+                (f"/v1/default/banks/{bank}/{route}", body)
+                for bank in banks.values()
+                for route, body in [
+                    ("memories", {"items": [{"content": "x"}], "async": False}),
+                    ("memories/recall", {"query": "x"}),
+                    ("reflect", {"query": "x"}),
+                ]
+            ]
+            debord.succeed(f"curl -fsS -d '{json.dumps(calls)}' http://127.0.0.1:3414/test-hindsight")
+            sent = recorded()[before:]
+            assert len(sent) == len(calls), sent
+            for got, (path, body) in zip(sent, calls):
+                assert (got["method"], got["path"], json.loads(got["body"])) == ("POST", path, body), got
+                assert got["headers"]["authorization"] == f"Bearer {injected}", got
+                assert got["headers"]["host"] == "127.0.0.1:8888", got
+
+        with subtest("household hindsight: main, unknown banks, noncanonical paths and other operations never reach the API"):
+            before = len(recorded())
+            own = "/v1/default/banks/mycroft-casey"
+            for method, path in [
+                ("POST", "/v1/default/banks/main/memories"),
+                ("POST", "/v1/default/banks/main/memories/recall"),
+                ("POST", "/v1/default/banks/main/reflect"),
+                ("POST", "/v1/default/banks/mycroft-unknown/memories"),
+                ("POST", "/v1/default/banks/mycroft-%63asey/memories"),
+                ("POST", f"{own}/../mycroft-viki/reflect"),
+                ("POST", f"{own}//memories"),
+                ("POST", f"{own}/memories/"),
+                ("GET", f"{own}/memories/recall"),
+                ("GET", f"{own}/config"),
+                ("GET", f"{own}/operations/1"),
+                ("DELETE", f"{own}/memories"),
+                ("PATCH", f"{own}/memories/1"),
+                ("PUT", own),
+                ("POST", f"{own}/consolidate"),
+                ("POST", f"{own}/config"),
+                ("POST", "/mcp"),
+            ]:
+                code = debord.succeed(f"curl -s --unix-socket {local_sock} --path-as-is -X {method} -o /dev/null -w '%{{http_code}}' 'http://localhost{path}'")
+                assert code == "403", (method, path, code)
+            assert len(recorded()) == before, recorded()[before:]
+
         with subtest("hindsight: the key appears in no response or log"):
             for r in responses:
                 assert injected not in r, r
-            journal = debord.succeed("journalctl -u moot-hindsight-proxy --no-pager -o cat")
+            journal = debord.succeed("journalctl -u moot-hindsight-proxy -u household-hindsight --no-pager -o cat")
             assert injected not in journal, journal
 
         with subtest("hindsight: the front is the moot-hindsight node, reaches the proxy's socket and names only the member nodes"):
@@ -1069,9 +1165,9 @@ pkgs.testers.runNixOSTest {
             assert current() == second
             assert debord.succeed("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3414/ready") == "200"
 
-    test_moot_hindsight()
     test_moot_ci()
     test_moot_ha()
     test_moot_swamp()
+    test_moot_hindsight()
   '';
 }

@@ -141,32 +141,7 @@ let
       config.upstream = lib.mkIf (config.proxy != null) "unix:${config.proxy.socket}";
     };
 
-  hardening = {
-    CapabilityBoundingSet = "";
-    NoNewPrivileges = true;
-    ProtectSystem = "strict";
-    ProtectHome = true;
-    PrivateTmp = true;
-    PrivateDevices = true;
-    ProtectKernelTunables = true;
-    ProtectKernelModules = true;
-    ProtectKernelLogs = true;
-    ProtectControlGroups = true;
-    ProtectClock = true;
-    ProtectHostname = true;
-    ProtectProc = "invisible";
-    RestrictNamespaces = true;
-    RestrictRealtime = true;
-    RestrictSUIDSGID = true;
-    LockPersonality = true;
-    MemoryDenyWriteExecute = true;
-    SystemCallArchitectures = "native";
-    SystemCallFilter = [
-      "@system-service"
-      "~@privileged"
-    ];
-    SystemCallErrorNumber = "EPERM";
-  };
+  inherit (import ./moot-proxy.nix { inherit lib pkgs; }) hardening proxyService;
 
   frontService =
     front:
@@ -233,51 +208,6 @@ let
       // hardening;
     };
 
-  proxyService =
-    front:
-    let
-      inherit (front.proxy) unit;
-      caddyfile = pkgs.writeText "${unit}.Caddyfile" ''
-        {
-          admin off
-          persist_config off
-          auto_https off
-        }
-
-        http:// {
-          bind unix/${front.proxy.socket}|0222
-
-          ${front.proxy.site}
-        }
-      '';
-    in
-    {
-      description = "Proxy behind the ${front.hostname} tailnet front";
-      wantedBy = [ "multi-user.target" ];
-      startLimitIntervalSec = 0;
-      serviceConfig = {
-        ExecStart = "${lib.getExe pkgs.caddy} run --adapter caddyfile --config ${caddyfile}";
-        Restart = "always";
-        RestartSec = 5;
-
-        DynamicUser = true;
-        Group = front.user;
-        RuntimeDirectory = unit;
-        RuntimeDirectoryMode = "0750";
-        Environment = [
-          "XDG_CONFIG_HOME=%t/${unit}"
-          "XDG_DATA_HOME=%t/${unit}"
-        ];
-        UMask = "0077";
-        RestrictAddressFamilies = [
-          "AF_INET"
-          "AF_INET6"
-          "AF_UNIX"
-        ];
-      }
-      // hardening;
-    };
-
   proxied = lib.filterAttrs (_: front: front.proxy != null) cfg;
 in
 {
@@ -315,6 +245,13 @@ in
 
     systemd.services =
       lib.mapAttrs' (_: front: lib.nameValuePair front.unit (frontService front)) cfg
-      // lib.mapAttrs' (_: front: lib.nameValuePair front.proxy.unit (proxyService front)) proxied;
+      // lib.mapAttrs' (
+        _: front:
+        lib.nameValuePair front.proxy.unit (proxyService {
+          inherit (front.proxy) unit socket site;
+          group = front.user;
+          description = "Proxy behind the ${front.hostname} tailnet front";
+        })
+      ) proxied;
   };
 }
