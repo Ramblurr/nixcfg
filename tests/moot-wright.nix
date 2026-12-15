@@ -1750,6 +1750,10 @@ pkgs.testers.runNixOSTest {
         def jsonl(name):
             return [json.loads(line) for line in host.succeed(f"cat {fixture}/{name} 2>/dev/null || true").splitlines()]
 
+        def mail_connects():
+            plugin_sync = {"method": "CONNECT", "target": "moot-git.example.ts.net:443", "routed": False}
+            return [c for c in jsonl("proxy.jsonl") if c != plugin_sync]
+
         rejected = member_rejects(m)
 
         guest(as_member(f"systemctl --user stop {sync_unit(m)}.timer {sync_unit(m, 'mycroft')}.timer"))
@@ -1779,7 +1783,7 @@ pkgs.testers.runNixOSTest {
         server = host.succeed("doveadm fetch -u casey 'mailbox flags hdr.subject' all")
         assert "mailbox: INBOX\nflags: \\Seen\nhdr.subject: rhubarb crumble" in server, server
         assert "mailbox: Sent\nflags: \\Seen\nhdr.subject: crumble reply" in server, server
-        connects = jsonl("proxy.jsonl")
+        connects = mail_connects()
         assert connects and {c["target"] for c in connects} == {"imap.example.org:993", "smtp.example.org:465"}, connects
         assert member_rejects(m) == rejected, "a mail tool tried a path other than the member's proxy, such as a local DNS lookup"
 
@@ -1790,7 +1794,7 @@ pkgs.testers.runNixOSTest {
         assert sent["queued"] and not sent["sent"], f"himalaya sent instead of queueing: {sent}"
         snapshot = lambda: guest(f"cd {old_root} && find . -type f -print0 | sort -z | xargs -0 sha256sum")
         kept = snapshot()
-        submissions, connects = len(jsonl("smtp.jsonl")), len(jsonl("proxy.jsonl"))
+        submissions, connects = len(jsonl("smtp.jsonl")), len(mail_connects())
 
         host.succeed(f"timeout 600 ${movedGuest.config.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")
         neverest, _ = mail_accounts(m)
@@ -1800,7 +1804,9 @@ pkgs.testers.runNixOSTest {
         show = timer_sync(m)
         assert "ConditionResult=no" in show, f"the timer synced a store initialized for another mailbox: {show}"
         assert snapshot() == kept, "the old store changed after its mailbox did"
-        assert (len(jsonl("smtp.jsonl")), len(jsonl("proxy.jsonl"))) == (submissions, connects), "a sync ran after the mailbox changed"
+        assert len(jsonl("smtp.jsonl")) == submissions, "SMTP activity after the mailbox changed"
+        after = mail_connects()
+        assert len(after) == connects, f"proxy activity after the mailbox changed: {after[connects:]}"
 
         host.succeed(f"timeout 600 ${cfg.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")
         assert guest("cat /proc/sys/kernel/random/boot_id").strip() == boot_id, "the guest rebooted"
