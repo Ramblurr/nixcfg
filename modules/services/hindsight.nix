@@ -259,9 +259,7 @@ let
   '';
   jsonFormat = pkgs.formats.json { };
   bankProvisioner = pkgs.callPackage ./hindsight-banks.nix { };
-  banksJson = jsonFormat.generate "hindsight-banks.json" (
-    lib.mapAttrs (_: bank: bank.config) cfg.banks
-  );
+  banksJson = jsonFormat.generate "hindsight-banks.json" cfg.banks;
 in
 {
   options.modules.services.hindsight = {
@@ -496,13 +494,31 @@ in
               missing bank.
             '';
           };
+          options.mentalModels = lib.mkOption {
+            type = lib.types.listOf jsonFormat.type;
+            default = [ ];
+            description = ''
+              Mental model definitions (id, name, source_query and max_tokens).
+              Creation queues an initial refresh with the bank's page schedule.
+              Updates by id preserve generated content.
+            '';
+          };
+          options.directives = lib.mkOption {
+            type = lib.types.listOf jsonFormat.type;
+            default = [ ];
+            description = ''
+              Reflect directives (name, content, priority and is_active).
+              Matched by name, including inactive directives.
+            '';
+          };
         }
       );
       default = { };
       description = ''
-        Memory banks provisioned by hindsight-banks.service. When any bank is
-        declared, the service also sets every mental model of every bank on
-        the server to a manual refresh trigger.
+        Memory banks provisioned by hindsight-banks.service. On each run, the
+        service also applies each bank's declared page refresh schedule
+        (refresh_after_consolidation and refresh_cron) to its existing mental
+        models, without changing independent full refresh schedules.
       '';
     };
 

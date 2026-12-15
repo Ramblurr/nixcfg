@@ -182,10 +182,7 @@ in
     }
     // lib.listToAttrs (
       map (
-        member:
-        lib.nameValuePair member.bank {
-          config = import ./hindsight-mycroft-bank.nix { inherit lib member; };
-        }
+        member: lib.nameValuePair member.bank (import ./hindsight-mycroft-bank.nix { inherit lib member; })
       ) (import ../../config/moot-members.nix).homestead
     );
   };

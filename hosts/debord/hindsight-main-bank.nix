@@ -94,7 +94,7 @@ in
   disposition_empathy = 2;
 
   knowledge_page_default_trigger = {
-    refresh_after_consolidation = false;
+    refresh_after_consolidation = true;
     refresh_cron = null;
   };
 }

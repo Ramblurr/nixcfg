@@ -1,20 +1,21 @@
 { pkgs }:
 
 let
+  inherit (pkgs) lib;
   provisioner = pkgs.callPackage ../modules/services/hindsight-banks.nix { };
   banks = pkgs.writeText "hindsight-banks.json" (
     builtins.toJSON {
-      main = {
-        retain_extraction_mode = "concise";
-        retain_default_strategy = "conversation";
-        retain_strategies.conversation.retain_chunk_size = 12000;
-        enable_observations = false;
-        knowledge_page_default_trigger = {
-          refresh_after_consolidation = false;
-          refresh_cron = null;
-        };
+      main.config = import ../hosts/debord/hindsight-main-bank.nix { inherit lib; };
+      mycroft-casey = import ../hosts/debord/hindsight-mycroft-bank.nix {
+        inherit lib;
+        member.id = "casey";
       };
-      "team notes".retain_mission = "Keep what the team decided.";
+      mycroft-viki = import ../hosts/debord/hindsight-mycroft-bank.nix {
+        inherit lib;
+        member.id = "viki";
+      };
+      "team notes".config.page_default_trigger.refresh_after_consolidation = false;
+      "no policy".config.retain_mission = "Keep what the team decided.";
     }
   );
 in
