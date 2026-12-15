@@ -61,6 +61,11 @@ let
               inherit address;
               imap.host = "imap.example.org";
               smtp.host = "smtp.example.org";
+              extra.mycroft = {
+                address = "mycroft@example.org";
+                imap.host = "imap.example.org";
+                smtp.host = "smtp.example.org";
+              };
             };
           };
           microvm.mem = lib.mkForce 4096;
@@ -679,6 +684,10 @@ pkgs.testers.runNixOSTest {
     users.users.casey = {
       isNormalUser = true;
       password = "TS_EGRESS_PLACEHOLDER_MAIL_CASEY";
+    };
+    users.users.mycroft = {
+      isNormalUser = true;
+      password = "TS_EGRESS_PLACEHOLDER_MAIL_CASEY_MYCROFT";
     };
     services.dovecot2 = {
       enable = true;
@@ -1487,22 +1496,25 @@ pkgs.testers.runNixOSTest {
         egress_ca = "${mailCa}"
         mailbox = "${casey.id}"
 
-        def placeholder(m):
-            return "TS_EGRESS_PLACEHOLDER_MAIL_" + m["id"].upper().replace("-", "_")
+        def placeholder(m, acct=None):
+            suffix = m["id"] if acct is None else f"{m['id']}_{acct}"
+            return "TS_EGRESS_PLACEHOLDER_MAIL_" + suffix.upper().replace("-", "_")
 
-        def sync_unit(m):
-            return f"neverest-sync-{m['id']}"
+        def sync_unit(m, acct=None):
+            return f"neverest-sync-{m['id']}" if acct is None else f"neverest-sync-{m['id']}-{acct}"
 
-        def mail_accounts(m):
+        def mail_accounts(m, acct=None):
             home_m = f"/home/{m['name']}"
-            [(name, neverest)] = tomllib.loads(guest(f"cat {home_m}/.config/neverest/config.toml"))["accounts"].items()
-            [(other, himalaya)] = tomllib.loads(guest(f"cat {home_m}/.config/himalaya/config.toml"))["accounts"].items()
-            assert name == other == m["id"], (name, other)
+            key = m["id"] if acct is None else acct
+            neverest_all = tomllib.loads(guest(f"cat {home_m}/.config/neverest/config.toml"))["accounts"]
+            himalaya_all = tomllib.loads(guest(f"cat {home_m}/.config/himalaya/config.toml"))["accounts"]
+            assert set(neverest_all) == set(himalaya_all) == {m["id"], "mycroft"}, (neverest_all, himalaya_all)
+            neverest, himalaya = neverest_all[key], himalaya_all[key]
             assert himalaya["pimdir"]["root"] == neverest["store"]["root"], "himalaya reads another store than Neverest syncs"
             return neverest, himalaya
 
-        def timer_sync(m):
-            unit = sync_unit(m)
+        def timer_sync(m, acct=None):
+            unit = sync_unit(m, acct)
             as_member = lambda cmd: as_login(m["name"], cmd)
             before = guest(as_member(f"systemctl --user show -P ConditionTimestampMonotonic {unit}.service")).strip()
             drop = f"/run/user/{m['uid']}/systemd/user/{unit}.timer.d"
@@ -1540,16 +1552,34 @@ pkgs.testers.runNixOSTest {
                 "pimdir": {"root": root},
                 "message": {"send": {"save-copy": True}},
             }, himalaya
-            guest(as_member(f"systemctl --user is-active {sync_unit(m)}.timer"))
-            timer = guest(as_member(f"systemctl --user show -p TimersCalendar {sync_unit(m)}.timer"))
-            assert "OnCalendar=*-*-* *:00/5:00" in timer, timer
-            show = timer_sync(m)
-            assert "ConditionResult=no" in show, f"the timer synced before neverest init: {show}"
+            extra_login = {"username": "mycroft@example.org", "password": {"raw": placeholder(m, "mycroft")}}
+            extra_neverest, extra_himalaya = mail_accounts(m, "mycroft")
+            extra_root = extra_neverest["store"]["root"]
+            assert extra_root.startswith(f"{home_m}/mail/mycroft@example.org-") and extra_root != root, extra_root
+            assert extra_neverest == {
+                "store": {"root": extra_root},
+                "proxy": {"url": f"http://{tap_host}:{m['proxyPort']}"},
+                "tls": {"cert": egress_ca},
+                "imap": {"server": "imaps://imap.example.org:993", "sasl": {"plain": extra_login}},
+                "smtp": {"server": "smtps://smtp.example.org:465", "sasl": {"plain": extra_login}},
+            }, extra_neverest
+            assert extra_himalaya == {
+                "email": "mycroft@example.org",
+                "pimdir": {"root": extra_root},
+                "message": {"send": {"save-copy": True}},
+            }, extra_himalaya
+            for acct in [None, "mycroft"]:
+                guest(as_member(f"systemctl --user is-active {sync_unit(m, acct)}.timer"))
+                timer = guest(as_member(f"systemctl --user show -p TimersCalendar {sync_unit(m, acct)}.timer"))
+                assert "OnCalendar=*-*-* *:00/5:00" in timer, timer
+                show = timer_sync(m, acct)
+                assert "ConditionResult=no" in show, f"the timer synced before neverest init ({acct}): {show}"
             guest(f"! test -e {home_m}/mail")
         for m in members:
             for other in members:
                 if other is not m:
-                    guest(f"rc=0; grep -rlFs -e {placeholder(other)} /home/{m['name']} || rc=$?; test $rc -eq 1")
+                    for acct in [None, "mycroft"]:
+                        guest(f"rc=0; grep -rlFs -e {placeholder(other, acct)} /home/{m['name']} || rc=$?; test $rc -eq 1")
 
     with subtest("only the member's main Mycroft thread in Claude Code recalls and retains, in its own bank through its own proxy"):
         fixture = "/run/hindsight-test"
@@ -1708,7 +1738,9 @@ pkgs.testers.runNixOSTest {
         host.succeed(f"systemctl stop {' '.join(member_nodes)}")
         host.succeed(f"install -d -m 0755 {fixture}")
         seed = "From: alice@example.net\\r\\nTo: casey@example.org\\r\\nSubject: rhubarb crumble\\r\\nMessage-ID: <seed@example.net>\\r\\nDate: Sun, 13 Dec 2026 10:00:00 +0000\\r\\n\\r\\nBring a spoon.\\r\\n"
+        extra_seed = "From: digest@example.net\\r\\nTo: mycroft@example.org\\r\\nSubject: weekly newsletter\\r\\nMessage-ID: <digest@example.net>\\r\\nDate: Sun, 13 Dec 2026 11:00:00 +0000\\r\\n\\r\\nEvents this week.\\r\\n"
         host.succeed(f"install -d /home/casey/Maildir/new /home/casey/Maildir/cur /home/casey/Maildir/tmp && printf '{seed}' > /home/casey/Maildir/new/1.seed && chown -R casey:users /home/casey/Maildir")
+        host.succeed(f"install -d /home/mycroft/Maildir/new /home/mycroft/Maildir/cur /home/mycroft/Maildir/tmp && printf '{extra_seed}' > /home/mycroft/Maildir/new/1.seed && chown -R mycroft:users /home/mycroft/Maildir")
         host.succeed("systemctl start dovecot.service")
         host.succeed(f"systemd-run --unit=mail-smtp {in_node} {mail} smtp 127.0.0.1 465 {pki}/smtp.pem {pki}/smtp.key {fixture}/smtp.jsonl")
         host.succeed(f"systemd-run --unit=mail-proxy {in_node} {mail} proxy {tap_host} {m['proxyPort']} {fixture}/proxy.jsonl imap.example.org:993=127.0.0.1:993,smtp.example.org:465=127.0.0.1:465")
@@ -1720,18 +1752,26 @@ pkgs.testers.runNixOSTest {
 
         rejected = member_rejects(m)
 
-        guest(as_member(f"systemctl --user stop {sync_unit(m)}.timer"))
-        assert "successfully initialized" in guest(as_member("neverest init")), "neverest init failed"
+        guest(as_member(f"systemctl --user stop {sync_unit(m)}.timer {sync_unit(m, 'mycroft')}.timer"))
+        assert "successfully initialized" in guest(as_member(f"neverest -a {m['id']} init")), "neverest init failed"
         show = timer_sync(m)
         assert "ConditionResult=yes" in show and "Result=success" in show, f"the timer's sync did not run after init: {show}"
+        extra_show = timer_sync(m, "mycroft")
+        assert "ConditionResult=no" in extra_show, f"the extra timer synced before its own init: {extra_show}"
+        assert "successfully initialized" in guest(as_member("neverest -a mycroft init")), "neverest -a mycroft init failed"
+        extra_show = timer_sync(m, "mycroft")
+        assert "ConditionResult=yes" in extra_show and "Result=success" in extra_show, f"the extra timer did not run after init: {extra_show}"
         envelopes = json.loads(guest(as_member("himalaya envelope list --json")))["envelopes"]
-        [received] = [e for e in envelopes if e["subject"] == "rhubarb crumble"]
+        assert [e["subject"] for e in envelopes] == ["rhubarb crumble"], envelopes
+        extra_envelopes = json.loads(guest(as_member("himalaya -a mycroft envelope list --json")))["envelopes"]
+        assert [e["subject"] for e in extra_envelopes] == ["weekly newsletter"], extra_envelopes
+        [received] = envelopes
         guest(as_member(f"himalaya flag add --flag seen {received['id']}"))
         reply = base64.b64encode(b"From: casey@example.org\r\nTo: alice@example.net\r\nSubject: crumble reply\r\n\r\nSpoon packed.\r\n").decode()
         sent = json.loads(guest(as_member(f"echo {reply} | base64 -d | himalaya message send --json")))
         assert sent["queued"] and not sent["sent"], f"himalaya sent instead of queueing: {sent}"
         assert not [s for s in jsonl("smtp.jsonl") if "auth" in s], "a send left before the sync"
-        guest(as_member("neverest sync"))
+        guest(as_member(f"neverest -a {m['id']} sync"))
 
         [submitted] = [s for s in jsonl("smtp.jsonl") if "auth" in s]
         assert submitted["auth"] == {"mechanism": "PLAIN", "user": "casey@example.org", "password": placeholder(m)}, submitted

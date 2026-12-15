@@ -270,50 +270,121 @@ let
       fi
     '';
 
-  mailStore =
+  mailboxOptions = {
+    address = lib.mkOption {
+      type = lib.types.str;
+      description = "Mail address the account's mail is sent from and read for.";
+    };
+    login = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "IMAP and SMTP login, such as a provider identity's username; null uses the address.";
+    };
+    since = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "365d";
+      description = "Oldest mail Neverest syncs, as a duration, a date or an RFC 3339 instant; null syncs all of it.";
+    };
+    imap = {
+      host = lib.mkOption {
+        type = lib.types.str;
+        description = "IMAP host, implicit TLS.";
+      };
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 993;
+        description = "IMAP port.";
+      };
+    };
+    smtp = {
+      host = lib.mkOption {
+        type = lib.types.str;
+        description = "SMTP submission host, implicit TLS.";
+      };
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 465;
+        description = "SMTP submission port.";
+      };
+    };
+  };
+
+  mailPlaceholder =
+    name: "TS_EGRESS_PLACEHOLDER_MAIL_${lib.toUpper (lib.replaceStrings [ "-" ] [ "_" ] name)}";
+  mailAccounts =
     user:
+    [
+      {
+        name = user.id;
+        default = true;
+        inherit (user) mailbox;
+        unit = "neverest-sync-${user.id}";
+        placeholder = mailPlaceholder user.id;
+      }
+    ]
+    ++ lib.mapAttrsToList (acct: mailbox: {
+      name = acct;
+      default = false;
+      inherit mailbox;
+      unit = "neverest-sync-${user.id}-${acct}";
+      placeholder = mailPlaceholder "${user.id}_${acct}";
+    }) user.mailbox.extra;
+  mailStore =
+    user: mailbox:
     let
-      identity = builtins.toJSON { inherit (user.mailbox) address imap smtp; };
+      identity = builtins.toJSON { inherit (mailbox) address imap smtp; };
     in
-    "/home/${user.name}/mail/${user.mailbox.address}-${
+    "/home/${user.name}/mail/${mailbox.address}-${
       lib.substring 0 8 (builtins.hashString "sha256" identity)
     }";
-  mailSyncUnit = user: "neverest-sync-${user.id}";
-  mailPlaceholder =
-    user: "TS_EGRESS_PLACEHOLDER_MAIL_${lib.toUpper (lib.replaceStrings [ "-" ] [ "_" ] user.id)}";
-  mailLogin = user: {
+  mailLogin = account: {
     sasl.plain = {
-      username = if user.mailbox.login != null then user.mailbox.login else user.mailbox.address;
-      password.raw = mailPlaceholder user;
+      username = if account.mailbox.login != null then account.mailbox.login else account.mailbox.address;
+      password.raw = account.placeholder;
     };
   };
   neverestConfig =
     user:
     toml.generate "neverest.toml" {
-      accounts.${user.id} = {
-        store.root = mailStore user;
-        proxy.url = "http://${vm.network.hostAddress}:${toString user.proxyPort}";
-        tls.cert = "${egressCa}";
-        imap = {
-          server = "imaps://${user.mailbox.imap.host}:${toString user.mailbox.imap.port}";
-        }
-        // mailLogin user;
-        smtp = {
-          server = "smtps://${user.mailbox.smtp.host}:${toString user.mailbox.smtp.port}";
-        }
-        // mailLogin user;
-      }
-      // lib.optionalAttrs (user.mailbox.since != null) { mail.filter.since = user.mailbox.since; };
+      accounts = lib.listToAttrs (
+        map (
+          account:
+          lib.nameValuePair account.name (
+            {
+              store.root = mailStore user account.mailbox;
+              proxy.url = "http://${vm.network.hostAddress}:${toString user.proxyPort}";
+              tls.cert = "${egressCa}";
+              imap = {
+                server = "imaps://${account.mailbox.imap.host}:${toString account.mailbox.imap.port}";
+              }
+              // mailLogin account;
+              smtp = {
+                server = "smtps://${account.mailbox.smtp.host}:${toString account.mailbox.smtp.port}";
+              }
+              // mailLogin account;
+            }
+            // lib.optionalAttrs (account.mailbox.since != null) { mail.filter.since = account.mailbox.since; }
+          )
+        ) (mailAccounts user)
+      );
     };
   himalayaConfig =
     user:
     toml.generate "himalaya.toml" {
-      accounts.${user.id} = {
-        default = true;
-        email = user.mailbox.address;
-        pimdir.root = mailStore user;
-        message.send.save-copy = true;
-      };
+      accounts = lib.listToAttrs (
+        map (
+          account:
+          lib.nameValuePair account.name (
+            {
+              email = account.mailbox.address;
+              pimdir.root = mailStore user account.mailbox;
+              message.send.save-copy = true;
+            }
+            // lib.optionalAttrs account.default { default = true; }
+          )
+        ) (mailAccounts user)
+      );
     };
 
   envFile = user: "moot-wright/${user}.env";
@@ -789,54 +860,24 @@ in
       default = { };
       description = ''
         Mailboxes of member wrights, by member id. A member with one gets
-        himalaya and Neverest, their config, and a user timer that runs
-        `neverest sync` every 5 minutes once the member has run
-        `neverest init`. Neverest logs in through the member's node proxy
-        with the password TS_EGRESS_PLACEHOLDER_MAIL_<ID>, which ward's
-        egress replaces with the real one. The store lives in a directory
-        named for the address and servers: changing them starts a new store
-        that needs its own `neverest init`, and the timer leaves the old
-        one, kept for recovery, alone.
+        himalaya and Neverest, their config, and a user timer per configured
+        account that runs `neverest -a <account> sync` every 5 minutes once
+        that account has been initialized with `neverest init`. Neverest logs
+        in through the member's node proxy with password placeholder
+        TS_EGRESS_PLACEHOLDER_MAIL_<ID> (and TS_EGRESS_PLACEHOLDER_MAIL_<ID>_<ACCOUNT>
+        for entries in `extra`), which ward's egress replaces with the real
+        secret. Each account's store lives in its own directory named for its
+        address and servers: changing them starts a new store that needs its
+        own `neverest init`, and the timer leaves the old one, kept for
+        recovery, alone.
       '';
       type = lib.types.attrsOf (
         lib.types.submodule {
-          options = {
-            address = lib.mkOption {
-              type = lib.types.str;
-              description = "Mail address the member's mail is sent from and read for.";
-            };
-            login = lib.mkOption {
-              type = lib.types.nullOr lib.types.str;
-              default = null;
-              description = "IMAP and SMTP login, such as a provider identity's username; null uses the address.";
-            };
-            since = lib.mkOption {
-              type = lib.types.nullOr lib.types.str;
-              default = null;
-              example = "365d";
-              description = "Oldest mail Neverest syncs, as a duration, a date or an RFC 3339 instant; null syncs all of it.";
-            };
-            imap = {
-              host = lib.mkOption {
-                type = lib.types.str;
-                description = "IMAP host, implicit TLS.";
-              };
-              port = lib.mkOption {
-                type = lib.types.port;
-                default = 993;
-                description = "IMAP port.";
-              };
-            };
-            smtp = {
-              host = lib.mkOption {
-                type = lib.types.str;
-                description = "SMTP submission host, implicit TLS.";
-              };
-              port = lib.mkOption {
-                type = lib.types.port;
-                default = 465;
-                description = "SMTP submission port.";
-              };
+          options = mailboxOptions // {
+            extra = lib.mkOption {
+              default = { };
+              type = lib.types.attrsOf (lib.types.submodule { options = mailboxOptions; });
+              description = "Further mail accounts of the member by account name, such as `mycroft`, each with its own store, sync timer and placeholder.";
             };
           };
         }
@@ -1019,6 +1060,18 @@ in
           {
             assertion = lib.all (id: lib.any (member: member.id == id) members) (lib.attrNames cfg.mailboxes);
             message = "modules.microvm-guest.mootWright.mailboxes names a member the wright does not have: ${lib.concatStringsSep ", " (lib.attrNames cfg.mailboxes)}";
+          }
+          {
+            assertion = lib.all (
+              user:
+              let
+                extraNames = lib.attrNames user.mailbox.extra;
+                stores = map (acct: mailStore user acct.mailbox) (mailAccounts user);
+              in
+              lib.all (n: n != user.id && builtins.match "[a-z][a-z0-9-]*" n != null) extraNames
+              && lib.length (lib.unique stores) == lib.length stores
+            ) mailMembers;
+            message = "modules.microvm-guest.mootWright.mailboxes extra accounts must use lowercase names distinct from the member id and have distinct store paths.";
           }
           {
             assertion = phoneMembers == [ ] || cfg.phone.mycroft.serverPackage != null;
@@ -1300,31 +1353,37 @@ in
           ) mailMembers
         );
         systemd.user.services = lib.listToAttrs (
-          map (
+          lib.concatMap (
             user:
-            lib.nameValuePair (mailSyncUnit user) {
-              description = "Sync ${user.mailbox.address} and send what himalaya queued";
-              unitConfig = {
-                ConditionUser = user.name;
-                ConditionPathExists = "${mailStore user}/local/neverest.json";
-              };
-              serviceConfig = {
-                Type = "oneshot";
-                ExecStart = "${lib.getExe pkgs.neverest} sync";
-                SuccessExitStatus = 3;
-              };
-            }
+            map (
+              account:
+              lib.nameValuePair account.unit {
+                description = "Sync ${account.mailbox.address} and send what himalaya queued";
+                unitConfig = {
+                  ConditionUser = user.name;
+                  ConditionPathExists = "${mailStore user account.mailbox}/local/neverest.json";
+                };
+                serviceConfig = {
+                  Type = "oneshot";
+                  ExecStart = "${lib.getExe pkgs.neverest} -a ${account.name} sync";
+                  SuccessExitStatus = 3;
+                };
+              }
+            ) (mailAccounts user)
           ) mailMembers
         );
         systemd.user.timers = lib.listToAttrs (
-          map (
+          lib.concatMap (
             user:
-            lib.nameValuePair (mailSyncUnit user) {
-              description = "Sync ${user.mailbox.address} every 5 minutes";
-              wantedBy = [ "timers.target" ];
-              unitConfig.ConditionUser = user.name;
-              timerConfig.OnCalendar = "*:0/5";
-            }
+            map (
+              account:
+              lib.nameValuePair account.unit {
+                description = "Sync ${account.mailbox.address} every 5 minutes";
+                wantedBy = [ "timers.target" ];
+                unitConfig.ConditionUser = user.name;
+                timerConfig.OnCalendar = "*:0/5";
+              }
+            ) (mailAccounts user)
           ) mailMembers
         );
       })
