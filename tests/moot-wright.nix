@@ -86,13 +86,14 @@ let
     }
   );
   mycroftUpgradedGuest = mkGuest "casey@example.org" (mycroftStubs "mycroft-v2");
+  homesteadMembers = (import ../config/moot-members.nix).homestead;
   members = lib.imap0 (
     slot: member:
     member
     // {
       phone = slot == 0;
     }
-  ) (import ../config/moot-members.nix).homestead;
+  ) homesteadMembers;
   viki = lib.last members;
   guestFailures =
     extra:
@@ -445,6 +446,26 @@ assert lib.assertMsg (
   && lib.any (lib.hasInfix "mootWright.phone.mycroft.mcpPackage is null") failures
   && noPhoneWithoutPkgs == [ ]
 ) "phone members need the Mycroft server and MCP packages, and no two of a stead's ports clash";
+assert lib.assertMsg (
+  let
+    homestead = mkGuest "casey@example.org" {
+      modules.microvm-guest.mootWright.members = lib.mkForce homesteadMembers;
+    };
+    services = homestead.config.systemd.services;
+    caseyEnv = services.mycroft-server-casey.environment;
+    vikiEnv = services.mycroft-server-viki.environment;
+    openaiModels = (import ../modules/dev/llms/models.nix).cliproxy.openai;
+  in
+  caseyEnv.MYCROFT_BOOTSTRAP_PROVIDER == "pi"
+  && caseyEnv.MYCROFT_BOOTSTRAP_MODEL == "cliproxy/gpt-6.3-astra"
+  && lib.assertMsg (builtins.elem caseyEnv.MYCROFT_BOOTSTRAP_MODEL (
+    map (model: "cliproxy/${model.id}") openaiModels
+  )) "Casey's Mycroft bootstrap model must be in Pi's cliproxy OpenAI catalog"
+  && caseyEnv.MYCROFT_MAIN_THREAD_FILE == "/home/wright-casey/mycroft/casey/main-thread"
+  && !(vikiEnv ? MYCROFT_BOOTSTRAP_PROVIDER)
+  && !(vikiEnv ? MYCROFT_BOOTSTRAP_MODEL)
+  && vikiEnv.MYCROFT_MAIN_THREAD_FILE == "/home/wright-viki/mycroft/viki/main-thread"
+) "only Casey's phone bootstraps a main thread and each phone follows its own main-thread file";
 assert lib.assertMsg
   (
     let

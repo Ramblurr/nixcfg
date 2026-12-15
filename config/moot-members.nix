@@ -21,6 +21,7 @@ let
     splitterPort = 3881 + slot;
     phoneMcpPort = 8881 + slot;
     phone = builtins.elem id (phones.${stead} or [ ]);
+    phoneBootstrap = stead == "homestead" && id == "casey";
   };
   checked =
     stead: bySlot:

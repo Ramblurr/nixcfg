@@ -1,6 +1,6 @@
 { fetchgit }:
 let
-  rev = "b593d7fe7f05f2c8fe415de4a983021e03e1603d";
+  rev = "0e67ca121da7c355324727b80687f7699113c0d9";
 in
 {
   inherit rev;
@@ -8,6 +8,6 @@ in
   src = fetchgit {
     url = "https://git.outskirtslabs.com/ramblurr/mycroft.git";
     inherit rev;
-    hash = "sha256-3iWXl/2opipaeQSmFfm3WzMNvz0usU3ToftZETZaJsk=";
+    hash = "sha256-GtIotyooStHmDCDCLn4AH/b7vtzpjeUAEtobSJ7DGsc=";
   };
 }

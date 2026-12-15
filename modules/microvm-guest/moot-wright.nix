@@ -234,6 +234,7 @@ let
       t3Port
       bank
       phone
+      phoneBootstrap
       splitterPort
       phoneMcpPort
       ;
@@ -265,6 +266,12 @@ let
   mycroftSocket = user: "/run/${mycroftUnit user}/phone.sock";
   mycroftToken = user: "${mycroftState user}/phone-token";
   mycroftPublicUrl = user: "https://${user.name}.${tailnet}/mycroft";
+  bootstrapEnv =
+    user:
+    lib.optionalAttrs user.phoneBootstrap {
+      MYCROFT_BOOTSTRAP_PROVIDER = "pi";
+      MYCROFT_BOOTSTRAP_MODEL = "cliproxy/gpt-6.3-astra";
+    };
   splitterConfig =
     user:
     pkgs.writeText "${splitterUnit user}.caddyfile" ''
@@ -891,6 +898,7 @@ in
                 sends `/mycroft/` to mycroft-server and the rest to T3.
               '';
             };
+            phoneBootstrap = lib.mkEnableOption "creating the main Mycroft thread on the first queued phone send";
             splitterPort = lib.mkOption {
               type = lib.types.port;
               description = "Port the member's splitter listens on at the guest address, the member node's target when `phone` is on.";
@@ -1358,7 +1366,7 @@ in
               unitConfig.RequiresMountsFor = [ "/home/${user.name}" ];
               restartTriggers = [ config.environment.etc.${envFile user.name}.source ];
               path = [ pkgs.coreutils ];
-              environment = {
+              environment = bootstrapEnv user // {
                 MYCROFT_SOCKET = mycroftSocket user;
                 MYCROFT_STATE_DIR = mycroftState user;
                 MYCROFT_PHONE_TOKEN_FILE = mycroftToken user;
