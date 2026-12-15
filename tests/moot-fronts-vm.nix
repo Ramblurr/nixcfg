@@ -405,6 +405,8 @@ pkgs.testers.runNixOSTest {
 
         def routes(bank):
             return [
+                ("GET", "/health", None),
+                ("GET", "/version", None),
                 ("GET", "/v1/version", None),
                 ("GET", f"/v1/default/banks/{bank}/config", None),
                 ("GET", f"/v1/default/banks/{bank}/pages/tree", None),
@@ -440,14 +442,15 @@ pkgs.testers.runNixOSTest {
 
         with subtest("hindsight: a member naming another bank is refused"):
             for user, other in [("wright-casey", "mycroft-viki"), ("wright-viki", "mycroft-casey"), ("wright-casey", "main"), ("wright-casey", "MYCROFT-CASEY"), ("wright-casey", "mycroft-casey-2")]:
-                refused(user, [request(m, p, b) for m, p, b in routes(other) if p != "/v1/version"])
+                refused(user, [request(m, p, b) for m, p, b in routes(other) if p.startswith("/v1/default/banks/")])
 
         with subtest("hindsight: admin, edit, delete and every other route are refused, also on the member's own bank"):
             own = "/v1/default/banks/mycroft-casey"
             refused("wright-casey", [
                 request("GET", "/v1/default/banks"),
-                request("GET", "/version"),
-                request("GET", "/health"),
+                request("POST", "/version"),
+                request("POST", "/health"),
+                request("GET", "/health/"),
                 request("GET", "/metrics"),
                 request("GET", "/"),
                 request("GET", own),

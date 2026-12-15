@@ -109,6 +109,53 @@ let
     };
   };
   mainThread = user: "/home/${user.name}/mycroft/${user.id}/main-thread";
+  mainThreadGuard = user: ''
+    is_main_thread() {
+      [ "$(${lib.getExe' pkgs.coreutils "id"} -un)" = ${user.name} ] || return 1
+      case "''${T3CODE_THREAD_ID:-}" in
+        "" | thread:delegated-task:*) return 1 ;;
+      esac
+      [ -f ${mainThread user} ] || return 1
+      size=$(${lib.getExe' pkgs.coreutils "stat"} -c %s -- ${mainThread user} 2> /dev/null) || return 1
+      [ "$size" -le 256 ] || return 1
+      [ "$(${lib.getExe' pkgs.coreutils "tr"} -d '\000' < ${mainThread user} | ${lib.getExe' pkgs.coreutils "wc"} -c)" = "$size" ] || return 1
+      main=$(${lib.getExe' pkgs.coreutils "head"} -c 257 -- ${mainThread user} 2> /dev/null && echo .) || return 1
+      main=''${main%.}
+      [ "''${#main}" -le 256 ] || return 1
+      [[ $main =~ ^[[:space:]]*([^[:space:]]+)[[:space:]]*$ ]] || return 1
+      [ "''${BASH_REMATCH[1]}" = "$T3CODE_THREAD_ID" ] || return 1
+    }
+  '';
+  piMemory =
+    user:
+    assert user.bank != "main";
+    json.generate "epimetheus.jsonc" (
+      import ../dev/llms/epimetheus.nix {
+        apiUrl = fronts.hindsight;
+        bankId = user.bank;
+        tag = "member:${user.id}";
+      }
+      // {
+        apiKey = "tailnet";
+        toolsEnabled = false;
+      }
+    );
+  t3Pi =
+    user:
+    pkgs.writeShellScript "pi" ''
+      ${mainThreadGuard user}
+      for arg in "$@"; do
+        case "$arg" in
+          --fork|--fork=*) exec ${lib.getExe pi} "$@" ;;
+        esac
+      done
+      if is_main_thread; then
+        export EPIMETHEUS_BANK_ID=${user.bank}
+        export HINDSIGHT_API_URL=${fronts.hindsight}
+        set -- --extension ${pkgs.epimetheus}/src/index.ts "$@"
+      fi
+      exec ${lib.getExe pi} "$@"
+    '';
   hindsightHookName = script: "hindsight-claude-${script}";
   hindsightHookCommand = "\\\\A${builtins.storeDir}/[0-9a-z]{32}-(${
     lib.concatMapStringsSep "|" (hook: hindsightHookName hook.script) (lib.attrValues hindsightScripts)
@@ -121,19 +168,8 @@ let
           {
             type = "command";
             command = "${pkgs.writeShellScript (hindsightHookName hook.script) ''
-              [ "$(${lib.getExe' pkgs.coreutils "id"} -un)" = ${user.name} ] || exit 0
-              case "''${T3CODE_THREAD_ID:-}" in
-                "" | thread:delegated-task:*) exit 0 ;;
-              esac
-              [ -f ${mainThread user} ] || exit 0
-              size=$(${lib.getExe' pkgs.coreutils "stat"} -c %s -- ${mainThread user} 2> /dev/null) || exit 0
-              [ "$size" -le 256 ] || exit 0
-              [ "$(${lib.getExe' pkgs.coreutils "tr"} -d '\000' < ${mainThread user} | ${lib.getExe' pkgs.coreutils "wc"} -c)" = "$size" ] || exit 0
-              main=$(${lib.getExe' pkgs.coreutils "head"} -c 257 -- ${mainThread user} 2> /dev/null && echo .) || exit 0
-              main=''${main%.}
-              [ "''${#main}" -le 256 ] || exit 0
-              [[ $main =~ ^[[:space:]]*([^[:space:]]+)[[:space:]]*$ ]] || exit 0
-              [ "''${BASH_REMATCH[1]}" = "$T3CODE_THREAD_ID" ] || exit 0
+              ${mainThreadGuard user}
+              is_main_thread || exit 0
               exec ${lib.getExe pkgs.nodejs} ${hindsight}/dist/claude-${hook.script}.js
             ''}";
             inherit (hook) timeout;
@@ -504,6 +540,7 @@ let
           };
           pi = {
             driver = "pi";
+            config = lib.optionalAttrs (user.bank != null) { binaryPath = "${t3Pi user}"; };
             environment = [
               {
                 name = "PI_CODING_AGENT_DIR";
@@ -646,6 +683,7 @@ let
           + writeConfig "${home}/.clojure/deps.edn" clojureConfig
           + lib.optionalString (user.bank != null) (
             writeConfig "${home}/.hindsight/coding-agent.json" (hindsightConfig user)
+            + writeConfig "${dirs.piT3}/epimetheus/config.jsonc" (piMemory user)
           )
           + lib.optionalString (user.mailbox != null) (
             writeConfig "${configHome}/neverest/config.toml" (neverestConfig user)
@@ -843,12 +881,11 @@ in
             bank = lib.mkOption {
               type = lib.types.strMatching "[a-z][a-z0-9-]*";
               description = ''
-                Hindsight bank that the member's main Mycroft thread in Claude Code
+                Hindsight bank that the member's main Mycroft thread in Claude Code or Pi
                 retains into and recalls from, through the moot-hindsight front.
-                The hooks run only when T3CODE_THREAD_ID equals the id in
-                ~/mycroft/<id>/main-thread; every other turn, Codex, a
-                delegated or scheduled thread, another project, or a thread
-                that cannot be identified, neither recalls nor retains.
+                Claude checks ~/mycroft/<id>/main-thread on each hook. Pi
+                checks it at launch and skips forks. Restart the Pi provider
+                after changing the binding. Delegated threads are excluded.
               '';
             };
           };

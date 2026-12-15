@@ -100,43 +100,18 @@ let
     };
   };
   configFile = pkgs.writeText "hindsight-coding-agent.json" (builtins.toJSON codingAgentConfig);
-  epimetheusConfig = {
-    inherit (hcfg) apiUrl bankId;
-    constantTags = [
-      "user:me"
-      "harness:pi"
-    ];
-    autoRetainEnabled = true;
-    retainSessionsByDefault = true;
-    autoFlushSessionOn = [
-      "switch"
-      "fork"
-      "reload"
-      "compact"
-    ];
-    autoFlushPendingOn = [
-      "startup"
-      "quit"
-    ];
-    retainContent = {
-      assistant = [ "text" ];
-      user = [ "text" ];
-      toolResult = [ ];
+  epimetheusConfig =
+    import ./epimetheus.nix {
+      inherit (hcfg) apiUrl bankId;
+      tag = "user:me";
+    }
+    // {
+      autoRecallTags = [
+        "memory_scope:general"
+        "{project}"
+      ];
+      autoRecallTagsMatch = "any_strict";
     };
-    autoRecallEnabled = true;
-    autoRecallTypes = [
-      "world"
-      "experience"
-    ];
-    autoRecallBudget = "low";
-    maxRecallTokens = 800;
-    autoRecallTags = [
-      "memory_scope:general"
-      "{project}"
-    ];
-    autoRecallTagsMatch = "any_strict";
-    observationScopes = [ [ "user:me" ] ];
-  };
 in
 {
   options.modules.dev.llms.hindsight = {

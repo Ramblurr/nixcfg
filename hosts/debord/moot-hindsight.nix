@@ -44,7 +44,7 @@ in
         @${member.id}-read {
           header Tailscale-Node-User ${member.name}
           method GET
-          path_regexp ^/v1/(version|default/banks/${member.bank}/(config|pages/tree|operations/[^/]+))$
+          path_regexp ^/(health|version|v1/version|v1/default/banks/${member.bank}/(config|pages/tree|operations/[^/]+))$
         }
         handle @${member.id}-read {
           ${proxy}

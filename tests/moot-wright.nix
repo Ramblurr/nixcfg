@@ -68,6 +68,8 @@ let
               };
             };
           };
+          environment.etc."pi-memory.py".source = ./fixtures/moot-wright/pi-memory.py;
+          environment.systemPackages = [ pkgs.python3 ];
           microvm.mem = lib.mkForce 4096;
           microvm.vcpu = lib.mkForce 4;
         }
@@ -211,7 +213,7 @@ let
         named = re.match(r"^/v1/default/banks/([^/]+)/", path)
         if named and named.group(1) != bank:
             return 403, {"detail": "another member's bank"}
-        if path == "/v1/version":
+        if path in ("/version", "/v1/version"):
             return 200, {"api_version": "1.3.0"}
         if path.endswith("/memories/recall"):
             return 200, {"results": [{"text": fact, "type": "world"}]}
@@ -1581,7 +1583,7 @@ pkgs.testers.runNixOSTest {
                     for acct in [None, "mycroft"]:
                         guest(f"rc=0; grep -rlFs -e {placeholder(other, acct)} /home/{m['name']} || rc=$?; test $rc -eq 1")
 
-    with subtest("only the member's main Mycroft thread in Claude Code recalls and retains, in its own bank through its own proxy"):
+    with subtest("only the member's main Mycroft thread in Claude Code and Pi recalls and retains, in its own bank through its own proxy"):
         fixture = "/run/hindsight-test"
         member_nodes = [member_unit(m) for m in members]
         host.succeed(f"systemctl stop {' '.join(member_nodes)}")
@@ -1719,9 +1721,48 @@ pkgs.testers.runNixOSTest {
             assert "inject_recall" in events and "retain_ok" in events, diag
             assert not any(e["event"].endswith("_failed") for e in diag), diag
 
+            settings = json.loads(guest(f"cat {home_m}/.t3/userdata/settings.json"))
+            provider = settings["providerInstances"]["pi"]
+            launcher = provider["config"]["binaryPath"]
+            pi_dir = next(v["value"] for v in provider["environment"] if v["name"] == "PI_CODING_AGENT_DIR")
+            for profile in ["pi", "pi-t3"]:
+                packages = json.loads(guest(f"cat {home_m}/.config/{profile}/agent/settings.json"))["packages"]
+                assert not any("epimetheus" in p for p in packages), packages
+
+            def launch_pi(thread, mode="other", args=""):
+                return guest(as_member(
+                    f"PI_CODING_AGENT_DIR={pi_dir} T3CODE_THREAD_ID={thread} "
+                    f"NODE_EXTRA_CA_CERTS=/run/hindsight-test-ca.pem timeout 90 python3 /etc/pi-memory.py "
+                    f"{launcher} {shlex.quote(fact)} {mode} {args}"
+                )).strip()
+
+            before = len(requests(m))
+            guest(f"rm -f {main_thread}")
+            session_file = launch_pi(main_id).splitlines()[-1]
+            record_main(f"{delegated}\n")
+            launch_pi(delegated)
+            record_main(f"{main_id}\nother\n")
+            launch_pi(main_id)
+            record_main(f"{main_id}\n")
+            launch_pi("thread-other")
+            launch_pi(main_id, args=f"--fork {shlex.quote(session_file)}")
+            assert not requests(m)[before:], requests(m)[before:]
+
+            launch_pi(main_id, "main")
+            path = f"/v1/default/banks/{bank}/memories"
+            posts = [r for r in requests(m)[before:] if r["method"] == "POST"]
+            assert [r["path"] for r in posts] == [path + "/recall"] * 3 + [path], posts
+            assert "Pi test question 0" in json.loads(posts[0]["body"])["query"], posts
+            [item] = json.loads(posts[-1]["body"])["items"]
+            assert "Pi test question 0" in item["content"] and "Pi test reply" in item["content"], item
+            tag = f"member:{m['id']}"
+            assert fact not in item["content"] and tag in item["tags"], item
+            assert item["observation_scopes"] == [[tag]], item
+
             seen = requests(m)
-            assert seen and all(r["status"] == 200 and r["authorization"] == "Bearer tailnet" for r in seen), seen
-            assert all(r["path"] == "/v1/version" or r["path"].startswith(f"/v1/default/banks/{bank}/") for r in seen), seen
+            assert all(r["status"] == 200 for r in seen), seen
+            assert all(r["authorization"] == "Bearer tailnet" for r in seen if r["path"] != "/health"), seen
+            assert all(r["path"] in ("/health", "/version", "/v1/version") or r["path"].startswith(f"/v1/default/banks/{bank}/") for r in seen), seen
             guest(f"rm -rf {home_m}/mycroft/{m['id']}")
         guest("rm -f /run/hindsight-test-ca.pem /tmp/wright-*")
         host.succeed(f"systemctl stop {' '.join('hindsight-front-' + m['id'] for m in members)}")
