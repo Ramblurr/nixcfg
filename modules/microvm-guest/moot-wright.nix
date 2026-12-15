@@ -234,7 +234,7 @@ let
   phoneToken = user: "${bridgeState user}/phone-token";
   mycroftUnit = user: "mycroft-server-${user.id}";
   mycroftState = user: "/home/${user.name}/.local/state/mycroft-server";
-  mycroftSocket = user: "/run/user/${toString user.uid}/${mycroftUnit user}/phone.sock";
+  mycroftSocket = user: "/run/${mycroftUnit user}/phone.sock";
   mycroftToken = user: "${mycroftState user}/phone-token";
   mycroftPublicUrl = user: "https://${user.name}.${tailnet}/mycroft";
   splitterConfig =
@@ -852,10 +852,8 @@ in
                 To switch a member from `"bridge"` to `"mycroft"`:
                 1. As the member, stop the bridge:
                    `systemctl --user stop phone-bridge-<id>.path phone-bridge-<id>.service`
-                2. Switch the guest configuration; this updates and restarts `phone-splitter-<id>.service`.
-                3. As the member, start the server:
-                   `systemctl --user start mycroft-server-<id>.service`
-                4. As the member, pair the app:
+                2. Switch the guest configuration; this updates and restarts `phone-splitter-<id>.service` and starts `mycroft-server-<id>.service`.
+                3. As the member, pair the app:
                    `mycroft-server pair`
               '';
             };
@@ -1398,13 +1396,20 @@ in
             }
           ) mycroftMembers
         );
-        systemd.user.services = lib.listToAttrs (
+        systemd.services = lib.listToAttrs (
           map (
             user:
             lib.nameValuePair (mycroftUnit user) {
               description = "Mycroft server for ${user.name}'s phone";
-              wantedBy = [ "default.target" ];
-              unitConfig.ConditionUser = user.name;
+              wantedBy = [ "multi-user.target" ];
+              wants = [ "network-online.target" ];
+              after = [
+                "network-online.target"
+                "${user.configService}.service"
+                "t3-${user.name}.service"
+              ];
+              unitConfig.RequiresMountsFor = [ "/home/${user.name}" ];
+              restartTriggers = [ config.environment.etc.${envFile user.name}.source ];
               path = [ pkgs.coreutils ];
               environment = {
                 MYCROFT_SOCKET = mycroftSocket user;
@@ -1427,6 +1432,9 @@ in
                 ];
               };
               serviceConfig = {
+                User = user.name;
+                Group = user.name;
+                WorkingDirectory = "/home/${user.name}";
                 EnvironmentFile = "/etc/${envFile user.name}";
                 RuntimeDirectory = mycroftUnit user;
                 RuntimeDirectoryMode = "0700";
