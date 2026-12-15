@@ -11,12 +11,6 @@ let
       "viki"
     ];
   };
-  phoneBackends = {
-    homestead = {
-      casey = "mycroft";
-      viki = "mycroft";
-    };
-  };
   member = stead: id: slot: {
     inherit id;
     name = "wright-${id}";
@@ -27,7 +21,6 @@ let
     splitterPort = 3881 + slot;
     phoneMcpPort = 8881 + slot;
     phone = builtins.elem id (phones.${stead} or [ ]);
-    phoneBackend = phoneBackends.${stead}.${id} or "bridge";
   };
   checked =
     stead: bySlot:

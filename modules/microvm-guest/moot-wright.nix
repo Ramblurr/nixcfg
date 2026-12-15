@@ -188,7 +188,6 @@ let
     bank = null;
     mailbox = null;
     phone = false;
-    phoneBackend = "bridge";
   };
   members = map (member: {
     inherit (member)
@@ -199,7 +198,6 @@ let
       t3Port
       bank
       phone
-      phoneBackend
       splitterPort
       phoneMcpPort
       ;
@@ -212,8 +210,6 @@ let
   wrights = [ base ] ++ members;
   mailMembers = lib.filter (user: user.mailbox != null) members;
   phoneMembers = lib.filter (user: user.phone) members;
-  bridgeMembers = lib.filter (user: user.phoneBackend == "bridge") phoneMembers;
-  mycroftMembers = lib.filter (user: user.phoneBackend == "mycroft") phoneMembers;
   ingressPort = user: if user.phone then user.splitterPort else user.t3Port;
   memberPorts = [
     base.t3Port
@@ -228,10 +224,6 @@ let
   );
 
   splitterUnit = user: "phone-splitter-${user.id}";
-  bridgeUnit = user: "phone-bridge-${user.id}";
-  bridgeState = user: "/home/${user.name}/.local/state/t3-dots-bridge";
-  bridgeSocket = user: "/run/user/${toString user.uid}/${bridgeUnit user}/dots.sock";
-  phoneToken = user: "${bridgeState user}/phone-token";
   mycroftUnit = user: "mycroft-server-${user.id}";
   mycroftState = user: "/home/${user.name}/.local/state/mycroft-server";
   mycroftSocket = user: "/run/${mycroftUnit user}/phone.sock";
@@ -239,53 +231,29 @@ let
   mycroftPublicUrl = user: "https://${user.name}.${tailnet}/mycroft";
   splitterConfig =
     user:
-    pkgs.writeText "${splitterUnit user}.caddyfile" (
-      if user.phoneBackend == "mycroft" then
-        ''
-          {
-            admin off
-            persist_config off
-            auto_https off
-            servers {
-              trusted_proxies static ${vm.network.hostAddress}/32
-            }
-          }
+    pkgs.writeText "${splitterUnit user}.caddyfile" ''
+      {
+        admin off
+        persist_config off
+        auto_https off
+        servers {
+          trusted_proxies static ${vm.network.hostAddress}/32
+        }
+      }
 
-          http://:${toString user.splitterPort} {
-            bind fd/3
-            handle /mycroft/* {
-              request_body {
-                max_size 50MiB
-              }
-              reverse_proxy unix/${mycroftSocket user}
-            }
-            handle {
-              reverse_proxy ${vm.network.guestAddress}:${toString user.t3Port}
-            }
+      http://:${toString user.splitterPort} {
+        bind fd/3
+        handle /mycroft/* {
+          request_body {
+            max_size 50MiB
           }
-        ''
-      else
-        ''
-          {
-            admin off
-            persist_config off
-            auto_https off
-            servers {
-              trusted_proxies static ${vm.network.hostAddress}/32
-            }
-          }
-
-          http://:${toString user.splitterPort} {
-            bind fd/3
-            handle /dots/* {
-              reverse_proxy unix/${bridgeSocket user}
-            }
-            handle {
-              reverse_proxy ${vm.network.guestAddress}:${toString user.t3Port}
-            }
-          }
-        ''
-    );
+          reverse_proxy unix/${mycroftSocket user}
+        }
+        handle {
+          reverse_proxy ${vm.network.guestAddress}:${toString user.t3Port}
+        }
+      }
+    '';
   mycroftPrepare =
     user:
     let
@@ -300,37 +268,6 @@ let
         od -A n -v -t x1 -N 32 /dev/urandom | tr -d ' \n' > ${token}.new
         mv ${token}.new ${token}
       fi
-    '';
-  bridgeStart =
-    user:
-    let
-      state = bridgeState user;
-      token = phoneToken user;
-    in
-    pkgs.writeShellScript (bridgeUnit user) ''
-      set -euo pipefail
-      umask 077
-      main=$(head -c 257 -- ${mainThread user})
-      if [ "''${#main}" -gt 256 ] || ! [[ $main =~ ^[[:space:]]*([A-Za-z0-9._:-]+)[[:space:]]*$ ]]; then
-        echo "${mainThread user} holds no thread id" >&2
-        exit 1
-      fi
-      thread=''${BASH_REMATCH[1]}
-      install -d -m 0700 ${state}
-      if [ ! -s ${token} ]; then
-        od -A n -v -t x1 -N 32 /dev/urandom | tr -d ' \n' > ${token}.new
-        mv ${token}.new ${token}
-      fi
-      cat > "$RUNTIME_DIRECTORY/config.edn" <<EOF
-      {:listen {:socket "${bridgeSocket user}"}
-       :phone-token-file "${token}"
-       :state-dir "${state}"
-       :agent-name "Mycroft"
-       :agent-mcp {:port ${toString user.phoneMcpPort}}
-       :t3 {:url "http://${vm.network.guestAddress}:${toString user.t3Port}" :bin "${lib.getExe' t3 "t3"}"}
-       :chats {"owner" {:thread-id "$thread"}}}
-      EOF
-      exec ${lib.getExe cfg.phone.package} "$RUNTIME_DIRECTORY/config.edn"
     '';
 
   mailStore =
@@ -408,26 +345,14 @@ let
           ) cfg.mcpServers
         )
         // lib.optionalAttrs user.phone {
-          phone =
-            if user.phoneBackend == "mycroft" then
-              {
-                command = lib.getExe cfg.phone.mycroft.mcpPackage;
-                args = [
-                  "--port"
-                  (toString user.phoneMcpPort)
-                ];
-                description = "Your person's phone, in the Mycroft app: send them a file, where an audio file arrives as a voice note, render an HTML page, suggest replies, or react to the last message they sent. Only the main Mycroft thread can use it.";
-              }
-            else
-              {
-                command = lib.getExe cfg.phone.package;
-                args = [
-                  "mcp"
-                  "--port"
-                  (toString user.phoneMcpPort)
-                ];
-                description = "Your person's phone, in the Dots app: send them a file, where an audio file arrives as a voice note, or react to the last message they sent. Only the main Mycroft thread can use it.";
-              };
+          phone = {
+            command = lib.getExe cfg.phone.mycroft.mcpPackage;
+            args = [
+              "--port"
+              (toString user.phoneMcpPort)
+            ];
+            description = "Your person's phone, in the Mycroft app: send them a file, where an audio file arrives as a voice note, render an HTML page, suggest replies, or react to the last message they sent. Only the main Mycroft thread can use it.";
+          };
         };
       env =
         vm.proxyEnvFor user.proxyPort
@@ -441,7 +366,7 @@ let
           SWAMP_NO_INBOX_NOTICE = "1";
           SWAMP_NO_UPDATE_CHECK = "1";
         }
-        // lib.optionalAttrs (user.phone && user.phoneBackend == "mycroft") {
+        // lib.optionalAttrs user.phone {
           MYCROFT_PHONE_TOKEN_FILE = mycroftToken user;
           MYCROFT_PUBLIC_URL = mycroftPublicUrl user;
         }
@@ -831,31 +756,9 @@ in
               type = lib.types.bool;
               default = false;
               description = ''
-                Whether the member's phone reaches Mycroft through the member's
-                splitter. When `phoneBackend` is `"bridge"`, `/dots/` goes to
-                t3-dots-bridge (started once `~/mycroft/<id>/main-thread`
-                exists); when `"mycroft"`, `/mycroft/` goes to mycroft-server.
-                The rest goes to T3.
-              '';
-            };
-            phoneBackend = lib.mkOption {
-              type = lib.types.enum [
-                "bridge"
-                "mycroft"
-              ];
-              default = "bridge";
-              description = ''
-                Phone backend for a member with `phone` enabled: `"bridge"`
-                runs t3-dots-bridge behind `/dots/`, and `"mycroft"` runs
-                mycroft-server behind `/mycroft/` with mycroft-mcp registered
-                as `phone`.
-
-                To switch a member from `"bridge"` to `"mycroft"`:
-                1. As the member, stop the bridge:
-                   `systemctl --user stop phone-bridge-<id>.path phone-bridge-<id>.service`
-                2. Switch the guest configuration; this updates and restarts `phone-splitter-<id>.service` and starts `mycroft-server-<id>.service`.
-                3. As the member, pair the app:
-                   `mycroft-server pair`
+                Whether to run mycroft-server for the member's phone and register
+                mycroft-mcp as `phone` in the member's harnesses. The splitter
+                sends `/mycroft/` to mycroft-server and the rest to T3.
               '';
             };
             splitterPort = lib.mkOption {
@@ -940,26 +843,18 @@ in
       );
     };
 
-    phone = {
-      package = lib.mkOption {
+    phone.mycroft = {
+      serverPackage = lib.mkOption {
         type = lib.types.nullOr lib.types.package;
-        default = pkgs.t3-dots-bridge or null;
-        defaultText = lib.literalExpression "pkgs.t3-dots-bridge or null";
-        description = "The Dots phone bridge that members with `phone` and `phoneBackend = \"bridge\"` run, t3-dots-bridge.";
+        default = pkgs.mycroft-server or null;
+        defaultText = lib.literalExpression "pkgs.mycroft-server or null";
+        description = "The Mycroft server that members with `phone` run, mycroft-server. Its system unit gets `MISTRAL_API_KEY=TS_EGRESS_PLACEHOLDER_MISTRAL_API_KEY`, `MYCROFT_STT_PROVIDERS=mistral`, and `MYCROFT_STT_CA_BUNDLE_FILE` pointing at the guest's CA bundle for ward's Mistral realtime transcription egress.";
       };
-      mycroft = {
-        serverPackage = lib.mkOption {
-          type = lib.types.nullOr lib.types.package;
-          default = pkgs.mycroft-server or null;
-          defaultText = lib.literalExpression "pkgs.mycroft-server or null";
-          description = "The Mycroft server that members with `phone` and `phoneBackend = \"mycroft\"` run, mycroft-server. Its system unit gets `MISTRAL_API_KEY=TS_EGRESS_PLACEHOLDER_MISTRAL_API_KEY`, `MYCROFT_STT_PROVIDERS=mistral`, and `MYCROFT_STT_CA_BUNDLE_FILE` pointing at the guest's CA bundle for ward's Mistral realtime transcription egress.";
-        };
-        mcpPackage = lib.mkOption {
-          type = lib.types.nullOr lib.types.package;
-          default = pkgs.mycroft-mcp or null;
-          defaultText = lib.literalExpression "pkgs.mycroft-mcp or null";
-          description = "The stdio MCP shim that members with `phone` and `phoneBackend = \"mycroft\"` register as `phone`, mycroft-mcp.";
-        };
+      mcpPackage = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = pkgs.mycroft-mcp or null;
+        defaultText = lib.literalExpression "pkgs.mycroft-mcp or null";
+        description = "The stdio MCP shim that members with `phone` register as `phone`, mycroft-mcp.";
       };
     };
 
@@ -1126,21 +1021,15 @@ in
             message = "modules.microvm-guest.mootWright.mailboxes names a member the wright does not have: ${lib.concatStringsSep ", " (lib.attrNames cfg.mailboxes)}";
           }
           {
-            assertion = bridgeMembers == [ ] || cfg.phone.package != null;
+            assertion = phoneMembers == [ ] || cfg.phone.mycroft.serverPackage != null;
             message = "modules.microvm-guest.mootWright: ${
-              lib.concatMapStringsSep ", " (user: user.name) bridgeMembers
-            } have the phone bridge on, but mootWright.phone.package is null.";
-          }
-          {
-            assertion = mycroftMembers == [ ] || cfg.phone.mycroft.serverPackage != null;
-            message = "modules.microvm-guest.mootWright: ${
-              lib.concatMapStringsSep ", " (user: user.name) mycroftMembers
+              lib.concatMapStringsSep ", " (user: user.name) phoneMembers
             } have the Mycroft server on, but mootWright.phone.mycroft.serverPackage is null.";
           }
           {
-            assertion = mycroftMembers == [ ] || cfg.phone.mycroft.mcpPackage != null;
+            assertion = phoneMembers == [ ] || cfg.phone.mycroft.mcpPackage != null;
             message = "modules.microvm-guest.mootWright: ${
-              lib.concatMapStringsSep ", " (user: user.name) mycroftMembers
+              lib.concatMapStringsSep ", " (user: user.name) phoneMembers
             } have the Mycroft server on, but mootWright.phone.mycroft.mcpPackage is null.";
           }
           {
@@ -1317,15 +1206,18 @@ in
       })
 
       (lib.mkIf (phoneMembers != [ ]) {
-        systemd.services = lib.listToAttrs (
+        users.users = lib.listToAttrs (
           map (
             user:
-            lib.nameValuePair (splitterUnit user) {
-              description =
-                if user.phoneBackend == "mycroft" then
-                  "Send ${user.name}'s tailnet HTTPS at /mycroft/ to the Mycroft server and the rest to T3"
-                else
-                  "Send ${user.name}'s tailnet HTTPS at /dots/ to the phone bridge and the rest to T3";
+            lib.nameValuePair user.name {
+              packages = [ cfg.phone.mycroft.serverPackage ];
+            }
+          ) phoneMembers
+        );
+        systemd = lib.mkMerge (
+          map (user: {
+            services.${splitterUnit user} = {
+              description = "Send ${user.name}'s tailnet HTTPS at /mycroft/ to the Mycroft server and the rest to T3";
               serviceConfig = {
                 User = user.name;
                 Group = user.name;
@@ -1333,69 +1225,16 @@ in
                 Restart = "on-failure";
                 RestartSec = 5;
               };
-            }
-          ) phoneMembers
-        );
-        systemd.sockets = lib.listToAttrs (
-          map (
-            user:
-            lib.nameValuePair (splitterUnit user) {
+            };
+            sockets.${splitterUnit user} = {
               description = "Hold ${user.name}'s splitter port for the splitter";
               wantedBy = [ "sockets.target" ];
               socketConfig = {
                 ListenStream = "${vm.network.guestAddress}:${toString user.splitterPort}";
                 FreeBind = true;
               };
-            }
-          ) phoneMembers
-        );
-      })
-
-      (lib.mkIf (bridgeMembers != [ ]) {
-        systemd.user.services = lib.listToAttrs (
-          map (
-            user:
-            lib.nameValuePair (bridgeUnit user) {
-              description = "Dots phone bridge to ${user.name}'s main Mycroft thread";
-              unitConfig.ConditionUser = user.name;
-              path = [ pkgs.coreutils ];
-              serviceConfig = {
-                EnvironmentFile = "/etc/${envFile user.name}";
-                RuntimeDirectory = bridgeUnit user;
-                RuntimeDirectoryMode = "0700";
-                ExecStart = bridgeStart user;
-                Restart = "on-failure";
-                RestartSec = 5;
-              };
-            }
-          ) bridgeMembers
-        );
-        systemd.user.paths = lib.listToAttrs (
-          map (
-            user:
-            lib.nameValuePair (bridgeUnit user) {
-              description = "Start ${user.name}'s phone bridge once Mycroft records its main thread";
-              wantedBy = [ "default.target" ];
-              unitConfig.ConditionUser = user.name;
-              pathConfig.PathExists = mainThread user;
-            }
-          ) bridgeMembers
-        );
-      })
-
-      (lib.mkIf (mycroftMembers != [ ]) {
-        users.users = lib.listToAttrs (
-          map (
-            user:
-            lib.nameValuePair user.name {
-              packages = [ cfg.phone.mycroft.serverPackage ];
-            }
-          ) mycroftMembers
-        );
-        systemd.services = lib.listToAttrs (
-          map (
-            user:
-            lib.nameValuePair (mycroftUnit user) {
+            };
+            services.${mycroftUnit user} = {
               description = "Mycroft server for ${user.name}'s phone";
               wantedBy = [ "multi-user.target" ];
               wants = [ "network-online.target" ];
@@ -1442,8 +1281,8 @@ in
                 Restart = "on-failure";
                 RestartSec = 5;
               };
-            }
-          ) mycroftMembers
+            };
+          }) phoneMembers
         );
       })
 
