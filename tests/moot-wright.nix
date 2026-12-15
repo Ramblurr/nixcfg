@@ -32,6 +32,29 @@ let
         @(promise))
     ''} "$@"
   '';
+  mycroftServerStub = pkgs.writeShellScriptBin "mycroft-server" ''
+    exec ${lib.getExe pkgs.babashka} ${pkgs.writeText "mycroft-server-stub.clj" ''
+      (require '[babashka.fs :as fs] '[clojure.string :as str] '[org.httpkit.server :as http])
+      (import '[java.net StandardProtocolFamily UnixDomainSocketAddress] '[java.nio.channels ServerSocketChannel])
+      (let [sock   (System/getenv "MYCROFT_SOCKET")
+            token  (str/trim (slurp (System/getenv "MYCROFT_PHONE_TOKEN_FILE")))
+            bearer (str "Bearer " token)
+            port   (parse-long (System/getenv "MYCROFT_AGENT_MCP_PORT"))]
+        (fs/delete-if-exists sock)
+        (http/run-server
+         (fn [request]
+           (if (not= bearer (get-in request [:headers "authorization"]))
+             {:status 401 :body "{\"error\":\"unauthorized\"}"}
+             {:status 200 :body (str "mycroft " (:uri request) " " (get-in request [:headers "x-forwarded-proto"]))}))
+         {:address-finder #(UnixDomainSocketAddress/of sock)
+          :channel-factory (fn [_] (ServerSocketChannel/open StandardProtocolFamily/UNIX))})
+        (fs/set-posix-file-permissions sock "rw-------")
+        (http/run-server (constantly {:status 200 :body "mycroft-mcp"})
+                         {:ip "127.0.0.1" :port port})
+        @(promise))
+    ''} "$@"
+  '';
+  mycroftMcpStub = pkgs.writeShellScriptBin "mycroft-mcp" "exec true";
   mkGuest =
     address: extra:
     inputs.self.lib.nixcfg.mkGuest "workstead" {
@@ -60,6 +83,31 @@ let
     };
   guest = mkGuest "casey@example.org" { };
   movedGuest = mkGuest "casey@example.com" { };
+  mycroftEvalGuest = mkGuest "casey@example.org" {
+    modules.microvm-guest.mootWright.members = lib.mkForce [
+      casey
+      (
+        viki
+        // {
+          phone = true;
+          phoneBackend = "mycroft";
+        }
+      )
+    ];
+  };
+  mycroftCfg = mycroftEvalGuest.config;
+  mycroftSwitchedGuest = mkGuest "casey@example.org" {
+    modules.microvm-guest.mootWright = {
+      members = lib.mkForce [
+        (casey // { phoneBackend = "mycroft"; })
+        viki
+      ];
+      phone.mycroft = {
+        serverPackage = mycroftServerStub;
+        mcpPackage = mycroftMcpStub;
+      };
+    };
+  };
   members = lib.imap0 (
     slot: member: member // { phone = slot == 0; }
   ) (import ../config/moot-members.nix).homestead;
@@ -394,10 +442,171 @@ assert lib.assertMsg (
         ];
       };
     };
+    mycroftMissing = guestFailures {
+      modules.microvm-guest.mootWright = {
+        members = lib.mkForce [
+          (
+            viki
+            // {
+              phone = true;
+              phoneBackend = "mycroft";
+            }
+          )
+        ];
+        phone = {
+          package = lib.mkForce null;
+          mycroft = {
+            serverPackage = lib.mkForce null;
+            mcpPackage = lib.mkForce null;
+          };
+        };
+      };
+    };
+    mycroftWithoutBridgePkg = guestFailures {
+      modules.microvm-guest.mootWright = {
+        members = lib.mkForce [
+          (casey // { phone = false; })
+          (
+            viki
+            // {
+              phone = true;
+              phoneBackend = "mycroft";
+            }
+          )
+        ];
+        phone.package = lib.mkForce null;
+      };
+    };
   in
   lib.any (lib.hasInfix "phone bridge on, but mootWright.phone.package is null") failures
   && lib.any (lib.hasInfix "share ports: ${toString casey.t3Port}") failures
-) "the phone bridge needs its package, and no two of a stead's ports clash";
+  && lib.any (lib.hasInfix "mootWright.phone.mycroft.serverPackage is null") mycroftMissing
+  && lib.any (lib.hasInfix "mootWright.phone.mycroft.mcpPackage is null") mycroftMissing
+  && !(lib.any (lib.hasInfix "mootWright.phone.package is null") mycroftMissing)
+  && mycroftWithoutBridgePkg == [ ]
+) "the phone backends need their own packages, and no two of a stead's ports clash";
+assert lib.assertMsg
+  (
+    let
+      mycroftPkgs = mycroftCfg.nixpkgs.pkgs;
+      expectedVikiCaddyfile = mycroftPkgs.writeText "phone-splitter-${viki.id}.caddyfile" ''
+        {
+          admin off
+          persist_config off
+          auto_https off
+          servers {
+            trusted_proxies static ${network.hostAddress}/32
+          }
+        }
+
+        http://:${toString viki.splitterPort} {
+          bind fd/3
+          handle /mycroft/* {
+            request_body {
+              max_size 50MiB
+            }
+            reverse_proxy unix//run/user/${toString viki.uid}/mycroft-server-${viki.id}/phone.sock
+          }
+          handle {
+            reverse_proxy ${network.guestAddress}:${toString viki.t3Port}
+          }
+        }
+      '';
+      expectedVikiClaudeState = (mycroftPkgs.formats.json { }).generate "managed.json" {
+        mcpServers = {
+          code-search = {
+            type = "http";
+            url = "https://moot-src.example.ts.net/mcp/read";
+          };
+          home-assistant = {
+            type = "http";
+            url = "https://moot-ha.example.ts.net/api/webhook/mcp_${name}";
+          };
+          household = {
+            type = "http";
+            url = "https://moot-swamp.example.ts.net/mcp";
+          };
+          phone = {
+            type = "stdio";
+            command = lib.getExe mycroftPkgs.mycroft-mcp;
+            args = [
+              "--port"
+              (toString viki.phoneMcpPort)
+            ];
+          };
+        };
+      };
+      vikiUnit = mycroftCfg.systemd.user.services."mycroft-server-${viki.id}";
+      vikiUrl = "https://${viki.name}.example.ts.net/mycroft";
+    in
+    (lib.head mycroftCfg.modules.microvm-guest.mootWright.members).phoneBackend == "bridge"
+    &&
+      mycroftCfg.systemd.services."phone-splitter-${casey.id}".serviceConfig.ExecStart
+      == cfg.systemd.services."phone-splitter-${casey.id}".serviceConfig.ExecStart
+    &&
+      mycroftCfg.systemd.user.units."phone-bridge-${casey.id}.service".text
+      == cfg.systemd.user.units."phone-bridge-${casey.id}.service".text
+    &&
+      mycroftCfg.systemd.user.units."phone-bridge-${casey.id}.path".text
+      == cfg.systemd.user.units."phone-bridge-${casey.id}.path".text
+    && !(mycroftCfg.systemd.user.services ? "mycroft-server-${casey.id}")
+    &&
+      mycroftCfg.systemd.services."moot-wright-config-${casey.name}".serviceConfig.ExecStart
+      == cfg.systemd.services."moot-wright-config-${casey.name}".serviceConfig.ExecStart
+    &&
+      mycroftCfg.environment.etc."moot-wright/${casey.name}.env".text
+      == cfg.environment.etc."moot-wright/${casey.name}.env".text
+    &&
+      mycroftCfg.systemd.services."phone-splitter-${viki.id}".serviceConfig.ExecStart
+      == "${lib.getExe mycroftPkgs.caddy} run --adapter caddyfile --config ${expectedVikiCaddyfile}"
+    && mycroftCfg.systemd.services."phone-splitter-${viki.id}".serviceConfig.User == viki.name
+    &&
+      mycroftCfg.systemd.sockets."phone-splitter-${viki.id}".socketConfig.ListenStream
+      == "${network.guestAddress}:${toString viki.splitterPort}"
+    && !(mycroftCfg.systemd.user.services ? "phone-bridge-${viki.id}")
+    && !(mycroftCfg.systemd.user.paths ? "phone-bridge-${viki.id}")
+    && vikiUnit.wantedBy == [ "default.target" ]
+    && vikiUnit.unitConfig.ConditionUser == viki.name
+    && vikiUnit.serviceConfig.EnvironmentFile == "/etc/moot-wright/${viki.name}.env"
+    && vikiUnit.serviceConfig.RuntimeDirectory == "mycroft-server-${viki.id}"
+    && vikiUnit.serviceConfig.RuntimeDirectoryMode == "0700"
+    && vikiUnit.serviceConfig.ExecStart == lib.getExe mycroftPkgs.mycroft-server
+    &&
+      vikiUnit.environment.MYCROFT_SOCKET
+      == "/run/user/${toString viki.uid}/mycroft-server-${viki.id}/phone.sock"
+    && vikiUnit.environment.MYCROFT_STATE_DIR == "/home/${viki.name}/.local/state/mycroft-server"
+    &&
+      vikiUnit.environment.MYCROFT_PHONE_TOKEN_FILE
+      == "/home/${viki.name}/.local/state/mycroft-server/phone-token"
+    &&
+      vikiUnit.environment.MYCROFT_MAIN_THREAD_FILE == "/home/${viki.name}/mycroft/${viki.id}/main-thread"
+    && vikiUnit.environment.MYCROFT_AGENT_MCP_PORT == toString viki.phoneMcpPort
+    && vikiUnit.environment.MYCROFT_AGENT_NAME == "Mycroft"
+    && vikiUnit.environment.MYCROFT_PUBLIC_URL == vikiUrl
+    && vikiUnit.environment.MYCROFT_PUSH_SUBJECT == vikiUrl
+    && vikiUnit.environment.MYCROFT_T3_URL == "http://${network.guestAddress}:${toString viki.t3Port}"
+    && lib.hasSuffix "/bin/t3" vikiUnit.environment.MYCROFT_T3_BIN
+    && vikiUnit.environment.MYCROFT_TITLES_URL == "https://moot-llm.example.ts.net"
+    && lib.hasInfix "-Dhttps.proxyHost=${network.hostAddress}" vikiUnit.environment.JAVA_TOOL_OPTIONS
+    && lib.hasInfix "-Dhttps.proxyPort=${toString viki.proxyPort}" vikiUnit.environment.JAVA_TOOL_OPTIONS
+    && lib.hasInfix "-Dhttp.nonProxyHosts=localhost|127.0.0.1|::1|${network.guestAddress}" vikiUnit.environment.JAVA_TOOL_OPTIONS
+    &&
+      lib.hasInfix "T3CODE_HOME=${lib.escapeShellArg "/home/${viki.name}/.t3"}\n"
+        mycroftCfg.environment.etc."moot-wright/${viki.name}.env".text
+    && lib.elem mycroftPkgs.mycroft-server mycroftCfg.users.users.${viki.name}.packages
+    && lib.hasInfix (builtins.unsafeDiscardStringContext (toString expectedVikiClaudeState)) (
+      builtins.unsafeDiscardStringContext
+        mycroftCfg.systemd.services."moot-wright-config-${viki.name}".serviceConfig.ExecStart.text
+    )
+    &&
+      mycroftCfg.modules.microvm-guest.mootVm.network.ingressPorts == [
+        3780
+        casey.splitterPort
+        viki.splitterPort
+      ]
+    && lib.hasInfix "${toString viki.splitterPort}, ${toString viki.phoneMcpPort}" mycroftCfg.networking.nftables.tables.moot-wright-members.content
+  )
+  "a member switched to mycroft gets the /mycroft/* splitter with 50MiB cap, mycroft-server unit and mycroft-mcp registration while a bridge member stays unchanged";
 pkgs.testers.runNixOSTest {
   name = "moot-wright";
   node.specialArgs = { inherit inputs; };
@@ -495,6 +704,7 @@ pkgs.testers.runNixOSTest {
       additionalPaths = [
         cfg.microvm.deploy.sshSwitch
         movedGuest.config.microvm.deploy.sshSwitch
+        mycroftSwitchedGuest.config.microvm.deploy.sshSwitch
       ];
     };
     users.users.casey = {
@@ -1264,6 +1474,85 @@ pkgs.testers.runNixOSTest {
             guest(f"! test -e {run_dir}")
             guest(as_member(f"systemctl --user start phone-bridge-{m['id']}.path"))
             guest(f"timeout 60 sh -c 'until test -S {sock}; do sleep 0.2; done'")
+
+    with subtest("switching a member to the Mycroft server replaces the bridge, routes /mycroft/* with a 50 MiB cap, and registers mycroft-mcp"):
+        m = next(x for x in members if x["phone"])
+        user, home_m, uid_m = m["name"], f"/home/{m['name']}", m["uid"]
+        as_member = lambda cmd: as_login(user, cmd)
+        others = [as_user(o["uid"]) for o in members if o is not m] + [as_wright]
+        splitter = f"http://{guest_addr}:{m['splitterPort']}"
+        splitter_unit = f"phone-splitter-{m['id']}"
+        mycroft_unit = f"mycroft-server-{m['id']}"
+        mycroft_state = f"{home_m}/.local/state/mycroft-server"
+        bridge_state = f"{home_m}/.local/state/t3-dots-bridge"
+        run_dir = f"/run/user/{uid_m}/{mycroft_unit}"
+        sock = f"{run_dir}/phone.sock"
+        mcp = f"http://127.0.0.1:{m['phoneMcpPort']}/mcp"
+        bridge_token = guest(f"cat {bridge_state}/phone-token").strip()
+
+        host.succeed(f"timeout 600 ${mycroftSwitchedGuest.config.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")
+        guest(f"systemctl restart user@{uid_m}.service")
+        guest(f"systemctl restart {splitter_unit}.service")
+
+        guest_fail(as_member(f"systemctl --user cat phone-bridge-{m['id']}.service"))
+        guest_fail(as_member(f"systemctl --user cat phone-bridge-{m['id']}.path"))
+        mycroft_active = as_member(f"systemctl --user is-active {mycroft_unit}.service")
+        host.wait_until_succeeds(f"{ssh} {shlex.quote(mycroft_active)}", timeout=60)
+        guest(f"timeout 60 sh -c 'until test -S {sock}; do sleep 0.2; done'")
+        guest(f"timeout 60 sh -c 'until ss -Htln | grep -qE \"127\\.0\\.0\\.1\\]?:{m['phoneMcpPort']} \"; do sleep 0.2; done'")
+
+        assert guest(f"stat -c '%U %a' {mycroft_state}").strip() == f"{user} 700"
+        assert guest(f"stat -c '%U %a %s' {mycroft_state}/phone-token").strip() == f"{user} 600 64"
+        token = guest(f"cat {mycroft_state}/phone-token").strip()
+        assert len(token) == 64 and all(c in "0123456789abcdef" for c in token), token
+        assert token != bridge_token, "mycroft-server reused the bridge token"
+        guest(as_member(f"systemctl --user restart {mycroft_unit}.service"))
+        assert guest(f"cat {mycroft_state}/phone-token").strip() == token, "a restart replaced the Mycroft phone token"
+        guest(f"timeout 60 sh -c 'until test -S {sock}; do sleep 0.2; done'")
+        assert guest(f"stat -c '%U %a %F' {sock}").strip() == f"{user} 600 socket"
+        for prefix in others:
+            guest_fail(f"{prefix} ls {run_dir}")
+            guest_fail(f"{prefix} socat -T3 - UNIX-CONNECT:{sock} </dev/null")
+
+        mycroft_pid = guest(as_member(f"systemctl --user show -P MainPID {mycroft_unit}.service")).strip()
+        mycroft_env = guest(f"tr '\\0' '\\n' < /proc/{mycroft_pid}/environ").splitlines()
+        for want in [
+            f"T3CODE_HOME={home_m}/.t3",
+            f"MYCROFT_SOCKET={sock}",
+            f"MYCROFT_STATE_DIR={mycroft_state}",
+            f"MYCROFT_PHONE_TOKEN_FILE={mycroft_state}/phone-token",
+            f"MYCROFT_MAIN_THREAD_FILE={home_m}/mycroft/{m['id']}/main-thread",
+            f"MYCROFT_AGENT_MCP_PORT={m['phoneMcpPort']}",
+            "MYCROFT_AGENT_NAME=Mycroft",
+            f"MYCROFT_PUBLIC_URL=https://{user}.example.ts.net/mycroft",
+            f"MYCROFT_PUSH_SUBJECT=https://{user}.example.ts.net/mycroft",
+            f"MYCROFT_T3_URL=http://{guest_addr}:{m['t3Port']}",
+            "MYCROFT_TITLES_URL=https://moot-llm.example.ts.net",
+        ]:
+            assert want in mycroft_env, f"{want} missing from {mycroft_env}"
+        assert any(e.startswith("MYCROFT_T3_BIN=/nix/store/") and e.endswith("/bin/t3") for e in mycroft_env), mycroft_env
+        assert any(e.startswith("JAVA_TOOL_OPTIONS=") and f"-Dhttps.proxyHost={tap_host}" in e and f"-Dhttps.proxyPort={m['proxyPort']}" in e for e in mycroft_env), mycroft_env
+
+        info = host.succeed(f"{in_node} curl -s -H 'Authorization: Bearer {token}' -H 'X-Forwarded-Proto: https' {splitter}/mycroft/info")
+        assert info == "mycroft /mycroft/info https", info
+        assert host.succeed(f"{in_node} curl -s -o /dev/null -w '%{{http_code}}' {splitter}/mycroft/info").strip() == "401"
+        assert host.succeed(f"dd if=/dev/zero bs=1M count=51 2>/dev/null | {in_node} curl -s -o /dev/null -w '%{{http_code}}' -X PUT -H 'Authorization: Bearer {token}' --data-binary @- {splitter}/mycroft/uploads/big || true").strip() == "413"
+        assert host.succeed(f"{in_node} curl -s -o /dev/null -w '%{{http_code}}' {splitter}/").strip() not in {"000", "502"}
+        assert guest(as_member(f"curl -s {mcp}")) == "mycroft-mcp"
+
+        phone_mcp = {"command": "${lib.getExe mycroftMcpStub}", "args": ["--port", str(m["phoneMcpPort"])]}
+        claude_mcp = json.loads(guest(f"cat {home_m}/.config/claude/.claude.json"))["mcpServers"]
+        codex_mcp = tomllib.loads(guest(f"cat {home_m}/.config/codex/config.toml"))["mcp_servers"]
+        pi_mcps = [json.loads(guest(f"cat {home_m}/.config/{d}/agent/mcp.json"))["mcpServers"] for d in ["pi", "pi-t3"]]
+        assert claude_mcp["phone"] == {"type": "stdio", **phone_mcp}, claude_mcp
+        assert codex_mcp["phone"] == phone_mcp, codex_mcp
+        for pi in pi_mcps:
+            assert {k: pi["phone"][k] for k in phone_mcp} == phone_mcp and "Mycroft" in pi["phone"]["description"], pi
+
+        host.succeed(f"timeout 600 ${cfg.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")
+        assert guest("cat /proc/sys/kernel/random/boot_id").strip() == boot_id, "the guest rebooted"
+        guest(f"systemctl restart user@{uid_m}.service")
+        guest(f"rm -rf {mycroft_state}")
 
     with subtest("a member with a mailbox gets himalaya, Neverest, their config and the sync timer; one without gets none"):
         egress_ca = "${mailCa}"
