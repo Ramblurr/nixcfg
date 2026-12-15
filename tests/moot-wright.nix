@@ -1489,10 +1489,14 @@ pkgs.testers.runNixOSTest {
         sock = f"{run_dir}/phone.sock"
         mcp = f"http://127.0.0.1:{m['phoneMcpPort']}/mcp"
         bridge_token = guest(f"cat {bridge_state}/phone-token").strip()
+        user_mgr_pid = main_pid(f"user@{uid_m}.service")
+        splitter_pid = main_pid(f"{splitter_unit}.service")
 
+        guest(as_member(f"systemctl --user stop phone-bridge-{m['id']}.path phone-bridge-{m['id']}.service"))
         host.succeed(f"timeout 600 ${mycroftSwitchedGuest.config.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")
-        guest(f"systemctl restart user@{uid_m}.service")
-        guest(f"systemctl restart {splitter_unit}.service")
+        assert main_pid(f"user@{uid_m}.service") == user_mgr_pid, "switch restarted user manager"
+        assert main_pid(f"{splitter_unit}.service") != splitter_pid, "switch did not restart splitter"
+        guest(as_member(f"systemctl --user start {mycroft_unit}.service"))
 
         guest_fail(as_member(f"systemctl --user cat phone-bridge-{m['id']}.service"))
         guest_fail(as_member(f"systemctl --user cat phone-bridge-{m['id']}.path"))
@@ -1537,7 +1541,12 @@ pkgs.testers.runNixOSTest {
         assert info == "mycroft /mycroft/info https", info
         assert host.succeed(f"{in_node} curl -s -o /dev/null -w '%{{http_code}}' {splitter}/mycroft/info").strip() == "401"
         assert host.succeed(f"dd if=/dev/zero bs=1M count=51 2>/dev/null | {in_node} curl -s -o /dev/null -w '%{{http_code}}' -X PUT -H 'Authorization: Bearer {token}' --data-binary @- {splitter}/mycroft/uploads/big || true").strip() == "413"
-        assert host.succeed(f"{in_node} curl -s -o /dev/null -w '%{{http_code}}' {splitter}/").strip() not in {"000", "502"}
+        splitter_root = host.succeed(f"{in_node} curl -s -w '\\n%{{http_code}}' {splitter}/")
+        direct_root = guest(as_member(f"curl -s -w '\\n%{{http_code}}' http://{guest_addr}:{m['t3Port']}/"))
+        splitter_body, splitter_code = splitter_root.rsplit("\n", 1)
+        direct_body, direct_code = direct_root.rsplit("\n", 1)
+        assert splitter_code == direct_code and splitter_code not in {"000", "502", "401"}, (splitter_code, direct_code)
+        assert splitter_body == direct_body and len(splitter_body) > 0, (splitter_body[:200], direct_body[:200])
         assert guest(as_member(f"curl -s {mcp}")) == "mycroft-mcp"
 
         phone_mcp = {"command": "${lib.getExe mycroftMcpStub}", "args": ["--port", str(m["phoneMcpPort"])]}
@@ -1549,9 +1558,10 @@ pkgs.testers.runNixOSTest {
         for pi in pi_mcps:
             assert {k: pi["phone"][k] for k in phone_mcp} == phone_mcp and "Mycroft" in pi["phone"]["description"], pi
 
+        guest(as_member(f"systemctl --user stop {mycroft_unit}.service"))
         host.succeed(f"timeout 600 ${cfg.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")
         assert guest("cat /proc/sys/kernel/random/boot_id").strip() == boot_id, "the guest rebooted"
-        guest(f"systemctl restart user@{uid_m}.service")
+        guest(as_member(f"systemctl --user start phone-bridge-{m['id']}.path"))
         guest(f"rm -rf {mycroft_state}")
 
     with subtest("a member with a mailbox gets himalaya, Neverest, their config and the sync timer; one without gets none"):

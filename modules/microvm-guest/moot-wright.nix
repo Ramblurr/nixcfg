@@ -848,6 +848,15 @@ in
                 runs t3-dots-bridge behind `/dots/`, and `"mycroft"` runs
                 mycroft-server behind `/mycroft/` with mycroft-mcp registered
                 as `phone`.
+
+                To switch a member from `"bridge"` to `"mycroft"`:
+                1. As the member, stop the bridge:
+                   `systemctl --user stop phone-bridge-<id>.path phone-bridge-<id>.service`
+                2. Switch the guest configuration; this updates and restarts `phone-splitter-<id>.service`.
+                3. As the member, start the server:
+                   `systemctl --user start mycroft-server-<id>.service`
+                4. As the member, pair the app:
+                   `mycroft-server pair`
               '';
             };
             splitterPort = lib.mkOption {
