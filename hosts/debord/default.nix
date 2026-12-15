@@ -138,8 +138,7 @@ in
       pageRefresh.profile = "cliproxy-gpt-6-luna";
     };
     embeddings = {
-      profile = "local-bge-small-en-v1.5";
-      stagedProfile = "hetzner-bge-m3";
+      profile = "hetzner-bge-m3";
     };
     decisionModel = {
       provider = "hindsight";
