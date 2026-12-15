@@ -109,7 +109,12 @@ let
     };
   };
   members = lib.imap0 (
-    slot: member: member // { phone = slot == 0; }
+    slot: member:
+    member
+    // {
+      phone = slot == 0;
+      phoneBackend = "bridge";
+    }
   ) (import ../config/moot-members.nix).homestead;
   viki = lib.last members;
   guestFailures =
