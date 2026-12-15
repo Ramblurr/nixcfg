@@ -26,10 +26,6 @@ inputs: [
       himalaya = prev.himalaya.overrideAttrs (
         import ./himalaya/package.nix { inherit (prev) fetchFromGitHub rustPlatform; }
       );
-      t3-dots-bridge = prev.callPackage ./t3-dots-bridge/package.nix {
-        clojureNixLocker = inputs.clojure-nix-locker;
-        pkgs = prev;
-      };
       mycroft-server = prev.callPackage ./mycroft/server.nix {
         clojureNixLocker = inputs.clojure-nix-locker;
         inherit (inputs.nixpkgs.legacyPackages.${prev.stdenv.hostPlatform.system}) jdk27;
