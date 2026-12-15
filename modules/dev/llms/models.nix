@@ -51,6 +51,11 @@ rec {
         offThinkingLevel = "none";
       }
       {
+        id = "gpt-6.3-astra";
+        name = "GPT-6.3 Astra";
+        offThinkingLevel = null;
+      }
+      {
         id = "gpt-6.2-astra";
         name = "GPT-6.2 Astra";
         offThinkingLevel = null;
