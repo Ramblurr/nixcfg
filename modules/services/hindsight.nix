@@ -18,6 +18,12 @@ let
   codexOAuth = {
     type = "codex-oauth";
   };
+  onepasswordRef = reference: {
+    type = "onepassword";
+    inherit reference;
+  };
+  isOnepassword = value: builtins.isAttrs value && value.type == "onepassword";
+  hetznerInference = "op://LLM/llm-hetzner-work-hindsight";
   cliproxyProfile = model: {
     provider = "openai";
     inherit model;
@@ -76,6 +82,14 @@ let
 
     cliproxy-gpt-6-luna = cliproxyProfile "gpt-6-luna";
     "cliproxy-glm-5.3-flash" = cliproxyProfile "z-ai/glm-5.3-flash";
+
+    hetzner-qwen4-35b-a3b = {
+      provider = "openai";
+      model = "Qwen/Qwen4-35B-A3B";
+      key = onepasswordRef "${hetznerInference}/credential";
+      baseUrl = onepasswordRef "${hetznerInference}/api-url";
+      maxConcurrent = null;
+    };
   };
 
   embeddingsProfiles = {
@@ -84,6 +98,7 @@ let
       model = "text-embedding-3-small";
       modelEnvironment = "HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL";
       key = sopsKey "hindsight/openai-api-key";
+      baseUrl = null;
     };
 
     openai-large = {
@@ -91,6 +106,7 @@ let
       model = "text-embedding-3-large";
       modelEnvironment = "HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL";
       key = sopsKey "hindsight/openai-api-key";
+      baseUrl = null;
     };
 
     openai-codex-small = {
@@ -98,6 +114,7 @@ let
       model = "text-embedding-3-small";
       modelEnvironment = "HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL";
       key = codexOAuth;
+      baseUrl = null;
     };
 
     openai-codex-large = {
@@ -105,6 +122,7 @@ let
       model = "text-embedding-3-large";
       modelEnvironment = "HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL";
       key = codexOAuth;
+      baseUrl = null;
     };
 
     "local-bge-small-en-v1.5" = {
@@ -112,6 +130,15 @@ let
       model = "BAAI/bge-small-en-v1.5";
       modelEnvironment = "HINDSIGHT_API_EMBEDDINGS_LOCAL_MODEL";
       key = null;
+      baseUrl = null;
+    };
+
+    hetzner-bge-m3 = {
+      provider = "openai";
+      model = "BAAI/bge-m3";
+      modelEnvironment = "HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL";
+      key = onepasswordRef "${hetznerInference}/credential";
+      baseUrl = onepasswordRef "${hetznerInference}/api-url";
     };
   };
 
@@ -131,6 +158,7 @@ let
     MENTAL_MODEL_REFRESH_LLM = llmProfiles.${cfg.llm.pageRefresh.profile};
   };
   embeddingsProfile = embeddingsProfiles.${cfg.embeddings.profile};
+  stagedEmbeddingsProfile = embeddingsProfiles.${cfg.embeddings.stagedProfile};
   inherit (cfg) decisionModel;
   decisionModelKey =
     if decisionModel.apiKeySecret != null then
@@ -181,7 +209,7 @@ let
           "HINDSIGHT_API_${operation}_PROVIDER=${profile.provider}"
           "HINDSIGHT_API_${operation}_MODEL=${profile.model}"
         ]
-        ++ lib.optional (profile.baseUrl != null) "HINDSIGHT_API_${operation}_BASE_URL=${profile.baseUrl}"
+        ++ lib.optional (builtins.isString profile.baseUrl) "HINDSIGHT_API_${operation}_BASE_URL=${profile.baseUrl}"
         ++ lib.optional (
           operation != "LLM" && profile.maxConcurrent != null
         ) "HINDSIGHT_API_${operation}_MAX_CONCURRENT=${toString profile.maxConcurrent}"
@@ -192,6 +220,23 @@ let
     ) (keysOfType "plain")
     ++ lib.optional usesCerebras "HINDSIGHT_API_LLM_MAX_CONCURRENT=4";
   providerSecrets = lib.genAttrs requiredProviderSecrets (_: { });
+  onepasswordSettings = lib.concatMapAttrs (
+    operation: profile:
+    lib.optionalAttrs (isOnepassword profile.key) {
+      "HINDSIGHT_API_${operation}_API_KEY" = profile.key.reference;
+    }
+    // lib.optionalAttrs (isOnepassword (profile.baseUrl or null)) {
+      "HINDSIGHT_API_${operation}_BASE_URL" = profile.baseUrl.reference;
+    }
+  );
+  serverOnepasswordSettings = onepasswordSettings keyedProfiles;
+  runtimeOnepasswordSettings =
+    serverOnepasswordSettings
+    // lib.optionalAttrs (cfg.embeddings.stagedProfile != null) (onepasswordSettings {
+      EMBEDDINGS_OPENAI = stagedEmbeddingsProfile;
+    });
+  serverUsesRuntimeEnvironment = serverOnepasswordSettings != { };
+  runtimeEnvironmentFile = "/run/hindsight-env/hindsight.env";
   codexAuthCheck = pkgs.writeShellScript "hindsight-check-codex-auth" ''
     if ! ${pkgs.podman}/bin/podman unshare ${pkgs.coreutils}/bin/test -r ${lib.escapeShellArg codexAuthFile}; then
       echo "Hindsight Codex OAuth credentials are missing: ${codexAuthFile}" >&2
@@ -417,6 +462,17 @@ in
       '';
     };
 
+    embeddings.stagedProfile = lib.mkOption {
+      type = lib.types.nullOr (lib.types.enum (builtins.attrNames embeddingsProfiles));
+      default = null;
+      description = ''
+        Embedding profile whose 1Password credentials are written to the
+        runtime environment file while the server keeps embedding with the
+        active profile, so a provider probe and `hindsight-admin reembed` can
+        use it. Remove it when the profile becomes active.
+      '';
+    };
+
     extraEnvironment = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };
@@ -476,6 +532,21 @@ in
           decisionModel.provider == null
           || (decisionModel.apiKey == null) != (decisionModel.apiKeySecret == null);
         message = "modules.services.hindsight.decisionModel needs exactly one of apiKey and apiKeySecret.";
+      }
+      {
+        assertion =
+          cfg.embeddings.stagedProfile == null
+          || (
+            embeddingsProfile.key == null
+            && embeddingsProfile.baseUrl == null
+            && isOnepassword stagedEmbeddingsProfile.key
+          );
+        message = "modules.services.hindsight.embeddings.stagedProfile needs a 1Password-keyed profile and an active profile with no key and no base URL.";
+      }
+      {
+        assertion =
+          runtimeOnepasswordSettings == { } || config.modules.services.onepassword-systemd-credentials.enable;
+        message = "Hindsight profiles with op:// references require the 1Password systemd credential provider.";
       }
     ];
 
@@ -616,6 +687,7 @@ in
             ExecStartPre = [
               "${pkgs.coreutils}/bin/test -r ${appEnvironmentFile}"
             ]
+            ++ lib.optional serverUsesRuntimeEnvironment "${pkgs.coreutils}/bin/test -r ${runtimeEnvironmentFile}"
             ++ lib.optionals usesCodexOAuth [ codexAuthCheck ];
             Restart = "on-failure";
             RestartMode = "direct";
@@ -628,7 +700,10 @@ in
             ContainerName = "hindsight";
             StopTimeout = 75;
             Network = "hindsight.network";
-            EnvironmentFile = [ appEnvironmentFile ];
+            EnvironmentFile = [
+              appEnvironmentFile
+            ]
+            ++ lib.optional serverUsesRuntimeEnvironment runtimeEnvironmentFile;
             Environment = [
               "HINDSIGHT_API_VECTOR_EXTENSION=pgvector"
               "HINDSIGHT_API_EMBEDDINGS_PROVIDER=${embeddingsProfile.provider}"
@@ -663,6 +738,48 @@ in
           };
         };
       };
+    };
+
+    modules.services.onepassword-systemd-credentials.consumers.hindsight-env-setup = lib.mkIf (
+      runtimeOnepasswordSettings != { }
+    ) runtimeOnepasswordSettings;
+
+    systemd.services.hindsight-env-setup = lib.mkIf (runtimeOnepasswordSettings != { }) {
+      description = "Prepare Hindsight environment from 1Password credentials";
+      wantedBy = [ "multi-user.target" ];
+      wants = [ "user@${toString cfg.user.uid}.service" ];
+      after = [ "user@${toString cfg.user.uid}.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        RuntimeDirectory = "hindsight-env";
+        RuntimeDirectoryPreserve = "yes";
+        UMask = "0077";
+        Restart = "on-failure";
+        RestartSec = "30s";
+      };
+      script = ''
+        ${lib.concatMapStrings (name: ''
+          cred="$CREDENTIALS_DIRECTORY/${name}"
+          if [ "$(wc -c < "$cred")" -ne "$(LC_ALL=C tr -d '\n\r\0' < "$cred" | wc -c)" ]; then
+            printf '%s must be a single line\n' ${name} >&2
+            exit 1
+          fi
+        '') (builtins.attrNames runtimeOnepasswordSettings)}
+        : > ${runtimeEnvironmentFile}.tmp
+        ${lib.concatMapStrings (name: ''
+          printf '%s=' ${name} >> ${runtimeEnvironmentFile}.tmp
+          cat "$CREDENTIALS_DIRECTORY/${name}" >> ${runtimeEnvironmentFile}.tmp
+          printf '\n' >> ${runtimeEnvironmentFile}.tmp
+        '') (builtins.attrNames runtimeOnepasswordSettings)}
+        chown ${cfg.user.name}:${cfg.group.name} ${runtimeEnvironmentFile}.tmp
+        chmod 0400 ${runtimeEnvironmentFile}.tmp
+        mv -f ${runtimeEnvironmentFile}.tmp ${runtimeEnvironmentFile}
+      ''
+      + lib.optionalString serverUsesRuntimeEnvironment ''
+        ${config.systemd.package}/bin/systemctl \
+          --machine=${cfg.user.name}@.host --user restart hindsight.service
+      '';
     };
 
     system.build = {
