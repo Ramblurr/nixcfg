@@ -706,6 +706,14 @@ let
         ${exports env}
         fi
       '';
+      environment.interactiveShellInit = ''
+        if [ "''${XDG_RUNTIME_DIR-}" = /run/user/0 ] &&
+           [ "''${DBUS_SESSION_BUS_ADDRESS-}" = unix:path=/run/user/0/bus ] &&
+           [ "$(id -u)" = ${toString uid} ]; then
+          export XDG_RUNTIME_DIR=${env.XDG_RUNTIME_DIR}
+          export DBUS_SESSION_BUS_ADDRESS=${env.DBUS_SESSION_BUS_ADDRESS}
+        fi
+      '';
       environment.etc.${envFile name}.text = lib.concatStrings (
         lib.mapAttrsToList (k: v: "${k}=${lib.escapeShellArg v}\n") env
       );

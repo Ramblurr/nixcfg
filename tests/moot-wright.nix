@@ -1289,6 +1289,19 @@ pkgs.testers.runNixOSTest {
             env = guest(f"runuser -l {user} -c 'echo $HTTPS_PROXY $MOOT_MATRIX_ID'").split()
             assert env == [f"http://{tap_host}:{m['proxyPort']}", f"@{user}:moot.land"], env
 
+    with subtest("plain su reaches the wright's user manager and still sees system units"):
+        for user, user_uid in [(name, uid)] + [(m["name"], m["uid"]) for m in members]:
+            runtime = f"/run/user/{user_uid}"
+            check = (
+                f'test "$XDG_RUNTIME_DIR" = {runtime} && '
+                f'test "$DBUS_SESSION_BUS_ADDRESS" = unix:path={runtime}/bus && '
+                "systemctl --user is-active harness-plugins-sync.timer && "
+                f"systemctl is-active t3-{user}.service"
+            )
+            guest(f"su {user} -- -ic {shlex.quote(check)}")
+            custom = 'test "$DBUS_SESSION_BUS_ADDRESS" = unix:path=/tmp/custom-bus'
+            guest(f"DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/custom-bus su {user} -- -ic {shlex.quote(custom)}")
+
     with subtest("a member with the phone on reaches T3 and mycroft-server through its splitter; one without keeps the direct path"):
         assert [m["phone"] for m in members].count(True) == 1, members
         for m in members:
