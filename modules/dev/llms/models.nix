@@ -37,6 +37,10 @@ rec {
     codex = "gpt-6-luna";
     claude = "opus";
   };
+  memberDefaults = defaults // {
+    pi = "gpt-6.3-astra";
+    codex = "gpt-6.3-astra";
+  };
 
   cliproxy = {
     openai = [

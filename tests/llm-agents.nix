@@ -281,6 +281,12 @@ assert !(instructionsOff.home.activation ? codexLocalSkills);
 assert lib.all (instance: lib.elem instance.settings.defaultModel cliproxyModelIds) (
   lib.attrValues profile.pi.instances
 );
+assert lib.all (model: lib.elem model cliproxyModelIds) (
+  map (defaults: defaults.pi) [
+    (import ../modules/dev/llms/models.nix).defaults
+    (import ../modules/dev/llms/models.nix).memberDefaults
+  ]
+);
 assert lib.all (instance: instance.settings.defaultTools == [ "+codemode" ]) (
   lib.attrValues rpcProfile.pi.instances
 );

@@ -78,9 +78,9 @@ let
     promptCacheTtl = "1h";
     env.ANTHROPIC_BASE_URL = cfg.cliproxy.url;
   };
-  piDefaults = {
+  piDefaults = clientDefaults: {
     defaultProvider = "cliproxy";
-    defaultModel = models.defaults.pi;
+    defaultModel = clientDefaults.pi;
     defaultThinkingLevel = "high";
   };
   piModels.providers.cliproxy = import ../dev/llms/cliproxy-pi-provider.nix {
@@ -440,6 +440,7 @@ let
         piT3 = "${configHome}/pi-t3/agent";
       };
       configUnit = "${user.configService}.service";
+      clientDefaults = if user.scope == "members" then models.memberDefaults else models.defaults;
 
       mcpServers =
         lib.mapAttrs (_: server: removeAttrs server [ "scope" ]) (
@@ -507,7 +508,7 @@ let
           }
       ) mcpServers;
       codexSettings = {
-        model = models.defaults.codex;
+        model = clientDefaults.codex;
         model_provider = "cliproxy";
         model_providers.cliproxy = {
           name = "CLIProxyAPI";
@@ -656,8 +657,20 @@ let
             { dir, profile }:
             mergeJson "${dir}/settings.json" {
               managed = piPackages profile;
-              defaults = piDefaults;
+              defaults = piDefaults clientDefaults;
             }
+            + lib.optionalString (user.scope == "members") ''
+              if [ ! -e ${rel dir}/.astra-default-applied ]; then
+                ${jq} '
+                  if .defaultProvider == "cliproxy" and .defaultModel == "gpt-6.2-sol"
+                  then .defaultModel = ${builtins.toJSON clientDefaults.pi}
+                  else .
+                  end
+                ' ${rel dir}/settings.json > ${rel dir}/settings.json.new
+                mv ${rel dir}/settings.json.new ${rel dir}/settings.json
+                touch ${rel dir}/.astra-default-applied
+              fi
+            ''
             + mergeJson "${dir}/models.json" {
               managed = piModels;
               filter = ".providers.cliproxy = $managed[0].providers.cliproxy";

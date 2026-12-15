@@ -1072,6 +1072,9 @@ pkgs.testers.runNixOSTest {
         agy = settings["providerInstances"]["antigravity"]["config"]["binaryPath"]
         guest(f"test -x {agy}")
         codex = guest(f"cat {home}/.config/codex/config.toml")
+        assert tomllib.loads(codex)["model"] == "gpt-6-luna", codex
+        for d in ["pi", "pi-t3"]:
+            assert json.loads(guest(f"cat {home}/.config/{d}/agent/settings.json"))["defaultModel"] == "gpt-6.2-sol"
         for want in ['model_provider = "cliproxy"', 'base_url = "https://moot-llm.example.ts.net/v1"', 'wire_api = "responses"', 'env_key = "CLIPROXY_API_KEY"']:
             assert want in codex, codex
         claude = json.loads(guest(f"cat {home}/.config/claude/settings.json"))
@@ -1261,6 +1264,12 @@ pkgs.testers.runNixOSTest {
             assert codex_config["mcp_servers"]["home-assistant"] == {"url": ha}, codex_config
             assert "household" not in codex_config["mcp_servers"], codex_config
             assert codex_config["features"] == {"code_mode": True}, codex_config
+            assert codex_config["model"] == "gpt-6.3-astra", codex_config
+            for d in ["pi", "pi-t3"]:
+                pi_settings = json.loads(guest(f"cat {home_m}/.config/{d}/agent/settings.json"))
+                assert pi_settings["defaultModel"] == "gpt-6.3-astra", pi_settings
+            claude_model = json.loads(guest(f"cat {home_m}/.config/claude/settings.json"))["model"]
+            assert claude_model == "opus", claude_model
             groups = json.loads(guest(f"cat {home_m}/.config/claude/settings.json"))["hooks"]
             assert sorted(groups) == sorted(hindsight_scripts), groups
             for event, script in hindsight_scripts.items():
@@ -1301,6 +1310,24 @@ pkgs.testers.runNixOSTest {
             guest(f"su {user} -- -ic {shlex.quote(check)}")
             custom = 'test "$DBUS_SESSION_BUS_ADDRESS" = unix:path=/tmp/custom-bus'
             guest(f"DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/custom-bus su {user} -- -ic {shlex.quote(custom)}")
+
+    with subtest("a member home still on the fleet Pi default moves to the member default; a picked model stays"):
+        user, home_m = members[0]["name"], f"/home/{members[0]['name']}"
+        old = {"defaultProvider": "cliproxy", "defaultModel": "gpt-6.2-sol", "theme": "dark"}
+        for d, value in [("pi", old), ("pi-t3", {**old, "defaultModel": "gpt-6.2-astra"})]:
+            data = base64.b64encode(json.dumps(value).encode()).decode()
+            guest(as_login(user, f"rm {home_m}/.config/{d}/agent/.astra-default-applied"))
+            guest(as_login(user, f"echo {data} | base64 -d > {home_m}/.config/{d}/agent/settings.json"))
+        guest(f"systemctl restart moot-wright-config-{user}.service")
+        cli = json.loads(guest(f"cat {home_m}/.config/pi/agent/settings.json"))
+        t3_pi = json.loads(guest(f"cat {home_m}/.config/pi-t3/agent/settings.json"))
+        assert cli["defaultModel"] == "gpt-6.3-astra" and cli["theme"] == "dark", cli
+        assert t3_pi["defaultModel"] == "gpt-6.2-astra", t3_pi
+        data = base64.b64encode(json.dumps(old).encode()).decode()
+        guest(as_login(user, f"echo {data} | base64 -d > {home_m}/.config/pi/agent/settings.json"))
+        guest(f"systemctl restart moot-wright-config-{user}.service")
+        cli = json.loads(guest(f"cat {home_m}/.config/pi/agent/settings.json"))
+        assert cli["defaultModel"] == "gpt-6.2-sol", cli
 
     with subtest("a member with the phone on reaches T3 and mycroft-server through its splitter; one without keeps the direct path"):
         assert [m["phone"] for m in members].count(True) == 1, members
