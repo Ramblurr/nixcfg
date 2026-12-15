@@ -56,7 +56,7 @@ in
   recall_decision_model_dedup = true;
 
   enable_observations = true;
-  enable_auto_consolidation = false;
+  enable_auto_consolidation = true;
   default_observation_scopes = [ [ "user:me" ] ];
   observations_mission = lib.trim ''
     Build concise, evidence-grounded, durable engineering observations while preserving their scope.

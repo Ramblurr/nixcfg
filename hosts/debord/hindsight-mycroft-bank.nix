@@ -47,8 +47,8 @@ in
     recall_decision_model_prune = true;
     recall_decision_model_dedup = true;
 
-    enable_observations = false;
-    enable_auto_consolidation = false;
+    enable_observations = true;
+    enable_auto_consolidation = true;
 
     reflect_mission = oneLine ''
       You are the long-term memory for an always-on personal assistant that
