@@ -174,14 +174,14 @@ let
     }).config;
   bareHost = mkBareHost { };
   nodeHost =
-    nodes:
+    evaluatedConfig: nodes:
     mkBareHost {
       modules.microvm-host = {
         mootNodeUplinks = [ "eth1" ];
         mootNodes = nodes;
       };
       microvm.vms.${name} = {
-        evaluatedConfig = guest;
+        inherit evaluatedConfig;
         autostart = false;
       };
     };
@@ -195,7 +195,10 @@ let
       },
     }:
     moot.host { inherit nodes guests; };
-  host = nodeHost { ${name} = record; };
+  host = nodeHost guest { ${name} = record; };
+  membersOnlyHost = nodeHost (guest.extendModules {
+    modules = [ { modules.microvm-guest.mootWright.enableBaseWright = false; } ];
+  }) { ${name} = record; };
   hostUnit = n: host.systemd.services.${n};
   envFile = c: c.environment.etc."moot-nodes/${name}.env".text;
   memberEnvFile = member: host.environment.etc."moot-nodes/${name}-${member.id}.env".text;
@@ -356,11 +359,13 @@ assert lib.assertMsg (
 assert lib.assertMsg (
   lib.hasInfix "MOOT_ADVERTISE_TAGS=tag:moot-wright\n" (envFile host)
   && lib.hasInfix "MOOT_ADVERTISE_TAGS=\n" (
-    envFile (nodeHost {
-      ${name} = record // {
-        advertiseTags = [ ];
-      };
-    })
+    envFile (
+      nodeHost guest {
+        ${name} = record // {
+          advertiseTags = [ ];
+        };
+      }
+    )
   )
 ) "a pre-tagged auth key starts the node without tags";
 assert lib.assertMsg (
@@ -403,6 +408,13 @@ assert lib.assertMsg (
     envFile host
   )
 ) "only the stead's own node captures, and its namespace admits every member proxy";
+assert lib.assertMsg (
+  envFile membersOnlyHost
+  == lib.replaceStrings [ "MOOT_T3_PORT=3780\n" ] [ "MOOT_T3_PORT=\n" ] (envFile host)
+  && lib.all (
+    m: membersOnlyHost.environment.etc."moot-nodes/${name}-${m.id}.env".text == memberEnvFile m
+  ) members
+) "turning off the base wright leaves the node's proxy, capture and member routes unchanged";
 assert lib.assertMsg (
   !bareHost.networking.nftables.enable
   && !(bareHost.networking.nftables.tables ? moot-nodes)
@@ -707,6 +719,7 @@ pkgs.testers.runNixOSTest {
       evaluatedConfig = guest;
       autostart = false;
     };
+    environment.etc."members-only.env".text = envFile membersOnlyHost;
     networking.interfaces.eth1.ipv4.routes = [
       {
         address = "198.51.100.0";
@@ -885,6 +898,13 @@ pkgs.testers.runNixOSTest {
         return host.succeed(f"systemctl show -P MainPID {unit}").strip()
 
 
+    def check_base_node():
+        host.wait_until_succeeds(f"{in_node} ss -Hulnp | grep ':41642 ' | grep -q ts-plug")
+        host.wait_until_succeeds(f"test -S {localapi}")
+        status = json.loads(host.succeed(f"tailscale --socket {localapi} status --json"))
+        assert "BackendState" in status, status
+
+
     def node_drops():
         rules = json.loads(host.succeed(f"{in_node} nft -j list chain inet moot-node prerouting"))["nftables"]
         exprs = [r["rule"]["expr"] for r in rules if "rule" in r]
@@ -960,13 +980,11 @@ pkgs.testers.runNixOSTest {
             "-advertise-tags tag:moot-wright",
         ]:
             assert want in cmdline, f"{want}: {cmdline}"
+        assert "-no-default-https" not in cmdline, cmdline
         host.succeed(f"test -d /var/lib/private/moot-nodes/{name}")
 
     with subtest("the node listens on its fixed port and answers on its LocalAPI socket"):
-        host.wait_until_succeeds(f"{in_node} ss -Hulnp | grep ':41642 ' | grep -q ts-plug")
-        host.wait_until_succeeds(f"test -S {localapi}")
-        status = json.loads(host.succeed(f"tailscale --socket {localapi} status --json"))
-        assert "BackendState" in status, status
+        check_base_node()
 
     with subtest("T3 answers the node's inbound path and nothing else"):
         guest(f"systemctl start moot-wright-config.service t3-{name}.service")
@@ -1287,7 +1305,7 @@ pkgs.testers.runNixOSTest {
                 f"-localapi-socket /var/lib/moot-nodes/{name}-{m['id']}/localapi.sock ",
             ]:
                 assert want in cmdline, f"{want}: {cmdline}"
-            for unwanted in [" -transparent", " -port ", " -static-endpoint", " -advertise-tags"]:
+            for unwanted in [" -transparent", " -port ", " -static-endpoint", " -advertise-tags", " -no-default-https"]:
                 assert unwanted not in cmdline, f"{unwanted}: {cmdline}"
             host.succeed(f"test -d /var/lib/private/moot-nodes/{name}-{m['id']}")
             guest(f"rc=0; grep -rlFs -D skip -e {member_key[m['id']]} /etc /var /home /run || rc=$?; test $rc -eq 1")
@@ -2063,6 +2081,18 @@ pkgs.testers.runNixOSTest {
         host.succeed("sleep 0.5; ! grep -aq member /run/member-captured-udp")
         host.succeed(f"systemctl stop member-capture-tcp member-capture-udp {' '.join('member-proxy-probe-' + w for w in proxies)}")
         host.succeed(f"systemctl start {' '.join(nodes)}")
+
+    with subtest("the members-only node answers LocalAPI with proxy and capture flags but no HTTPS mapping"):
+        drop = f"/run/systemd/system/{node}.d"
+        host.succeed(f"mkdir -p {drop} && printf '[Service]\\nEnvironmentFile=/etc/members-only.env\\n' > {drop}/members-only.conf")
+        host.succeed(f"systemctl daemon-reload && systemctl restart {node}")
+        host.wait_for_unit(node)
+        check_base_node()
+        host.wait_until_succeeds(f"grep -azqx -- -no-default-https /proc/$(systemctl show -P MainPID {node})/cmdline")
+        cmdline = host.succeed(f"tr '\\0' ' ' < /proc/{host_pid(node)}/cmdline")
+        assert "-https-port" not in cmdline and "-ssh-stdio" not in cmdline, cmdline
+        assert f"-http-proxy {tap_host}:1056 " in cmdline, cmdline
+        assert "-transparent-tcp 127.0.0.1:15001 -transparent-udp 127.0.0.1:15001 " in cmdline, cmdline
 
     with subtest("the node runs only while the host firewall is loaded"):
         host.succeed("systemctl reload nftables.service")

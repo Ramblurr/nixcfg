@@ -33,7 +33,13 @@ let
           proxyPort
           t3Port
           ;
-        ingressPort = node.t3Port;
+        ingressPort =
+          if
+            node.builder == null && (guests.${vm}.modules.microvm-guest.mootWright.enableBaseWright or true)
+          then
+            node.t3Port
+          else
+            null;
         capture = true;
       };
     }
@@ -284,12 +290,16 @@ let
     export TS_AUTHKEY
     if [ -n "$MOOT_SSH_STDIO" ]; then
       install -D -m 0600 "$CREDENTIALS_DIRECTORY/ssh-host-key" "$STATE_DIRECTORY/ssh/ssh_host_ed25519_key"
+      ingress=(-ssh-stdio "$MOOT_SSH_STDIO" -ssh-allow-tags "$MOOT_SSH_ALLOW_TAGS")
+    elif [ -n "$MOOT_T3_PORT" ]; then
+      ingress=(-https-port "443:$MOOT_GUEST:$MOOT_T3_PORT")
+    else
+      ingress=(-no-default-https)
     fi
     exec ${lib.getExe pkgs.ts-plug} \
       -hostname "$MOOT_HOSTNAME" \
       -dir "$STATE_DIRECTORY" \
-      ''${MOOT_T3_PORT:+-https-port "443:$MOOT_GUEST:$MOOT_T3_PORT"} \
-      ''${MOOT_SSH_STDIO:+-ssh-stdio "$MOOT_SSH_STDIO" -ssh-allow-tags "$MOOT_SSH_ALLOW_TAGS"} \
+      "''${ingress[@]}" \
       -response-header-timeout 0 \
       -http-proxy "$MOOT_TAP_HOST:$MOOT_PROXY_PORT" \
       -exit-node "$MOOT_EXIT_NODE" \
@@ -419,7 +429,7 @@ in
               t3Port = lib.mkOption {
                 type = lib.types.port;
                 default = 3780;
-                description = "Guest port that an agent VM's node proxies its tailnet HTTPS on 443 to.";
+                description = "Guest port forwarded from tailnet HTTPS when the base wright is enabled.";
               };
               builder = lib.mkOption {
                 default = null;
@@ -545,7 +555,7 @@ in
               MOOT_STATIC_ENDPOINT=${lib.optionalString (endpoint != null) (endpointString instance)}
               MOOT_EXIT_NODE=${node.exitNode}
               MOOT_DNS_RESOLVER=${node.dnsResolver}
-              MOOT_T3_PORT=${lib.optionalString (builder == null) (toString instance.ingressPort)}
+              MOOT_T3_PORT=${toString instance.ingressPort}
               MOOT_SSH_STDIO=${
                 lib.optionalString (builder != null) "${node.tap.guestAddress}:${toString builder.daemonPort}"
               }

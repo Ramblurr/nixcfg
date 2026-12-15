@@ -393,7 +393,7 @@ pkgs.testers.runNixOSTest {
     with subtest("the node serves SSH to the builder's tags and no T3"):
         cmdline = host.succeed(f"tr '\\0' ' ' < /proc/$(systemctl show -P MainPID {node})/cmdline")
         assert f"-ssh-stdio {daemon} -ssh-allow-tags tag:moot-workstead" in cmdline, cmdline
-        assert "-https-port" not in cmdline, cmdline
+        assert "-https-port" not in cmdline and "-no-default-https" not in cmdline, cmdline
 
     with subtest("workstead builds on anvil over ssh-ng with no SSH key"):
         tailnet.succeed("! ls /root/.ssh/id_* 2>/dev/null")

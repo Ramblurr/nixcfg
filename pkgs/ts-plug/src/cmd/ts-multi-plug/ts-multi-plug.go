@@ -45,8 +45,9 @@ var (
 	flagHttp   = NewPortMapFlag(80, 8080)
 
 	// HTTPS flags
-	httpsEnable = flag.Bool("https", false, "Enable HTTPS listener (default 443:8080)")
-	flagHttps   = NewPortMapFlag(443, 8080)
+	httpsEnable    = flag.Bool("https", false, "Enable HTTPS listener (default 443:8080)")
+	noDefaultHTTPS = flag.Bool("no-default-https", false, "Skip the implicit HTTPS listener on 443; explicit -https and -https-port still work")
+	flagHttps      = NewPortMapFlag(443, 8080)
 
 	// DNS flags
 	dnsEnable = flag.Bool("dns", false, "Enable DNS listener (default 53:53)")
@@ -146,22 +147,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Check that at least one listener is enabled
-	if !flagHttp.IsSet() && !flagHttps.IsSet() && !flagDNS.IsSet() && *flagSSHStdio == "" {
-		slog.Info("no listeners enabled, using HTTPS by default")
-		*httpsEnable = true
-	}
-
-	// If boolean flag is set but no custom port, use defaults
-	if *httpEnable && !flagHttp.IsSet() {
-		flagHttp.Set("")
-	}
-	if *httpsEnable && !flagHttps.IsSet() {
-		flagHttps.Set("")
-	}
-	if *dnsEnable && !flagDNS.IsSet() {
-		flagDNS.Set("")
-	}
+	setListenerDefaults()
 
 	if flagDNS.Socket != "" || flagDNS.Host.IsValid() {
 		slog.Error("invalid flags", "error", "-dns-port forwards UDP to a local port and takes no unix socket or address upstream")
@@ -177,6 +163,23 @@ func main() {
 	if err := run(cmdArgs, dnsResolver); err != nil {
 		slog.Error("exiting", "error", err)
 		os.Exit(1)
+	}
+}
+
+func setListenerDefaults() {
+	if !*noDefaultHTTPS && !flagHttp.IsSet() && !flagHttps.IsSet() && !flagDNS.IsSet() && *flagSSHStdio == "" {
+		slog.Info("no listeners enabled, using HTTPS by default")
+		*httpsEnable = true
+	}
+
+	if *httpEnable && !flagHttp.IsSet() {
+		flagHttp.Set("")
+	}
+	if *httpsEnable && !flagHttps.IsSet() {
+		flagHttps.Set("")
+	}
+	if *dnsEnable && !flagDNS.IsSet() {
+		flagDNS.Set("")
 	}
 }
 

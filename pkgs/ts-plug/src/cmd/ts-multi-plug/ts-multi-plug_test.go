@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"flag"
 	"io"
 	"net"
 	"net/http"
@@ -29,6 +30,41 @@ import (
 	"tailscale.com/types/logger"
 	"tailscale.com/types/nettype"
 )
+
+func TestHTTPSListenerSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args string
+		want string
+	}{
+		{"default", "", "443:8080"},
+		{"proxy", "-http-proxy 127.0.0.1:1056", "443:8080"},
+		{"proxy only", "-no-default-https -http-proxy 127.0.0.1:1056", ""},
+		{"explicit HTTPS", "-no-default-https -https", "443:8080"},
+		{"explicit mapping", "-no-default-https -https-port 443:10.77.0.2:3881", "443:10.77.0.2:3881"},
+		{"builder", "-ssh-stdio 10.77.0.2:2222 -ssh-allow-tags tag:moot-workstead", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mapping, enabled, skip := *flagHttps, *httpsEnable, *noDefaultHTTPS
+			proxy, ssh, tags := *flagHTTPProxy, *flagSSHStdio, flagSSHAllowTags
+			t.Cleanup(func() {
+				*flagHttps, *httpsEnable, *noDefaultHTTPS = mapping, enabled, skip
+				*flagHTTPProxy, *flagSSHStdio, flagSSHAllowTags = proxy, ssh, tags
+			})
+			if err := flag.CommandLine.Parse(strings.Fields(tc.args)); err != nil {
+				t.Fatal(err)
+			}
+			setListenerDefaults()
+			var got string
+			if flagHttps.IsSet() {
+				got = flagHttps.String()
+			}
+			if got != tc.want {
+				t.Errorf("HTTPS listener = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestPortMapFlag(t *testing.T) {
 	for _, tt := range []struct {
