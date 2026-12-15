@@ -245,7 +245,7 @@ in
           autoStart = false;
           containerConfig = {
             # renovate: docker-image
-            Image = "ghcr.io/ramblurr/invoiceninja-octane:5.13.50@sha256:24653bbbaeb30e58a3c98b9ad8081e93bee7317d65b049d03a821cbc7d34761c";
+            Image = "ghcr.io/ramblurr/invoiceninja-octane:5.14.1@sha256:be39483790b5b10691c159f42f5a82edc8f09eb17c39f3b4e4a77986232de10c";
             Exec = "app --port=${containerPort} --workers=2 --log-level=info";
             PublishPort = [ "${toString cfg.ports.http}:${containerPort}" ];
             ContainerName = "app";
