@@ -209,6 +209,9 @@ let
   memory = memorySystem ''test "$1" = op://LLM/Hindsight/credential && echo fixture-key'';
   memoryReadFails = memorySystem "echo leaked-key; exit 1";
   memoryHm = homeOf memory;
+  memoryLoopback = memory.extendModules {
+    modules = [ { modules.dev.llms.hindsight.apiUrl = lib.mkForce "http://127.0.0.1:18765"; } ];
+  };
   launchers =
     system:
     let
@@ -313,6 +316,7 @@ pkgs.runCommand "llm-agents-test"
   {
     nativeBuildInputs = [
       pkgs.bash
+      pkgs.git
       pkgs.jaq
       pkgs.jq
       pkgs.python3
@@ -426,6 +430,41 @@ pkgs.runCommand "llm-agents-test"
     jaq --from toml -e '.mcp_servers.hindsight.env.HINDSIGHT_MCP_HARNESS == "codex"
       and .mcp_servers.hindsight.env_vars == ["HINDSIGHT_API_TOKEN", "HINDSIGHT_DISABLED"]' "$memoryHome/.config/codex/config.toml"
 
+    # Every Hindsight entry point reads the config of its own generation, not ~/.hindsight.
+    configFile=${memoryHm.home.file.".hindsight/coding-agent.json".source}
+    jq -e --arg c "$configFile" '.mcpServers.hindsight.env.HINDSIGHT_CONFIG == $c' "$memoryHome/.config/claude/.claude.json"
+    jaq --from toml -e --arg c "$configFile" '.mcp_servers.hindsight.env.HINDSIGHT_CONFIG == $c' "$memoryHome/.config/codex/config.toml"
+    jaq --from toml -e --arg c "$configFile" '[.hooks[][].hooks[].command | select(contains("hindsight"))]
+      | length == 3 and all(contains("HINDSIGHT_CONFIG=" + $c + " exec"))' ${memoryCodexSystem}
+    for hook in ${
+      lib.escapeShellArgs (
+        lib.concatMap (entries: map (entry: entry.command) entries) (
+          lib.attrValues memory.config.modules.dev.llms.antigravity.hooks.hindsight
+        )
+      )
+    }; do
+      grep -qF "HINDSIGHT_CONFIG=$configFile exec" "$hook"
+    done
+
+    # With ~/.hindsight missing, as after a reboot before Home Manager activates, a session in a
+    # repository still uses the main bank and starts no seed.
+    bareHome="$TMPDIR/bare-home"
+    repo="$TMPDIR/some-repo"
+    mkdir -p "$bareHome"
+    git init -q "$repo"
+    git -C "$repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m one
+    python3 ${./hindsight-recorder.py} 18765 "$TMPDIR/requests" &
+    recorder=$!
+    for _ in $(seq 50); do [ -e "$TMPDIR/requests" ] && break; sleep 0.1; done
+    printf '{"session_id":"s1","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' "$repo" \
+      | (cd "$repo" && HOME="$bareHome" HINDSIGHT_API_TOKEN=fixture sh -c ${lib.escapeShellArg (lib.head (lib.head memoryLoopback.config.modules.dev.llms.claude.settings.hooks.SessionStart).hooks).command}) > /dev/null
+    sleep 2
+    kill "$recorder"
+    test ! -e "$bareHome/.hindsight/coding-agent.json"
+    grep -q /banks/main/ "$TMPDIR/requests"
+    if grep -v -e '^ready$' -e /banks/main/ "$TMPDIR/requests"; then exit 1; fi
+    if grep -h seed_started "$bareHome"/.hindsight/coding-agents-logs/*.jsonl; then exit 1; fi
+
     jq -e '.apiUrl == "https://hindsight.home.test/hindsight-api" and .bankId == "main"
       and .manageBankConfig == false and .recallTagsMatch == "any_strict"
       and .retainTags == ["user:me", "project:{gitProject}"]
@@ -434,7 +473,7 @@ pkgs.runCommand "llm-agents-test"
         retainMetadata: {repo: "nixcfg"},
         recallTags: ["memory_scope:general", "project:nixcfg"]
       }' \
-      ${memoryFile ".hindsight/coding-agent.json"}
+      $configFile
 
     # pi takes the alias from the checkout's project config, written only where the checkout exists.
     aliasHome="$TMPDIR/alias-home"

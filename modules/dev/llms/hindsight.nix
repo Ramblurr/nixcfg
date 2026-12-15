@@ -40,7 +40,7 @@ let
             hooks = [
               {
                 type = "command";
-                command = ''[ -z "''${HINDSIGHT_API_TOKEN:-}" ] || exec ${node} ${share}/dist/${prefix}-${script}.js'';
+                command = ''[ -z "''${HINDSIGHT_API_TOKEN:-}" ] || HINDSIGHT_CONFIG=${configFile} exec ${node} ${share}/dist/${prefix}-${script}.js'';
                 inherit timeout;
               }
             ];
@@ -51,7 +51,10 @@ let
   mcpServer = harness: {
     command = node;
     args = [ "${share}/dist/mcp-server.js" ];
-    env.HINDSIGHT_MCP_HARNESS = harness;
+    env = {
+      HINDSIGHT_MCP_HARNESS = harness;
+      HINDSIGHT_CONFIG = "${configFile}";
+    };
   };
   memoryInstruction = ''
     ## Recalled memory
@@ -96,6 +99,7 @@ let
       max_tokens = 800;
     };
   };
+  configFile = pkgs.writeText "hindsight-coding-agent.json" (builtins.toJSON codingAgentConfig);
   epimetheusConfig = {
     inherit (hcfg) apiUrl bankId;
     constantTags = [
@@ -235,7 +239,7 @@ in
             {
               command = "${pkgs.writeShellScript "hindsight-${entry}" ''
                 [ -n "''${HINDSIGHT_API_TOKEN:-}" ] || exit 0
-                exec ${node} ${share}/dist/${entry}.js
+                HINDSIGHT_CONFIG=${configFile} exec ${node} ${share}/dist/${entry}.js
               ''}";
               timeout = 30;
             }
@@ -285,7 +289,7 @@ in
         )
       );
       home.file = {
-        ".hindsight/coding-agent.json".text = builtins.toJSON codingAgentConfig;
+        ".hindsight/coding-agent.json".source = configFile;
       }
       // lib.optionalAttrs cfg.pi.enable (
         lib.mapAttrs' (
