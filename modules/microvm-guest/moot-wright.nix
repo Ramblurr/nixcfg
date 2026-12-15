@@ -1091,6 +1091,7 @@ in
         nix = {
           settings = {
             max-jobs = cfg.nix.maxJobs;
+            builders-use-substitutes = builder != null;
             experimental-features = [
               "nix-command"
               "flakes"
