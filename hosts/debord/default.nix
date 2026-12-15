@@ -133,7 +133,7 @@ in
   modules.services.hindsight = {
     llm = {
       retain.profile = "cliproxy-gpt-6-luna";
-      consolidation.profile = "cliproxy-glm-5.3-flash";
+      consolidation.profile = "hetzner-qwen4-35b-a3b";
       reflect.profile = "cliproxy-gpt-6-luna";
       pageRefresh.profile = "cliproxy-gpt-6-luna";
     };
@@ -169,6 +169,7 @@ in
       HINDSIGHT_API_RERANKER_LOCAL_MAX_CONCURRENT = "1";
 
       # Workload controls.
+      HINDSIGHT_API_CONSOLIDATION_MAX_COMPLETION_TOKENS = "16384";
       HINDSIGHT_API_CONSOLIDATION_LLM_MAX_CONCURRENT = "3";
       HINDSIGHT_API_CONSOLIDATION_LLM_PARALLELISM = "3";
       #HINDSIGHT_API_RETAIN_BATCH_ENABLED = "true";

@@ -55,7 +55,7 @@ in
   recall_decision_model_prune = true;
   recall_decision_model_dedup = true;
 
-  enable_observations = false;
+  enable_observations = true;
   enable_auto_consolidation = false;
   default_observation_scopes = [ [ "user:me" ] ];
   observations_mission = lib.trim ''
