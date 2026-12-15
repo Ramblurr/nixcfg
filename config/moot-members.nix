@@ -14,6 +14,7 @@ let
   phoneBackends = {
     homestead = {
       casey = "mycroft";
+      viki = "mycroft";
     };
   };
   member = stead: id: slot: {
