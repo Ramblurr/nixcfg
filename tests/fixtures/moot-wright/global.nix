@@ -5,5 +5,6 @@
     work = "work.test";
   };
   email.home = "admin@example.test";
+  nixCachePublicKey = "moot-cache:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
   pubKeys = [ ];
 }

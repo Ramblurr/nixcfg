@@ -244,7 +244,7 @@ let
     scope = "members";
     mailbox = cfg.mailboxes.${member.id} or null;
   }) cfg.members;
-  wrights = [ base ] ++ members;
+  wrights = lib.optional cfg.enableBaseWright base ++ members;
   mailMembers = lib.filter (user: user.mailbox != null) members;
   phoneMembers = lib.filter (user: user.phone) members;
   ingressPort = user: if user.phone then user.splitterPort else user.t3Port;
@@ -841,13 +841,19 @@ let
 in
 {
   options.modules.microvm-guest.mootWright = {
-    enable = lib.mkEnableOption "a confined Moot wright: one agent user whose traffic leaves only through its own tailnet node";
+    enable = lib.mkEnableOption "Moot wrights in a stead";
+
+    enableBaseWright = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Run a wright named after the stead in addition to any member wrights.";
+    };
 
     name = lib.mkOption {
       type = lib.types.strMatching "[a-z][a-z0-9-]{0,15}";
       default = config.networking.hostName;
       defaultText = lib.literalExpression "config.networking.hostName";
-      description = "The wright's name: its Unix user and identity.";
+      description = "Stead identity and, when enabled, the base wright's Unix name.";
     };
 
     t3Port = lib.mkOption {
@@ -1311,10 +1317,7 @@ in
             Persistent = true;
           };
         };
-        nix.settings.allowed-users = [
-          "root"
-          name
-        ];
+        nix.settings.allowed-users = [ "root" ] ++ lib.optional cfg.enableBaseWright name;
         systemd.services.nscd.serviceConfig.Environment = [ "NSNCD_IGNORE_HOSTS=true" ];
         networking.nftables = {
           enable = true;

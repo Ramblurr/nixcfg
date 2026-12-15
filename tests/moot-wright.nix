@@ -86,6 +86,17 @@ let
     }
   );
   mycroftUpgradedGuest = mkGuest "casey@example.org" (mycroftStubs "mycroft-v2");
+  homestead = inputs.self.lib.nixcfg.mkGuest "homestead" {
+    extraModules = [
+      {
+        repo.secretFiles = {
+          global = lib.mkForce ./fixtures/moot-wright/global.nix;
+          site = lib.mkForce ./fixtures/immich/site.nix;
+          local = lib.mkForce ./fixtures/immich/local.nix;
+        };
+      }
+    ];
+  };
   homesteadMembers = (import ../config/moot-members.nix).homestead;
   members = lib.imap0 (
     slot: member:
@@ -448,9 +459,35 @@ assert lib.assertMsg (
 ) "phone members need the Mycroft server and MCP packages, and no two of a stead's ports clash";
 assert lib.assertMsg (
   let
-    homestead = mkGuest "casey@example.org" {
-      modules.microvm-guest.mootWright.members = lib.mkForce homesteadMembers;
-    };
+    c = homestead.config;
+  in
+  !(c.users.users ? homestead)
+  && !(c.users.groups ? homestead)
+  && !(c.systemd.services ? t3-homestead)
+  && !(c.systemd.services ? moot-wright-config)
+  && !(c.systemd.services ? "user@2001")
+  && !(c.environment.etc ? "moot-wright/homestead.env")
+  && c.nix.settings.allowed-users == [ "root" ]
+  &&
+    c.modules.microvm-guest.mootVm.network.ingressPorts == [
+      3881
+      3882
+    ]
+  && c.modules.microvm-guest.vsockOnlySsh
+  &&
+    c.modules.microvm-guest.mootWright.mcpServers.home-assistant.url
+    == "https://moot-ha.example.ts.net/api/webhook/mcp_homestead"
+  && lib.all (
+    m:
+    c.users.users.${m.name}.uid == m.uid
+    && c.users.users.${m.name}.linger
+    && c.systemd.services."t3-${m.name}".serviceConfig.User == m.name
+    && c.systemd.services."phone-splitter-${m.id}".serviceConfig.User == m.name
+    && c.systemd.services."mycroft-server-${m.id}".serviceConfig.User == m.name
+  ) homesteadMembers
+) "homestead runs only the two member wrights and keeps root recovery and Home Assistant";
+assert lib.assertMsg (
+  let
     services = homestead.config.systemd.services;
     caseyEnv = services.mycroft-server-casey.environment;
     vikiEnv = services.mycroft-server-viki.environment;
