@@ -1,18 +1,18 @@
-{ pkgs, alternateSystemd }:
+{ pkgs }:
 pkgs.testers.runNixOSTest {
   name = "thinkpad1-tpm-deploy";
 
   nodes.machine =
     { lib, pkgs, ... }:
     let
-      # Change the real EFI payload without mixing newer systemd/udev daemons
-      # with the stable NixOS modules (which rely on removed udev lookup paths).
       bootloaderSystemd = pkgs.systemd.overrideAttrs (old: {
-        postFixup = (old.postFixup or "") + ''
-          if [ -d "$out/lib/systemd/boot/efi" ]; then
-            cp -f ${alternateSystemd}/lib/systemd/boot/efi/*.efi "$out/lib/systemd/boot/efi/"
-          fi
-        '';
+        mesonFlags = map (
+          flag:
+          if lib.hasPrefix "-Dversion-tag=" flag then
+            lib.mesonOption "version-tag" "${old.version}-test"
+          else
+            flag
+        ) old.mesonFlags;
       });
       encryptedConfig = {
         imports = [ ../hosts/thinkpad1/tpm-deploy.nix ];
@@ -208,6 +208,9 @@ pkgs.testers.runNixOSTest {
 
       start_all()
       machine.wait_for_unit("multi-user.target")
+      with subtest("the loader update changes the EFI image"):
+          status, output = machine.execute("cmp ${encrypted}/systemd/lib/systemd/boot/efi/systemd-bootx64.efi ${changedBootloader}/systemd/lib/systemd/boot/efi/systemd-bootx64.efi")
+          assert status == 1, output
       # Disposable test credential; never used on a real host.
       machine.succeed("printf test-recovery | cryptsetup luksFormat --batch-mode --pbkdf pbkdf2 --pbkdf-force-iterations 1000 /dev/vdb -")
       machine.succeed("printf test-recovery | cryptsetup open --key-file=- /dev/vdb cryptroot")

@@ -94,7 +94,6 @@ let
     };
     thinkpad1-tpm-deploy = import ../tests/thinkpad1-tpm-deploy.nix {
       pkgs = stablePkgs;
-      alternateSystemd = inputs.nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system}.systemd;
     };
     garage-terranix = import ../tests/garage-terranix.nix { inherit inputs pkgs; };
     gatus-aggregation = import ../tests/gatus-aggregation.nix { inherit inputs pkgs; };
