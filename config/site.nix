@@ -2,7 +2,7 @@
 let
   inherit (config.repo.secrets) global;
   domain = global.domain.home;
-  quineUplink = "lan0";
+  quineUplink = "lan1";
   quineVlan = {
     type = "bridge";
     parent = quineUplink;
