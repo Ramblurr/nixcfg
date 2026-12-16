@@ -10,6 +10,7 @@ let
   haSecrets = "/run/moot-ha-test";
   swampSecrets = "/run/moot-swamp-test";
   ciAuthKey = "/run/moot-ci-test/ts-authkey";
+  ciSecrets = "/run/moot-ci-proxy-test";
   nixbotPort = 13500;
 
   hindsightServer = pkgs.writeText "hindsight-api.py" ''
@@ -290,7 +291,10 @@ pkgs.testers.runNixOSTest {
               "webhook-id:${haSecrets}/webhook-id"
             ];
           };
-          moot-ci-proxy.wantedBy = lib.mkForce [ ];
+          moot-ci-proxy = {
+            wantedBy = lib.mkForce [ ];
+            serviceConfig.LoadCredential = lib.mkForce [ "nixbot-token:${ciSecrets}/nixbot-token" ];
+          };
           moot-lan-ci = {
             wantedBy = lib.mkForce [ ];
             serviceConfig.LoadCredential = lib.mkForce [ "ts-authkey:${ciAuthKey}" ];
@@ -353,8 +357,11 @@ pkgs.testers.runNixOSTest {
                 consumers.moot-lan-ci == {
                   ts-authkey = "op://home-ops-prod/moot-lan/auth-key";
                 }
-                && !(consumers ? moot-ci-proxy);
-              message = "moot-ci logs in with the shared moot-lan key, and its proxy holds no credentials";
+                &&
+                  consumers.moot-ci-proxy == {
+                    nixbot-token = "op://home-ops-prod/nixbot moot-ci workstead/credential";
+                  };
+              message = "moot-ci logs in with the shared moot-lan key, and its proxy holds only workstead's Nixbot token";
             }
             {
               assertion = lib.elem "/var/lib/moot-lan-ci" config.environment.persistence."/persist".directories;
@@ -626,8 +633,9 @@ pkgs.testers.runNixOSTest {
         sock = "/run/moot-ci-proxy/http.sock"
         front = "http://moot-ci.example.ts.net"
 
-        def call(want, args):
-            out = debord.succeed(f"runuser -u moot-lan -- curl -s -D - -o /dev/null --unix-socket {sock} -w '\\n%{{http_code}}' -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' {args}")
+        def call(want, args, user=None):
+            who = f"-H 'Tailscale-Node-User: {user}'" if user is not None else ""
+            out = debord.succeed(f"runuser -u moot-lan -- curl -s -D - -o /dev/null --unix-socket {sock} -w '\\n%{{http_code}}' -H 'Authorization: Bearer stolen' -H 'Cookie: session=stolen' {who} {args}")
             headers, code = out.rsplit("\n", 1)
             assert code == str(want), f"{args}: {code}, want {want}"
             assert "set-cookie" not in headers.lower(), headers
@@ -636,6 +644,7 @@ pkgs.testers.runNixOSTest {
             return [json.loads(line) for line in debord.succeed(f"cat {requests}").splitlines()]
 
         debord.succeed(f"touch {requests}")
+        debord.succeed("install -d -m 0700 ${ciSecrets} && printf %s nixbot-test-token > ${ciSecrets}/nixbot-token")
         debord.succeed(f"systemd-run --unit=nixbot-recorder python3 ${nixbotServer} {requests}")
         debord.wait_for_open_port(${toString nixbotPort}, "127.0.0.1")
         debord.succeed("systemctl start moot-ci-proxy")
@@ -643,7 +652,7 @@ pkgs.testers.runNixOSTest {
         debord.wait_for_file(sock)
 
         with subtest("ci: GET and HEAD reach nixbot as its own domain, without the caller's credentials"):
-            for method, flag, path in [("GET", "", "/"), ("GET", "", "/api/repos"), ("GET", "", "/builds/42?tab=logs"), ("HEAD", "-I", "/api/repos")]:
+            for method, flag, path in [("GET", "", "/"), ("GET", "", "/api/repos"), ("GET", "", "/builds/42?tab=logs"), ("HEAD", "-I", "/api/repos"), ("GET", "", "/api/repos/gitea/ol/dirs/builds?branch=queue%2Fcandidate&page=1")]:
                 call(200, f"{flag} '{front}{path}'")
                 got = recorded()[-1]
                 assert got["method"] == method and got["path"] == path, got
@@ -672,6 +681,51 @@ pkgs.testers.runNixOSTest {
                 call(403, args)
             assert len(recorded()) == before, recorded()[before:]
 
+        with subtest("ci: workstead's control actions reach nixbot with the proxy's token, not the caller's credentials"):
+            repo = "/api/repos/gitea/ol/dirs"
+            for path in [
+                f"{repo}/enable",
+                f"{repo}/disable",
+                f"{repo}/builds/12/restart",
+                f"{repo}/builds/12/cancel",
+                f"{repo}/builds/12/effects/restart?name=deploy",
+                f"{repo}/builds/12/effects/cancel",
+                f"{repo}/builds/12/attrs/checks.x86_64-linux.default/restart",
+                f"{repo}/builds/12/attrs/packages/x86_64-linux/foo/cancel",
+            ]:
+                call(200, f"-X POST '{front}{path}'", user="workstead")
+                got = recorded()[-1]
+                assert got["method"] == "POST" and got["path"] == path, got
+                assert got["headers"]["authorization"] == "Bearer nixbot-test-token", got
+                assert got["headers"]["host"] == "ci.example.test", got
+                assert "cookie" not in got["headers"] and "tailscale-node-user" not in got["headers"], got
+
+        with subtest("ci: other callers, and workstead outside the control actions, never reach nixbot"):
+            before = len(recorded())
+            repo = "/api/repos/gitea/ol/dirs"
+            for user in ["", "homestead", "wright-casey", "workstead2", "Workstead"]:
+                call(403, f"-X POST '{front}{repo}/enable'", user=user)
+            for args in [
+                f"-X POST '{front}/admin/repos/1/webhook-secret'",
+                f"-X POST '{front}/admin/repos/1/toggle'",
+                f"-X POST '{front}/admin/repos/refresh'",
+                f"-X POST '{front}/builds/cancel-all'",
+                f"-X POST '{front}{repo}/pulls/3/approve'",
+                f"-X POST '{front}{repo}/schedules/nightly/effects/deploy/run'",
+                f"-X POST '{front}/repos/gitea/ol/dirs/builds/12/restart'",
+                f"-X POST '{front}/settings/tokens'",
+                f"-X POST '{front}/api/v1/id-token'",
+                f"-X POST '{front}/webhooks/gitea'",
+                f"-X PUT '{front}{repo}/enable'",
+                f"-X DELETE '{front}{repo}/enable'",
+                f"-X POST '{front}{repo}/enable/extra'",
+                f"-X POST --path-as-is '{front}{repo}/../../../admin/repos/1/webhook-secret/enable'",
+                f"-X POST '{front}/api/repos/gitea/ol%2Fx/dirs/enable'",
+                f"-X POST '{front}{repo}/builds/12/attrs/x%2f..%2f/restart'",
+            ]:
+                call(403, args, user="workstead")
+            assert len(recorded()) == before, recorded()[before:]
+
         with subtest("ci: the proxy listens only on a socket the fronts' ts-plug reaches, and has no admin API"):
             pid = debord.succeed("systemctl show -P MainPID moot-ci-proxy").strip()
             listening = debord.succeed(f"ss -Hltnp | awk '/pid={pid},/ {{print $4}}'").split()
@@ -687,9 +741,11 @@ pkgs.testers.runNixOSTest {
                 "-advertise-tags tag:moot-lan ",
                 "-dir /var/lib/moot-lan-ci ",
                 f"-https-port 443:unix:{sock} ",
+                "-node-user-tag tag:moot-wright ",
+                "-node-users workstead",
             ]:
                 assert want in script, script
-            assert "-ssh-stdio" not in script and "-node-users" not in script, script
+            assert "-ssh-stdio" not in script, script
 
         with subtest("ci: a node state copied from another host becomes the moot-lan user's"):
             debord.succeed("install -d -m 0700 /run/moot-ci-test && printf %s tskey-test > ${ciAuthKey}")
