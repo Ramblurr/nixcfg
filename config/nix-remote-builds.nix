@@ -15,7 +15,9 @@ let
 
   builders = {
     quine = {
-      address = builtins.head data.quine;
+      address = "quine-builder";
+      data = builtins.head data.quine;
+      mgmt = builtins.head mgmt.quine;
       hostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFICZ13T85//UvjEjf+I72FqaXyGJNt9LD4mjYSq3LTl";
       speedFactor = 1;
       maxJobs = 4;
@@ -40,10 +42,8 @@ let
     };
     thingstead = {
       address = "thingstead-builder";
-      ips = [
-        (builtins.head mgmt.thingstead)
-        (builtins.head data.thingstead)
-      ];
+      data = builtins.head data.thingstead;
+      mgmt = builtins.head mgmt.thingstead;
       hostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICHrsPyW6qZoi6QEMyYL1oeN7Us3VNQKmR96uDcAlA08";
       speedFactor = 1;
       maxJobs = 4;
@@ -73,6 +73,25 @@ let
   );
   selfLoops = lib.filter (n: lib.elem n clients.${n}.builders) (lib.attrNames clients);
   client = clients.${hostName} or null;
+  sshConfig =
+    name:
+    let
+      b = builders.${name};
+    in
+    if b ? data then
+      ''
+        Match originalhost ${b.address} exec "${lib.getExe' pkgs.iputils "ping"} -n -I data -c 1 -W 1 ${b.data} >/dev/null 2>&1"
+          HostName ${b.data}
+        Match originalhost ${b.address}
+          HostName ${b.mgmt}
+          HostKeyAlias ${b.address}
+          ConnectTimeout 5
+      ''
+    else
+      ''
+        Host ${b.address}
+          ConnectTimeout 5
+      '';
   inboundKeys = lib.mapAttrsToList (_: c: c.publicKey) (
     lib.filterAttrs (_: c: lib.elem hostName c.builders) clients
   );
@@ -100,18 +119,22 @@ in
         sshUser = "nix-remote-build";
         inherit (client) sshKey;
       }) client.builders;
-      programs.ssh.extraConfig = lib.concatMapStrings (name: ''
-        Host ${builders.${name}.address}
-          ConnectTimeout 5
-      '') client.builders;
-      programs.ssh.knownHosts = lib.genAttrs client.builders (name: {
-        hostNames = [ builders.${name}.address ] ++ (builders.${name}.ips or [ ]);
-        publicKey = builders.${name}.hostKey;
-      });
-      networking.hosts = lib.mkMerge (
-        map (
-          name: lib.genAttrs (builders.${name}.ips or [ ]) (_: [ builders.${name}.address ])
-        ) client.builders
+      programs.ssh.extraConfig = lib.concatMapStrings sshConfig client.builders + "Host *\n";
+      programs.ssh.knownHosts = lib.genAttrs client.builders (
+        name:
+        let
+          b = builders.${name};
+        in
+        {
+          hostNames = [
+            b.address
+          ]
+          ++ lib.optionals (b ? data) [
+            b.data
+            b.mgmt
+          ];
+          publicKey = b.hostKey;
+        }
       );
     })
 
