@@ -8,37 +8,7 @@
 let
   mjpegStreamerPort = 8080;
   ffmpeg = pkgs.rpi.ffmpeg_8-headless;
-  # Octostream only runs headless MJPEG capture. Dropping the preview and
-  # post-processing backends avoids building OpenCV, full ffmpeg and SDL on ARM.
-  # nixos-raspberrypi's 1.13.0 hash predates a moved upstream tag, and the
-  # current 1.13.0 needs a newer libcamera, so pin 1.12.0.
-  rpicamApps =
-    (pkgs.rpi.rpicam-apps.override {
-      inherit ffmpeg;
-      withDrmPreview = false;
-      withEglPreview = false;
-      withWaylandPreview = false;
-      withQtPreview = false;
-      withOpenCVPostProc = false;
-    }).overrideAttrs
-      {
-        version = "1.12.0";
-        src = pkgs.fetchFromGitHub {
-          owner = "raspberrypi";
-          repo = "rpicam-apps";
-          rev = "v1.12.0";
-          hash = "sha256-u/VdAHCiXlc9MDHcVG2DPKqnQGEynlXIieHuAkcTarQ=";
-        };
-        mesonFlags = [
-          "-Denable_libav=enabled"
-          "-Denable_drm=disabled"
-          "-Denable_egl=disabled"
-          "-Denable_qt=disabled"
-          "-Denable_opencv=disabled"
-          "-Denable_tflite=disabled"
-          "-Denable_hailo=disabled"
-        ];
-      };
+  rpicamApps = pkgs.rpi.rpicam-apps;
 in
 {
   imports = [
