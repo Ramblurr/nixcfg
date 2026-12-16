@@ -9,8 +9,6 @@
     ./disk-config.nix
     ./hardware.nix
     ./networking.nix
-    ./matrix.nix
-    ./ingress.nix
     ./llm.nix
     ./moot.nix
     ../../config
@@ -55,11 +53,6 @@
         "/nix"
         "/persist"
         "/boot"
-      ];
-      units = [
-        config.systemd.services.caddy.name
-        config.systemd.services.matrix-synapse.name
-        config.systemd.services.postgresql.name
       ];
     };
     users = {
@@ -128,8 +121,4 @@
   ];
 
   nix.settings.narinfo-cache-positive-ttl = 3600;
-
-  modules.zfs.datasets.properties = {
-    "rpool/encrypted/safe/svc/postgresql"."mountpoint" = "/var/lib/postgresql";
-  };
 }
