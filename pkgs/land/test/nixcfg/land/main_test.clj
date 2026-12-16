@@ -434,6 +434,26 @@ exec \"$LAND_REAL_GIT\" \"$@\"
         (is (nil? (said out "rejected")))
         (is (said out "landed"))))))
 
+(deftest follows-a-landing-sent-back-alone
+  (testing "a batch that fails sends it back; land waits and says its run alone"
+    (let [w (world)]
+      (commit! (:public w) "a" "a" "a: add")
+      (script! w [["begin"] ["requeue"] ["begin" "run-2"] ["landed"]])
+      (let [{:keys [exit out]} (land w (:public w))]
+        (is (= 0 exit) out)
+        (is (= ["run run-1" "run run-2"] (said-all out "landing")) out)
+        (is (= ["landing" "queued" "landing" "landed"] (filter #{"landing" "queued" "landed"} (labels out))) out)
+        (is (nil? (said out "rejected")))
+        (is (said out "landed")))))
+  (testing "a requeue between two reads still shows the new run"
+    (let [w (world)]
+      (commit! (:public w) "a" "a" "a: add")
+      (script! w [["begin"] ["requeue-begin" "run-2"] ["landed"]])
+      (let [{:keys [exit out]} (land w (:public w))]
+        (is (= 0 exit) out)
+        (is (= ["run run-1" "run run-2"] (said-all out "landing")) out)
+        (is (said out "landed"))))))
+
 (deftest a-rejection-waits-for-retry
   (let [w     (world)
         wt    (fs/path (:private w) ".worktrees" "feature")

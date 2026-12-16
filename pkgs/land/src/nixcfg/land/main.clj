@@ -310,7 +310,8 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
 
 (defn- watch!
   "Waits for submission `id` to finish, starting from `ledger`, saying each state it reaches and each
-  pause of the queue, and returns it."
+  pause of the queue, and returns it. A landing sent back from a batch and begun again alone between two
+  reads is a new run, so it compares state and run."
   [dir id ledger]
   (unlock!)
   (reset! phase {:at :wait :id id})
@@ -320,11 +321,12 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
         (do (Thread/sleep (long poll-ms)) (recur nil seen pause (inc failures)))
         (let [s     (core/submission ledger id)
               state (:state s)
+              state-run [state (:runId s)]
               now   (core/pause-text ledger)]
           (when-not s
             (stop! 1 "error" (str id " finished and the ledger no longer keeps it")
                    "next" "git log refs/heads/main shows whether it landed"))
-          (when (not= state seen)
+          (when (not= state-run seen)
             (case state
               "queued"  (say "queued" "waiting; Ctrl-C stops waiting, the landing goes on")
               "landing" (say "landing" (str "run " (:runId s)))
@@ -333,7 +335,7 @@ Exit codes: 0 landed or nothing to land, 1 rejected, withdrawn or an error,
           (when (not= now pause)
             (say (if now "paused" "resumed") (or now "the queue is no longer paused")))
           (if (core/open-states state)
-            (do (Thread/sleep (long poll-ms)) (recur nil state now 0))
+            (do (Thread/sleep (long poll-ms)) (recur nil state-run now 0))
             (do (reset! phase {:at :finished :id id :state state}) s)))))))
 
 (defn- next-after-end

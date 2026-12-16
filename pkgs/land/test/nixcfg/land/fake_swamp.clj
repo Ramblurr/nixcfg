@@ -3,7 +3,9 @@
   land-queue submit`. Its state is in `$LAND_FAKE`: `ledger.json`, the queue's ledger; `script.edn`, the
   steps the queue takes, one on each ledger read; `calls.edn`, each call. As the real queue does, a
   submit reads the branch tips and starts `queued`, refuses an archived id, and repeats nothing for an
-  id it has with the same request. `begin` parks a submission while the queue is paused. A landing
+  id it has with the same request. `begin` parks a submission while the queue is paused, else starts it
+under the run its argument names, `run-1` by default; `requeue` sends a landing back to the queue, as a
+failed batch does; `requeue-begin` does both before `land` reads again. A landing
   rebases the recorded tips onto main in `<repo>/.worktrees/main`, and promotes public main, then pins
   and promotes private main.
 
@@ -93,6 +95,12 @@
   (some (fn [i] (when (#{"queued" "landing" "parked"} (get-in ledger [:submissions i :state])) i))
         (reverse (range (count (:submissions ledger))))))
 
+(def ^:private batch-failed "batch of 2 failed (Nixbot failed: build 9 failed.); trying alone")
+
+(defn- begin [s run] (-> s (move "landing" (str "run " run)) (assoc :runId run :reason nil)))
+
+(defn- requeue [s] (-> s (move "queued" batch-failed) (assoc :reason batch-failed)))
+
 (defn- step
   "Returns `ledger` after queue step `[op & args]`, or nil when the step needs an open submission and
   there is none."
@@ -102,7 +110,9 @@
     (case op
       "begin"          (if (get-in ledger [:queue :paused])
                          (on #(move % "parked" (str "queue paused: " (get-in ledger [:queue :paused :reason]))))
-                         (on #(-> % (move "landing" "run run-1") (assoc :runId "run-1"))))
+                         (on #(begin % (or arg "run-1"))))
+      "requeue"        (on requeue)
+      "requeue-begin"  (on #(begin (requeue %) arg))
       "freeze"         (assoc-in ledger [:queue :paused] {:reason "frozen" :by "casey" :detail arg :since "now"})
       "push-pending"   (assoc-in ledger [:queue :paused] {:reason "push-pending" :by "queue" :detail arg :since "now"})
       "unpause"        (-> (assoc-in ledger [:queue :paused] nil)
