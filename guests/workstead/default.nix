@@ -6,7 +6,7 @@ in
 {
   imports = [
     (import ../moot-stead.nix {
-      vcpu = 4;
+      vcpu = 8;
       mem = 24576;
       zvolSize = 131072;
       builder = "anvil";
