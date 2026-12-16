@@ -11,6 +11,7 @@ let
   inherit (config.networking) hostName;
   prim = config.site.net.prim.hosts4;
   data = config.site.net.data.hosts4;
+  mgmt = config.site.net.mgmt.hosts4;
 
   builders = {
     quine = {
@@ -38,7 +39,11 @@ let
       ];
     };
     thingstead = {
-      address = builtins.head data.thingstead;
+      address = "thingstead-builder";
+      ips = [
+        (builtins.head mgmt.thingstead)
+        (builtins.head data.thingstead)
+      ];
       hostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICHrsPyW6qZoi6QEMyYL1oeN7Us3VNQKmR96uDcAlA08";
       speedFactor = 1;
       maxJobs = 4;
@@ -100,9 +105,14 @@ in
           ConnectTimeout 5
       '') client.builders;
       programs.ssh.knownHosts = lib.genAttrs client.builders (name: {
-        hostNames = [ builders.${name}.address ];
+        hostNames = [ builders.${name}.address ] ++ (builders.${name}.ips or [ ]);
         publicKey = builders.${name}.hostKey;
       });
+      networking.hosts = lib.mkMerge (
+        map (
+          name: lib.genAttrs (builders.${name}.ips or [ ]) (_: [ builders.${name}.address ])
+        ) client.builders
+      );
     })
 
     (lib.mkIf (inboundKeys != [ ]) {
