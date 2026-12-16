@@ -7,7 +7,7 @@ in
   imports = [
     (import ../moot-stead.nix {
       vcpu = 2;
-      mem = 10240;
+      mem = 20480;
       zvolSize = 65536;
     })
   ];
