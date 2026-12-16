@@ -294,7 +294,7 @@ in
         fritzing.enable = false;
         junction.enable = true;
         kdeconnect.enable = true;
-        kicad.enable = false;
+        kicad.enable = true;
         kitty.enable = true;
         wezterm.enable = true;
         ghostty.enable = true;
