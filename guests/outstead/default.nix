@@ -8,4 +8,5 @@
     })
   ];
   fleet.purpose = "Moot stead for running untrusted code";
+  modules.microvm-guest.mootWright.devTools.enable = true;
 }

@@ -15,4 +15,5 @@ in
   fleet.purpose = "Moot stead for software work";
   modules.microvm-guest.mootWright.identity.gitEmail = config.repo.secrets.global.email.work;
   programs.git.config.url."https://${nodes.homeGit}.${tailnet}/".insteadOf = "https://git.${home}/";
+  modules.microvm-guest.mootWright.devTools.enable = true;
 }

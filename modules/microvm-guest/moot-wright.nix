@@ -1123,6 +1123,7 @@ in
       default = [ ];
       description = "Additional system packages for the wright.";
     };
+    devTools.enable = lib.mkEnableOption "the command-line tools the operator's agent skills expect on a software-work stead";
   };
 
   config = lib.mkIf cfg.enable (
@@ -1202,7 +1203,17 @@ in
               "${fronts.git}/".insteadOf = "https://git.${work}/";
               "${fronts.src}/".insteadOf = "https://src.${work}/";
             };
-          };
+          }
+          // lib.optionalAttrs cfg.devTools.enable { ghq.root = "~/src"; };
+        };
+        programs.direnv.enable = cfg.devTools.enable;
+        programs.nix-ld = lib.mkIf cfg.devTools.enable {
+          enable = true;
+          libraries = [
+            pkgs.stdenv.cc.cc
+            pkgs.openssl
+            pkgs.glib
+          ];
         };
 
         environment.systemPackages =
@@ -1211,6 +1222,28 @@ in
             t3
             pkgs.harness-plugins-sync
             nixbotCli
+          ]
+          ++ lib.optionals cfg.devTools.enable [
+            pkgs.babashka
+            pkgs.gh
+            pkgs.ghq
+            pkgs.brepl
+            inputs.tmux-buddy.packages.${pkgs.stdenv.hostPlatform.system}.default
+            inputs.git-lines.packages.${pkgs.stdenv.hostPlatform.system}.default
+            pkgs.ast-grep
+            pkgs.difftastic
+            pkgs.sqlite
+            pkgs.shellcheck
+            pkgs.zip
+            pkgs.unzip
+            pkgs.pandoc
+            pkgs.python3
+            pkgs.firefox
+            pkgs.geckodriver
+            pkgs.chromium
+            pkgs.chromedriver
+            pkgs.spel
+            pkgs.hindsight-cli
           ]
           ++ cfg.extraPackages;
         nix = {
