@@ -21,6 +21,12 @@
         "installPhase"
         "fixupPhase"
       ];
+      postPatch = (old.postPatch or "") + ''
+        substituteInPlace "$cargoDepsCopy/tss-esapi-7.7.0/src/constants/property_tag.rs" \
+          --replace-fail 'MaxCapBuffer = TPM2_PT_MAX_CAP_BUFFER,' 'MaxCapBuffer = TPM2_PT_MAX_CAP_BUFFER,
+            FirmwareSvn = TPM2_PT_FIXED + 47,
+            FirmwareMaxSvn = TPM2_PT_FIXED + 48,'
+      '';
       nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [ pkgs.swtpm ];
     });
     pin.policy = {
