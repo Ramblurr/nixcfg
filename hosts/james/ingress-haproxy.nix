@@ -36,7 +36,6 @@ let
 
   frontendRules = lib.concatStringsSep "\n          " (
     (mkBackendRules "bk_dewey" routes.deweyServices)
-    ++ (mkBackendRules "bk_thingstead" routes.thingsteadServices)
     ++ (mkBackendRules "bk_james_local" routes.localServices)
   );
 in
@@ -46,11 +45,11 @@ in
       {
         assertion = lib.all (
           domain:
-          !lib.any (remote: domain == remote || (lib.hasPrefix "." remote && lib.hasSuffix remote domain)) (
-            routes.deweyServices ++ routes.thingsteadServices
-          )
+          !lib.any (
+            remote: domain == remote || (lib.hasPrefix "." remote && lib.hasSuffix remote domain)
+          ) routes.deweyServices
         ) staticDomains;
-        message = "Static sites on James must not shadow a Dewey or Thingstead ingress route";
+        message = "Static sites on James must not shadow a Dewey ingress route";
       }
     ];
     networking.firewall.allowedTCPPorts = [
@@ -102,10 +101,6 @@ in
         backend bk_dewey
           mode tcp
           server dewey ${routes.haproxyBackends.dewey.host}:${toString routes.haproxyBackends.dewey.port} resolvers tailscale init-addr libc,none
-
-        backend bk_thingstead
-          mode tcp
-          server thingstead ${routes.haproxyBackends.thingstead.host}:${toString routes.haproxyBackends.thingstead.port} resolvers tailscale init-addr libc,none
 
         backend bk_james_guides
           mode tcp

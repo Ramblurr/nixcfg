@@ -6,7 +6,6 @@ let
     et
     family
     home
-    moot
     ov
     partner
     tailnet
@@ -55,11 +54,6 @@ in
     quine = "quine.${tailnet}:8446";
   };
 
-  thingsteadServices = [
-    moot
-    ".${moot}"
-  ];
-
   localServices = builtins.concatMap (domain: [
     domain
     ".${domain}"
@@ -68,10 +62,6 @@ in
   haproxyBackends = {
     dewey = {
       host = "dewey.prim.${home}";
-      port = 443;
-    };
-    thingstead = {
-      host = "thingstead.mgmt.${home}";
       port = 443;
     };
     local = {

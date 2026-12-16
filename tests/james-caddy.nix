@@ -108,7 +108,16 @@ let
   docsBackendIndex = docsLineIndex (line: lib.hasInfix "docs-site.sock" line);
   docsEndIndex = docsLineIndex (line: lib.trim line == "respond 421");
   failedAssertions = map (entry: entry.message) (lib.filter (entry: !entry.assertion) cfg.assertions);
+  haproxyConfig = cfg.services.haproxy.config;
 in
+assert lib.assertMsg (
+  !lib.hasInfix "thingstead" haproxyConfig && !lib.hasInfix domains.moot haproxyConfig
+) "James HAProxy must not route the retired Thingstead web names";
+assert lib.assertMsg (
+  !lib.hasInfix domains.moot caddy.extraConfig
+) "James Caddy must not serve the retired Thingstead web names";
+assert lib.assertMsg (lib.hasInfix "backend bk_dewey" haproxyConfig)
+  "James HAProxy keeps the Dewey backend";
 assert lib.assertMsg (
   failedAssertions == [ ]
 ) "failed NixOS assertions: ${lib.concatStringsSep "; " failedAssertions}";
