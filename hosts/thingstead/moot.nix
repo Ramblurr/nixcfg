@@ -2,6 +2,7 @@
 let
   ward = lib.head config.site.net.svc.hosts4.ward;
   mootforge = lib.head config.site.net.data.hosts4.mootforge;
+  mgmt = config.site.net.mgmt.hosts4;
   steads = import ../../config/moot-wrights.nix;
   members = import ../../config/moot-members.nix;
   membersOf = vm: members.${vm} or [ ];
@@ -45,6 +46,15 @@ in
             hostAddress = "172.31.255.${toString (4 * i + 1)}";
             nodeAddress = "172.31.255.${toString (4 * i + 2)}";
           };
+          endpoint =
+            if vm == "workstead" then
+              {
+                address = lib.head mgmt.thingstead;
+                port = 41652;
+                allowFrom = mgmt.mootforge;
+              }
+            else
+              null;
           authKeyFile = authKeySocket;
           dnsResolver = "1.1.1.1";
           members = lib.listToAttrs (

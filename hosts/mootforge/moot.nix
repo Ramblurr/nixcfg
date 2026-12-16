@@ -26,6 +26,10 @@ in
         port = 41642;
       }
       {
+        address = lib.head config.site.net.mgmt.hosts4.thingstead;
+        port = 41652;
+      }
+      {
         address = lib.head config.site.net.data.hosts4.mali;
         port = (import ../../config/moot-nix-cache.nix).nodePort;
       }
