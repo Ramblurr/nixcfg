@@ -16,7 +16,7 @@ let
     quine = {
       address = builtins.head data.quine;
       hostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFICZ13T85//UvjEjf+I72FqaXyGJNt9LD4mjYSq3LTl";
-      speedFactor = 2;
+      speedFactor = 1;
       maxJobs = 4;
       supportedFeatures = [
         "nixos-test"
@@ -28,8 +28,8 @@ let
     peirce = {
       address = builtins.head prim.peirce;
       hostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILa8ve0f0zLpO1AI7opNBEirdQucHM0HsXGpR+f1pA48";
-      speedFactor = 1.5;
-      maxJobs = 2;
+      speedFactor = 1;
+      maxJobs = 4;
       supportedFeatures = [
         "nixos-test"
         "benchmark"
