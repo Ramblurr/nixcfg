@@ -442,7 +442,7 @@ def menu_entries():
     groups = {}
     for path in sorted((ESP / "loader/entries").glob("*.conf")):
         if path.name != "thinkpad1-tpm-rollback.conf" and not re.fullmatch(
-            r"nixos-(?:thinkpad1-tpm-[0-9a-f]{64}-)?generation-[0-9]+\.conf",
+            r"nixos-(?:[0-9a-f]{64}|(?:thinkpad1-tpm-[0-9a-f]{64}-)?generation-[0-9]+)\.conf",
             path.name,
         ):
             continue
