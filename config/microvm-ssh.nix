@@ -39,10 +39,6 @@
         cid = 4248;
         hostKeyFile = ./ssh/homestead-host.pub;
       };
-      outstead = {
-        cid = 4249;
-        hostKeyFile = ./ssh/outstead-host.pub;
-      };
     };
   };
   mootforge = {
@@ -51,10 +47,6 @@
       anvil = {
         cid = 4250;
         hostKeyFile = ./ssh/anvil-host.pub;
-      };
-      cinder = {
-        cid = 4251;
-        hostKeyFile = ./ssh/cinder-host.pub;
       };
     };
   };

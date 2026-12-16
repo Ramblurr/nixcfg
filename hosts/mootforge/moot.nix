@@ -8,10 +8,6 @@ let
       index = 0;
       allowTags = [ "tag:moot-workstead" ];
     };
-    cinder = {
-      index = 1;
-      allowTags = [ "tag:moot-outstead" ];
-    };
   };
 in
 {

@@ -129,7 +129,7 @@ func TestSSHStdioServesOnlyListedTags(t *testing.T) {
 	go serveSSHStdio(ln, daemon, []string{"tag:moot-workstead"}, func(error) {})
 
 	workstead, _ := startNode(t, ctx, controlURL, "workstead", "tag:moot-workstead")
-	outstead, _ := startNode(t, ctx, controlURL, "outstead", "tag:moot-outstead")
+	intruder, _ := startNode(t, ctx, controlURL, "intruder", "tag:moot-intruder")
 
 	out, err := runOverSSH(ctx, workstead, st.TailscaleIPs[0], key, "build")
 	if err != nil {
@@ -139,13 +139,13 @@ func TestSSHStdioServesOnlyListedTags(t *testing.T) {
 		t.Errorf("workstead got %q, want %q", out, "daemon:build")
 	}
 
-	out, err = runOverSSH(ctx, outstead, st.TailscaleIPs[0], key, "build")
+	out, err = runOverSSH(ctx, intruder, st.TailscaleIPs[0], key, "build")
 	var exit *ssh.ExitError
 	if !errors.As(err, &exit) || exit.ExitStatus() == 0 {
-		t.Errorf("outstead: err = %v, want a nonzero exit", err)
+		t.Errorf("intruder: err = %v, want a nonzero exit", err)
 	}
 	if out != "" {
-		t.Errorf("outstead got %q, want nothing", out)
+		t.Errorf("intruder got %q, want nothing", out)
 	}
 	if n := conns.Load(); n != 1 {
 		t.Errorf("daemon saw %d connections, want 1", n)

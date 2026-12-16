@@ -59,17 +59,16 @@ let
       tagOwners = lib.genAttrs [
         "tag:moot-egress"
         "tag:moot-workstead"
-        "tag:moot-outstead"
+        "tag:moot-intruder"
         "tag:moot-builder-anvil"
       ] (_: [ "test@" ]);
       autoApprovers.exitNode = [ "tag:moot-egress" ];
-      # Both agents reach anvil's SSH, so only anvil's node keeps outstead out.
       acls = [
         {
           action = "accept";
           src = [
             "tag:moot-workstead"
-            "tag:moot-outstead"
+            "tag:moot-intruder"
           ];
           dst = [ "tag:moot-builder-anvil:22" ];
         }
@@ -86,7 +85,7 @@ let
   tailnetNodes = {
     ward = 1054;
     workstead = 1055;
-    outstead = 1056;
+    intruder = 1056;
   };
 in
 assert lib.assertMsg (
@@ -375,7 +374,7 @@ pkgs.testers.runNixOSTest {
         for agent, tag, extra in [
             ("ward", "tag:moot-egress", "--advertise-exit-node"),
             ("workstead", "tag:moot-workstead", ""),
-            ("outstead", "tag:moot-outstead", ""),
+            ("intruder", "tag:moot-intruder", ""),
         ]:
             tailnet.wait_for_unit(f"tailscaled-{agent}.service")
             tailnet.succeed(ts(agent, f"up --login-server=https://headscale --authkey={authkey(tag)} --hostname={agent} {extra}"))
@@ -403,10 +402,10 @@ pkgs.testers.runNixOSTest {
         assert tailnet.succeed(f"cat {out}").strip() == "built"
         guest(f"test -e {out}")
 
-    with subtest("outstead is refused by anvil's node, though the policy lets it reach port 22"):
-        tailnet.fail(f"timeout 60 {nix} store info --store ssh-ng://{name}-as-outstead")
-        tailnet.fail(remote_build("outstead").replace("echo built", "echo outstead"))
-        host.succeed(f"journalctl -u {node} | grep 'SSH: refused' | grep -q tag:moot-outstead")
+    with subtest("intruder is refused by anvil's node, though the policy lets it reach port 22"):
+        tailnet.fail(f"timeout 60 {nix} store info --store ssh-ng://{name}-as-intruder")
+        tailnet.fail(remote_build("intruder").replace("echo built", "echo intruder"))
+        host.succeed(f"journalctl -u {node} | grep 'SSH: refused' | grep -q tag:moot-intruder")
 
     with subtest("the host forwards its node's traffic and nothing else"):
         assert tailnet.succeed("socat -T2 - TCP:192.168.1.2:80,bind=${client},connect-timeout=1 </dev/null || true").strip() == "", "the host routed a LAN client to another segment"

@@ -13,8 +13,8 @@
             :queue   {:paused nil :promoting? false}
             :runner  "idle"
             :fleet   [["addams" []] ["debord" ["ward"]] ["dewey" ["immich-home" "opencloud-home"]] ["james" []]
-                      ["ludwig" []] ["mali" []] ["mootforge" ["anvil" "cinder"]] ["octoprint" []] ["peirce" []]
-                      ["quine" []] ["thingstead" ["homestead" "outstead" "workstead"]] ["thinkpad1" []]
+                      ["ludwig" []] ["mali" []] ["mootforge" ["anvil"]] ["octoprint" []] ["peirce" []]
+                      ["quine" []] ["thingstead" ["homestead" "workstead"]] ["thinkpad1" []]
                       ["witt" []] ["wyoming-satellite-bedroom" []]]}
            (-> (select-keys s [:landing :waiting :deploys :needs-you])
                (assoc :queue (get-in s [:health :queue])

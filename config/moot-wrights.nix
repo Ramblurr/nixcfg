@@ -1,5 +1,4 @@
 [
   "workstead"
   "homestead"
-  "outstead"
 ]

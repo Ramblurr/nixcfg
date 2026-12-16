@@ -2219,9 +2219,6 @@
       "name" : "anvil",
       "host" : "mootforge"
     }, {
-      "name" : "cinder",
-      "host" : "mootforge"
-    }, {
       "name" : "homestead",
       "host" : "thingstead"
     }, {
@@ -2230,9 +2227,6 @@
     }, {
       "name" : "opencloud-home",
       "host" : "dewey"
-    }, {
-      "name" : "outstead",
-      "host" : "thingstead"
     }, {
       "name" : "ward",
       "host" : "debord"

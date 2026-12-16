@@ -69,7 +69,6 @@
         opencloud-home = "dewey";
         ward = "debord";
         anvil = "mootforge";
-        cinder = "mootforge";
       }
       // lib.genAttrs (import ../config/moot-wrights.nix) (_: "thingstead");
     in
