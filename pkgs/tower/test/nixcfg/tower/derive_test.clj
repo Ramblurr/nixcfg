@@ -47,7 +47,10 @@
              (derive/behind "x" [{:sha "x" :ancestor? true :revs ["c3"] :truncated? true}] subs))))
     (testing "the ledger reaches back past the commit"
       (is (= {:n 1 :more? false :off-main? false}
-             (derive/behind "c2" [{:sha "c2" :ancestor? true :revs ["c3"]}] subs))))))
+             (derive/behind "c2" [{:sha "c2" :ancestor? true :revs ["c3"]}] subs))))
+    (testing "the members of a batch share one landed pair, one landing on main"
+      (is (= {:n 1 :more? false :off-main? false}
+             (derive/behind "c2" [{:sha "c2" :ancestor? true :revs ["c3"]}] (conj subs (landed "c3") (landed "c3"))))))))
 
 (defn- run [id action outcome & {:as more}]
   (merge {:id id :action action :outcome outcome :finishedAt (str "2026-12-03T1" id ":00:00Z")
@@ -113,12 +116,37 @@
     (is (= {:stages [["start" "ok"] ["rebase" "ok"] ["pin" "ok"] ["lint" "ok"] ["nixbot" "running"]
                      ["promote" "pending"]]
             :view   {:id "s1" :by "claude" :agent nil :state "landing" :since "2026-12-03T16:30:00Z"
-                     :attempt 1 :started "2026-12-03T16:30:00Z"
+                     :attempt 1 :branch "queue/s1-1" :started "2026-12-03T16:30:00Z"
                      :build {:n 538 :url "https://ci.example.com/repos/github/o/fleet/builds/538"}
                      :links [{:label "nixbot build #538" :url "https://ci.example.com/repos/github/o/fleet/builds/538"}
                              {:label "queue/s1-1" :url "https://github.com/o/nixcfg/tree/queue/s1-1"}]}}
            {:stages (mapv (juxt :stage :status) (:stages l))
-            :view   (dissoc l :stages)}))))
+            :view   (dissoc l :stages :members)}))
+    (is (= ["s1"] (mapv :id (:members l))))))
+
+(deftest a-batch-lands-as-its-leader-with-every-member
+  (let [sub   (fn [id at side]
+                (assoc
+                 {:id id :by (str "agent-" id) :state "landing" :runId "run-1" :attempts 1 :submittedAt at
+                  :candidateBranch "queue/s1-1"
+                  :history [{:at at :to "queued"} {:at "2026-12-03T16:30:00Z" :to "landing"}]
+                  :checks nil :public nil :private nil}
+                 side {:branch id :count 1}))
+        raw   (-> calm
+                  (update-in [:ledger :submissions] into [(sub "s3" "2026-12-03T16:29:30Z" :public)
+                                                          (sub "s1" "2026-12-03T16:29:00Z" :private)
+                                                          (sub "s2" "2026-12-03T16:29:10Z" :public)])
+                  (assoc :land-run (land-run "nixbot") :links links
+                         :builds [{:number 538 :status "building" :branch "queue/s1-1"}]))
+        l     (derive/landing raw)
+        build {:label "nixbot build #538" :url "https://ci.example.com/repos/github/o/fleet/builds/538"}
+        queue {:label "queue/s1-1" :url "https://github.com/o/nixcfg/tree/queue/s1-1"}]
+    (testing "the oldest member leads, and the branch is the one the ledger records"
+      (is (= ["s1" "queue/s1-1"] [(:id l) (:branch l)])))
+    (testing "every member is listed in submit order, each with the batch's one build"
+      (is (= [["s1" 538] ["s2" 538] ["s3" 538]] (mapv (juxt :id (comp :n :build)) (:members l)))))
+    (testing "a member in public puts the batch's queue branch in the public repository"
+      (is (= [build queue] (:links l))))))
 
 (deftest a-submission-links-its-build-and-its-queue-branch-only-while-the-branch-exists
   (let [sub    {:id "s1" :state "landing" :runId "run-1" :attempts 2 :public nil :private {:branch "f" :count 1}}

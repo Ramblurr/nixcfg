@@ -93,9 +93,22 @@
                   (times steps))))))
 
 (defn queue-branch
-  "Returns the queue branch the land queue pushed for submission `s`'s latest attempt, or nil."
+  "Returns the queue branch the land queue pushed for submission `s`'s latest attempt, or nil. Every
+  member of a batch shares its leader's branch; a landing from before batches has none recorded, and its
+  own id and attempt name it."
   [s]
-  (when (:attempts s) (str "queue/" (:id s) "-" (:attempts s))))
+  (or (:candidateBranch s)
+      (when (:attempts s) (str "queue/" (:id s) "-" (:attempts s)))))
+
+(defn- batch
+  "Returns the submissions landing on one candidate with landing `s`, in submit order, the leader first."
+  [raw s]
+  (if-let [branch (:candidateBranch s)]
+    (->> (get-in raw [:ledger :submissions])
+         (filter #(and (= "landing" (:state %)) (= branch (:candidateBranch %))))
+         (sort-by :submittedAt)
+         vec)
+    [s]))
 
 (defn submission-build
   "Returns the nixbot build of submission `s` as `{:n :url}`: its recorded checks, else the newest build
@@ -115,7 +128,8 @@
                      (:steps run))
                (not-any? #(and (str/starts-with? (str (:name %)) "delete-candidate") (= "succeeded" (:status %)))
                          (:steps run)))
-      (some-> (get-in raw [:links (if (:public s) :public :private)]) (str (queue-branch s))))))
+      (some-> (get-in raw [:links (if (some :public (batch raw s)) :public :private)])
+              (str (queue-branch s))))))
 
 (defn submission-links
   "Returns the links of submission `s`: its nixbot build, then its queue branch on GitHub."
@@ -144,15 +158,21 @@
    :links  (submission-links raw s)})
 
 (defn landing
-  "Returns the submission now landing, with its pipeline, or nil."
+  "Returns the batch now landing as its leader, with its pipeline and every member, or nil."
   [raw]
-  (let [subs (get-in raw [:ledger :submissions])]
-    (when-let [s (some #(when (= "landing" (:state %)) %) subs)]
-      (let [run (when (= (:runId s) (get-in raw [:land-run :id])) (:land-run raw))]
-        (assoc (submission-view raw s)
-               :attempt (:attempts s)
-               :started (:at (last (filter #(= "landing" (:to %)) (:history s))))
-               :stages  (pipeline run))))))
+  (when-let [s (->> (get-in raw [:ledger :submissions])
+                    (filter #(= "landing" (:state %)))
+                    (sort-by :submittedAt)
+                    first)]
+    (let [members (batch raw s)
+          s       (first members)
+          run     (when (= (:runId s) (get-in raw [:land-run :id])) (:land-run raw))]
+      (assoc (submission-view raw s)
+             :attempt (:attempts s)
+             :branch  (queue-branch s)
+             :members (mapv #(submission-view raw %) members)
+             :started (:at (last (filter #(= "landing" (:to %)) (:history s))))
+             :stages  (pipeline run)))))
 
 (defn waiting
   "Returns the queued and parked submissions in the order they were submitted."
@@ -242,7 +262,8 @@
   [sha behind submissions]
   (when-let [{:keys [ancestor? revs truncated? error]} (some #(when (= sha (:sha %)) %) behind)]
     (let [revs    (set revs)
-          landed  (keep #(get-in % [:landed :private]) (filter #(= "landed" (:state %)) submissions))
+          ;; The members of a batch share one landed pair: one landing on main.
+          landed  (distinct (keep #(get-in % [:landed :private]) (filter #(= "landed" (:state %)) submissions)))
           counted (filter revs landed)]
       (if error
         {:n nil :more? false :off-main? nil :error error}

@@ -111,8 +111,8 @@
 (defn- side [s] (some-> s (select-keys [:branch]) (assoc :count (get-in s [:commits :count]))))
 
 (defn- submission [s]
-  (-> (select-keys s [:id :by :kind :state :submittedAt :finishedAt :runId :attempts :history :checks
-                      :landed :reason])
+  (-> (select-keys s [:id :by :kind :state :submittedAt :finishedAt :runId :attempts :candidateBranch
+                      :history :checks :landed :reason])
       (update :history #(mapv (fn [h] (select-keys h [:at :from :to :note])) %))
       (update :checks #(some-> % (select-keys [:kind :build :url]) (update :url public-url)))
       (assoc :public (side (:public s)) :private (side (:private s)))))

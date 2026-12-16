@@ -572,27 +572,40 @@
 
 (defn- landing-view [ctx ui item selected? w]
   (let [l (:data item)]
-    [:vstack {:id      [:now (:id item)]
-              :main-axis-size :min
-              :pointer :pointer
-              :on      {:click [:tower/select :now (:id item)]}}
-     [:text {:wrap :none}
-      "  "
-      (marker ctx ui :now selected?)
-      " "
-      (span ctx :warn (spin ctx))
-      " "
-      (linked ctx (:url (first (:links l)))
-              (trunc (:id l) 34)
-              (cond-> {:fg (fg ctx :fg)} selected? (assoc :bold true)))
-      "  "
-      (span ctx :dim "by ")
-      (agent-span ctx (:by l) (:agent l))
-      (span ctx :dim (str " · elapsed " (or (dur (human/instant (:started l)) (:now ctx)) "?")
-                          (when (and (:attempt l) (> (:attempt l) 1))
-                            (str " · attempt " (:attempt l)))))]
-     (into [:text {:wrap :none} "      "]
-           (interpose-sep ctx " › " (map #(stage-span ctx w % l) (:stages l))))]))
+    (into
+     [:vstack {:id      [:now (:id item)]
+               :main-axis-size :min
+               :pointer :pointer
+               :on      {:click [:tower/select :now (:id item)]}}
+      [:text {:wrap :none}
+       "  "
+       (marker ctx ui :now selected?)
+       " "
+       (span ctx :warn (spin ctx))
+       " "
+       (linked ctx (:url (first (:links l)))
+               (trunc (:id l) 34)
+               (cond-> {:fg (fg ctx :fg)} selected? (assoc :bold true)))
+       "  "
+       (span ctx :dim "by ")
+       (agent-span ctx (:by l) (:agent l))
+       (span ctx :dim (str " · elapsed " (or (dur (human/instant (:started l)) (:now ctx)) "?")
+                           (when (and (:attempt l) (> (:attempt l) 1))
+                             (str " · attempt " (:attempt l)))
+                           (when (next (:members l))
+                             (str " · batch of " (count (:members l))))))]]
+     (concat
+      ;; The other members of its batch, which land with it on one build.
+      (for [m (rest (:members l))]
+        [:text {:wrap :none}
+         "      "
+         (span ctx :faint "+ ")
+         (linked ctx (:url (first (:links m))) (trunc (:id m) 34) {:fg (fg ctx :fg)})
+         "  "
+         (span ctx :dim "by ")
+         (agent-span ctx (:by m) (:agent m))])
+      [(into [:text {:wrap :none} "      "]
+             (interpose-sep ctx " › " (map #(stage-span ctx w % l) (:stages l))))]))))
 
 (defn- deploy-view [ctx ui item selected? w]
   (let [d      (:data item)
@@ -838,7 +851,10 @@
     (case (:kind item)
       "landing"
       (vec (concat [[:text {:wrap :none :style {:fg (fg ctx :dim)}}
-                     (str "landing since " (or (ago ctx (:started d)) "?"))]]
+                     (str "landing since " (or (ago ctx (:started d)) "?")
+                          (when (next (:members d))
+                            (str " · batch of " (count (:members d)) " on " (clean (:branch d)) ": "
+                                 (str/join ", " (map (comp clean :id) (:members d))))))]]
                    (links-views ctx (:links d))
                    (agent-link-views ctx (:agent d))))
 

@@ -156,6 +156,16 @@
            [(contains? urls "https://example.com/builds/999")
             (str/includes? text "nixbot #999")]))))
 
+(deftest a-batch-shows-every-member-on-one-pipeline
+  (let [l     (get-in landing [:state :landing])
+        state (assoc-in (:state landing) [:landing :members]
+                        [l {:id "batch-second" :by "casey" :links []} {:id "batch-third" :by "casey" :links []}])
+        text  (render-screen state (:events landing) base-ui (now-of landing 4) [120 40])]
+    (is (str/includes? text "batch of 3") text)
+    (is (str/includes? text "+ batch-second") text)
+    (is (str/includes? text "+ batch-third") text)
+    (is (not (str/includes? (render-screen landing base-ui (now-of landing 4) [120 40]) "batch of")))))
+
 (deftest a-rejected-landing-links-its-id-and-the-url-in-its-reason
   (let [item  {:id "x" :rule "rejected-mine" :subject "s1" :since nil :links [] :dismissable? true
                :why "rejected: build 549 failed https://ci.example.com/builds/549."}

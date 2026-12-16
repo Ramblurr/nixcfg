@@ -56,9 +56,12 @@ The scenarios are `calm`, `needs-you`, `fake-down-serve` and `nixbot-old`.
   a STALE bar that says how old the data is.
 - `nixbot ok 3m ago` is the land queue's last probe of nixbot. A probe older
   than 30 minutes shows as `nixbot ?` with what it last said.
+- In IN FLIGHT, a landing of several submissions on one candidate shows its
+  oldest submission with `batch of n`, each other member on a `+` line under
+  it, and one pipeline for all of them.
 - In FLEET, machines keep their alphabetical place with guests under their
   host. `↻` in violet is a pending reboot, `↓n` the landings behind main, and
-  `↓n+` a count that may be higher.
+  `↓n+` a count that may be higher. A batch counts as one landing.
 - The "since you last looked" line in EVENTS stays put while you read. When
   the terminal gains focus again, it moves to when you left.
 
