@@ -188,10 +188,9 @@
       };
     };
 
-    watchdog = lib.mkIf (!config.boot.isContainer) {
-      # when the system hangs reboot fast
-      runtimeTime = "15s";
-      rebootTime = "15s";
+    settings.Manager = lib.mkIf (!config.boot.isContainer) {
+      RuntimeWatchdogSec = "15s";
+      RebootWatchdogSec = "15s";
     };
   };
 }
