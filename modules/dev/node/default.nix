@@ -52,7 +52,7 @@ in
         minimumReleaseAge = 604800
       '';
       home.file = lib.mkMerge [
-        (lib.mkIf pkgs.stdenv.isDarwin {
+        (lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
           "Library/Preferences/pnpm/rc".text = ''
             minimum-release-age=10080 # minutes
           '';
