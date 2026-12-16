@@ -16,7 +16,6 @@ in
     services.prometheus.exporters.nut = {
       enable = true;
       openFirewall = true;
-      extraFlags = [ "--nut.vars_enable=''" ];
       nutUser = "admin";
       group = "nut";
       passwordPath = config.sops.secrets.upsAdminPassword.path;
