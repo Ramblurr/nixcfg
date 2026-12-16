@@ -39,7 +39,9 @@ pkgs.testers.runNixOSTest {
                 ;;
               entry)
                 entry=$(awk '$1 == "default" {print $2}' /boot/loader/loader.conf)
-                printf '%s\n' "$line" >> "/boot/loader/entries/$entry"
+                mkdir /run/tpm-entry-backup
+                cp "/boot/loader/entries/$entry" /run/tpm-entry-backup/
+                printf '\n%s\n' "$line" >> "/boot/loader/entries/$entry"
                 ;;
               loader)
                 printf '%s\n' "$line" >> /boot/loader/loader.conf
@@ -199,6 +201,8 @@ pkgs.testers.runNixOSTest {
               status, output = machine.execute(f"{candidate}/thinkpad1-tpm-deploy boot {candidate} 2>&1")
               return status, output, before, snapshot()
           finally:
+              if kind == "entry":
+                  machine.succeed("mv /run/tpm-entry-backup/*.conf /boot/loader/entries/ && rmdir /run/tpm-entry-backup")
               machine.succeed("rm /run/tpm-deploy-fault")
               machine.succeed("sed -i 's/^timeout 7$/timeout 0/' /boot/loader/loader.conf")
 
