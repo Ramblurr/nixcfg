@@ -44,6 +44,10 @@ in
     hardware.rpi.camera-rpi-v2.enable = true;
   };
   home.wifi.iot.enable = true;
+  systemd.services.wpa_supplicant-wlan0.serviceConfig.ExecStartPre = [
+    "-${pkgs.iproute2}/bin/ip link set wlan0 up"
+    "-${pkgs.iw}/bin/iw phy phy0 set rts 64"
+  ];
   services.tailscale.enable = true;
   networking = {
     useDHCP = true;
