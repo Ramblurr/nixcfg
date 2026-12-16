@@ -186,6 +186,9 @@
 (deftest builds-without-ssh
   (let [{:keys [w]} (world-with)]
     (is (= 0 (:exit (world/deploy w ["build" "t-peirce"]))))
+    (is (some #(and (str/starts-with? % "nix build ")
+                    (str/ends-with? % (str "?rev=" (world/git-rev w "main") "#nixosConfigurations.t-peirce.config.system.build.toplevel^out")))
+              (world/log-lines w)))
     (is (empty? (world/ssh-argv w)))))
 
 (deftest refuses-a-checkout-without-targets
@@ -369,6 +372,17 @@
                                 :install {:out "/x/install" :drv "/x/install.drv"}}}])
     {:w w :state state :runner-a (str (fs/path w "runner-a")) :runner-b (str (fs/path w "runner-b"))
      :sys-a sys-a :sys-b sys-b}))
+
+(deftest builds-with-the-selected-flakes-cache-settings
+  (let [{:keys [w]} (guest-world)
+        prefix (str "git+file://" (fs/path w "repo") "?rev=" (world/git-rev w "main~1") "#nixosConfigurations.")]
+    (spit (str (fs/path w "build-fails")) "")
+    (world/deploy w (into ["boot" "t-dewey" "g" "--rev" "main~1"] direct) :env as-agent)
+    (is (= [(str "nix build --no-link --print-out-paths "
+                 prefix "t-dewey.config.system.build.toplevel^out "
+                 prefix "g.config.microvm.deploy.sshSwitch^out "
+                 prefix "g.config.microvm.deploy.installOnHost^out")]
+           (filter #(str/starts-with? % "nix build ") (world/log-lines w))))))
 
 (deftest rolls-a-guest-back-once
   (let [{:keys [w state runner-a runner-b sys-a]} (guest-world)

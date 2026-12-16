@@ -214,14 +214,24 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                          (str "evaluating " attr " failed: " (last (str/split-lines (str/trim err)))))))
     out))
 
+(defn- flake-url [rev]
+  (str "git+file://" (git "rev-parse" "--show-toplevel") "?rev=" (:sha rev)))
+
 (defn- targets
-  "Evaluates each named target once at commit `rev`. Refuses an unknown name, or skips it if `skip-unknown?`."
+  "Reads each named target at commit `rev`. Refuses an unknown name, or skips it if `skip-unknown?`."
   [rev names & [skip-unknown?]]
-  (let [flake (str "git+file://" (git "rev-parse" "--show-toplevel") "?rev=" (:sha rev))
+  (let [flake (flake-url rev)
         known (set (json/parse-string (nix-eval flake "deployTargets" "--json" "--apply" "builtins.attrNames")))]
     (when-let [unknown (and (not skip-unknown?) (seq (remove known names)))]
       (stop! 1 "error" (str "unknown target " (str/join ", " unknown) "; known: " (str/join " " (sort known)))))
     (pmap #(json/parse-string (nix-eval flake (str "deployTargets." %) "--raw") true) (filter known names))))
+
+(defn- installables [flake target steps]
+  (let [attrs {[:system]        "system.build.toplevel"
+               [:guest :switch]  "microvm.deploy.sshSwitch"
+               [:guest :install] "microvm.deploy.installOnHost"}]
+    (map #(str flake "#nixosConfigurations." (:name target) ".config." (attrs %) "^out")
+         (if steps (engine/artifact-paths steps) [[:system]]))))
 
 (defn- build! [paths opts]
   (when (seq paths)
@@ -231,7 +241,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                         (when (:show-trace opts) ["--show-trace"]))
           {:keys [exit]} (apply p/shell {:out :string :err :inherit :continue true}
                                 "nix" "build" "--no-link" "--print-out-paths"
-                                (concat flags (map #(str % "^out") paths)))]
+                                (concat flags paths))]
       (when-not (zero? exit) (stop! 1 "error" "build failed"))
       (say "build" (format "%.1f s" (/ (- (System/currentTimeMillis) start) 1000.0))))))
 
@@ -487,17 +497,18 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
         steps    (when (changes action) (mapv #(when-not (back? %) (engine/plan % action)) ts))
         _        (when swamp? (refuse-busy! repo ts again wait?))
         approval (when by (mapv approve! ts))
-        drvs     (distinct (mapcat (fn [t s] (map :drv (cond (back? t) [] s (engine/artifacts t s) :else [(:system t)])))
-                                   ts (or steps (repeat nil))))]
+        flake    (flake-url rev)
+        builds   (mapcat (fn [t s] (when-not (back? t) (installables flake t s)))
+                         ts (or steps (repeat nil)))]
     (if (= "build" action)
-      (do (build! drvs opts) 0)
+      (do (build! builds opts) 0)
       (with-connections (not swamp?)
         #(do
            (reach! ts action by)
            (when (and (changes action) direct)
              (say "DIRECT" "no Swamp lock, no Swamp record")
              (say "DIRECT" "the activation unit on each machine still guards it"))
-           (build! drvs opts)
+           (build! builds opts)
            (cond
              swamp?
              (reduce (fn [_ [t ok]]

@@ -62,14 +62,19 @@
         (get-in plans [activation action]))
       (fail "failed-before-activation" (str name " cannot " action ": " (or (refusals (str activation "/" action)) (refusals action))))))
 
+(defn artifact-paths
+  "Returns the paths in a deploy target that its activation steps need."
+  [steps]
+  (distinct (keep {:profile [:system] :switch-to-configuration [:system] :program [:system]
+                   :hot-switch [:guest :switch] :install [:guest :install]}
+                  steps)))
+
 (defn artifacts
   "Returns the `{:out :drv}` paths the activation `steps` of `target` need built. A host rollback
   needs none: its system is one the machine ran."
   [target steps]
-  (let [paths {:profile [:system] :switch-to-configuration [:system] :program [:system]
-               :hot-switch [:guest :switch] :install [:guest :install]}]
-    (when-not (:rollback target)
-      (distinct (keep #(some->> (paths %) (get-in target)) steps)))))
+  (when-not (:rollback target)
+    (keep #(get-in target %) (artifact-paths steps))))
 
 (defn- state-dir [{:keys [guest name]}] (str (:stateDir guest) "/" name))
 
