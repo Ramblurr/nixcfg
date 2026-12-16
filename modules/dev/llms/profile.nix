@@ -270,9 +270,6 @@ in
       home.file = lib.optionalAttrs antigravityInstructionsEnabled {
         ".gemini/config/AGENTS.md".source = antigravityAgents;
       };
-      # Stops the modern-web-guidance CLI sending search queries to Google. The
-      # t3code copy changes its unit, so the deploy that adds the skill also
-      # restarts T3, and the agents it starts never run without the opt-out.
       systemd.user.sessionVariables.DISABLE_TELEMETRY = "1";
       systemd.user.services.t3code = lib.mkIf cfg.t3.enable {
         Service.Environment = [ "DISABLE_TELEMETRY=1" ];
