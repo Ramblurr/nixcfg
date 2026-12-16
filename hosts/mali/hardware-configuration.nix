@@ -93,8 +93,6 @@
       };
 
       systemd = {
-        enable = true;
-
         mounts = [
           {
             what = "/dev/mapper/cryptkey";

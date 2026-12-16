@@ -6,15 +6,15 @@
 }:
 let
   site = import ./site.nix;
+  httpPort = 80;
   inherit (config.services.adguardhome.settings) dns;
 in
 {
   services.adguardhome = {
     enable = true;
     mutableSettings = false;
-    host = site.lan.dns;
-    port = 80;
     settings = {
+      http.address = "${site.lan.dns}:${toString httpPort}";
       dns = {
         bind_hosts = [ site.lan.dns ];
         port = 53;
@@ -72,7 +72,7 @@ in
   networking.firewall.interfaces.${site.lan.interface} = {
     allowedTCPPorts = [
       dns.port
-      config.services.adguardhome.port
+      httpPort
     ];
     allowedUDPPorts = [ dns.port ];
   };

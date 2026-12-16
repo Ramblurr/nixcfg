@@ -33,7 +33,7 @@ let
       && !(v.fileSystems ? "/boot")
       && c.users.users.viki.password == null
       && c.users.users.viki.hashedPasswordFile != null;
-    stable = c.system.nixos.release == "26.05";
+    stable = c.system.nixos.release == "26.11";
     fingerprintDisabled =
       !c.services.fprintd.enable
       && lib.all (pam: !lib.hasInfix "pam_fprintd.so" pam.text) (
@@ -119,8 +119,7 @@ let
       && c.disko.devices.disk.main.content.partitions.encrypted.content.content.vg == "thinkpad1"
       && c.disko.devices.lvm_vg.thinkpad1.lvs.swap.size == "24G";
     hibernation =
-      c.boot.initrd.systemd.enable
-      && c.boot.initrd.systemd.tpm2.enable
+      c.boot.initrd.systemd.tpm2.enable
       && c.boot.resumeDevice == "/dev/thinkpad1/swap"
       && map (s: s.device) c.swapDevices == [ "/dev/thinkpad1/swap" ]
       && !c.disko.devices.lvm_vg.thinkpad1.lvs.swap.content.randomEncryption

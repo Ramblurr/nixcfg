@@ -68,7 +68,6 @@ in
         plymouth.enable = cfg.usePlymouth;
         initrd = {
           supportedFilesystems = [ "zfs" ];
-          # Scripted initrd was removed in NixOS 26.11; stable hosts opt in separately.
           systemd.services.rollback = lib.mkIf config.modules.impermanence.enable {
             description = "Rollback ZFS datasets to a pristine state";
             requiredBy = [ "sysroot.mount" ];

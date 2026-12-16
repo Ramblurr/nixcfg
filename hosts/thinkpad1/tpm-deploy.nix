@@ -38,8 +38,7 @@ in
     }
     {
       assertion =
-        config.boot.initrd.systemd.enable
-        && config.boot.initrd.systemd.tpm2.enable
+        config.boot.initrd.systemd.tpm2.enable
         && (config.boot.initrd.luks.devices ? cryptroot)
         && lib.elem "tpm2-device=auto" config.boot.initrd.luks.devices.cryptroot.crypttabExtraOpts;
       message = "thinkpad1 TPM deployment requires systemd initrd TPM support and automatic TPM unlock for cryptroot.";

@@ -8,7 +8,6 @@ let
   cfg = config.services.userborn;
   enabled = config.modules.users.enable;
   persistent = cfg.enable && config.modules.impermanence.enable;
-  # The stable channel still pairs Userborn 0.5 with a module without subid support.
   # Native support: https://github.com/nikstur/userborn/pull/48
   nativeSubids = cfg.enable && lib.versionAtLeast cfg.package.version "1.0.0";
   rangeFor = name: uid: {

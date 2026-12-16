@@ -1,5 +1,4 @@
-{ pkgs, ... }:
-{
+_: {
   nixpkgs.overlays = [
     (self: super: {
       octoprint = super.octoprint.override {
@@ -29,7 +28,7 @@
             };
             propagatedBuildInputs = [
               pysuper.octoprint
-              pkgs.python312Packages.future
+              pyself.future
             ];
             doCheck = false;
             pyproject = true;
@@ -239,11 +238,11 @@
             };
             propagatedBuildInputs = [
               pysuper.octoprint
-              pkgs.python313Packages.peewee
-              pkgs.python313Packages.qrcode
-              pkgs.python313Packages.pillow
+              pyself.peewee
+              pyself.qrcode
+              pyself.pillow
             ];
-            build-system = [ pkgs.python313Packages.setuptools ];
+            build-system = [ pyself.setuptools ];
             doCheck = false;
             pyproject = true;
           };
@@ -274,8 +273,8 @@
             };
             propagatedBuildInputs = [
               pysuper.octoprint
-              pkgs.python313Packages.pillow
-              pkgs.python313Packages.standard-imghdr
+              pyself.pillow
+              pyself.standard-imghdr
             ];
             doCheck = false;
             pyproject = true;
@@ -309,14 +308,13 @@
             };
             propagatedBuildInputs = [
               pysuper.octoprint
-              pkgs.python313Packages.pillow
-              pkgs.python313Packages.peewee
-              pkgs.python313Packages.sarge
-              pkgs.python313Packages.six
-              pkgs.python313Packages.psutil
-              pkgs.python313Packages.file-read-backwards
-              pkgs.python313Packages.setuptools
-              pkgs.python313Packages.awesome-slugify
+              pyself.pillow
+              pyself.peewee
+              pyself.sarge
+              pyself.six
+              pyself.psutil
+              pyself.file-read-backwards
+              pyself.setuptools
             ];
             doCheck = false;
             pyproject = true;

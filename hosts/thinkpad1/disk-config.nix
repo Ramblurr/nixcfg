@@ -94,7 +94,6 @@ in
     };
   };
 
-  boot.initrd.systemd.enable = true;
   boot.initrd.systemd.tpm2.enable = true;
   fileSystems."/home".neededForBoot = true;
   fileSystems."/nix".neededForBoot = true;

@@ -36,7 +36,6 @@ let
           device = config.virtualisation.rootDevice;
           fsType = "ext4";
         };
-        boot.initrd.systemd.enable = lib.mkIf (lib.versionOlder config.system.nixos.release "26.11") true;
         # Simulate rollback of all volatile account state, keeping /persist and
         # the store/bootloader so the selected generation survives a real reboot.
         boot.initrd.systemd.services.reset-volatile-account-state = {

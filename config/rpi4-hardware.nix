@@ -44,12 +44,12 @@
     avahi.enable = false;
     nfs.server.enable = false;
     samba.enable = false;
-    journald.extraConfig = ''
-      Storage = volatile
-      RuntimeMaxFileSize = 50M
-    '';
+    journald.settings.Journal = {
+      Storage = "volatile";
+      RuntimeMaxFileSize = "50M";
+    };
   };
-  boot.kernelPackages = lib.mkForce pkgs.linuxKernel.packages.linux_rpi4;
+  boot.kernelPackages = lib.mkForce pkgs.rpi.linuxPackages_rpi4;
   boot.kernelParams = [ "snd_bcm2835.enable_hdmi=1" ];
   boot.kernelModules = [ "hidp" ];
   environment.systemPackages = [
