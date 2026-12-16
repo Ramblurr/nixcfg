@@ -298,8 +298,6 @@ in
         UCP_HOME = "$XDG_STATE_HOME/ucp";
         SPEL_CONFIG = "$XDG_CONFIG_HOME/spel/config.json";
         SPEL_PROFILE = "$XDG_STATE_HOME/spel/profile";
-        PI_LENS_DISABLE_LSP_INSTALL = "1";
-        PI_LENS_DISABLE_TOOL_INSTALL = "1";
       };
       xdg.configFile."spel/config.json".text = builtins.toJSON {
         contentBoundaries = true;
@@ -331,7 +329,6 @@ in
               pkgs.brepl-balance
               pkgs.pi-openai-fast
               pkgs.pi-link
-              pkgs.pi-lens
               pkgs.pi-fff
             ]
             ++ lib.optional cfg.skills.enable "${cfg.pluginsSync.stateDir}/profiles/pi-cli"
@@ -343,7 +340,6 @@ in
               pkgs.pi-subq
               pkgs.brepl-balance
               pkgs.pi-openai-fast
-              pkgs.pi-lens
               pkgs.pi-fff
             ]
             ++ lib.optional cfg.skills.enable "${cfg.pluginsSync.stateDir}/profiles/pi"
