@@ -83,7 +83,7 @@
     nix.buildLimits = {
       enable = true;
       idleCpu = true;
-      memoryHigh = "20G";
+      memoryHigh = "8G";
     };
     vpn.tailscale.enable = true;
     microvm-host = {
@@ -95,6 +95,8 @@
     enable = true;
     substituter = "https://${(import ../../config/moot-nix-cache.nix).host}";
   };
+
+  systemd.services.nix-daemon.serviceConfig.MemoryMax = "10G";
 
   security.sudo.wheelNeedsPassword = false;
 
