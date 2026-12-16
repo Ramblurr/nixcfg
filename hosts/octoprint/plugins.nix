@@ -42,7 +42,7 @@ _: {
           };
 
           octoprint-prettygcode = pyself.buildPythonPackage rec {
-            pname = "PrettyGCode";
+            pname = "octoprint-prettygcode";
             version = "1.2.4";
             src = self.fetchFromGitHub {
               owner = "Kragrathea";
@@ -178,7 +178,7 @@ _: {
           };
 
           octoprint-preheat = pyself.buildPythonPackage rec {
-            pname = "octoprint-preheat";
+            pname = "preheat";
             version = "0.8.0";
             src = self.fetchFromGitHub {
               owner = "marian42";
@@ -192,7 +192,7 @@ _: {
           };
 
           octoprint-uicustomizer = pyself.buildPythonPackage rec {
-            pname = "OctoPrint-UICustomizer";
+            pname = "ui-customizer";
             version = "0.1.9.91";
             src = self.fetchFromGitHub {
               owner = "LazeMSS";
@@ -206,7 +206,7 @@ _: {
           };
 
           octoprint-powerfailure = pyself.buildPythonPackage rec {
-            pname = "OctoPrint-PowerFailure";
+            pname = "power-failure-recovery";
             version = "1.2.1";
             src = self.fetchFromGitHub {
               owner = "pablogventura";
@@ -270,7 +270,7 @@ _: {
           };
 
           octoprint-prusaslicerthumbnails = pyself.buildPythonPackage rec {
-            pname = "OctoPrint-PrusaSlicerThumbnails";
+            pname = "slicer-thumbnails";
             version = "1.0.7";
             src = self.fetchFromGitHub {
               owner = "jneilliii";
@@ -305,7 +305,7 @@ _: {
           #};
 
           octoprint-printjobhistory = pyself.buildPythonPackage rec {
-            pname = "OctoPrint-PrintJobHistory";
+            pname = "print-job-history";
             version = "1.17.2";
             src = self.fetchFromGitHub {
               owner = "dojohnso";
