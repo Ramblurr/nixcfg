@@ -3,6 +3,13 @@ _: {
     (self: super: {
       octoprint = super.octoprint.override {
         packageOverrides = pyself: pysuper: {
+          pytest-check = pysuper.pytest-check.overridePythonAttrs (old: {
+            postPatch = (old.postPatch or "") + ''
+              substituteInPlace tests/test_locals.py \
+                --replace-fail '"--showlocals", *verbosity' '"--showlocals", "--no-header", *verbosity'
+            '';
+          });
+
           camerasettings = pyself.buildPythonPackage rec {
             pname = "OctoPrint-CameraSettings";
             version = "0.4.3";
