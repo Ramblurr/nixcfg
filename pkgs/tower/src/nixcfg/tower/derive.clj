@@ -138,10 +138,11 @@
 
 (defn submission-build
   "Returns the nixbot build of submission `s` as `{:n :url}`: its recorded checks, else the newest build
-  nixbot lists for its queue branch, unless its batch went on without it. Nil before nixbot starts one."
+  nixbot lists for its queue branch, unless its batch went on without it. Nil before nixbot starts one.
+  A member sent back keeps its branch but not its run id, so its latest run is read from its history."
   [raw s]
   (when-let [n (or (when (= "nixbot" (get-in s [:checks :kind])) (get-in s [:checks :build]))
-                   (when-not (dropped-at raw s (:runId s))
+                   (when-not (dropped-at raw s (or (:runId s) (last (landing-run-ids s))))
                      (when-let [b (queue-branch s)] (some #(when (= b (:branch %)) (:number %)) (:builds raw)))))]
     {:n n :url (some-> (get-in raw [:links :nixbot]) (str n))}))
 

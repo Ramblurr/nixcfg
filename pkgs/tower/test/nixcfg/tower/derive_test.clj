@@ -158,23 +158,28 @@
       (is (= [build queue] (:links l))))))
 
 ;; s1, s2 and s3 began run-1 on queue/s1-1; stacking rejected s2 and sent s3 back, and s1 landed alone on
-;; it. s4 and s5 began run-2 on queue/s4-1 and went back together when its build failed.
+;; it. s4 and s5 began run-2 on queue/s4-1 and went back together when its build failed. A member sent back
+;; keeps its candidate branch but no run id, as the queue leaves it.
 (defn- batch-member [id run branch & moves]
-  {:id id :by "claude" :state (:to (last moves)) :attempts 1 :runId run :candidateBranch branch
+  {:id id :by "claude" :state (:to (last moves)) :attempts 1 :candidateBranch branch
+   :runId (when-not (= "queued" (:to (last moves))) run)
    :submittedAt "2026-12-03T16:00:00Z" :public {:branch id :count 1} :private nil :checks nil
    :history (into [{:at "2026-12-03T16:00:00Z" :to "queued" :note "submitted by claude"}
                    {:at "2026-12-03T16:00:10Z" :to "landing" :note (str "run " run)}]
                   moves)})
 
+(def ^:private run-1 "11111111-1111-4111-8111-111111111111")
+(def ^:private run-2 "22222222-2222-4222-8222-222222222222")
+
 (def ^:private dropped-batch
   {:links  links
    :builds [{:number 540 :branch "queue/s1-1"} {:number 541 :branch "queue/s4-1"}]
    :ledger {:submissions
-            [(batch-member "s1" "run-1" "queue/s1-1" {:at "2026-12-03T16:10:30Z" :to "landed" :note ""})
-             (batch-member "s2" "run-1" "queue/s1-1" {:at "2026-12-03T16:01:00Z" :to "rejected" :note ""})
-             (batch-member "s3" "run-1" "queue/s1-1" {:at "2026-12-03T16:01:00Z" :to "queued" :note "trying alone"})
-             (batch-member "s4" "run-2" "queue/s4-1" {:at "2026-12-03T16:20:00Z" :to "queued" :note "trying alone"})
-             (batch-member "s5" "run-2" "queue/s4-1" {:at "2026-12-03T16:20:00Z" :to "queued" :note "trying alone"})]}})
+            [(batch-member "s1" run-1 "queue/s1-1" {:at "2026-12-03T16:10:30Z" :to "landed" :note ""})
+             (batch-member "s2" run-1 "queue/s1-1" {:at "2026-12-03T16:01:00Z" :to "rejected" :note ""})
+             (batch-member "s3" run-1 "queue/s1-1" {:at "2026-12-03T16:01:00Z" :to "queued" :note "trying alone"})
+             (batch-member "s4" run-2 "queue/s4-1" {:at "2026-12-03T16:20:00Z" :to "queued" :note "trying alone"})
+             (batch-member "s5" run-2 "queue/s4-1" {:at "2026-12-03T16:20:00Z" :to "queued" :note "trying alone"})]}})
 
 (deftest a-member-that-left-its-batch-does-not-take-the-build-of-the-members-that-went-on
   (is (= {"s1" 540 "s2" nil "s3" nil "s4" 541 "s5" 541}
