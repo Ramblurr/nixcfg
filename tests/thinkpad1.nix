@@ -53,31 +53,26 @@ let
           "kde"
           "polkit-1"
         ]
-      && c.security.pam.services.login.rules.auth.pinpam.control == "sufficient"
-      && c.security.pam.services.login.rules.auth.pinpam.args == [ "use_first_pass" ]
-      &&
-        c.security.pam.services.login.rules.auth.pinpam.order
-        > c.security.pam.services.login.rules.auth.unix.order
-      &&
-        c.security.pam.services.login.rules.auth.pinpam.order
-        < c.security.pam.services.login.rules.auth.deny.order
+      && lib.all (
+        service:
+        let
+          auth = c.security.pam.services.${service}.rules.auth;
+        in
+        auth.pinpam.control == "sufficient"
+        && auth.pinpam.args == [ "use_first_pass" ]
+        && auth.pinpam-viki-only.order > auth.unix.order
+        && auth.pinpam-viki-only.order + 1 == auth.pinpam.order
+        && auth.pinpam.order < auth.deny.order
+        &&
+          auth.pinpam-viki-only.args == [
+            "user"
+            "!="
+            "viki"
+            "quiet"
+          ]
+      ) c.security.pinpam.auth.services
       && !(c.security.pam.services.sudo.rules.auth ? pinpam)
       && !(c.security.pam.services.sshd.rules.auth ? pinpam)
-      && c.security.pam.services.polkit-1.rules.auth.pinpam.control == "sufficient"
-      && c.security.pam.services.polkit-1.rules.auth.pinpam.args == [ "use_first_pass" ]
-      &&
-        c.security.pam.services.polkit-1.rules.auth.pinpam.order
-        > c.security.pam.services.polkit-1.rules.auth.unix.order
-      &&
-        c.security.pam.services.polkit-1.rules.auth.pinpam.order
-        < c.security.pam.services.polkit-1.rules.auth.deny.order
-      &&
-        c.security.pam.services.polkit-1.rules.auth.pinpam-viki-only.args == [
-          "user"
-          "!="
-          "viki"
-          "quiet"
-        ]
       && c.systemd.services."polkit-agent-helper@".serviceConfig.PrivateDevices == "no"
       &&
         builtins.elem "/dev/tpmrm0 rw"

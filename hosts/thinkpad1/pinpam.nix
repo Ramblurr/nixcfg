@@ -1,4 +1,5 @@
 {
+  config,
   inputs,
   lib,
   pkgs,
@@ -43,28 +44,31 @@
         "polkit-1"
       ];
       preferOrderBeforeUnix = false;
-      fallbackOrder = 13000;
       control = "sufficient";
     };
   };
 
-  security.pam.services = lib.genAttrs [ "login" "kde" "polkit-1" ] (service: {
-    rules.auth = {
-      # Password auth runs first. A PIN reuses the same field without another prompt.
-      pinpam.args = [ "use_first_pass" ];
-      # Polkit's deny rule precedes the login stacks' configured fallback order.
-      pinpam.order = lib.mkIf (service == "polkit-1") (lib.mkForce 12000);
-      pinpam-viki-only = {
-        order = if service == "polkit-1" then 11999 else 12999;
-        control = "[success=1 default=ignore]";
-        modulePath = "${pkgs.linux-pam}/lib/security/pam_succeed_if.so";
-        args = [
-          "user"
-          "!="
-          "viki"
-          "quiet"
-        ];
+  security.pam.services = lib.genAttrs [ "login" "kde" "polkit-1" ] (
+    service:
+    let
+      passwordOrder = config.security.pam.services.${service}.rules.auth.unix.order;
+    in
+    {
+      rules.auth = {
+        pinpam.args = [ "use_first_pass" ];
+        pinpam.order = lib.mkForce (passwordOrder + 2);
+        pinpam-viki-only = {
+          order = passwordOrder + 1;
+          control = "[success=1 default=ignore]";
+          modulePath = "${pkgs.linux-pam}/lib/security/pam_succeed_if.so";
+          args = [
+            "user"
+            "!="
+            "viki"
+            "quiet"
+          ];
+        };
       };
-    };
-  });
+    }
+  );
 }
