@@ -473,9 +473,16 @@
                                             entry))
                                         entries)))))))
 
+(def forge-features [:issues? :wiki? :contributed? :gists? :organization?])
+
+(defn new-entry [{:keys [entry owner? provider]}]
+  (if (or (:provider entry) owner? (= :any provider) (some entry forge-features))
+    entry
+    (-> entry (dissoc :exclude-forks?) (assoc :provider :any))))
+
 (defn add-repository! [dir entry]
   (with-file-lock dir "inventory.lock"
-    #(save-inventory! dir (update (load-inventory dir) :repos conj (:entry (repository entry))))))
+    #(save-inventory! dir (update (load-inventory dir) :repos conj (new-entry (repository entry))))))
 
 (defn delete-repository! [dir id]
   (with-file-lock dir "inventory.lock"
@@ -561,6 +568,10 @@
 
 (defn encode [s] (URLEncoder/encode s "UTF-8"))
 
+(defn supported-js [key]
+  (str (json/generate-string (mapv (comp name first) (filter #(get-in % [1 key]) providers)))
+       ".includes($provider)"))
+
 (defn page [{:keys [state-dir cgit-url busy_ base-path] :as context} message]
   (str "<!doctype html>"
        (hp/html
@@ -590,7 +601,14 @@
                         (json/generate-string host-providers)
                         ")[new URL($url).hostname.toLowerCase()] || 'any'} catch {return 'any'}})()")
                    :data-computed:owner
-                   "$provider !== 'any' && (() => {try {return new URL($url).pathname.replace(/^\\/+|\\/+$/g,'').split('/').length === 1} catch {return false}})()"}
+                   "$provider !== 'any' && (() => {try {return new URL($url).pathname.replace(/^\\/+|\\/+$/g,'').split('/').length === 1} catch {return false}})()"
+                   :data-computed:stored
+                   (str "$providerOverride !== 'auto' || $owner || "
+                        (str/join " || "
+                                  (for [[key field] extra-options
+                                        :when (some #{key} forge-features)]
+                                    (str "(" (supported-js key) " && $" field ")")))
+                        " ? $provider : 'any'")}
             (csrf-field context)
             [:label {:for "url"} "Repository or user/organization URL"]
             [:input {:id "url" :name "url" :type "url" :required true
@@ -600,14 +618,13 @@
              [:option {:value "auto"} "Detect from URL"]
              (for [[key {:keys [label]}] (sort-by (comp :label val) providers)]
                [:option {:value (name key)} label])]
-            [:p.muted {:data-text "$url ? ($owner ? 'All repositories for this owner' : 'Single repository') + ' · ' + $provider : 'Enter a URL; known forges are detected automatically.'"}
+            [:p.muted {:data-text "$url ? ($owner ? 'All repositories for this owner' : 'Single repository') + ' · ' + $stored : 'Enter a URL; known forges are detected automatically.'"}
              "Enter a URL; known forges are detected automatically."]
             [:div.options
              (for [[key field label] extra-options
-                   :let [supported (mapv (comp name first) (filter #(get-in % [1 key]) providers))
-                         available (str (json/generate-string supported) ".includes($provider)")]]
+                   :let [available (supported-js key)]]
                [:label {:data-show available}
-                [:input {:name field :type "checkbox"
+                [:input {:name field :type "checkbox" :data-bind field
                          :checked (= key :exclude-forks?)
                          :data-attr:disabled (str "!(" available ")")}]
                 (str " " label)])]
@@ -693,7 +710,7 @@
                                                   {:url url} options)
                                  parsed (repository entry)]
                              (require! (= url (get-in parsed [:entry :url])) "Use canonical URLs (see GET /api/repos).")
-                             (:entry parsed)))
+                             (if (contains? current url) (:entry parsed) (new-entry parsed))))
                          (sort-by key merged))]
        (save-inventory! dir {:repos entries}))))
 
@@ -911,7 +928,7 @@
 (test/deftest update-existing-extras
   (fs/with-temp-dir [dir]
     (let [entry {:url "https://github.com/cooperspencer" :include ["gickup"] :wiki? true}
-          other {:url "https://codeberg.org/example/repo"}
+          other {:url "https://codeberg.org/example/repo" :provider :any}
           context {:state-dir dir :csrf "test-csrf" :hosts #{"127.0.0.1:8084"}
                    :cgit-url "http://127.0.0.1:8085/" :busy_ (atom false)}
           request {:request-method :post :uri "/update"
@@ -929,7 +946,7 @@
 (test/deftest delete-keeps-mirror-files
   (fs/with-temp-dir [dir]
     (let [entry {:url "https://github.com/cooperspencer"}
-          other {:url "https://github.com/tailscale/tailscale"}
+          other {:url "https://github.com/tailscale/tailscale" :provider :any}
           sentinel (fs/path dir "repos" "keep-me")
           context {:state-dir dir :csrf "test-csrf" :hosts #{"127.0.0.1:8084"}
                    :cgit-url "http://127.0.0.1:8085/" :busy_ (atom false)}
@@ -974,10 +991,10 @@
     (let [a "https://github.com/example/a"
           b "https://github.com/example/b"
           patch {a {"issues?" true} b {}}
-          expected {:repos [{:url a :issues? true} {:url b}]}]
+          expected {:repos [{:url a :issues? true} {:url b :provider :any}]}]
       (test/is (= expected (patch-repositories! dir patch)))
       (test/is (= expected (patch-repositories! dir patch)))
-      (test/is (= {:repos [{:url a :wiki? true} {:url b}]}
+      (test/is (= {:repos [{:url a :wiki? true} {:url b :provider :any}]}
                   (patch-repositories! dir {a {"issues?" nil "wiki?" true}})))
       (let [before (slurp (str (fs/path dir "repos.edn")))]
         (doseq [invalid [{a nil "http://invalid/repo" {}}
@@ -987,7 +1004,7 @@
           (test/is (thrown? Exception (patch-repositories! dir invalid)))
           (test/is (= before (slurp (str (fs/path dir "repos.edn")))))))
       (fs/create-dirs (fs/path dir "repos" "keep.git"))
-      (test/is (= {:repos [{:url b}]} (patch-repositories! dir {a nil})))
+      (test/is (= {:repos [{:url b :provider :any}]} (patch-repositories! dir {a nil})))
       (test/is (fs/exists? (fs/path dir "repos" "keep.git"))))))
 
 (test/deftest json-api
@@ -1002,7 +1019,7 @@
           url "https://github.com/example/a"]
       (test/is (= 200 (:status (request :patch "repos" {url {}} {}))))
       (let [response (request :get "repos" nil {})]
-        (test/is (= {:status 200 :body (json/generate-string {url {}})
+        (test/is (= {:status 200 :body (json/generate-string {url {"provider" "any"}})
                      :headers {"Content-Type" "application/json; charset=utf-8"
                                "Cache-Control" "no-store" "X-Content-Type-Options" "nosniff" "X-CSRF-Token" "test"}}
                     response)))
@@ -1012,7 +1029,7 @@
                               [{"content-type" "text/plain"} 415]
                               [{"host" "evil.example"} 400]]]
         (test/is (= status (:status (request :patch "repos" {url nil} extra))))
-        (test/is (= {:repos [{:url url}]} (load-inventory dir))))
+        (test/is (= {:repos [{:url url :provider :any}]} (load-inventory dir))))
       (test/is (= 400 (:status (request :post "sync" {} {"content-type" "application/json"}))))
       (reset! (:busy_ context) true)
       (test/is (= 409 (:status (request :post "sync" {"all" true} {"content-type" "application/json"}))))
@@ -1079,6 +1096,52 @@
       (test/is (= [] (:repos (load-inventory dir))))
       (test/is (= 400 (:status (handler context {:request-method :get :uri "/" :headers {"host" "evil.example"}}))))
       (test/is (= 200 (:status (handler context {:request-method :get :uri "/" :headers {"host" "127.0.0.1:8084"}})))))))
+
+(test/deftest new-individual-repositories-use-plain-git
+  (fs/with-temp-dir [dir]
+    (let [context {:state-dir dir :csrf "test-csrf" :hosts #{"127.0.0.1:8084"}
+                   :cgit-url "http://127.0.0.1:8085/" :busy_ (atom false)}
+          add (fn [& fields]
+                (:status (handler context
+                                  {:request-method :post :uri "/add"
+                                   :headers {"host" "127.0.0.1:8084" "origin" "http://127.0.0.1:8084"}
+                                   :body (java.io.StringReader.
+                                          (str/join "&" (cons "csrf=test-csrf" fields)))})))
+          url #(str "url=" (encode %))
+          existing "https://github.com/example/existing"]
+      (save-inventory! dir {:repos [{:url existing}]})
+      (test/is (= [303 303 303 303 303 303]
+                  [(add (url "https://GitHub.com/Example/Plain.git") "provider=auto" "excludeforks=on")
+                   (add (url "https://codeberg.org/example/plain") "provider=auto")
+                   (add (url "https://github.com/example/issues") "provider=auto" "issues=on" "excludeforks=on")
+                   (add (url "https://gitlab.com/example/wiki") "provider=auto" "wiki=on")
+                   (add (url "https://github.com/example/forced") "provider=github")
+                   (add (url "https://github.com/owner") "provider=auto" "excludeforks=on")]))
+      (patch-repositories! dir {existing {"issues?" true}
+                                "https://github.com/example/api-plain" {"exclude-forks?" true}
+                                "https://github.com/example/api-wiki" {"wiki?" true}
+                                "https://gitlab.com/example/api-forced" {"provider" "gitlab"}})
+      (let [repos (:repos (load-inventory dir))]
+        (test/is (= #{{:url existing :issues? true}
+                      {:url "https://github.com/example/plain" :provider :any}
+                      {:url "https://codeberg.org/example/plain" :provider :any}
+                      {:url "https://github.com/example/issues" :issues? true :exclude-forks? true}
+                      {:url "https://gitlab.com/example/wiki" :wiki? true :exclude-forks? false}
+                      {:url "https://github.com/example/forced" :provider :github :exclude-forks? false}
+                      {:url "https://github.com/owner" :exclude-forks? true}
+                      {:url "https://github.com/example/api-plain" :provider :any}
+                      {:url "https://github.com/example/api-wiki" :wiki? true}
+                      {:url "https://gitlab.com/example/api-forced" :provider :gitlab}}
+                    (set repos)))
+        (test/is (= {:any #{"https://github.com/example/plain" "https://codeberg.org/example/plain"
+                            "https://github.com/example/api-plain"}
+                     :github #{["example" ["existing"]] ["example" ["issues"]] ["example" ["forced"]]
+                               ["owner" nil] ["example" ["api-wiki"]]}
+                     :gitlab #{["example" ["wiki"]] ["example" ["api-forced"]]}}
+                    (-> (:source (gickup-config dir repos))
+                        (update :any #(set (map :url %)))
+                        (update :github #(set (map (juxt :user :include) %)))
+                        (update :gitlab #(set (map (juxt :user :include) %))))))))))
 
 (defn parse-options [args]
   (loop [options {:bind "127.0.0.1" :port 8084 :cgit-url "http://127.0.0.1:8085/"}

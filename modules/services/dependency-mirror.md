@@ -9,10 +9,18 @@ This service is separate from personal GitHub backups and Forgejo.
 
 ## Select and update repositories
 
-Enter an HTTPS repository URL or a forge user/organization URL. Known hosts are
-detected automatically; select the provider for a self-hosted forge. Save extras
-on existing rows before syncing. Exclude forks defaults to on; contributed
-repositories and gists default to off. Options appear only for supporting adapters.
+Enter an HTTPS repository URL to mirror it directly with Plain Git
+(`:provider :any`). Selecting a forge or requesting issues, a wiki, contributed
+repositories or gists uses the forge API instead. For a self-hosted forge,
+select the provider explicitly to use those features.
+
+User and organization URLs still use forge discovery. The new default does
+not change existing entries. To add forge features to a Plain Git entry later,
+set its provider through the API or remove and re-add it.
+
+Save extras on existing rows before syncing. Exclude forks defaults to on and
+does not select a forge; contributed repositories and gists default to off.
+Options appear only for supporting adapters.
 
 Use **Sync** for one entry or **Sync All** for the inventory. The daily timer runs
 at 04:30 in the host's timezone, with up to 15 minutes of jitter and catch-up after
@@ -28,9 +36,11 @@ the editor; there is no separate API credential. Do not expose this service publ
   Read the `X-CSRF-Token` response header and send it on every mutation.
 - `PATCH /api/repos`: `Content-Type: application/merge-patch+json`.
   JSON Merge Patch: `{ "https://github.com/example/project": {} }` inserts an
-  entry or leaves an existing one unchanged. Option fields merge; `null` removes
-  an option. Arrays such as `include` replace the whole array. A URL mapped to
-  `null` removes that inventory entry, retaining mirrored files.
+  entry or leaves an existing one unchanged. A new single repository is stored
+  with `"provider": "any"` under the same rule as the editor. Option fields
+  merge; `null` removes an option. Arrays such as `include` replace the whole
+  array. A URL mapped to `null` removes that inventory entry, retaining
+  mirrored files.
 - `DELETE /api/repos`: `Content-Type: application/json`, body
   `{ "url": "https://github.com/example/project" }`. Same removal semantics;
   deleting an absent URL is a no-op.
