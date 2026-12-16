@@ -26,8 +26,10 @@ Build and check the new configuration before the maintenance window.
 The shared module changes storage on impermanent Userborn hosts. At introduction,
 these are **Addams, Dewey, James, Mali, Peirce, Quine, Witt, and Debord**. Migrate each
 before deploying it; **Debord goes last**. Non-impermanent hosts keep `/etc`.
-Stable Userborn 0.5 retains the generated subordinate files; Userborn 1.0 uses native
-ranges and bind mounts. Never change those mappings just to make migration pass.
+Userborn 0.5 retains the generated subordinate files. Before upgrading a persistent
+database to Userborn 1.0, verify that `/persist/var/lib/userborn/subuid` and
+`subgid` exist and match the current mappings. Userborn 1.0 uses native ranges
+and bind mounts. Never change those mappings just to make migration pass.
 
 ## Seed a new installation
 
