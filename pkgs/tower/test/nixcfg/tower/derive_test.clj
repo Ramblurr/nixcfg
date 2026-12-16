@@ -98,6 +98,15 @@
                          [{:name r :status "running" :startedAt t :completedAt nil :artifacts []}]
                          (for [s todo] {:name s :status "pending" :startedAt nil :completedAt nil :artifacts []})))}))
 
+(deftest a-stacked-run-has-a-rebase-stage
+  (let [t   "2026-12-16T12:00:00Z"
+        run {:id    "run-2" :status "running"
+             :steps (vec (concat (for [s ["begin" "stack-public" "stack-private" "stacked" "ready"]]
+                                   {:name s :status "succeeded" :startedAt t :completedAt t :artifacts []})
+                                 [{:name "pin" :status "running" :startedAt t :completedAt nil :artifacts []}]))}]
+    (is (= [["start" "ok"] ["rebase" "ok"] ["pin" "running"]]
+           (take 3 (mapv (juxt :stage :status) (derive/pipeline run)))))))
+
 (def ^:private links
   {:nixbot  "https://ci.example.com/repos/github/o/fleet/builds/"
    :public  "https://github.com/o/nixcfg/tree/"

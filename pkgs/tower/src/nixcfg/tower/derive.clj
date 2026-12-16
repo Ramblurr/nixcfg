@@ -55,9 +55,10 @@
              [k (select-keys s [:ok? :read-at :error])])))
 
 (def stages
-  "The landing pipeline: each stage and the land workflow steps it folds, by name prefix."
+  "The landing pipeline: each stage and the land workflow steps it folds, by name prefix. The rebase stage
+  folds the stacking steps, and the rebase steps of runs from before batches."
   [["start" #{"observe-" "begin"}]
-   ["rebase" #{"rebase-" "rebased"}]
+   ["rebase" #{"stack-" "stacked" "ready" "rebase-" "rebased"}]
    ["pin" #{"pin" "commit-pin"}]
    ["lint" #{"lint-" "quick-checks"}]
    ["nixbot" #{"push-candidate-" "nixbot" "build-" "verified"}]
