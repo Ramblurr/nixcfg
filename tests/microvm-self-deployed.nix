@@ -24,34 +24,39 @@ let
   packageBump = {
     systemd.services."microvm-zfs-datasets@".path = [ pkgs.hello ];
   };
-  deployTarget = pkgs.writeText "zvol-guest.json" (
-    builtins.toJSON {
-      schema = 1;
-      name = "zvol-guest";
-      kind = "guest";
-      machine = "host";
-      ssh = "localhost";
-      approval = "agent";
-      activation = "microvm-hot";
-      program = null;
-      system = {
-        out = "${v2.config.system.build.toplevel}";
-        drv = v2.config.system.build.toplevel.drvPath;
+  deployTargetJson = builtins.toJSON {
+    schema = 1;
+    name = "zvol-guest";
+    kind = "guest";
+    machine = "host";
+    ssh = "localhost";
+    approval = "agent";
+    activation = "microvm-hot";
+    program = null;
+    system = {
+      out = "${v2.config.system.build.toplevel}";
+      drv = builtins.unsafeDiscardStringContext v2.config.system.build.toplevel.drvPath;
+    };
+    guest = {
+      vsock = "vsock-mux/${state}/notify.vsock";
+      stateDir = "/var/lib/microvms";
+      switch = {
+        out = "${v2.config.microvm.deploy.sshSwitch}";
+        drv = builtins.unsafeDiscardStringContext v2.config.microvm.deploy.sshSwitch.drvPath;
       };
-      guest = {
-        vsock = "vsock-mux/${state}/notify.vsock";
-        stateDir = "/var/lib/microvms";
-        switch = {
-          out = "${v2.config.microvm.deploy.sshSwitch}";
-          drv = v2.config.microvm.deploy.sshSwitch.drvPath;
-        };
-        install = {
-          out = "${installer v2}";
-          drv = (installer v2).drvPath;
-        };
+      install = {
+        out = "${installer v2}";
+        drv = builtins.unsafeDiscardStringContext (installer v2).drvPath;
       };
-    }
+    };
+  };
+  closureInputs = lib.attrNames (
+    lib.filterAttrs (_: context: context.allOutputs or false) (builtins.getContext deployTargetJson)
   );
+  deployTarget =
+    assert lib.assertMsg (closureInputs == [ ])
+      "zvol-guest.json must not pull in build-time dependencies via drvPath: ${lib.concatStringsSep ", " closureInputs}";
+    pkgs.writeText "zvol-guest.json" deployTargetJson;
   state = "/var/lib/microvms/zvol-guest";
 in
 pkgs.testers.runNixOSTest {
