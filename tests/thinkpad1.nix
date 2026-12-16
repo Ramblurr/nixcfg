@@ -147,12 +147,12 @@ let
       && c.services.syncthing.cert == c.sops.secrets.syncthing-cert.path
       && c.sops.secrets.syncthing-key.owner == family
       && c.sops.secrets.syncthing-cert.owner == family
-      && builtins.length (builtins.attrNames c.services.syncthing.settings.devices) == 14
+      && builtins.length (builtins.attrNames c.services.syncthing.settings.devices) == 8
       && builtins.length (builtins.attrNames c.services.syncthing.settings.folders) == 3
       && c.services.syncthing.settings.folders."default".path == "${user.home}/Sync/Default Folder"
       && c.services.syncthing.settings.folders.CaseyPC.path == "${user.home}/Sync/CaseyPC"
       && c.services.syncthing.settings.folders."My Devices".path == "${user.home}/Sync/My Devices"
-      && builtins.length c.services.syncthing.settings.folders.CaseyPC.devices == 12
+      && builtins.length c.services.syncthing.settings.folders.CaseyPC.devices == 7
       && c.services.syncthing.settings.folders.CaseyPC.paused
       && c.services.syncthing.settings.folders.CaseyPC.versioning.type == "staggered"
       && c.systemd.services.syncthing.environment.STNODEFAULTFOLDER == "true";
@@ -172,7 +172,11 @@ let
       && c.services.xserver.xkb.layout == "at";
     accounts =
       user.uid == 1000
-      && user.extraGroups == [ "networkmanager" ]
+      &&
+        user.extraGroups == [
+          "networkmanager"
+          "lpadmin"
+        ]
       && admin.uid == 1001
       && admin.extraGroups == [ "wheel" ];
     passwords = user.hashedPasswordFile != null && admin.hashedPasswordFile != null;
