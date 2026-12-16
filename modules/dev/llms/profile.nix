@@ -274,7 +274,9 @@ in
       # t3code copy changes its unit, so the deploy that adds the skill also
       # restarts T3, and the agents it starts never run without the opt-out.
       systemd.user.sessionVariables.DISABLE_TELEMETRY = "1";
-      systemd.user.services.t3code.Service.Environment = [ "DISABLE_TELEMETRY=1" ];
+      systemd.user.services.t3code = lib.mkIf cfg.t3.enable {
+        Service.Environment = [ "DISABLE_TELEMETRY=1" ];
+      };
       systemd.user.services.plannotator-inbox = lib.mkIf cfg.profile.plannotatorInbox.enable {
         Unit = {
           Description = "Plannotator Inbox";
@@ -314,7 +316,7 @@ in
         };
       };
       t3 = {
-        enable = true;
+        enable = lib.mkDefault true;
         settings = t3Settings;
       };
       pi = {

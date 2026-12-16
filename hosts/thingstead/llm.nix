@@ -10,10 +10,6 @@ in
     };
     onepasswordConnect.enable = true;
     proxy.enable = true;
-    t3 = {
-      port = 3774;
-      tailscaleServePort = 8444;
-      startAtBoot = true;
-    };
+    t3.enable = false;
   };
 }
