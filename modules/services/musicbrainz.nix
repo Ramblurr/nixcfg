@@ -414,7 +414,7 @@ in
       valkey = lib.mkOption {
         type = lib.types.str;
         # renovate: docker-image
-        default = "docker.io/valkey/valkey:9.2.1-alpine@sha256:3ad5a213cb1bc2fd4a113c89b6248a88655a6bf1dda69519d04e03cd3e3d2742";
+        default = "docker.io/valkey/valkey:9.2.2-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a";
         description = "Valkey image for the MusicBrainz cache and sessions.";
       };
     };
