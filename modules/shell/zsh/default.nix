@@ -64,25 +64,20 @@ in
         defaultOptions = [
           "--height=40%"
         ];
-        # TODO(2026.11): fix renamed options
-        # changeDirWidget.options = ...
-        changeDirWidgetOptions = [
+        changeDirWidget.options = [
           "--preview='${pkgs.tree}/bin/tree -L 1 {}'"
           "--bind='ctrl-y:execute-silent(echo -n {+} | wl-copy)'"
           "--bind='?:toggle-preview'"
           "--preview-window=hidden"
         ];
-        # TODO(2026.11): fix renamed options
-        # fileWidget.command = defaultCommand;
-        fileWidgetCommand = defaultCommand;
-        # TODO(2026.11): fix renamed options
-        # fileWidget.options = ...
-        fileWidgetOptions = [
+        fileWidget.command = defaultCommand;
+        fileWidget.options = [
           "--bind='ctrl-y:execute-silent(echo -n {+} | wl-copy)'"
           "--preview='head -$LINES {}'"
         ];
-        # TODO(2026.11): fix renamed options
-        # historyWidget.command = "";
+        historyWidget.zsh.command = lib.mkIf (
+          hm.config.programs.atuin.enable && hm.config.programs.atuin.enableZshIntegration
+        ) "";
       };
       home.file = {
         ".config/zsh" = {
