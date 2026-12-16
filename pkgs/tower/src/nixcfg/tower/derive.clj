@@ -111,12 +111,38 @@
          vec)
     [s]))
 
+(defn landing-run-ids
+  "Returns the workflow ids named by a submission and its recorded attempts."
+  [s]
+  (distinct (keep identity
+                  (cons (:runId s)
+                        (for [{:keys [to note]} (:history s) :when (= "landing" to)]
+                          (second (re-matches #"run ([0-9a-f-]{36})" (str note))))))))
+
+(defn- left-at
+  "Returns when submission `s` left the landing of run `run-id`, rejected or sent back, or nil."
+  [s run-id]
+  (let [[_ next] (drop-while #(not (and (= "landing" (:to %)) (= (str "run " run-id) (:note %)))) (:history s))]
+    (when (#{"queued" "rejected"} (:to next)) (:at next))))
+
+(defn dropped-at
+  "Returns when submission `s` left the batch of run `run-id` while another member went on, or nil. Stacking
+  drops a member that way; the members of a batch that failed whole leave together and keep its build."
+  [raw s run-id]
+  (when-let [t (left-at s run-id)]
+    (when (some #(and (not= (:id s) (:id %))
+                      (some #{run-id} (landing-run-ids %))
+                      (let [u (left-at % run-id)] (or (nil? u) (after? u t))))
+                (get-in raw [:ledger :submissions]))
+      t)))
+
 (defn submission-build
   "Returns the nixbot build of submission `s` as `{:n :url}`: its recorded checks, else the newest build
-  nixbot lists for its queue branch. Nil before nixbot starts one."
+  nixbot lists for its queue branch, unless its batch went on without it. Nil before nixbot starts one."
   [raw s]
   (when-let [n (or (when (= "nixbot" (get-in s [:checks :kind])) (get-in s [:checks :build]))
-                   (when-let [b (queue-branch s)] (some #(when (= b (:branch %)) (:number %)) (:builds raw))))]
+                   (when-not (dropped-at raw s (:runId s))
+                     (when-let [b (queue-branch s)] (some #(when (= b (:branch %)) (:number %)) (:builds raw)))))]
     {:n n :url (some-> (get-in raw [:links :nixbot]) (str n))}))
 
 (defn- queue-url
@@ -140,14 +166,6 @@
     (cond-> []
       url    (conj {:label (str "nixbot build #" n) :url url})
       branch (conj {:label (queue-branch s) :url branch}))))
-
-(defn landing-run-ids
-  "Returns the workflow ids named by a submission and its recorded attempts."
-  [s]
-  (distinct (keep identity
-                  (cons (:runId s)
-                        (for [{:keys [to note]} (:history s) :when (= "landing" to)]
-                          (second (re-matches #"run ([0-9a-f-]{36})" (str note))))))))
 
 (defn- submission-view [raw s]
   {:id     (:id s)

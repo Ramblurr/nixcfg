@@ -42,9 +42,11 @@
   (let [runs (into {} (map (juxt :id identity)) (concat (:land-runs raw) (when-let [run (:land-run raw)] [run])))]
     (for [sub (get-in raw [:ledger :submissions])
           id (derive/landing-run-ids sub)
-          :let [run (runs id)]
+          :let [run     (runs id)
+                dropped (some-> (derive/dropped-at raw sub id) human/instant)]
           {:keys [stage status finished]} (derive/pipeline run)
-          :when (and finished (#{"ok" "failed"} status))]
+          :when (and finished (#{"ok" "failed"} status)
+                     (not (and dropped (.isAfter (human/instant finished) dropped))))]
       (event {:id      (str "land/" (:id sub) "/" id "/" stage)
               :at      finished
               :kind    "land"

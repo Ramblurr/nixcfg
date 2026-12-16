@@ -60,6 +60,25 @@
             ["hold/witt/r1/released" "ok" "released: checked"]]
            (mapv (juxt :id :level :text) (record-events raw))))))
 
+(deftest a-member-that-left-its-batch-gets-no-stage-events-from-after-it-left
+  (let [member (fn [id & moves]
+                 {:id id :by "claude" :state (:to (last moves)) :attempts 1 :runId "run-1"
+                  :candidateBranch "queue/s1-1" :submittedAt "2026-12-03T16:00:00Z"
+                  :history (into [{:at "2026-12-03T16:00:10Z" :to "landing" :note "run run-1"}] moves)})
+        step   (fn [n at] {:name n :status "succeeded" :startedAt at :completedAt at :artifacts []})
+        raw    {:ledger   {:submissions [(member "s1" {:at "2026-12-03T16:10:30Z" :to "landed" :note ""})
+                                         (member "s2" {:at "2026-12-03T16:01:00Z" :to "rejected" :note ""})]
+                           :queue nil :hosts []}
+                :land-run {:id "run-1" :status "succeeded"
+                           :steps [(step "begin" "2026-12-03T16:00:10Z") (step "stacked" "2026-12-03T16:01:00Z")
+                                   (step "ready" "2026-12-03T16:01:05Z") (step "pin" "2026-12-03T16:01:20Z")
+                                   (step "lint-public" "2026-12-03T16:02:00Z")
+                                   (step "verified" "2026-12-03T16:09:00Z") (step "promoted" "2026-12-03T16:10:00Z")]}}]
+    (is (= {"s1" ["start passed" "rebase passed" "pin passed" "lint passed" "nixbot passed" "promote passed"]
+            "s2" ["start passed"]}
+           (update-vals (group-by :subject (filter #(re-find #"/run-1/" (:id %)) (record-events raw)))
+                        #(mapv :text %))))))
+
 (deftest an-inflight-deploy-emits-its-start-before-a-result
   (let [raw {:deploys [{:model "deploy-witt" :spec "inflight"
                        :attributes {:run {:id "r1" :action "switch" :target "witt"

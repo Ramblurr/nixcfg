@@ -58,7 +58,9 @@ The scenarios are `calm`, `needs-you`, `fake-down-serve` and `nixbot-old`.
   than 30 minutes shows as `nixbot ?` with what it last said.
 - In IN FLIGHT, a landing of several submissions on one candidate shows its
   oldest submission with `batch of n`, each other member on a `+` line under
-  it, and one pipeline for all of them.
+  it, and one pipeline for all of them. A member stacking rejected or sent
+  back keeps no link to the batch's build and no stage events from after it
+  left.
 - In FLEET, machines keep their alphabetical place with guests under their
   host. `↻` in violet is a pending reboot, `↓n` the landings behind main, and
   `↓n+` a count that may be higher. A batch counts as one landing.
