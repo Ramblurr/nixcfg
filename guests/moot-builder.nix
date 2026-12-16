@@ -28,6 +28,7 @@ in
     };
   };
   nix.settings = {
+    extra-platforms = [ "i686-linux" ];
     min-free = zvolSize * 1024 * 1024 / 8;
     max-free = zvolSize * 1024 * 1024 / 4;
   };

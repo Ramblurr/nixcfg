@@ -188,13 +188,14 @@ pkgs.testers.runNixOSTest {
               {
                 assertion =
                   front.nodeUsers == {
-                    tag = "tag:moot-homestead";
+                    tag = "tag:moot-wright";
                     names = [
                       "homestead"
+                      "workstead"
                     ]
                     ++ map (member: member.name) (import ../config/moot-members.nix).homestead;
                   };
-                message = "moot-home-git signs in homestead and its member wrights, and nobody else";
+                message = "moot-home-git signs in homestead, its member wrights and workstead, and nobody else";
               }
               {
                 assertion = front.tag == "tag:moot-home-git";

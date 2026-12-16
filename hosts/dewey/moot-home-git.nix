@@ -10,8 +10,12 @@ in
       tag = "tag:moot-home-git";
       authKey = "op://home-ops-prod/moot-home-git/auth-key";
       nodeUsers = {
-        tag = "tag:moot-homestead";
-        names = [ "homestead" ] ++ map (member: member.name) members;
+        tag = "tag:moot-wright";
+        names = [
+          "homestead"
+          "workstead"
+        ]
+        ++ map (member: member.name) members;
       };
     };
   };

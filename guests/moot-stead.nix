@@ -21,6 +21,10 @@ in
       nix.remoteBuilder = lib.mkIf (builder != null) {
         hostName = "${builder}.${global.domain.tailnet}";
         publicHostKey = lib.fileContents ../config/ssh/${builder}-node-host.pub;
+        systems = [
+          "x86_64-linux"
+          "i686-linux"
+        ];
       };
     };
     mootVm = {
