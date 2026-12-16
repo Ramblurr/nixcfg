@@ -69,6 +69,7 @@ pkgs.testers.runNixOSTest {
       ../modules/motd.nix
       ../modules/microvm-host
     ];
+    environment.persistence."/persist".directories = [ "/var/lib/nixos" ];
     modules.microvm-host = {
       enable = true;
       baseZfsDataset = "tank/microvms";
