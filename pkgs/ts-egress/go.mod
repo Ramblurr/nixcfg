@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	git.outskirtslabs.com/ol/go-mail-auth-injector v0.1.0
-	golang.org/x/net v0.64.0
+	golang.org/x/net v0.65.0
 	gvisor.dev/gvisor v0.0.0-20261117040555-0303b2605d5e
 	tailscale.com v1.106.4
 )
