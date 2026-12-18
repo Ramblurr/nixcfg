@@ -81,8 +81,16 @@ stdenvNoCC.mkDerivation {
       echo "expected pair without URL to fail" >&2
       exit 1
     fi
+    "$out/bin/mycroft-server" pair --help | grep -q -- "--check-ready"
+    if MYCROFT_SOCKET="$tmp/absent.sock" "$out/bin/mycroft-server" pair --check-ready >/dev/null 2>"$tmp/ready.err"; then
+      echo "expected pair --check-ready without a server to fail" >&2
+      exit 1
+    fi
+    grep -q "initial pairing is not ready" "$tmp/ready.err"
     runHook postInstallCheck
   '';
+
+  passthru.supportsBackgroundTasks = true;
 
   meta = {
     description = "The Mycroft server: the backend the Mycroft Android app talks to";
