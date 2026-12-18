@@ -38,6 +38,32 @@ let
       ''} "$@"
     '';
   mycroftMcpStub = pkgs.writeShellScriptBin "mycroft-mcp" "exec true";
+  instructions = {
+    extraText = "## Text\n\nshared text";
+    extraFiles = [
+      (builtins.toFile "shared.md" "## Shared\n\nshared file\n")
+      (builtins.toFile "stead.md" "## Stead\n\nstead file\n")
+    ];
+    antigravity.extraFiles = [ (builtins.toFile "agy.md" "## Agy\n\nagy file\n") ];
+  };
+  rendered =
+    label: extra:
+    "# ${label} Defaults\n\nThese instructions apply to every ${label} session for this user.\n\n"
+    + "## Text\n\nshared text\n\n## Shared\n\nshared file\n\n\n## Stead\n\nstead file\n"
+    + extra;
+  expectedInstructions = {
+    ".config/claude/CLAUDE.md" = rendered "Claude" "";
+    ".config/codex/AGENTS.md" = rendered "Codex" "";
+    ".config/pi/agent/AGENTS.md" = rendered "Pi" "";
+    ".config/pi-t3/agent/AGENTS.md" = rendered "Pi" "";
+    ".gemini/config/AGENTS.md" = rendered "Antigravity" "\n\n## Agy\n\nagy file\n";
+  };
+  antigravityCli = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.antigravity-cli;
+  configureText =
+    c: unit:
+    builtins.unsafeDiscardStringContext c.systemd.services.${unit}.serviceConfig.ExecStart.text;
+  writesInstructions =
+    text: lib.any (path: lib.hasInfix path text) (lib.attrNames expectedInstructions);
   mycroftStubs = tag: {
     modules.microvm-guest.mootWright.phone.mycroft = {
       serverPackage = mkMycroftServerStub tag;
@@ -51,6 +77,7 @@ let
       extraModules = [
         {
           modules.microvm-guest.mootWright = {
+            inherit instructions;
             homeAssistant = {
               enable = true;
               frontHostKey = sshKeys.snakeOilEd25519PublicKey;
@@ -652,6 +679,36 @@ assert lib.assertMsg
     && lib.hasInfix "${toString casey.splitterPort}, ${toString casey.phoneMcpPort}" mycroftCfg.networking.nftables.tables.moot-wright-members.content
   )
   "a phone member gets the /mycroft/* splitter with 50MiB cap, mycroft-server unit and mycroft-mcp registration while a non-phone member gets none";
+assert lib.assertMsg (
+  let
+    c = cfg;
+    uninstructed =
+      (guest.extendModules {
+        modules = [
+          {
+            modules.microvm-guest.mootWright.instructions = {
+              extraText = lib.mkForce "";
+              extraFiles = lib.mkForce [ ];
+              antigravity.extraFiles = lib.mkForce [ ];
+            };
+          }
+        ];
+      }).config;
+    t3Path = config: user: config.systemd.services."t3-${user}".path;
+  in
+  writesInstructions (configureText c "moot-wright-config")
+  && !(lib.elem antigravityCli (t3Path c name))
+  && lib.all (
+    m:
+    !(writesInstructions (configureText c "moot-wright-config-${m.name}"))
+    && lib.elem antigravityCli (t3Path c m.name)
+  ) members
+  && !(writesInstructions (configureText uninstructed "moot-wright-config"))
+  && lib.elem antigravityCli (t3Path uninstructed name)
+  && lib.all (
+    m: !(writesInstructions (configureText homestead.config "moot-wright-config-${m.name}"))
+  ) homesteadMembers
+) "only the base wright of a stead with instructions writes them and wraps agy";
 pkgs.testers.runNixOSTest {
   name = "moot-wright";
   node.specialArgs = { inherit inputs; };
@@ -1172,6 +1229,30 @@ pkgs.testers.runNixOSTest {
         assert timer["SubState"] in {"waiting", "running"}, timer
         if timer["SubState"] == "waiting":
             assert timer.get("NextElapseUSecRealtime"), timer
+
+    with subtest("the base wright's harnesses get the global instructions, its members none"):
+        expected = json.loads(${builtins.toJSON (builtins.toJSON expectedInstructions)})
+        for path, text in expected.items():
+            got = guest(f"cat {home}/{path}")
+            assert got == text, (path, got)
+            for m in members:
+                guest(f"! test -e /home/{m['name']}/{path}")
+        agents_md = "$GEMINI_HOME/config/AGENTS.md"
+        run_agy = f"timeout 60 {agy} --version >/dev/null 2>&1 || true"
+        linked = wright(f"export GEMINI_HOME=$(mktemp -d); {run_agy}; cat {agents_md}")
+        assert linked == expected[".gemini/config/AGENTS.md"], linked
+        relinked = wright(
+            f"export GEMINI_HOME=$(mktemp -d); mkdir -p $GEMINI_HOME/config; "
+            f"ln -s /nix/store/00000000000000000000000000000000-antigravity-AGENTS.md {agents_md}; "
+            f"{run_agy}; readlink {agents_md}"
+        ).strip()
+        assert relinked.startswith("/nix/store/") and relinked.endswith("-antigravity-AGENTS.md"), relinked
+        assert not relinked.startswith("/nix/store/0000"), relinked
+        kept = wright(f"export GEMINI_HOME=$(mktemp -d); mkdir -p $GEMINI_HOME/config; echo mine > {agents_md}; {run_agy}; cat {agents_md}")
+        assert kept == "mine\n", kept
+        for m in members:
+            m_agy = json.loads(guest(f"cat /home/{m['name']}/.t3/userdata/settings.json"))["providerInstances"]["antigravity"]["config"]["binaryPath"]
+            guest(as_login(m["name"], f"export GEMINI_HOME=$(mktemp -d); timeout 60 {m_agy} --version >/dev/null 2>&1 || true; ! test -e {agents_md}"))
 
     with subtest("managed settings merge over the wright's own"):
         t3_path = f"{home}/.t3/userdata/settings.json"

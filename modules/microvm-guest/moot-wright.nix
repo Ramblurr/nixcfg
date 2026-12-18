@@ -57,19 +57,13 @@ let
       ${pkgs.nixbot-cli.src}/nixbot-cli "$@"
   '';
   antigravity = agents.antigravity-cli;
-  t3 = pkgs.t3code.override {
-    providerPackages = [
-      claude
-      codex
-      pi
-    ];
-  };
-  providers = [
+  t3Providers = [
     claude
     codex
     pi
-    antigravity
   ];
+  t3 = pkgs.t3code.override { providerPackages = t3Providers; };
+  providers = t3Providers ++ [ antigravity ];
 
   claudeSettings = {
     model = models.defaults.claude;
@@ -432,6 +426,50 @@ let
 
   envFile = user: "moot-wright/${user}.env";
 
+  instructionParts =
+    { extraText, extraFiles, ... }:
+    lib.filter (s: s != "") ([ extraText ] ++ map builtins.readFile extraFiles);
+  sharedInstructions = instructionParts cfg.instructions;
+  renderInstructions =
+    label: parts:
+    lib.optionalString (parts != [ ]) (
+      lib.removeSuffix "\n" (
+        lib.concatStringsSep "\n\n" (
+          [ "# ${label} Defaults\n\nThese instructions apply to every ${label} session for this user." ]
+          ++ parts
+        )
+      )
+      + "\n"
+    );
+  instructions = {
+    claude = renderInstructions "Claude" sharedInstructions;
+    codex = renderInstructions "Codex" sharedInstructions;
+    pi = renderInstructions "Pi" sharedInstructions;
+    antigravity = renderInstructions "Antigravity" (
+      sharedInstructions ++ instructionParts cfg.instructions.antigravity
+    );
+  };
+  antigravityAgents = pkgs.writeText "antigravity-AGENTS.md" instructions.antigravity;
+  instructedAntigravity = pkgs.writeShellScriptBin "agy" ''
+    if [ -n "''${GEMINI_HOME:-}" ]; then
+      agents="$GEMINI_HOME/config/AGENTS.md"
+      case "$(${lib.getExe' pkgs.coreutils "readlink"} "$agents" 2>/dev/null || true)" in
+        ${builtins.storeDir}/*-antigravity-AGENTS.md)
+          ln -sfn ${antigravityAgents} "$agents"
+          ;;
+        *)
+          if [ ! -e "$agents" ] && [ ! -L "$agents" ]; then
+            mkdir -p "$GEMINI_HOME/config"
+            ln -sfn ${antigravityAgents} "$agents"
+          else
+            echo "agy: $agents is not a link to the Nix instructions, so they were not installed" >&2
+          fi
+          ;;
+      esac
+    fi
+    exec ${lib.getExe antigravity} "$@"
+  '';
+
   wright =
     user:
     let
@@ -448,6 +486,16 @@ let
       };
       configUnit = "${user.configService}.service";
       clientDefaults = if user.scope == "members" then models.memberDefaults else models.defaults;
+      instructed = user.scope == "base";
+      instructionFiles = lib.filterAttrs (_: text: instructed && text != "") {
+        "${dirs.claude}/CLAUDE.md" = instructions.claude;
+        "${dirs.codex}/AGENTS.md" = instructions.codex;
+        "${dirs.pi}/AGENTS.md" = instructions.pi;
+        "${dirs.piT3}/AGENTS.md" = instructions.pi;
+        "${home}/.gemini/config/AGENTS.md" = instructions.antigravity;
+      };
+      userAntigravity =
+        if instructed && instructions.antigravity != "" then instructedAntigravity else antigravity;
 
       mcpServers =
         lib.mapAttrs (_: server: removeAttrs server [ "scope" ]) (
@@ -559,7 +607,7 @@ let
           };
           antigravity = {
             driver = "antigravity";
-            config.binaryPath = lib.getExe antigravity;
+            config.binaryPath = lib.getExe userAntigravity;
           };
         };
       };
@@ -701,6 +749,11 @@ let
         ${
           writeConfig "${configHome}/ol-plugins-sync/config.edn" pluginsSyncConfig
           + writeConfig "${home}/.clojure/deps.edn" clojureConfig
+          + lib.concatStrings (
+            lib.mapAttrsToList (
+              absolute: text: writeConfig absolute (pkgs.writeText (baseNameOf absolute) text)
+            ) instructionFiles
+          )
           + lib.optionalString (user.bank != null) (
             writeConfig "${home}/.hindsight/coding-agent.json" (hindsightConfig user)
             + writeConfig "${dirs.piT3}/epimetheus/config.jsonc" (piMemory user)
@@ -783,8 +836,9 @@ let
             "user@${toString uid}.service"
           ];
           path =
-            providers
+            t3Providers
             ++ [
+              userAntigravity
               t3
               pkgs.git
               pkgs.bash
@@ -1122,6 +1176,31 @@ in
       type = lib.types.listOf lib.types.package;
       default = [ ];
       description = "Additional system packages for the wright.";
+    };
+
+    instructions = {
+      extraFiles = lib.mkOption {
+        type = lib.types.listOf lib.types.path;
+        default = [ ];
+        description = "Markdown files appended to every harness's global instructions for the base wright, in order.";
+      };
+      extraText = lib.mkOption {
+        type = lib.types.lines;
+        default = "";
+        description = "Shared global instruction text for the base wright's harnesses, before `extraFiles`.";
+      };
+      antigravity = {
+        extraFiles = lib.mkOption {
+          type = lib.types.listOf lib.types.path;
+          default = [ ];
+          description = "Additional Markdown files appended only to Antigravity's global instructions.";
+        };
+        extraText = lib.mkOption {
+          type = lib.types.lines;
+          default = "";
+          description = "Additional instruction text appended only to Antigravity's global instructions.";
+        };
+      };
     };
     devTools.enable = lib.mkEnableOption "the command-line tools the operator's agent skills expect on a software-work stead";
   };
