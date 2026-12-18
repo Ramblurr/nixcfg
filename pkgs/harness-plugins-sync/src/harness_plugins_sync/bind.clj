@@ -388,7 +388,7 @@
      :description (str "Managed Pi plugin package for profile " profile-id)
      :type        "module"
      :keywords    ["pi-package" "skills"]
-     :pi          pi-map}))
+     :pi          (if (seq pi-map) pi-map {:skills []})}))
 
 (defn- read-pi-settings [settings-path]
   (when (fs/exists? settings-path)

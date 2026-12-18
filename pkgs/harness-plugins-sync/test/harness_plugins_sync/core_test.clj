@@ -485,6 +485,10 @@
                                                         "badpkg" {:url (str (fs/path tmp "badpkg")) :branch "main"}}
                            :defaults                   {:plugins ["my@other" "rooty@badpkg"]}
                            :profiles                   {"pi" {:harness :pi :dir (str pi-x)}}}))
+            (testing "before the first fetch, Pi gets an explicit empty skill list instead of an extension"
+              (is (= 1 (:exit (invoke "apply" "--config" (str cfg-f) "--edn"))))
+              (is (= [] (get-in (json/read-str (slurp (str (fs/path st "profiles" "pi" "package.json"))))
+                                ["pi" "skills"]))))
             (let [res  (invoke "sync" "--config" (str cfg-f) "--edn")
                   data (edn/read-string (:out res))
                   prof (first (:profiles data))]
