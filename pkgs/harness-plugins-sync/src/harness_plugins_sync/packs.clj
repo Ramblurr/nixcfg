@@ -15,7 +15,8 @@
    [java.nio.file Files LinkOption Path StandardCopyOption StandardOpenOption]
    java.security.MessageDigest))
 
-(def ^:private ignored-digest-dirs
+(def ignored-digest-dirs
+  "Directory names that neither a content digest nor a plugin copy includes."
   #{".git" ".scratch-org" "node_modules" ".worktrees" ".direnv"})
 
 (defn pack-dir

@@ -13,7 +13,8 @@
    [clojure.string :as str]
    [harness-plugins-sync.packs :as packs])
   (:import
-   java.nio.file.Files))
+   [java.nio.file CopyOption Files LinkOption StandardCopyOption]
+   java.nio.file.attribute.FileAttribute))
 
 (defn profile-state-dir
   "Returns the managed state directory for `profile-id`."
@@ -245,11 +246,114 @@
           "plugin.json"
           ".gemini-plugin/plugin.json"])))
 
-(defn- bind-antigravity! [state-dir profile resolved {:keys [dry-run]}]
-  (let [plugins-dir (str (fs/path (:dir profile) "config" "plugins"))
+(defn- agy-copies-root
+  "Returns the directory inside Antigravity profile `dir` that holds the plugin
+  copies its `config/plugins` links point at. agy refuses a read through a link
+  that resolves outside its `--gemini-dir`, so each plugin is copied inside."
+  [dir]
+  (str (fs/path dir ".ol-plugins-sync" "plugins")))
+
+(def ^:private local-copy-prefix "local-")
+
+(defn- agy-copy-dir
+  [dir plugin source rev digest]
+  (let [root (fs/path (agy-copies-root dir))
+        path (fs/path root plugin)
+        copy (fs/path path (if (= :local source) (str local-copy-prefix (subs digest 0 16)) rev))]
+    (when (or (not= root (fs/parent (fs/normalize path)))
+              (some fs/sym-link? [(fs/parent root) root path copy]))
+      (throw (ex-info (str "invalid Antigravity copy path: " copy)
+                      {:code :bind/path-conflict :details {:path (str copy)}})))
+    (str copy)))
+
+(defn- copy-plugin-tree!
+  "Copies directory `src` to `dest` without following links, and returns the
+  paths, relative to `src`, of the links it leaves out. A link is copied only
+  when its target is relative and resolves inside `src`, so the copy reaches
+  no file outside itself."
+  [src dest]
+  (let [root      (fs/path src)
+        real-root (fs/real-path root)
+        no-follow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])
+        skipped   (atom [])]
+    (letfn [(walk [dir]
+              (doseq [entry (sort (fs/list-dir dir))
+                      :let [rel (str (.relativize root entry))
+                            out (fs/path dest rel)]]
+                (cond
+                  (Files/isSymbolicLink entry)
+                  (let [target (Files/readSymbolicLink entry)
+                        real   (try (fs/real-path entry) (catch Exception _ nil))]
+                    (if (and (not (.isAbsolute target))
+                             (.startsWith (fs/normalize (fs/path (fs/parent entry) target)) root)
+                             real
+                             (.startsWith real real-root))
+                      (Files/createSymbolicLink out target (make-array FileAttribute 0))
+                      (swap! skipped conj rel)))
+
+                  (Files/isDirectory entry no-follow)
+                  (when-not (contains? packs/ignored-digest-dirs (str (fs/file-name entry)))
+                    (fs/create-dirs out)
+                    (walk entry))
+
+                  (Files/isRegularFile entry no-follow)
+                  (Files/copy entry out (into-array CopyOption [StandardCopyOption/COPY_ATTRIBUTES
+                                                                LinkOption/NOFOLLOW_LINKS])))))]
+      (fs/create-dirs dest)
+      (walk root))
+    @skipped))
+
+(defn- materialize-copy!
+  "Copies plugin `real-dir` to `dest` unless an earlier run did. The copy is
+  built beside `dest` and moved into place, so `dest` is complete whenever it
+  exists. Returns a warning for each link left out."
+  [real-dir dest selector]
+  (if (fs/exists? dest)
+    []
+    (let [tmp (str dest ".tmp." (System/nanoTime))]
+      (try
+        (let [skipped (copy-plugin-tree! real-dir tmp)]
+          (Files/move (fs/path tmp) (fs/path dest) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE]))
+          (mapv #(str selector " link " % " is not copied: its target is outside the plugin") skipped))
+        (catch Exception e
+          (fs/delete-tree tmp)
+          (throw e))))))
+
+(defn- link-targets [dir]
+  (if (fs/directory? dir)
+    (set (keep #(packs/read-symlink-target (str %)) (fs/list-dir dir)))
+    #{}))
+
+(defn- prune-agy-copies!
+  [root keep]
+  (when (and (not (fs/sym-link? (fs/parent root)))
+             (fs/directory? root {:nofollow-links true}))
+    (doseq [plugin-dir (fs/list-dir root)
+            :when (fs/directory? plugin-dir {:nofollow-links true})]
+      (doseq [copy (fs/list-dir plugin-dir)
+              :when (and (fs/directory? copy {:nofollow-links true})
+                         (not (contains? keep (str copy))))]
+        (fs/delete-tree copy))
+      (when (empty? (fs/list-dir plugin-dir))
+        (fs/delete plugin-dir)))))
+
+(defn- bind-antigravity!
+  [state-dir profile resolved {:keys [dry-run]}]
+  (let [dir         (:dir profile)
+        plugins-dir (str (fs/path dir "config" "plugins"))
         prev-state  (read-profile-state state-dir (:id profile))
-        desired     (into {} (map (fn [{:keys [plugin link-dir]}] [plugin link-dir]) resolved))
-        changes     (sync-symlink-dir! plugins-dir desired (:managed-plugins prev-state []) dry-run)
+        desired     (into {} (for [{:keys [plugin pack-info]} resolved]
+                               [plugin (agy-copy-dir dir plugin (:source pack-info) (:rev pack-info) (:digest pack-info))]))
+        uncopied    (set (remove #(fs/exists? (desired %)) (keys desired)))
+        copy-warns  (when-not dry-run
+                      (vec (mapcat (fn [{:keys [plugin real-dir selector]}]
+                                     (materialize-copy! real-dir (desired plugin) selector))
+                                   resolved)))
+        previous    (set (keep #(packs/read-symlink-target (str (fs/path plugins-dir %))) (keys desired)))
+        synced      (sync-symlink-dir! plugins-dir desired (:managed-plugins prev-state []) dry-run)
+        changes     (-> synced
+                        (update :unchanged #(filterv (complement uncopied) %))
+                        (update :updated #(vec (sort (into % (filter uncopied) (:unchanged synced))))))
         changed?    (boolean (or (seq (:added changes)) (seq (:updated changes)) (seq (:removed changes))))
         warnings    (vec (for [{:keys [selector real-dir]} resolved
                                :when (not (has-antigravity-manifest? real-dir))]
@@ -257,18 +361,19 @@
     (when-not dry-run
       (write-profile-state! state-dir (:id profile)
                             {:harness         :antigravity
-                             :dir             (:dir profile)
+                             :dir             dir
                              :managed-plugins (vec (sort (keys desired)))
-                             :plugins         (mapv :selector resolved)}))
+                             :plugins         (mapv :selector resolved)})
+      (prune-agy-copies! (agy-copies-root dir) (into previous (link-targets plugins-dir))))
     {:profile  (:id profile)
      :harness  :antigravity
-     :dir      (:dir profile)
+     :dir      dir
      :status   (cond dry-run (if changed? :would-update :unchanged)
                      changed? :updated
                      :else :unchanged)
      :plugins  (mapv :selector resolved)
      :changes  changes
-     :warnings warnings}))
+     :warnings (into warnings copy-warns)}))
 
 (defn- pi-aggregate-manifest [profile-id resolved]
   (let [contribs (map :pi resolved)
@@ -556,8 +661,9 @@
 
 (defn- symlink-drift [target-dir desired-map managed-prev]
   (let [missing (for [[k v] desired-map
-                      :let [cur (packs/read-symlink-target (str (fs/path target-dir k)))]
-                      :when (not= cur v)]
+                      :let [link (str (fs/path target-dir k))]
+                      :when (or (not= (packs/read-symlink-target link) v)
+                                (not (fs/exists? link)))]
                   k)
         stale   (for [k (remove #(contains? desired-map %) managed-prev)
                       :when (Files/isSymbolicLink (fs/path target-dir k))]
@@ -576,13 +682,22 @@
 
 (defn- linked-rev
   "Returns the revision that the plugin link at `link-path` resolves to: the
-  `revs/<sha>` name, `\"local\"` for a local checkout, or nil for a missing link."
-  [state-dir pack link-path]
+  `revs/<sha>` name or the name of its copy under `copies-root`, `\"local\"` for
+  a local checkout, or nil for a missing link."
+  [state-dir pack link-path copies-root]
   (when (fs/exists? link-path)
     (let [revs (fs/path (packs/pack-dir state-dir pack) "revs")
-          real (fs/real-path link-path)]
-      (if (and (fs/exists? revs) (.startsWith real (fs/real-path revs)))
+          real (fs/real-path link-path)
+          copy (str (fs/file-name real))]
+      (cond
+        (and (fs/exists? revs) (.startsWith real (fs/real-path revs)))
         (str (first (.relativize (fs/real-path revs) real)))
+
+        (and copies-root (fs/exists? copies-root) (.startsWith real (fs/real-path copies-root))
+             (not (str/starts-with? copy local-copy-prefix)))
+        copy
+
+        :else
         "local"))))
 
 (defn- profile-loads
@@ -596,10 +711,11 @@
             (for [[pack {:keys [source digest]}] (:codex-packs (read-profile-state state-dir (:id profile)))
                   :when (contains? packs-used pack)]
               [pack (if (= :local source) "local" digest)]))
-      (let [root (binding-root state-dir profile)]
+      (let [root   (binding-root state-dir profile)
+            copies (when (= :antigravity (:harness profile)) (agy-copies-root (:dir profile)))]
         (into {}
               (for [[pack items] (group-by :pack (:plugins profile))
-                    :let [revs (set (map #(linked-rev state-dir pack (str (fs/path root (:plugin %)))) items))]
+                    :let [revs (set (map #(linked-rev state-dir pack (str (fs/path root (:plugin %))) copies) items))]
                     :when (not (contains? revs nil))]
                 [pack (if (= 1 (count revs)) (first revs) "mixed")]))))))
 
@@ -655,8 +771,15 @@
             :warnings []})
 
          :antigravity
-         (let [{:keys [missing stale]} (symlink-drift (str (fs/path (:dir profile) "config" "plugins"))
-                                                      desired
+         (let [copies                  (into {}
+                                             (for [{:keys [plugin pack]} (:plugins profile)
+                                                   :let [{:keys [source active-rev resolved-path]}
+                                                         (or (get pack-statuses pack) (packs/pack-status state-dir pack {}))]]
+                                               [plugin (agy-copy-dir (:dir profile) plugin source active-rev
+                                                                     (when (= :local source)
+                                                                       (packs/content-digest resolved-path)))]))
+               {:keys [missing stale]} (symlink-drift (str (fs/path (:dir profile) "config" "plugins"))
+                                                      copies
                                                       (:managed-plugins prev-state []))
                drift                   (cond-> []
                                          (seq missing) (conj (str "unbound: " (str/join ", " missing)))
