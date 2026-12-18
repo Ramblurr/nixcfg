@@ -72,12 +72,15 @@ stdenvNoCC.mkDerivation {
     tmp="$(mktemp -d)"
     export HOME="$tmp"
     "$out/bin/mycroft-server" --help | grep -q "Usage: mycroft-server"
-    printf 'check-token\n' > "$tmp/phone-token"
-    out_pair="$(MYCROFT_PHONE_TOKEN_FILE="$tmp/phone-token" \
+    out_pair="$(MYCROFT_STATE_DIR="$tmp/state" \
       MYCROFT_PUBLIC_URL="https://check.example/mycroft" \
       "$out/bin/mycroft-server" pair)"
-    printf '%s\n' "$out_pair" | head -n 1 | grep -q "^mycroft://pair?v=2&url=https%3A%2F%2Fcheck\.example%2Fmycroft&token=check-token$"
-    if MYCROFT_PHONE_TOKEN_FILE="$tmp/phone-token" env -u MYCROFT_PUBLIC_URL "$out/bin/mycroft-server" pair >/dev/null 2>&1; then
+    code_re='[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}'
+    printf '%s\n' "$out_pair" | sed -n '1p' | grep -Eq "^mycroft://pair\?v=3&url=https%3A%2F%2Fcheck\.example%2Fmycroft&code=$code_re$"
+    printf '%s\n' "$out_pair" | sed -n '2p' | grep -Eq "^Code: $code_re$"
+    printf '%s\n' "$out_pair" | sed -n '3p' | grep -Eq "^Expires: [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z \(in 10 minutes\)$"
+    test -s "$tmp/state/mycroft.db"
+    if MYCROFT_STATE_DIR="$tmp/state" env -u MYCROFT_PUBLIC_URL "$out/bin/mycroft-server" pair >/dev/null 2>&1; then
       echo "expected pair without URL to fail" >&2
       exit 1
     fi
