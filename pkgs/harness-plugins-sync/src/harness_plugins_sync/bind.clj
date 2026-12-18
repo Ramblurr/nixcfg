@@ -247,11 +247,10 @@
           ".gemini-plugin/plugin.json"])))
 
 (defn- agy-copies-root
-  "Returns the directory inside Antigravity profile `dir` that holds the plugin
-  copies its `config/plugins` links point at. agy refuses a read through a link
-  that resolves outside its `--gemini-dir`, so each plugin is copied inside."
+  "Antigravity rejects reads through links that leave `config/plugins`,
+  even when the target is inside the same profile."
   [dir]
-  (str (fs/path dir ".ol-plugins-sync" "plugins")))
+  (str (fs/path dir "config" "plugins" ".ol-plugins-sync")))
 
 (def ^:private local-copy-prefix "local-")
 

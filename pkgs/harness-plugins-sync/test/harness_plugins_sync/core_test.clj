@@ -648,7 +648,7 @@
   [dir]
   (filterv fs/regular-file? (file-seq (fs/file dir))))
 
-(deftest antigravity-plugins-resolve-inside-the-profile
+(deftest antigravity-plugins-resolve-inside-the-plugin-root
   (let [tmp (fs/create-temp-dir {:prefix "hps-agy-"})]
     (try
       (let [repo      (fs/path tmp "repo")
@@ -672,7 +672,7 @@
             run!      (fn [& args] (edn/read-string (:out (apply invoke (concat args ["--config" (str cfg-f) "--edn"])))))
             agy-of    (fn [data] (some #(when (= "agy" (:profile %)) %) (:profiles data)))
             link      #(fs/path % "config" "plugins" "my")
-            copies    #(set (map (comp str fs/file-name) (fs/list-dir (fs/path % ".ol-plugins-sync" "plugins" "my"))))
+            copies    #(set (map (comp str fs/file-name) (fs/list-dir (fs/path % "config" "plugins" ".ol-plugins-sync" "my"))))
             skill     #(slurp (str (fs/path (link %) "skills" "demo" "SKILL.md")))
             commit!   (fn [body]
                         (write-plugin-repo! repo "hp" {"my"     {:skill-body body :agy-manifest? true}
@@ -694,13 +694,13 @@
         (fs/create-sym-link (fs/path agy-d "config" "plugins" "hindsight") (str foreign))
         (write-cfg ["my@hp"])
         (let [rev1 (commit! "v1")]
-          (testing "every file of a bound plugin resolves inside its profile, T3 and standalone"
+          (testing "every file stays within config/plugins for both T3 and standalone Antigravity"
             (let [data (run! "sync")
                   agy  (agy-of data)]
               (is (= :updated (:status agy)))
               (doseq [d [agy-d t3-agy]
                       f (files-under (link d))]
-                (is (.startsWith (fs/real-path f) (fs/real-path d)) (str f)))
+                (is (.startsWith (fs/real-path f) (fs/real-path (fs/parent (link d)))) (str f)))
               (is (str/includes? (skill agy-d) "v1"))
               (is (str/includes? (skill t3-agy) "v1"))
               (is (fs/executable? (fs/path (link agy-d) "hooks" "run.sh")))
@@ -715,7 +715,7 @@
               (is (every? :in-sync? (:profiles data)))))
 
           (testing "cleanup leaves unrelated directory links alone"
-            (fs/create-sym-link (fs/path agy-d ".ol-plugins-sync" "plugins" "other") (str secret))
+            (fs/create-sym-link (fs/path agy-d "config" "plugins" ".ol-plugins-sync" "other") (str secret))
             (fs/create-dirs (fs/path secret "unrelated"))
             (run! "sync")
             (is (fs/directory? (fs/path secret "unrelated"))))
@@ -744,7 +744,7 @@
                 (is (= #{rev2 rev3} (copies agy-d))))
 
               (testing "a deleted copy is drift, and sync restores it"
-                (fs/delete-tree (fs/path agy-d ".ol-plugins-sync" "plugins" "my" rev3))
+                (fs/delete-tree (fs/path agy-d "config" "plugins" ".ol-plugins-sync" "my" rev3))
                 (let [st (agy-of (run! "status"))]
                   (is (false? (:in-sync? st)))
                   (is (some #(str/includes? % "unbound: my") (:drift st))))
@@ -766,7 +766,7 @@
           (let [agy (agy-of (run! "sync"))]
             (is (= ["my"] (:removed (:changes agy))))
             (is (not (fs/exists? (link agy-d) {:nofollow-links true})))
-            (is (not (fs/exists? (fs/path agy-d ".ol-plugins-sync" "plugins" "my"))))
+            (is (not (fs/exists? (fs/path agy-d "config" "plugins" ".ol-plugins-sync" "my"))))
             (is (fs/exists? (fs/path agy-d "config" "plugins" "pstack" ".antigravity-plugin" "plugin.json")))
             (is (fs/directory? (fs/path agy-d "config" "plugins" "keepme")))
             (is (= (str foreign) (str (fs/read-link (fs/path agy-d "config" "plugins" "hindsight"))))))))
