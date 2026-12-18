@@ -70,24 +70,6 @@ rec {
         offThinkingLevel = "none";
       }
     ];
-    muse = [
-      {
-        id = "muse-wonder-1.0";
-        name = "Muse Wonder";
-      }
-      {
-        id = "muse-wonder-1.0-contributor";
-        name = "Muse Wonder (Contributor)";
-      }
-      {
-        id = "muse-wonder-full-1.0";
-        name = "Muse Wonder Full";
-      }
-      {
-        id = "muse-wonder-full-1.0-contributor";
-        name = "Muse Wonder Full (Contributor)";
-      }
-    ];
     # Every other model the proxy advertised on 2026-11-20, as Pi's discovery
     # recorded them. OpenRouter prices are that day's OpenRouter list prices.
     advertised = builtins.fromJSON (builtins.readFile ./cliproxy-advertised.json);
