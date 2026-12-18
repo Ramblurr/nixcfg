@@ -229,6 +229,7 @@ let
       bank
       phone
       phoneBootstrap
+      backgroundPromptsSha256
       splitterPort
       phoneMcpPort
       ;
@@ -241,6 +242,7 @@ let
   wrights = lib.optional cfg.enableBaseWright base ++ members;
   mailMembers = lib.filter (user: user.mailbox != null) members;
   phoneMembers = lib.filter (user: user.phone) members;
+  hasBackgroundTasks = lib.any (user: user.backgroundPromptsSha256 != null) members;
   ingressPort = user: if user.phone then user.splitterPort else user.t3Port;
   memberPorts = [
     base.t3Port
@@ -265,6 +267,9 @@ let
     lib.optionalAttrs user.phoneBootstrap {
       MYCROFT_BOOTSTRAP_PROVIDER = "pi";
       MYCROFT_BOOTSTRAP_MODEL = "cliproxy/gpt-6.3-astra";
+    }
+    // lib.optionalAttrs (user.backgroundPromptsSha256 != null) {
+      MYCROFT_BACKGROUND_TASKS_FILE = "/run/${mycroftUnit user}/background-tasks.json";
     };
   splitterConfig =
     user:
@@ -297,15 +302,22 @@ let
       state = mycroftState user;
       token = mycroftToken user;
     in
-    pkgs.writeShellScript "${mycroftUnit user}-prepare" ''
-      set -euo pipefail
-      umask 077
-      install -d -m 0700 ${state}
-      if [ ! -s ${token} ]; then
-        od -A n -v -t x1 -N 32 /dev/urandom | tr -d ' \n' > ${token}.new
-        mv ${token}.new ${token}
-      fi
-    '';
+    pkgs.writeShellScript "${mycroftUnit user}-prepare" (
+      ''
+        set -euo pipefail
+        umask 077
+        install -d -m 0700 ${state}
+        if [ ! -s ${token} ]; then
+          od -A n -v -t x1 -N 32 /dev/urandom | tr -d ' \n' > ${token}.new
+          mv ${token}.new ${token}
+        fi
+      ''
+      + lib.optionalString (user.backgroundPromptsSha256 != null) ''
+        ${lib.getExe pkgs.python3} -I ${./mycroft-background.py} \
+          /home/${user.name}/mycroft/src/server/background-prompts.json \
+          ${user.backgroundPromptsSha256} ${lib.escapeShellArg config.time.timeZone}
+      ''
+    );
 
   mailboxOptions = {
     address = lib.mkOption {
@@ -532,6 +544,7 @@ let
         // lib.optionalAttrs user.phone {
           MYCROFT_PHONE_TOKEN_FILE = mycroftToken user;
           MYCROFT_PUBLIC_URL = mycroftPublicUrl user;
+          MYCROFT_STATE_DIR = mycroftState user;
         }
         // {
           NODE_USE_ENV_PROXY = "1";
@@ -779,7 +792,12 @@ let
     {
       environment.extraInit = ''
         if [ "$(id -u)" = ${toString uid} ]; then
-        ${exports env}
+        ${exports (
+          env
+          // lib.optionalAttrs (user.phone && user.backgroundPromptsSha256 != null) {
+            MYCROFT_SOCKET = mycroftSocket user;
+          }
+        )}
         fi
       '';
       environment.interactiveShellInit = ''
@@ -964,7 +982,16 @@ in
                 sends `/mycroft/` to mycroft-server and the rest to T3.
               '';
             };
-            phoneBootstrap = lib.mkEnableOption "creating the main Mycroft thread on the first queued phone send";
+            phoneBootstrap = lib.mkEnableOption "letting Mycroft create the member's main thread";
+            backgroundPromptsSha256 = lib.mkOption {
+              type = lib.types.nullOr (lib.types.strMatching "[0-9a-f]{64}");
+              default = null;
+              description = ''
+                SHA-256 of the reviewed server/background-prompts.json in ~/mycroft/src.
+                Set only on a fresh project to prepare idle threads and disabled schedules
+                before pairing. Null keeps the existing phone bootstrap behavior.
+              '';
+            };
             splitterPort = lib.mkOption {
               type = lib.types.port;
               description = "Port the member's splitter listens on at the guest address, the member node's target when `phone` is on.";
@@ -1230,6 +1257,21 @@ in
               && lib.length (lib.unique stores) == lib.length stores
             ) mailMembers;
             message = "modules.microvm-guest.mootWright.mailboxes extra accounts must use lowercase names distinct from the member id and have distinct store paths.";
+          }
+          {
+            assertion = lib.all (
+              user: user.backgroundPromptsSha256 == null || (user.phone && user.phoneBootstrap)
+            ) members;
+            message = "Mycroft background prompts require phone and phoneBootstrap on the same member.";
+          }
+          {
+            assertion = !hasBackgroundTasks || config.time.timeZone != null;
+            message = "Mycroft background prompts require a configured time.timeZone.";
+          }
+          {
+            assertion =
+              !hasBackgroundTasks || (cfg.phone.mycroft.serverPackage.supportsBackgroundTasks or false);
+            message = "Mycroft background prompts require a server with pair --check-ready support.";
           }
           {
             assertion = phoneMembers == [ ] || cfg.phone.mycroft.serverPackage != null;

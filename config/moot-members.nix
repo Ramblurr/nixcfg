@@ -22,6 +22,11 @@ let
     phoneMcpPort = 8881 + slot;
     phone = builtins.elem id (phones.${stead} or [ ]);
     phoneBootstrap = stead == "homestead" && id == "casey";
+    backgroundPromptsSha256 =
+      if stead == "homestead" && id == "casey" then
+        "fbea3337830e42c6969ad93960550644367bf014d3c92f58d4a687466d3d2e9b"
+      else
+        null;
   };
   checked =
     stead: bySlot:

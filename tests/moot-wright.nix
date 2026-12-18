@@ -38,6 +38,13 @@ let
       ''} "$@"
     '';
   mycroftMcpStub = pkgs.writeShellScriptBin "mycroft-mcp" "exec true";
+  prompts = builtins.toJSON {
+    dreamerPrompt = "test dreamer";
+    reflectionPrompt = "test reflection";
+  };
+  withPrompts = casey // {
+    backgroundPromptsSha256 = builtins.hashString "sha256" prompts;
+  };
   instructions = {
     extraText = "## Text\n\nshared text";
     extraFiles = [
@@ -64,10 +71,19 @@ let
     builtins.unsafeDiscardStringContext c.systemd.services.${unit}.serviceConfig.ExecStart.text;
   writesInstructions =
     text: lib.any (path: lib.hasInfix path text) (lib.attrNames expectedInstructions);
-  mycroftStubs = tag: {
-    modules.microvm-guest.mootWright.phone.mycroft = {
-      serverPackage = mkMycroftServerStub tag;
-      mcpPackage = mycroftMcpStub;
+  mycroftStubs = tag: mycroftStubsFor tag viki;
+  mycroftStubsFor = tag: secondMember: {
+    modules.microvm-guest.mootWright = {
+      members = lib.mkForce [
+        withPrompts
+        secondMember
+      ];
+      phone.mycroft = {
+        serverPackage = mkMycroftServerStub tag // {
+          supportsBackgroundTasks = true;
+        };
+        mcpPackage = mycroftMcpStub;
+      };
     };
   };
   mkGuest =
@@ -130,6 +146,8 @@ let
     member
     // {
       phone = slot == 0;
+      phoneBootstrap = slot == 0;
+      backgroundPromptsSha256 = null;
     }
   ) homesteadMembers;
   viki = lib.last members;
@@ -478,6 +496,16 @@ assert lib.assertMsg (
         };
       };
     };
+    badBackground = guestFailures {
+      time.timeZone = lib.mkForce null;
+      modules.microvm-guest.mootWright = {
+        members = lib.mkForce [
+          (withPrompts // { phoneBootstrap = false; })
+          viki
+        ];
+        phone.mycroft.serverPackage = mkMycroftServerStub "old";
+      };
+    };
     noPhoneWithoutPkgs = guestFailures {
       modules.microvm-guest.mootWright = {
         members = lib.mkForce [
@@ -494,6 +522,9 @@ assert lib.assertMsg (
   lib.any (lib.hasInfix "share ports: ${toString casey.t3Port}") failures
   && lib.any (lib.hasInfix "mootWright.phone.mycroft.serverPackage is null") failures
   && lib.any (lib.hasInfix "mootWright.phone.mycroft.mcpPackage is null") failures
+  && lib.any (lib.hasInfix "require phone and phoneBootstrap") badBackground
+  && lib.any (lib.hasInfix "require a configured time.timeZone") badBackground
+  && lib.any (lib.hasInfix "require a server with pair --check-ready") badBackground
   && noPhoneWithoutPkgs == [ ]
 ) "phone members need the Mycroft server and MCP packages, and no two of a stead's ports clash";
 assert lib.assertMsg (
@@ -525,23 +556,56 @@ assert lib.assertMsg (
     && c.systemd.services."mycroft-server-${m.id}".serviceConfig.User == m.name
   ) homesteadMembers
 ) "homestead runs only the two member wrights and keeps root recovery and Home Assistant";
+assert lib.assertMsg
+  (
+    let
+      services = homestead.config.systemd.services;
+      caseyEnv = services.mycroft-server-casey.environment;
+      vikiEnv = services.mycroft-server-viki.environment;
+      openaiModels = (import ../modules/dev/llms/models.nix).cliproxy.openai;
+    in
+    caseyEnv.MYCROFT_BOOTSTRAP_PROVIDER == "pi"
+    && caseyEnv.MYCROFT_BOOTSTRAP_MODEL == "cliproxy/gpt-6.3-astra"
+    && lib.assertMsg (builtins.elem caseyEnv.MYCROFT_BOOTSTRAP_MODEL (
+      map (model: "cliproxy/${model.id}") openaiModels
+    )) "Casey's Mycroft bootstrap model must be in Pi's cliproxy OpenAI catalog"
+    && caseyEnv.MYCROFT_BACKGROUND_TASKS_FILE == "/run/mycroft-server-casey/background-tasks.json"
+    && lib.hasInfix "mycroft-background.py" services.mycroft-server-casey.serviceConfig.ExecStartPre.text
+    && caseyEnv.MYCROFT_MAIN_THREAD_FILE == "/home/wright-casey/mycroft/casey/main-thread"
+    && !(vikiEnv ? MYCROFT_BOOTSTRAP_PROVIDER)
+    && !(vikiEnv ? MYCROFT_BOOTSTRAP_MODEL)
+    && !(vikiEnv ? MYCROFT_BACKGROUND_TASKS_FILE)
+    && !(lib.hasInfix "mycroft-background.py" services.mycroft-server-viki.serviceConfig.ExecStartPre.text)
+    && vikiEnv.MYCROFT_MAIN_THREAD_FILE == "/home/wright-viki/mycroft/viki/main-thread"
+  )
+  "only Casey's phone bootstraps a main thread and prepares background tasks while each phone follows its own main-thread file";
 assert lib.assertMsg (
   let
-    services = homestead.config.systemd.services;
-    caseyEnv = services.mycroft-server-casey.environment;
-    vikiEnv = services.mycroft-server-viki.environment;
-    openaiModels = (import ../modules/dev/llms/models.nix).cliproxy.openai;
+    bootstrap = mycroftCfg.systemd.services.mycroft-server-casey;
   in
-  caseyEnv.MYCROFT_BOOTSTRAP_PROVIDER == "pi"
-  && caseyEnv.MYCROFT_BOOTSTRAP_MODEL == "cliproxy/gpt-6.3-astra"
-  && lib.assertMsg (builtins.elem caseyEnv.MYCROFT_BOOTSTRAP_MODEL (
-    map (model: "cliproxy/${model.id}") openaiModels
-  )) "Casey's Mycroft bootstrap model must be in Pi's cliproxy OpenAI catalog"
-  && caseyEnv.MYCROFT_MAIN_THREAD_FILE == "/home/wright-casey/mycroft/casey/main-thread"
-  && !(vikiEnv ? MYCROFT_BOOTSTRAP_PROVIDER)
-  && !(vikiEnv ? MYCROFT_BOOTSTRAP_MODEL)
-  && vikiEnv.MYCROFT_MAIN_THREAD_FILE == "/home/wright-viki/mycroft/viki/main-thread"
-) "only Casey's phone bootstraps a main thread and each phone follows its own main-thread file";
+  bootstrap.environment.MYCROFT_BOOTSTRAP_PROVIDER == "pi"
+  && !(bootstrap.environment ? MYCROFT_BACKGROUND_TASKS_FILE)
+  && !(lib.hasInfix "mycroft-background.py" bootstrap.serviceConfig.ExecStartPre.text)
+  && !(lib.hasInfix "MYCROFT_SOCKET=" mycroftCfg.environment.extraInit)
+) "phone bootstrap without a prompt pin still waits for the first send";
+assert lib.assertMsg (
+  let
+    mixed =
+      (mkGuest "casey@example.org" (mycroftStubsFor "mycroft" (viki // { phone = true; }))).config;
+    caseyServer = mixed.systemd.services.mycroft-server-casey;
+    vikiServer = mixed.systemd.services.mycroft-server-viki;
+    socketExports = lib.filter (lib.hasInfix "export MYCROFT_SOCKET=") (
+      lib.splitString "\n" mixed.environment.extraInit
+    );
+  in
+  caseyServer.environment.MYCROFT_BACKGROUND_TASKS_FILE
+  == "/run/mycroft-server-casey/background-tasks.json"
+  && lib.hasInfix "mycroft-background.py" caseyServer.serviceConfig.ExecStartPre.text
+  && !(vikiServer.environment ? MYCROFT_BACKGROUND_TASKS_FILE)
+  && !(lib.hasInfix "mycroft-background.py" vikiServer.serviceConfig.ExecStartPre.text)
+  && lib.length socketExports == 1
+  && lib.hasInfix "/run/mycroft-server-casey/phone.sock" (lib.head socketExports)
+) "with both phones enabled only the pinned member prepares tasks and gets the login socket";
 assert lib.assertMsg
   (
     let
@@ -665,6 +729,13 @@ assert lib.assertMsg
     && !(lib.hasInfix "MYCROFT_PUBLIC_URL"
       mycroftCfg.environment.etc."moot-wright/${viki.name}.env".text
     )
+    && !(lib.hasInfix "MYCROFT_STATE_DIR"
+      mycroftCfg.environment.etc."moot-wright/${viki.name}.env".text
+    )
+    &&
+      lib.hasInfix
+        "MYCROFT_STATE_DIR=${lib.escapeShellArg "/home/${casey.name}/.local/state/mycroft-server"}\n"
+        mycroftCfg.environment.etc."moot-wright/${casey.name}.env".text
     && lib.elem mycroftPkgs.mycroft-server mycroftCfg.users.users.${casey.name}.packages
     && lib.hasInfix (builtins.unsafeDiscardStringContext (toString expectedCaseyClaudeState)) (
       builtins.unsafeDiscardStringContext
@@ -1448,7 +1519,16 @@ pkgs.testers.runNixOSTest {
             assert guest(as_login(user, "shop --version")).strip().startswith("shop ")
             member_login_env = guest(as_login(user, "env"))
             member_env_file = guest(f"cat /etc/moot-wright/{user}.env")
+            assert "MYCROFT_SOCKET=" not in t3_env and "MYCROFT_SOCKET=" not in member_env_file
+            if m["phone"]:
+                assert f"MYCROFT_SOCKET=/run/mycroft-server-{m['id']}/phone.sock" in member_login_env
+                assert f"MYCROFT_STATE_DIR={home_m}/.local/state/mycroft-server" in member_login_env
+                assert f"MYCROFT_PHONE_TOKEN_FILE={home_m}/.local/state/mycroft-server/phone-token" in member_login_env
+            else:
+                assert "MYCROFT_SOCKET=" not in member_login_env
+                assert "MYCROFT_STATE_DIR=" not in member_login_env
             for env_text in [t3_env, member_login_env, member_env_file]:
+                assert "MYCROFT_BACKGROUND_TASKS_FILE=" not in env_text
                 assert "SWAMP_SERVE_URL=https://moot-swamp.example.ts.net" in env_text, env_text
                 assert "SWAMP_API_KEY=TS_EGRESS_PLACEHOLDER_SWAMP_API_KEY" in env_text, env_text
                 assert "DENO_CERT=/etc/ssl/certs/ca-certificates.crt" in env_text, env_text
@@ -1584,6 +1664,7 @@ pkgs.testers.runNixOSTest {
                 f"HOME={home_m}",
                 f"T3CODE_HOME={home_m}/.t3",
                 f"MYCROFT_SOCKET={sock}",
+                f"MYCROFT_BACKGROUND_TASKS_FILE={run_dir}/background-tasks.json",
                 f"MYCROFT_STATE_DIR={mycroft_state}",
                 f"MYCROFT_PHONE_TOKEN_FILE={mycroft_state}/phone-token",
                 f"MYCROFT_MAIN_THREAD_FILE={home_m}/mycroft/{m['id']}/main-thread",
@@ -1610,6 +1691,7 @@ pkgs.testers.runNixOSTest {
             assert splitter_body == direct_body and len(splitter_body) > 0, (splitter_body[:200], direct_body[:200])
             guest(f"systemctl stop t3-{user}.service")
             assert status("/") == "502", "/ reached something other than the member's T3"
+            assert status("/local/background-tasks/readiness") == "502", "splitter forwarded local readiness to Mycroft"
             guest(f"systemctl start t3-{user}.service")
             host.wait_until_succeeds(f"{in_node} curl -s -o /dev/null -w '%{{http_code}}' {splitter}/ | grep -qvE '^(000|502)$'", timeout=300)
 
@@ -1657,8 +1739,23 @@ pkgs.testers.runNixOSTest {
                 guest_fail(f"{prefix} mkdir {run_dir}")
                 guest(f"rc=0; timeout 3 {prefix} socat -u UNIX-LISTEN:{sock} /dev/null || rc=$?; test $rc -eq 1")
             guest(f"! test -e {run_dir}")
+            source = f"{home_m}/mycroft/src/server/background-prompts.json"
+            manifest = f"{run_dir}/background-tasks.json"
+            guest(as_member("mkdir -p ~/mycroft/src/server"))
+            member_write(source, '{"dreamerPrompt":"changed","reflectionPrompt":"test reflection"}')
             guest(f"systemctl start {mycroft_unit}.service")
             guest(f"timeout 60 sh -c 'until test -S {sock}; do sleep 0.2; done'")
+            guest(f"test ! -e {manifest}")
+            assert status("/mycroft/info") == "401", "unverified prompts stopped the phone service"
+            member_write(source, '${prompts}')
+            guest(f"systemctl restart {mycroft_unit}.service")
+            guest(f"timeout 60 sh -c 'until test -S {sock}; do sleep 0.2; done'")
+            assert guest(f"stat -c '%U %a' {manifest}").strip() == f"{user} 400"
+            assert json.loads(guest(as_member(f"jq -c . {manifest}"))) == {
+                "timeZone": "Europe/Berlin",
+                "dreamerPrompt": "test dreamer",
+                "reflectionPrompt": "test reflection",
+            }
             mycroft_pid = main_pid(f"{mycroft_unit}.service")
 
             host.succeed(f"timeout 600 ${mycroftUnchangedGuest.config.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")
@@ -1688,6 +1785,8 @@ pkgs.testers.runNixOSTest {
             assert guest(f"cat {mycroft_state}/phone-token").strip() == token, "switch start replaced the Mycroft phone token"
             info_restarted = host.succeed(f"{in_node} curl -s -H 'Authorization: Bearer {token}' -H 'X-Forwarded-Proto: https' {splitter}/mycroft/info")
             assert info_restarted == "mycroft-v2 /mycroft/info https", info_restarted
+            guest(as_member(f"rm {source} && rmdir ~/mycroft/src/server"))
+            guest(f"test -s {manifest}")
 
             host.succeed(f"timeout 600 ${cfg.microvm.deploy.sshSwitch}/bin/microvm-switch {target}")
             guest(f"systemctl is-active {mycroft_unit}.service")
@@ -1695,6 +1794,7 @@ pkgs.testers.runNixOSTest {
             assert guest("cat /proc/sys/kernel/random/boot_id").strip() == boot_id, "the guest rebooted"
             info_restored = host.succeed(f"{in_node} curl -s -H 'Authorization: Bearer {token}' -H 'X-Forwarded-Proto: https' {splitter}/mycroft/info")
             assert info_restored == "mycroft /mycroft/info https", info_restored
+            guest(f"test ! -e {manifest}")
 
     with subtest("a member with a mailbox gets himalaya, Neverest, their config and the sync timer; one without gets none"):
         egress_ca = "${mailCa}"
