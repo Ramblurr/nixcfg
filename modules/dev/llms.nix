@@ -99,6 +99,7 @@ in
           llm-agents.plannotator
           llm-agents.plannotator-tui
           pkgs.ucp-cli
+          pkgs.shop-cli
           pkgs.link-cli
           inputs.git-lines.packages.${pkgs.stdenv.hostPlatform.system}.default
           universal-ctags

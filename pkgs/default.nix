@@ -143,6 +143,7 @@ inputs: [
       pi-matrix-relay = prev.callPackage ./pi/pi-matrix-relay/package.nix { };
       glimpseui = prev.callPackage ./glimpseui/package.nix { };
       ucp-cli = prev.callPackage ./ucp-cli/package.nix { };
+      shop-cli = prev.callPackage ./shop-cli/package.nix { };
       link-cli = prev.callPackage ./link-cli/package.nix { };
       mcp-qobuz = prev.callPackage ./mcp-qobuz/package.nix { inherit (_final) kud-qobuz; };
       qobuz-cli = prev.callPackage ./qobuz-cli/package.nix { inherit (_final) kud-qobuz; };
