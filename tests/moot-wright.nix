@@ -1202,6 +1202,7 @@ pkgs.testers.runNixOSTest {
             wright(f"timeout 120 {tool} --version")
         settings = json.loads(guest(f"cat {home}/.t3/userdata/settings.json"))
         assert settings["linkedEnvironmentsEnabled"] is True
+        assert "environmentName" not in settings, settings
         assert sorted(settings["providerInstances"]) == ["antigravity", "claudeAgent", "codex", "pi"], settings
         agy = settings["providerInstances"]["antigravity"]["config"]["binaryPath"]
         guest(f"test -x {agy}")
@@ -1923,6 +1924,7 @@ pkgs.testers.runNixOSTest {
             assert not any(e["event"].endswith("_failed") for e in diag), diag
 
             settings = json.loads(guest(f"cat {home_m}/.t3/userdata/settings.json"))
+            assert settings["environmentName"] == m["name"], settings
             provider = settings["providerInstances"]["pi"]
             launcher = provider["config"]["binaryPath"]
             pi_dir = next(v["value"] for v in provider["environment"] if v["name"] == "PI_CODING_AGENT_DIR")

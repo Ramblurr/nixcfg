@@ -610,6 +610,9 @@ let
             config.binaryPath = lib.getExe userAntigravity;
           };
         };
+      }
+      // lib.optionalAttrs (user.scope == "members") {
+        environmentName = name;
       };
       t3Defaults.providerInstances =
         lib.mapAttrs (_: _: { enabled = true; }) t3Settings.providerInstances
