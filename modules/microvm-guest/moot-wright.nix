@@ -843,7 +843,10 @@ let
               pkgs.git
               pkgs.bash
             ]
-            ++ lib.optional (user.scope == "members") agents.swamp;
+            ++ lib.optionals (user.scope == "members") [
+              agents.swamp
+              pkgs.shop-cli
+            ];
           environment = env // {
             HOME = home;
           };
@@ -1398,6 +1401,7 @@ in
               packages = [
                 pkgs.babashka
                 agents.swamp
+                pkgs.shop-cli
               ];
             }
           ) members

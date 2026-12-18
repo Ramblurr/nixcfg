@@ -1341,6 +1341,7 @@ pkgs.testers.runNixOSTest {
         assert "household" not in codex_config["mcp_servers"], codex_config
         assert "code_mode" not in codex_config.get("features", {}), codex_config
         guest_fail(as_login(name, "command -v swamp"))
+        guest_fail(as_login(name, "command -v shop"))
         base_login_env = wright("env")
         base_env_file = guest(f"cat /etc/moot-wright/{name}.env")
         for var in ["SWAMP_SERVE_URL", "SWAMP_API_KEY"]:
@@ -1442,6 +1443,8 @@ pkgs.testers.runNixOSTest {
             assert "HINDSIGHT" not in t3_env and "HINDSIGHT" not in guest(as_login(user, "env")), "member has Hindsight variables"
             guest(as_login(user, "command -v swamp"))
             assert guest(as_login(user, "swamp --version")).strip().startswith("swamp ")
+            guest(as_login(user, "command -v shop"))
+            assert guest(as_login(user, "shop --version")).strip().startswith("shop ")
             member_login_env = guest(as_login(user, "env"))
             member_env_file = guest(f"cat /etc/moot-wright/{user}.env")
             for env_text in [t3_env, member_login_env, member_env_file]:
