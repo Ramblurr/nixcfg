@@ -226,7 +226,7 @@ in
           };
           containerConfig = {
             # renovate: docker-image
-            Image = "docker.io/1password/connect-api:1.8.4@sha256:0f74924c55c9156b8116f59f485223b2c2d30a5148d362562aa27838159bdffa";
+            Image = "docker.io/1password/connect-api:1.8.5@sha256:9b653c5e6dc66e7cf61f247a27044b8bb2abecc7a55911eb32916d4fbfb3be12";
             Environment = [
               "XDG_DATA_HOME=/config"
               "OP_BUS_PORT=11220"
@@ -255,7 +255,7 @@ in
           };
           containerConfig = {
             # renovate: docker-image
-            Image = "docker.io/1password/connect-sync:1.8.4@sha256:ca34850f2a20ca302e688a9347cdb696f29ce3bfc011d2554eff338e315c9089";
+            Image = "docker.io/1password/connect-sync:1.8.5@sha256:3e4210b2fd11871782d4aaf9c46c132787c97456f2c857986b38dd0465527020";
             Environment = [
               "XDG_DATA_HOME=/config"
               "OP_BUS_PORT=11221"
