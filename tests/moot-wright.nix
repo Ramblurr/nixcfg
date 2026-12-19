@@ -1577,15 +1577,28 @@ pkgs.testers.runNixOSTest {
             user, home_m, uid_m = m["name"], f"/home/{m['name']}", m["uid"]
             as_member = lambda cmd: as_login(user, cmd)
             mcp = f"http://127.0.0.1:{m['phoneMcpPort']}/mcp"
-            if m["phone"]:
+            stale_phone = {"command": "${lib.getExe mycroftMcpStub}", "args": ["--port", str(m["phoneMcpPort"])]}
+            claude_path = f"{home_m}/.config/claude/.claude.json"
+
+            def member_write(path, text):
+                guest(as_member(f"echo {base64.b64encode(text.encode()).decode()} | base64 -d > {path}"))
+
+            if not m["phone"]:
+                claude = json.loads(guest(f"cat {claude_path}"))
+                claude.setdefault("mcpServers", {})["phone"] = {"type": "stdio", **stale_phone}
+                claude["mcpServers"]["mycroft"] = {"type": "stdio", **stale_phone}
+                member_write(claude_path, json.dumps(claude))
+                member_write(f"{home_m}/.config/codex/config.toml", f'[mcp_servers.phone]\ncommand = {json.dumps(stale_phone["command"])}\nargs = {json.dumps(stale_phone["args"])}\n\n[mcp_servers.mycroft]\ncommand = {json.dumps(stale_phone["command"])}\nargs = {json.dumps(stale_phone["args"])}\n')
+                for d in ["pi", "pi-t3"]:
+                    pi_path = f"{home_m}/.config/{d}/agent/mcp.json"
+                    pi = json.loads(guest(f"cat {pi_path}"))
+                    pi.setdefault("mcpServers", {})["phone"] = dict(stale_phone)
+                    pi["mcpServers"]["mycroft"] = dict(stale_phone)
+                    member_write(pi_path, json.dumps(pi))
+                guest(f"systemctl restart moot-wright-config-{user}.service")
+            else:
                 ha = f"https://moot-ha.example.ts.net/api/webhook/mcp_{name}"
                 household = "https://moot-swamp.example.ts.net/mcp"
-                stale_phone = {"command": "${lib.getExe mycroftMcpStub}", "args": ["--port", str(m["phoneMcpPort"])]}
-
-                def member_write(path, text):
-                    guest(as_member(f"echo {base64.b64encode(text.encode()).decode()} | base64 -d > {path}"))
-
-                claude_path = f"{home_m}/.config/claude/.claude.json"
                 claude = json.loads(guest(f"cat {claude_path}"))
                 claude["mcpServers"]["phone"] = {"type": "stdio", **stale_phone}
                 claude["mcpServers"]["mycroft"] = {"type": "http", "url": mcp}

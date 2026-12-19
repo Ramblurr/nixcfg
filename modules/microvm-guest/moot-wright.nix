@@ -654,7 +654,7 @@ let
       rel = lib.removePrefix "${home}/";
       ownMcp =
         key:
-        "del(.${key}.household, .${key}.phone) | if $managed[0].${key}.mycroft then .${key}.mycroft = $managed[0].${key}.mycroft else . end";
+        "del(.${key}.household, .${key}.phone, .${key}.mycroft) | if $managed[0].${key}.mycroft then .${key}.mycroft = $managed[0].${key}.mycroft else . end";
       mergeJson =
         absolute:
         {
