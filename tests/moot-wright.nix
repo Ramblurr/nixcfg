@@ -643,7 +643,7 @@ assert lib.assertMsg
             type = "http";
             url = "https://moot-ha.example.ts.net/api/webhook/mcp_${name}";
           };
-          phone = {
+          mycroft = {
             type = "stdio";
             command = lib.getExe mycroftPkgs.mycroft-mcp;
             args = [
@@ -1580,20 +1580,23 @@ pkgs.testers.runNixOSTest {
             if m["phone"]:
                 ha = f"https://moot-ha.example.ts.net/api/webhook/mcp_{name}"
                 household = "https://moot-swamp.example.ts.net/mcp"
+                stale_phone = {"command": "${lib.getExe mycroftMcpStub}", "args": ["--port", str(m["phoneMcpPort"])]}
 
                 def member_write(path, text):
                     guest(as_member(f"echo {base64.b64encode(text.encode()).decode()} | base64 -d > {path}"))
 
                 claude_path = f"{home_m}/.config/claude/.claude.json"
                 claude = json.loads(guest(f"cat {claude_path}"))
-                claude["mcpServers"]["phone"] = {"type": "http", "url": mcp}
+                claude["mcpServers"]["phone"] = {"type": "stdio", **stale_phone}
+                claude["mcpServers"]["mycroft"] = {"type": "http", "url": mcp}
                 claude["mcpServers"]["household"] = {"type": "http", "url": household}
                 member_write(claude_path, json.dumps(claude))
-                member_write(f"{home_m}/.config/codex/config.toml", f'[mcp_servers.phone]\nurl = "{mcp}"\n\n[mcp_servers.home-assistant]\nurl = "{ha}"\nenabled = false\n\n[mcp_servers.household]\nurl = "{household}"\n')
+                member_write(f"{home_m}/.config/codex/config.toml", f'[mcp_servers.phone]\ncommand = {json.dumps(stale_phone["command"])}\nargs = {json.dumps(stale_phone["args"])}\n\n[mcp_servers.mycroft]\nurl = "{mcp}"\n\n[mcp_servers.home-assistant]\nurl = "{ha}"\nenabled = false\n\n[mcp_servers.household]\nurl = "{household}"\n')
                 for d in ["pi", "pi-t3"]:
                     pi_path = f"{home_m}/.config/{d}/agent/mcp.json"
                     pi = json.loads(guest(f"cat {pi_path}"))
-                    pi["mcpServers"]["phone"] = {"url": mcp, "description": "old"}
+                    pi["mcpServers"]["phone"] = {**stale_phone, "description": "old"}
+                    pi["mcpServers"]["mycroft"] = {"url": mcp, "description": "old"}
                     pi["mcpServers"]["home-assistant"]["disabled"] = True
                     pi["mcpServers"]["household"] = {"url": household}
                     member_write(pi_path, json.dumps(pi))
@@ -1603,8 +1606,9 @@ pkgs.testers.runNixOSTest {
             codex_mcp = tomllib.loads(guest(f"cat {home_m}/.config/codex/config.toml"))["mcp_servers"]
             pi_mcps = [json.loads(guest(f"cat {home_m}/.config/{d}/agent/mcp.json"))["mcpServers"] for d in ["pi", "pi-t3"]]
             if not m["phone"]:
-                assert "phone" not in claude_mcp and "phone" not in codex_mcp, (claude_mcp, codex_mcp)
-                assert all("phone" not in pi for pi in pi_mcps), pi_mcps
+                for key in ["phone", "mycroft"]:
+                    assert key not in claude_mcp and key not in codex_mcp, (claude_mcp, codex_mcp)
+                    assert all(key not in pi for pi in pi_mcps), pi_mcps
                 for unit in ["service", "socket"]:
                     guest_fail(f"systemctl cat phone-splitter-{m['id']}.{unit}")
                 guest_fail(f"systemctl cat mycroft-server-{m['id']}.service")
@@ -1613,16 +1617,16 @@ pkgs.testers.runNixOSTest {
                     guest(f"! ss -Htln | grep -q ':{port} '")
                 continue
 
-            phone_mcp = {"command": "${lib.getExe mycroftMcpStub}", "args": ["--port", str(m["phoneMcpPort"])]}
-            assert claude_mcp["phone"] == {"type": "stdio", **phone_mcp}, claude_mcp
-            assert "household" not in claude_mcp, claude_mcp
-            assert codex_mcp["phone"] == phone_mcp, codex_mcp
+            mycroft_mcp = {"command": "${lib.getExe mycroftMcpStub}", "args": ["--port", str(m["phoneMcpPort"])]}
+            assert claude_mcp["mycroft"] == {"type": "stdio", **mycroft_mcp}, claude_mcp
+            assert "household" not in claude_mcp and "phone" not in claude_mcp, claude_mcp
+            assert codex_mcp["mycroft"] == mycroft_mcp, codex_mcp
             assert codex_mcp["home-assistant"] == {"url": ha, "enabled": False}, codex_mcp
-            assert "household" not in codex_mcp, codex_mcp
+            assert "household" not in codex_mcp and "phone" not in codex_mcp, codex_mcp
             for pi in pi_mcps:
-                assert {k: pi["phone"][k] for k in phone_mcp} == phone_mcp and "Mycroft" in pi["phone"]["description"], pi
-                assert "url" not in pi["phone"] and pi["home-assistant"]["disabled"] is True, pi
-                assert "household" not in pi, pi
+                assert {k: pi["mycroft"][k] for k in mycroft_mcp} == mycroft_mcp and "Mycroft" in pi["mycroft"]["description"], pi
+                assert "url" not in pi["mycroft"] and pi["home-assistant"]["disabled"] is True, pi
+                assert "household" not in pi and "phone" not in pi, pi
             guest("! ss -Htln | grep -q ':2019 '")
 
             splitter = f"http://{guest_addr}:{m['splitterPort']}"

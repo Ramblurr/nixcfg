@@ -520,7 +520,7 @@ let
           ) cfg.mcpServers
         )
         // lib.optionalAttrs user.phone {
-          phone = {
+          mycroft = {
             command = lib.getExe cfg.phone.mycroft.mcpPackage;
             args = [
               "--port"
@@ -654,7 +654,7 @@ let
       rel = lib.removePrefix "${home}/";
       ownMcp =
         key:
-        "del(.${key}.household) | if $managed[0].${key}.phone then .${key}.phone = $managed[0].${key}.phone else . end";
+        "del(.${key}.household, .${key}.phone) | if $managed[0].${key}.mycroft then .${key}.mycroft = $managed[0].${key}.mycroft else . end";
       mergeJson =
         absolute:
         {
@@ -978,7 +978,7 @@ in
               default = false;
               description = ''
                 Whether to run mycroft-server for the member's phone and register
-                mycroft-mcp as `phone` in the member's harnesses. The splitter
+                mycroft-mcp as `mycroft` in the member's harnesses. The splitter
                 sends `/mycroft/` to mycroft-server and the rest to T3.
               '';
             };
@@ -998,7 +998,7 @@ in
             };
             phoneMcpPort = lib.mkOption {
               type = lib.types.port;
-              description = "Loopback port of the phone backend's agent MCP server, registered as `phone` in the member's harnesses.";
+              description = "Loopback port of the phone backend's agent MCP server, registered as `mycroft` in the member's harnesses.";
             };
             bank = lib.mkOption {
               type = lib.types.strMatching "[a-z][a-z0-9-]*";
@@ -1054,7 +1054,7 @@ in
         type = lib.types.nullOr lib.types.package;
         default = pkgs.mycroft-mcp or null;
         defaultText = lib.literalExpression "pkgs.mycroft-mcp or null";
-        description = "The stdio MCP shim that members with `phone` register as `phone`, mycroft-mcp.";
+        description = "The stdio MCP shim that members with `phone` register as `mycroft`, mycroft-mcp.";
       };
     };
 
