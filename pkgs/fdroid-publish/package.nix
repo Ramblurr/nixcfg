@@ -8,6 +8,7 @@
   jdk_headless,
   rsync,
   repoUrl ? null,
+  repoName ? "Household",
 }:
 let
   python = python3.withPackages (ps: [ (ps.toPythonModule fdroidserver) ]);
@@ -23,6 +24,7 @@ stdenvNoCC.mkDerivation {
     install -Dm644 $src $out/libexec/fdroid_publish.py
     makeWrapper ${python.interpreter} $out/bin/fdroid-publish \
       --add-flags "-I $out/libexec/fdroid_publish.py" \
+      --set FDROID_PUBLISH_REPO_NAME ${lib.escapeShellArg repoName} \
       --prefix PATH : ${
         lib.makeBinPath [
           fdroidserver

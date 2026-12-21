@@ -5,7 +5,8 @@ in
 pkgs.runCommand "fdroid-publish"
   {
     nativeBuildInputs = [
-      pkgs.fdroid-publish
+      (pkgs.fdroid-publish.override { repoName = "Test Apps"; })
+      pkgs.jq
       pkgs.apksigner
       pkgs.jdk_headless
       pkgs.util-linux
@@ -133,6 +134,7 @@ pkgs.runCommand "fdroid-publish"
     ls $live/*.apk | sort > apks
     printf "$live/com.politedroid_%s.apk\n" 4 5 6 > expected
     diff expected apks
+    jq -e '.repo.name["en-US"] == "Test Apps"' "$live/index-v2.json"
     test ! -e $live/status
     test -z "$(find -L remote/current ! -type f ! -type d)"
     ! find remote catalog \( -name '*.jks' -o -name config.yml \) | grep .

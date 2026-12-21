@@ -191,7 +191,7 @@ def stage_repo(stage, catalog, state, apk, apk_path, keystore, env, repo_url):
             shutil.copy2(source, stage / "repo" / name)
     config = {
         "repo_url": repo_url,
-        "repo_name": "Household",
+        "repo_name": os.environ["FDROID_PUBLISH_REPO_NAME"],
         "repo_description": "Private household apps",
         "repo_keyalias": KEY_ALIAS,
         "keystore": str(keystore),
