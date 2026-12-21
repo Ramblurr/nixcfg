@@ -1,6 +1,5 @@
 {
   config,
-  inputs,
   lib,
   pkgs,
   unstable,
@@ -47,6 +46,7 @@ in
     ./kwallet.nix
     ./tpm-deploy.nix
     ./remote-desktop.nix
+    ./llm.nix
     ./disk-config.nix
   ];
 
@@ -238,7 +238,6 @@ in
       kdeTheme
       pkgs.maliit-keyboard
       pkgs.chatgpt
-      inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.codex
     ];
     # KWin handles the Yoga's tablet-mode switch; select its Wayland keyboard.
     # Defaults only: users can still change these in Plasma System Settings.
@@ -263,7 +262,6 @@ in
   myhm =
     { config, osConfig, ... }:
     {
-      home.sessionVariables.CODEX_HOME = "${config.xdg.configHome}/codex";
       programs.bash.enable = true;
       programs.bash.profileExtra = ''
         if [ -n "''${SUDO_USER:-}" ]; then
@@ -275,7 +273,6 @@ in
           unset runtime_dir
         fi
       '';
-      systemd.user.sessionVariables.CODEX_HOME = config.home.sessionVariables.CODEX_HOME;
       systemd.user.services.laptop-admin-update = {
         Unit = {
           Description = "Fast-forward laptop administration docs and skills";
@@ -338,9 +335,7 @@ in
                 '';
               }
             ))
-            "${
-              lib.getExe inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.codex
-            } plugin add skills@viki-skills"
+            "${lib.getExe osConfig.modules.dev.llms.codex.package} plugin add skills@viki-skills"
           ];
         };
       };

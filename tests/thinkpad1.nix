@@ -207,6 +207,55 @@ let
       && !c.virtualisation.podman.enable
       && !c.virtualisation.libvirtd.enable
       && !c.modules.impermanence.enable;
+    agents =
+      let
+        llms = c.modules.dev.llms;
+        providers = llms.t3.settings.providerInstances;
+        packageNames = map lib.getName hm.home.packages;
+      in
+      llms.proxy.enable
+      && lib.hasPrefix "https://moot-llm." llms.proxy.url
+      && llms.codex.settings.model_provider == "cliproxy"
+      && llms.codex.settings.model_providers.cliproxy.base_url == "${llms.proxy.url}/v1"
+      && llms.claude.settings.env.ANTHROPIC_BASE_URL == llms.proxy.url
+      && builtins.elem llms.codex.finalPackage hm.home.packages
+      && builtins.elem llms.claude.finalPackage hm.home.packages
+      && !builtins.elem llms.codex.package c.environment.systemPackages
+      && providers.codex.enabled
+      && providers.codex.config.homePath == hm.home.sessionVariables.CODEX_HOME
+      && providers.claudeAgent.enabled
+      && providers.claudeAgent.config.homePath == hm.home.sessionVariables.CLAUDE_CONFIG_DIR
+      && !providers.pi.enabled
+      && !providers.antigravity.enabled
+      && !llms.pi.enable
+      && !builtins.elem "codex-direct" packageNames
+      && !builtins.elem "claude-direct" packageNames
+      && !builtins.elem "pi" packageNames
+      && !builtins.elem "agy" packageNames
+      && !(hm.xdg.configFile ? "codex/AGENTS.md")
+      && !(hm.xdg.configFile ? "claude/CLAUDE.md")
+      && hm.systemd.user.sessionVariables.CODEX_HOME == hm.home.sessionVariables.CODEX_HOME
+      && hm.systemd.user.sessionVariables.CLAUDE_CONFIG_DIR == hm.home.sessionVariables.CLAUDE_CONFIG_DIR
+      && lib.any (lib.hasSuffix "plugin add skills@viki-skills") hm.systemd.user.services.laptop-admin-update.Service.ExecStart;
+    t3 =
+      let
+        llms = c.modules.dev.llms;
+        inherit (llms) t3;
+        package = lib.findFirst (p: p ? providerPackages) null hm.home.packages;
+      in
+      t3.enable
+      && t3.desktop.enable
+      &&
+        package.providerPackages == [
+          llms.codex.finalPackage
+          llms.claude.finalPackage
+        ]
+      && t3.tailscaleServePort == null
+      && !t3.startAtBoot
+      && !builtins.elem "--operator=${family}" c.services.tailscale.extraSetFlags
+      && hm.systemd.user.services.t3code.Install.WantedBy == [ "default.target" ]
+      && lib.hasInfix "T3CODE_HOME=${hm.xdg.configHome}/t3-desktop" hm.xdg.desktopEntries.t3code.exec
+      && lib.hasInfix "${hm.xdg.configHome}/t3-desktop/userdata/settings.json" hm.home.activation.t3codeDesktopSettings.data;
     userOwnsPlasma =
       !(hm.xdg.configFile ? "kdeglobals")
       && !(hm.xdg.configFile ? "plasma-org.kde.plasma.desktop-appletsrc");

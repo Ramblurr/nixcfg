@@ -48,7 +48,7 @@ in
       description = "Claude package with the proxy placeholder key and host arguments.";
     };
   };
-  config = lib.mkIf cfg.enable {
+  config = lib.mkIf (cfg.codex.enable || cfg.claude.enable) {
     environment.etc."codex/config.toml" = lib.mkIf (cfg.codex.enable && cfg.codex.systemHooks != { }) {
       source = toml.generate "codex-system-config.toml" { hooks = cfg.codex.systemHooks; };
     };
@@ -73,7 +73,7 @@ in
         home.packages =
           lib.optional cfg.codex.enable codexPackage
           ++ lib.optional cfg.claude.enable claudePackage
-          ++ lib.optional (cfg.proxy.enable && cfg.claude.enable) (
+          ++ lib.optional (cfg.enable && cfg.proxy.enable && cfg.claude.enable) (
             pkgs.writeShellScriptBin "claude-direct" ''
               settings=${lib.escapeShellArg ''{"env":{"ANTHROPIC_BASE_URL":"https://api.anthropic.com","ANTHROPIC_AUTH_TOKEN":""}}''}
               args=()
@@ -89,7 +89,7 @@ in
               exec ${lib.getExe claudePackage} --settings "$settings" "''${args[@]}"
             ''
           )
-          ++ lib.optional (cfg.proxy.enable && cfg.codex.enable) (
+          ++ lib.optional (cfg.enable && cfg.proxy.enable && cfg.codex.enable) (
             pkgs.writeShellScriptBin "codex-direct" ''
               exec ${lib.getExe codexPackage} -c model_provider=openai "$@"
             ''

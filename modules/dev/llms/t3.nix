@@ -2,13 +2,14 @@
   config,
   lib,
   pkgs,
+  unstable,
   ...
 }:
 
 let
   cfg = config.modules.dev.llms.t3;
   inherit (config.modules.users.primaryUser) username uid;
-  package = pkgs.t3code.override {
+  package = unstable.t3code.override {
     providerPackages =
       lib.optional config.modules.dev.llms.codex.enable config.modules.dev.llms.codex.finalPackage
       ++ lib.optional config.modules.dev.llms.claude.enable config.modules.dev.llms.claude.finalPackage
