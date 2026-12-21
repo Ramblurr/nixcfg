@@ -319,7 +319,7 @@ in
     path = [
       op
       pkgs.deno
-      pkgs.ghostscript_headless
+      pkgs.ghostscript
       pkgs.git
       pkgs.spel
       pkgs.which
