@@ -195,9 +195,12 @@ in
     };
   };
   # Keep 60 days of process history for investigating school-day battery drain.
-  systemd.services.atop.environment = {
-    LOGINTERVAL = "60";
-    LOGGENERATIONS = "60";
+  systemd.services.atop = {
+    environment = {
+      LOGINTERVAL = "60";
+      LOGGENERATIONS = "60";
+    };
+    serviceConfig.TimeoutStartSec = "1h";
   };
   # Stop PowerDevil's hibernation rollback loop. With mem_sleep=s2idle,
   # PowerDevil arms /sys/power/wakeup_count before hibernating. This firmware's

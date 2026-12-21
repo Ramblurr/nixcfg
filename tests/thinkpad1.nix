@@ -112,6 +112,9 @@ let
             "sshd"
             "sudo"
           ];
+    atopLogConversion =
+      c.systemd.services.atop.environment.LOGGENERATIONS == "60"
+      && builtins.elem "TimeoutStartSec=1h" (lib.splitString "\n" c.systemd.units."atop.service".text);
     slowUnlock = builtins.elem "x-systemd.device-timeout=0" c.fileSystems."/".options;
     bootPrompt = c.boot.plymouth.theme == "catppuccin-mocha";
     ordinarySsh = builtins.elem "--ssh=false" c.services.tailscale.extraSetFlags;
