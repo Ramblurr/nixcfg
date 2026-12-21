@@ -36,6 +36,7 @@ let
       version = "12.26.0";
       srcHash = "sha256-2tfLwn9otsByuIEozksOVV9f7jcPhIkVveMd6CfkQdc=";
       cargoHash = "sha256-VIwECY9es+86zTHN6nI+E8AakBn+1aB1+U0jbcV2H88=";
+      patches = [ ];
       cargoPatches = [ ];
     }).overrideAttrs
       (old: {
