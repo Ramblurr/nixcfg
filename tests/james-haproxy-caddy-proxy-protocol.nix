@@ -73,6 +73,7 @@ pkgs.runCommand "james-haproxy-caddy-proxy-protocol-test"
 
     printf '%s\n' \
       'global' \
+      '  chroot /' \
       '  maxconn 128' \
       '  log stdout format raw local0' \
       "" \
