@@ -20,7 +20,7 @@ in
 
   systemd.services.household-swamp.serviceConfig.SupplementaryGroups = [ unit ];
   modules.services.onepassword-systemd-credentials.consumers.${unit}."google-client.json" =
-    "op://home-ops-prod/${unit}/google-client.json";
+    "op://home-ops-prod/google-oauth-client-mycroft/google-client.json";
 
   environment.persistence."/persist".directories = [
     {

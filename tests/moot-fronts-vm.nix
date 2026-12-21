@@ -423,7 +423,7 @@ pkgs.testers.runNixOSTest {
             {
               assertion =
                 consumers.mycroft-calendar-viki == {
-                  "google-client.json" = "op://home-ops-prod/mycroft-calendar-viki/google-client.json";
+                  "google-client.json" = "op://home-ops-prod/google-oauth-client-mycroft/google-client.json";
                 }
                 && builtins.elem "mycroft-calendar-viki" config.systemd.services.household-swamp.serviceConfig.SupplementaryGroups;
               message = "only the calendar broker gets the Google client, and Swamp can reach its agent socket";
