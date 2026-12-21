@@ -75,6 +75,7 @@ Options, before or after the command and targets; all after -- are targets
                   fact per line, for agents and scripts. Default: human when
                   output is a terminal, else plain. NO_COLOR and TERM=dumb
                   turn colour off.
+  --full          human: show package names and versions uncut, however wide.
 
 Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 2 needs Casey, 75 busy.")
@@ -86,7 +87,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                   :format]
                  (repeat {:coerce :string}))
          {:max-jobs {} :cores {} :n {:coerce :long} :wait {:coerce :duration}
-          :direct {:coerce :boolean} :attended {:coerce :boolean} :unattended {:coerce :boolean} :record-only {:coerce :boolean} :show-trace {:coerce :boolean}
+          :direct {:coerce :boolean} :full {:coerce :boolean} :attended {:coerce :boolean} :unattended {:coerce :boolean} :record-only {:coerce :boolean} :show-trace {:coerce :boolean}
           :help {:alias :h :coerce :boolean}}))
 
 (defn run-id?
@@ -107,26 +108,32 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
     (print (str (str/join "\n" lines) "\n"))
     (flush)))
 
+(defn- draw!
+  "Draws what `f` of the drawing returns, `[state lines]`, over its live line, and keeps its state."
+  [f]
+  (locking drawing
+    (let [before @drawing
+          [state lines] (f before)]
+      (reset! drawing state)
+      (print (human/screen before state lines))
+      (flush))))
+
 (defn say
   "Prints `text` labelled `label` as one line, in one write, so that no other line can split it. Drawing
-  for a person, prints what [[human/emit]] makes of it instead."
+  for a person, prints what [[human/emit]] makes of it instead. The engine forwards transient events
+  to Swamp, but plain output omits them."
   [label text]
-  (if (and @drawing (not *json-events*))
-    (locking drawing
-      (let [[state lines] (human/emit @drawing label text)]
-        (reset! drawing state)
-        (print-lines lines)))
-    (do (print (str (if *json-events* (json/generate-string {:label label :text text}) (str (format "%-9s" label) " " text)) "\n"))
-        (flush))))
+  (cond
+    *json-events*            (do (print (str (json/generate-string {:label label :text text}) "\n")) (flush))
+    @drawing                 (draw! #(human/emit % label text))
+    (human/transient? label) nil
+    :else                    (do (print (str (format "%-9s" label) " " text "\n")) (flush))))
 
 (defn- finish-drawing!
   "Prints what the drawing still holds back."
   []
   (when @drawing
-    (locking drawing
-      (let [[state lines] (human/finish @drawing)]
-        (reset! drawing state)
-        (print-lines lines)))))
+    (draw! human/finish)))
 
 (def dispositions
   "The exit code of each answer an engine command ends with."
@@ -384,9 +391,9 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
 (defn- say-line
   "Prints `line` of a Swamp method's log, as [[say]] would its label and text when drawing for a person."
   [line]
-  (if @drawing
-    (apply say (human/parse-line line))
-    (do (println line) (flush))))
+  (cond @drawing                                        (apply say (human/parse-line line))
+        (human/transient? (first (human/parse-line line))) nil
+        :else                                           (do (println line) (flush))))
 
 (defn- on-exit
   "Runs `cleanup` when this process ends, and returns a function that cancels that, unless the process
@@ -837,15 +844,25 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
   [fd]
   (zero? (:exit (p/shell {:out :inherit :err :inherit :continue true} "test" "-t" (str fd)))))
 
+(defn- columns
+  "Returns the columns of the terminal this process reads from, else of `COLUMNS` in `env`, else 80."
+  [env]
+  (let [positive #(when (and % (pos? %)) %)]
+    (or (some-> (p/shell {:in :inherit :out :string :err :string :continue true} "stty" "size")
+                :out str/trim (str/split #" ") second parse-long positive)
+        (some-> (get env "COLUMNS") str/trim parse-long positive)
+        80)))
+
 (defn- draw-for!
-  "Starts drawing for a person when `format` is `human`, or, without one, when output is a terminal.
-  Refuses any other format."
-  [format]
+  "Starts drawing for a person when `format` is `human`, or, without one, when output is a terminal,
+  as wide as its [[columns]], with package changes uncut when `full?`. Refuses any other format."
+  [format full?]
   (when-not (contains? #{nil "human" "plain"} format)
     (stop! 1 "error" "--format takes human or plain"))
   (when (or (= "human" format) (and (nil? format) (output-terminal? 1)))
     (let [env (System/getenv)]
-      (reset! drawing (assoc (human/printer (human/terminal (output-terminal? 1) env))
+      (reset! drawing (assoc (human/printer (assoc (human/terminal (output-terminal? 1) env)
+                                                   :width (columns env) :full? (true? full?)))
                              :err-term (human/terminal (output-terminal? 2) env))))))
 
 (defn- attended?
@@ -1023,7 +1040,7 @@ Run from a nixcfg-private checkout. Exit codes: 0 succeeded, 1 failed,
                  _                         (when error (stop! 1 "error" error))
                  opts                      (assoc opts :wait? (contains? opts :wait) :wait-ms (:wait opts 1000))
                  [command & names]         args]
-             (draw-for! (:format opts))
+             (draw-for! (:format opts) (:full opts))
              (when-not (or (:help opts) (nil? command)) (private-checkout!))
              (reset! remind? (not (or (:help opts) (nil? command))))
              (if (waiting-commands command) (swamp/handle-signals! say-err) (swamp/end-on-sigint!))

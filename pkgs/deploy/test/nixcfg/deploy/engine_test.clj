@@ -126,3 +126,38 @@
         (is (= 255 (:exit (p/shell {:continue true :out :string} wrapper "-O" "check" "root@m")))
             "answers Nix's master check no, so that Nix waits for started"))
       (finally (fs/delete-tree dir)))))
+
+(defn- nix-log
+  "Returns the events `events`, maps, as `nix copy --log-format internal-json` prints them."
+  [& events]
+  (map #(str "@nix " (cheshire.core/generate-string %)) events))
+
+(deftest reads-the-progress-of-a-copy-from-its-nix-log
+  (let [copy  (fn [lines elapsed] (remote/copy-text (reduce remote/copy-event {} lines) elapsed))
+        start (nix-log {:action "start" :id 1 :parent 0 :type 103 :text "copying 2 paths" :fields []}
+                       {:action "start" :id 2 :parent 0 :type 100 :fields ["/nix/store/a" "local" "ssh://x"]}
+                       {:action "start" :id 3 :parent 1 :type 100 :fields ["/nix/store/b" "local" "ssh://x"]})]
+    (is (= "4 s" (copy start 4200)) "before Nix says how far it got, only the time shows")
+    (is (= "1m 05s, 1/2 paths, 3.0 MiB of 4.0 MiB"
+           (copy (concat start
+                         (nix-log {:action "result" :id 1 :type 106 :fields [100 4194304]}
+                                  {:action "result" :id 2 :type 105 :fields [1048576 2097152 0 0]}
+                                  {:action "result" :id 2 :type 105 :fields [2097152 2097152 0 0]}
+                                  {:action "stop" :id 2}
+                                  {:action "result" :id 3 :type 105 :fields [1048576 2097152 0 0]}
+                                  {:action "result" :id 1 :type 105 :fields [1 2 1 0]}))
+                 65000))
+        "each path's bytes count once, as Nix last said them")
+    (is (= "2 s, 0/2 paths"
+           (copy (concat start (nix-log {:action "result" :id 1 :type 105 :fields [0 2 0 0]})) 2000)))
+    (testing "what a person would have read is kept for a failure, the last line of it"
+      (is (= "error: cannot connect to x"
+             (:said (reduce remote/copy-event {}
+                            (concat start ["ssh: some plain line"]
+                                    (nix-log {:action "msg" :level 0 :msg "\u001b[31;1merror:\u001b[0m cannot connect to x"}))))))
+      (is (= "ssh: Could not resolve hostname x"
+             (:said (reduce remote/copy-event {} (concat start ["ssh: Could not resolve hostname x"]
+                                                         (nix-log {:action "stop" :id 3})))))
+          "a line that is not Nix's JSON is kept, and Nix's own events are not")
+      (is (= "@nix {broken" (:said (reduce remote/copy-event {} (concat start ["@nix {broken"]))))
+          "a line that is not JSON is kept as it is"))))

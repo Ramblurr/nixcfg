@@ -8,6 +8,7 @@
   (:require
    [babashka.fs :as fs]
    [babashka.process :as p]
+   [cheshire.core :as json]
    [clojure.java.io :as io]
    [clojure.string :as str]))
 
@@ -29,6 +30,10 @@
 (def transfer-ms
   "How long a copy to a machine, or a guest runner install, may run before it is stopped."
   1800000)
+
+(def progress-ms
+  "How often a copy reports its progress, once it has run twice this long: a fast copy says nothing."
+  1000)
 
 (def control-env
   "The variable that names the directory of the run's control connections to the engine run under Swamp."
@@ -128,22 +133,24 @@
 (defn- start
   "Starts `cmd` in a session of its own, with no controlling terminal, and the [[quiet-env]] and
   `env`. Its input is /dev/null, or with `pipe?` a pipe from this process; its output a string, or
-  with `stream?` a stream to read as it comes."
-  [cmd {:keys [env pipe? stream?]}]
-  (apply p/process (cond-> {:err :string :extra-env (merge quiet-env env)}
+  with `stream?` a stream to read as it comes; its error output a string, or with `err-stream?` a
+  stream."
+  [cmd {:keys [env pipe? stream? err-stream?]}]
+  (apply p/process (cond-> {:extra-env (merge quiet-env env)}
+                     (not err-stream?) (assoc :err :string)
                      (not stream?) (assoc :out :string)
                      (not pipe?)   (assoc :in (fs/file "/dev/null")))
          "setsid" "-w" cmd))
 
 (defn- wait!
   "Returns the result of `proc` once it ends, or stalled after stopping it at `until` or when
-  `give-up?` holds."
-  [proc until give-up?]
+  `give-up?` holds. Calls `tick`, if given, every 100 ms while it waits."
+  [proc until give-up? & [tick]]
   (loop []
     (or (deref proc 100 nil)
         (if (or (give-up?) (>= (now-ms) until))
           (do (kill! proc) stalled)
-          (recur)))))
+          (do (when tick (tick)) (recur))))))
 
 (defn call!
   "Runs `cmd` with [[start]] and returns `{:exit :out :err}`, stalled (exit 124) after stopping it at
@@ -295,14 +302,80 @@
   {"NIX_SSHOPTS" (str/join " " (ssh-opts (control-path (:control-dir conn))))
    "PATH"        (str (fs/parent (nix-ssh! conn)) ":" (System/getenv "PATH"))})
 
+(def ^:private act-copy-path 100)
+(def ^:private act-copy-paths 103)
+(def ^:private res-progress 105)
+(def ^:private res-set-expected 106)
+
+(defn copy-event
+  "Returns copy `state` after `line` of the error output of `nix copy --log-format internal-json`.
+  The state is `{:types :paths :bytes :total :said}`: the type of each activity by id; `[done
+  expected]` paths of the copy as a whole (type 103); the NAR bytes copied so far by each path's copy
+  (type 100), which Nix reports cumulatively; the bytes the whole copy expects, when Nix says; and the
+  last line a person would have read without JSON, of Nix's messages and every line that is not Nix's
+  JSON."
+  [state line]
+  (let [event (when (str/starts-with? line "@nix ")
+                (try (json/parse-string (subs line 5) true) (catch Exception _ nil)))
+        {:keys [action id type fields]} event
+        kind  (get-in state [:types id])
+        said  #(if-let [l (last (remove str/blank? (str/split-lines (str/replace (str %) #"\u001b\[[0-9;]*m" ""))))]
+                 (assoc state :said l)
+                 state)]
+    (case (when (map? event) action)
+      nil      (said line)
+      "start"  (assoc-in state [:types id] type)
+      "msg"    (said (:msg event))
+      "stop"   (update state :types dissoc id)
+      "result" (cond
+                 (and (= res-progress type) (= act-copy-paths kind))
+                 (assoc state :paths (vec (take 2 fields)))
+                 (and (= res-progress type) (= act-copy-path kind))
+                 (assoc-in state [:bytes id] (first fields))
+                 (and (= res-set-expected type) (= act-copy-path (first fields)))
+                 (assoc state :total (second fields))
+                 :else state)
+      state)))
+
+(defn- size-text [n]
+  (loop [v (double n) [unit & more] ["B" "KiB" "MiB" "GiB" "TiB"]]
+    (cond (and (<= 1024 v) more) (recur (/ v 1024) more)
+          (= "B" unit)           (format "%d B" (long v))
+          :else                  (format "%.1f %s" v unit))))
+
+(defn copy-text
+  "Returns the progress of a copy in [[copy-event]] `state`, `elapsed-ms` after it started: the time,
+  then the paths and bytes copied as far as Nix has said, and nothing it has not."
+  [{:keys [paths bytes total]} elapsed-ms]
+  (let [s     (quot elapsed-ms 1000)
+        [d e] paths
+        sent  (reduce + 0 (vals bytes))]
+    (str/join ", " (cond-> [(if (< s 60) (str s " s") (format "%dm %02ds" (quot s 60) (mod s 60)))]
+                     (and e (pos? e)) (conj (str d "/" e " paths"))
+                     (pos? sent)      (conj (str (size-text sent) (when (and total (pos? total)) (str " of " (size-text total)))))))))
+
 (defn copy!
-  "Copies store `paths` to the machine, once it answers, within [[transfer-ms]]. Does nothing for this host."
-  [conn paths]
+  "Copies store `paths` to the machine, once it answers, within [[transfer-ms]]. Does nothing for this
+  host. Calls `progress` with the copy's [[copy-text]] every [[progress-ms]], on this thread, once
+  the copy has run twice that long. Throws with the last line Nix said when the copy fails."
+  [conn paths & {:keys [progress]}]
   (when (and (seq paths) (not (:local? conn)))
     (exec! conn "true")
-    (checked (call! (concat ["nix" "copy" "--substitute-on-destination" "--to" (str "ssh://" (ssh-target (:alias conn)))] paths)
-                    :until (+ (now-ms) transfer-ms) :env (sshopts-env conn))
-             (str "copy to " (:machine conn) " failed"))))
+    (let [started (now-ms)
+          proc    (start (concat ["nix" "copy" "--log-format" "internal-json" "--substitute-on-destination"
+                                  "--to" (str "ssh://" (ssh-target (:alias conn)))]
+                                 paths)
+                         {:env (sshopts-env conn) :err-stream? true})
+          state   (atom {})
+          drained (future (doseq [line (line-seq (io/reader (:err proc)))] (swap! state copy-event line)))
+          due     (atom (+ started (* 2 progress-ms)))
+          tick    #(when (and progress (>= (now-ms) @due))
+                     (reset! due (+ (now-ms) progress-ms))
+                     (progress (copy-text @state (- (now-ms) started))))
+          result  (wait! proc (+ started transfer-ms) (constantly false) tick)]
+      (deref drained 2000 nil)
+      (checked (if (identical? stalled result) result (assoc result :err (str (:said @state))))
+               (str "copy to " (:machine conn) " failed")))))
 
 (defn- shim! [dir cmd body]
   (spit (str (fs/path dir cmd)) (str "#!/bin/sh\n" body "\n"))

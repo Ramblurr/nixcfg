@@ -18,12 +18,12 @@
       (into out (second (human/finish state))))))
 
 (deftest colours-only-a-terminal-that-takes-colour
-  (is (= {:color? true :unicode? true} (human/terminal true {"TERM" "xterm"})))
-  (is (= {:color? false :unicode? true} (human/terminal false {"TERM" "xterm"})))
-  (is (= {:color? false :unicode? true} (human/terminal true {"TERM" "xterm" "NO_COLOR" "1"})))
-  (is (= {:color? true :unicode? true} (human/terminal true {"NO_COLOR" ""})) "an empty NO_COLOR is unset")
-  (is (= {:color? false :unicode? true} (human/terminal true {"NO_COLOR" " "})) "any other NO_COLOR is set")
-  (is (= {:color? false :unicode? false} (human/terminal true {"TERM" "dumb"})))
+  (is (= {:color? true :unicode? true :live? true} (human/terminal true {"TERM" "xterm"})))
+  (is (= {:color? false :unicode? true :live? false} (human/terminal false {"TERM" "xterm"})))
+  (is (= {:color? false :unicode? true :live? true} (human/terminal true {"TERM" "xterm" "NO_COLOR" "1"})))
+  (is (= {:color? true :unicode? true :live? true} (human/terminal true {"NO_COLOR" ""})) "an empty NO_COLOR is unset")
+  (is (= {:color? false :unicode? true :live? true} (human/terminal true {"NO_COLOR" " "})) "any other NO_COLOR is set")
+  (is (= {:color? false :unicode? false :live? false} (human/terminal true {"TERM" "dumb"})))
   (is (= "\u001b[32mok\u001b[0m" (human/paint (human/terminal true {}) :green "ok")))
   (is (= "ok" (human/paint plain :green "ok"))))
 
@@ -41,15 +41,72 @@
           "  running nixos-system-t-peirce"
           ""
           "  2 packages changed, 1 added, +3.0 MiB"
-          "    claude-code  2.1.332  →  2.1.334    +2.0 MiB"
-          "    swamp        1        →  2        -512.0 KiB"
-          "    foo          (added)  →  1.0        +1.5 MiB"
+          "  claude-code  2.1.332  →  2.1.334    +2.0 MiB"
+          "  swamp        1        →  2        -512.0 KiB"
+          "  foo          (added)  →  1.0        +1.5 MiB"
           ""]
          (draw ["revision  abc" "target    t-peirce" "running   /nix/store/00000000000000000000000000000000-nixos-system-t-peirce"
                 "changes   claude-code: 2.1.332 → 2.1.334, 2.0 MiB" "changes   swamp: 1 → 2, -512.0 KiB"
                 "changes   foo: ∅ → 1.0, 1.5 MiB"])))
   (is (= ["  no package changes" ""] (drop 2 (draw ["target    t-peirce" "changes   none"]))))
   (is (= ["  ! package changes unavailable" ""] (drop 2 (draw ["target    t-peirce" "changes   unavailable"])))))
+
+(def ^:private long-changes
+  ["hello: 1.0 → 1.1, +1.0 KiB"
+   "python3.13-some-very-long-package-name: 2026.11.24-unstable-abcdef → 2026.12.21-unstable-0123456789, +14.1 MiB"
+   "linux-firmware-with-a-name: 20261101 → 20261201-with-a-long-suffix-here"])
+
+(deftest cuts-long-package-changes-to-the-terminal
+  (let [term (assoc plain :width 80)]
+    (testing "a package or version longer than 25 characters ends in an ellipsis, 25 in all"
+      (is (= ["3 packages changed, +14.1 MiB"
+              "hello                      1.0                        →  1.1                         +1.0 KiB"
+              "python3.13-some-very-lon…  2026.11.24-unstable-abcd…  →  2026.12.21-unstable-0123…  +14.1 MiB"
+              "linux-firmware-with-a-na…  20261101                   →  20261201-with-a-long-suf…"]
+             (human/changes-lines (assoc term :width 200) long-changes "")))
+      (is (= "python3.13-some-very-l..." (subs (last (human/changes-lines (assoc plain :width 200 :unicode? false)
+                                                                               (take 2 long-changes) ""))
+                                               0 25))
+          "a dumb terminal gets three dots"))
+    (testing "on a narrow terminal the widest columns give way, each to 8 at the least"
+      (let [lines (human/changes-lines term long-changes "  ")]
+        (is (every? #(<= (count %) 80) lines))
+        (is (= "  python3.13-some-ver…  2026.11.24-unstable…  →  2026.12.21-unstable…  +14.1 MiB" (nth lines 2))))
+      (is (= "python3…  2026.11…  →  2026.12…  +14.1 MiB" (nth (human/changes-lines (assoc term :width 10) long-changes "") 2))))
+    (testing "with --full nothing is cut"
+      (is (= "  python3.13-some-very-long-package-name  2026.11.24-unstable-abcdef  →  2026.12.21-unstable-0123456789    +14.1 MiB"
+             (nth (human/changes-lines (assoc term :full? true) long-changes "  ") 2))))
+    (testing "short changes show as before"
+      (is (= ["1 package changed, +1.0 KiB" "hello  1.0  →  1.1  +1.0 KiB"]
+             (human/changes-lines term (take 1 long-changes) ""))))))
+
+(defn- screen
+  "Returns what a printer for `term` writes for the plain-format `lines`, live lines included."
+  [term lines]
+  (loop [state (human/printer term) [line & more] lines out ""]
+    (let [[after drawn] (if line (apply human/emit state (human/parse-line line)) (human/finish state))
+          out           (str out (human/screen state after drawn))]
+      (if line (recur after more out) out))))
+
+(deftest draws-copy-progress-over-itself-on-a-terminal
+  (let [lines ["target    t-peirce (host)" "copying   2 s" "copying   3 s, 1 of 2 paths, 2.0 MiB" "copy      3.4 s"]]
+    (is (= (str "t-peirce (host)\n"
+                "  copying 2 s\r             \r"
+                "  copying 3 s, 1 of 2 paths, 2.0 MiB\r                                    \r"
+                "  ✓ copied in 3.4 s\n")
+           (screen (human/terminal true {"TERM" "xterm" "NO_COLOR" "1"}) lines))
+        "each progress line replaces the last, and the result clears it")
+    (is (= "t-peirce (host)\n  copying 2 s\r             \r\n✗ t-peirce failed\n"
+           (screen (human/terminal true {"TERM" "xterm" "NO_COLOR" "1"})
+                   ["target    t-peirce (host)" "copying   2 s" "result    failed"]))
+        "a failure clears it too")
+    (is (= "t-peirce (host)\n  copying 3 s,…\r               \r"
+           (screen (assoc (human/terminal true {"TERM" "xterm" "NO_COLOR" "1"}) :width 16)
+                   [(first lines) (nth lines 2)]))
+        "a line wider than the terminal is cut, so it never wraps")
+    (is (= "t-peirce (host)\n  ✓ copied in 3.4 s\n" (screen plain lines)) "redirected, no progress shows")
+    (is (= "t-peirce (host)\n  ok copied in 3.4 s\n" (screen (human/terminal true {"TERM" "dumb"}) lines))
+        "on a dumb terminal, no progress shows")))
 
 (deftest shows-a-deploy-as-phases-and-one-result
   (is (= ["commit abcdef12 2026-12-02 t-peirce: raise memory" "✓ built in 1.0 s"]
@@ -69,7 +126,7 @@
             "  ✗ stopped units: a.service"
             ""
             "  1 package changed"
-            "    hello  1.0  →  1.1"
+            "  hello  1.0  →  1.1"
             ""
             "✗ t-peirce failed"
             "→ deploy --direct collect t-peirce"]
@@ -239,7 +296,7 @@
         (is (= "20261203T081152Z-t-witt-fe0f" (first lines)))
         (is (some #{"  result   ✓ succeeded in 37.5 s"} lines) (str/join "\n" lines))
         (is (some #{"  by       t3 97f51de6-5d28-45fb-8f71-a595bc964a32 (agent)"} lines))
-        (is (= ["1 package changed, +1.0 KiB" "  hello  1.0  →  1.1  +1.0 KiB"] (take-last 2 lines)))))
+        (is (= ["1 package changed, +1.0 KiB" "hello  1.0  →  1.1  +1.0 KiB"] (take-last 2 lines)))))
     (testing "a card says what the checks could not tell and a pending reboot"
       (let [lines (human/run-lines plain now (assoc r :checks {:rebootPending true :incomplete ["stoppedUnits" "userManagers"]}))]
         (is (= ["  reboot   ! needed for the new kernel" "  checks   ! unknown: stopped units, user managers"]

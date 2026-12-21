@@ -1952,6 +1952,75 @@
 
 (defn- built? [w] (some #(str/starts-with? % "nix build") (world/log-lines w)))
 
+(def ^:private slow-copy
+  "A `copy-events` script: a copy of one path that has sent 1 MiB of 2, then waits 2.5 s."
+  (str "echo '@nix {\"action\":\"start\",\"id\":1,\"level\":0,\"parent\":0,\"text\":\"copying 1 paths\",\"type\":103,\"fields\":[]}'\n"
+       "echo '@nix {\"action\":\"start\",\"id\":2,\"level\":3,\"parent\":0,\"text\":\"copying path\",\"type\":100,\"fields\":[\"/nix/store/x\",\"local\",\"ssh://x\"]}'\n"
+       "echo '@nix {\"action\":\"result\",\"id\":1,\"type\":105,\"fields\":[0,1,1,0]}'\n"
+       "echo '@nix {\"action\":\"result\",\"id\":2,\"type\":105,\"fields\":[1048576,2097152,0,0]}'\n"
+       "sleep 2.5\n"
+       "echo '@nix {\"action\":\"result\",\"id\":2,\"type\":105,\"fields\":[2097152,2097152,0,0]}'\n"
+       "echo '@nix {\"action\":\"stop\",\"id\":2}'\n"))
+
+(def ^:private progress-line #"copying +\d+ s, 0/1 paths, 1\.0 MiB")
+
+(def ^:private at-a-terminal (assoc as-agent "TERM" "xterm" "NO_COLOR" "1"))
+
+(deftest shows-copy-progress-only-to-a-person-at-a-terminal
+  (testing "plain, a slow copy says only how long it took"
+    (let [{:keys [w]} (world-with)]
+      (spit (str (fs/path w "copy-events")) slow-copy)
+      (let [{:keys [exit out lines]} (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent)]
+        (is (= 0 exit) out)
+        (is (re-matches #"\d+\.\d s" (line lines "copy")))
+        (is (not (str/includes? out "copying"))))))
+  (testing "an engine command says its progress, for Swamp to pass on"
+    (let [{:keys [w]} (world-with)]
+      (spit (str (fs/path w "copy-events")) slow-copy)
+      (let [{:keys [out]} (world/deploy w ["engine" "--target-json" (str (fs/path w "targets" "t-peirce.json"))
+                                           "--action" "switch" "--run-id" "r1" "--by" "t3 thread-2"
+                                           "--revision" "{\"sha\":\"abc\"}"])
+            events (keep #(try (json/parse-string % true) (catch Exception _ nil)) (str/split-lines out))]
+        (is (some #(and (= "copying" (:label %)) (re-matches #"\d+ s, 0/1 paths, 1\.0 MiB" (:text %))) events)))))
+  (testing "at a terminal, one line shows the progress and is cleared once the copy ends"
+    (let [{:keys [w]} (world-with)]
+      (spit (str (fs/path w "copy-events")) slow-copy)
+      (let [{:keys [exit out]} (world/deploy w (into ["switch" "t-peirce"] direct) :env at-a-terminal :tty? true)]
+        (is (= 0 exit) out)
+        (is (re-find progress-line out))
+        (is (re-find #"\r +\r  ✓ copied in \d+\.\d s" out))
+        (is (not (re-find #"\u001b" out)) "NO_COLOR keeps it plain"))))
+  (testing "on a dumb terminal no progress shows"
+    (let [{:keys [w]} (world-with)]
+      (spit (str (fs/path w "copy-events")) slow-copy)
+      (let [{:keys [exit out]} (world/deploy w (into ["switch" "t-peirce"] direct) :env (assoc as-agent "TERM" "dumb") :tty? true)]
+        (is (= 0 exit) out)
+        (is (not (str/includes? out "copying")))
+        (is (not (str/includes? out "\r  ok copied"))))))
+  (testing "through Swamp, the progress shows at a terminal and nowhere else"
+    (let [{:keys [w]} (swamp-world)]
+      (spit (str (fs/path w "copy-events")) slow-copy)
+      (let [{:keys [exit out]} (world/deploy w ["switch" "t-peirce"] :env as-agent)]
+        (is (= 0 exit) out)
+        (is (not (str/includes? out "copying"))))
+      (let [{:keys [exit out]} (world/deploy w ["switch" "t-peirce"] :env at-a-terminal :tty? true)]
+        (is (= 0 exit) out)
+        (is (re-find progress-line out))))))
+
+(deftest says-why-a-copy-failed
+  (doseq [[label events said] [["Nix's own error" (str "echo 'warning: slow' >&2\n"
+                                                       "echo '@nix {\"action\":\"msg\",\"level\":0,\"msg\":\"\\u001b[31;1merror:\\u001b[0m cannot add path /nix/store/x\"}'\n"
+                                                       "exit 1\n")
+                                "error: cannot add path /nix/store/x"]
+                               ["a line that is not Nix's JSON" "echo 'ssh: connect to host x port 22: Connection refused'\nexit 1\n"
+                                "ssh: connect to host x port 22: Connection refused"]]]
+    (testing label
+      (let [{:keys [w]} (world-with)]
+        (spit (str (fs/path w "copy-events")) events)
+        (let [{:keys [exit lines]} (world/deploy w (into ["switch" "t-peirce"] direct) :env as-agent)]
+          (is (= 1 exit))
+          (is (= (str "copy to t-peirce failed: " said) (line lines "error"))))))))
+
 (defn- in-flight
   "Returns the `inflight` run of a deploy of t-peirce by an agent."
   [id]
@@ -2765,7 +2834,7 @@
       (let [{:keys [exit lines]} (world/deploy w (into ["diff" "t-peirce"] human) :env as-agent)]
         (is (= 0 exit) (str/join "\n" lines))
         (is (some #{"  1 package changed"} lines) (str/join "\n" lines))
-        (is (some #{"    hello  1.0  →  1.1"} lines) (str/join "\n" lines))
+        (is (some #{"  hello  1.0  →  1.1"} lines) (str/join "\n" lines))
         (is (not-any? #(str/starts-with? % "changes") lines))))
     (testing "a deploy through Swamp ends with one result line"
       (let [{:keys [exit lines]} (world/deploy w (into ["switch" "t-peirce"] human) :env as-agent)]
@@ -2901,6 +2970,31 @@
         (is (= ["swamp     t-dewey: Failed to read data: boom"
                 "error     no run 20261201T100000Z-t-peirce-ffff on any machine Swamp could read"]
                lines))))))
+
+(deftest cuts-long-package-changes-to-the-terminal-unless-full
+  (let [{:keys [w]} (swamp-world)
+        id      "20261201T100000Z-t-peirce-0001"
+        package "python3.13-some-very-long-package-name"
+        run     (assoc (history-run id "t-peirce" "switch" "succeeded" "/a" "/b")
+                       :changes [(str package ": 2026.11.24-unstable-abcdef → 2026.12.21-unstable-0123456789, 14.1 MiB")])
+        row     (fn [lines] (some #(when (str/includes? % "python3") %) lines))]
+    (world/swamp-put! w "t-peirce" "runs.json" [run])
+    (testing "a person's table cuts them, to COLUMNS without a terminal"
+      (let [{:keys [exit lines]} (world/deploy w ["history" id "--format" "human"] :env (assoc as-agent "COLUMNS" "60"))]
+        (is (= 0 exit) (str/join "\n" lines))
+        (is (= "python3.13-so…  2026.11.24-un…  →  2026.12.21-un…  +14.1 MiB" (row lines)))
+        (is (= 60 (count (row lines))))))
+    (testing "80 columns without a terminal or COLUMNS"
+      (is (= "python3.13-some-very…  2026.11.24-unstable-…  →  2026.12.21-unstable…  +14.1 MiB"
+             (row (:lines (world/deploy w ["history" id "--format" "human"] :env as-agent))))))
+    (testing "--full shows them uncut"
+      (is (= (str package "  2026.11.24-unstable-abcdef  →  2026.12.21-unstable-0123456789  +14.1 MiB")
+             (row (:lines (world/deploy w ["history" id "--format" "human" "--full"] :env (assoc as-agent "COLUMNS" "60")))))))
+    (testing "the plain format is never cut"
+      (is (= (str "changes   " package ": 2026.11.24-unstable-abcdef → 2026.12.21-unstable-0123456789, 14.1 MiB")
+             (some #(when (str/includes? % "python3") %) (:lines (world/deploy w ["history" id] :env as-agent))))))
+    (testing "help names --full"
+      (is (str/includes? (:out (world/deploy w ["--help"])) "--full")))))
 
 (deftest takes-options-anywhere-on-the-command-line
   (testing "an option after the targets counts"

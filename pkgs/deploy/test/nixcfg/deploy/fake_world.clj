@@ -133,6 +133,7 @@
                      "  for a; do case $a in *^out) echo \"${a%.drv^out}\";; esac; done;;\n"
                      "copy) [ ! -e $W/copy-fails ] || { echo 'error: copy failed' >&2; exit 1; }\n"
                      "  for a; do case $a in ssh://*) ssh $NIX_SSHOPTS \"${a#ssh://}\" true || exit 1;; esac; done\n"
+                     "  [ ! -e $W/copy-events ] || sh $W/copy-events >&2 || exit $?\n"
                      "  if [ -e $W/hold-copy ]; then rm $W/hold-copy; touch $W/copy-held; while [ ! -e $W/release-copy ] && [ -d $W ]; do sleep 0.1; done; fi;;\n"
                      "store) [ ! -e $W/diff-fails ] || { echo 'error: path is not valid' >&2; exit 1; }; echo 'hello: 1.0 → 1.1';;\n"
                      "esac")

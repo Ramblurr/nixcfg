@@ -1034,7 +1034,8 @@
         _       (when (:rollback target) (refuse-missing-system! conn target))
         pin     (when (and (= action "rollback") (guest? target)) (rollback-pin target (snapshot conn target nil) say))
         copy    (remote/now-ms)
-        _       (remote/copy! conn (map :out (remove #{(get-in target [:guest :install])} (artifacts target steps))))
+        _       (remote/copy! conn (map :out (remove #{(get-in target [:guest :install])} (artifacts target steps)))
+                              :progress #(say "copying" %))
         extra   (cond-> {:pin pin}
                   (some #{:install} steps)
                   (assoc :install-script (remote/install-script! conn (get-in target [:guest :install :out]))))
@@ -1294,7 +1295,7 @@
   (let [conn (remote/connect (:machine target) (:ssh target))
         out  (get-in target [:system :out])]
     (try
-      (remote/copy! conn [out])
+      (remote/copy! conn [out] :progress #(say "copying" %))
       (let [running (or (:current (snapshot conn target nil))
                         (fail "failed" (str "cannot read the running system of " (:name target))))]
         (say "running" running)

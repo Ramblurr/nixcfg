@@ -10,11 +10,14 @@
 
 (defn terminal
   "Returns how to draw on an output: `:color?` when it is a terminal (`tty?`) and the environment `env`
-  has `NO_COLOR` unset or empty and no `TERM=dumb`; `:unicode?` unless `TERM=dumb`."
+  has `NO_COLOR` unset or empty and no `TERM=dumb`; `:unicode?` unless `TERM=dumb`; `:live?`, whether
+  a line can be drawn over, when it is a terminal and not `TERM=dumb`. A caller may add `:width`, its
+  columns, and `:full?`, to show package changes uncut."
   [tty? env]
   (let [dumb? (= "dumb" (get env "TERM"))]
     {:color?   (boolean (and tty? (not dumb?) (empty? (get env "NO_COLOR"))))
-     :unicode? (not dumb?)}))
+     :unicode? (not dumb?)
+     :live?    (boolean (and tty? (not dumb?)))}))
 
 (def ^:private sgr {:bold "1" :dim "2" :red "31" :green "32" :yellow "33" :red-bold "1;31" :green-bold "1;32"
                     :yellow-bold "1;33"})
@@ -32,6 +35,12 @@
   "Returns the symbol `k` as `term` can show it."
   [term k]
   (get-in symbols [k (if (:unicode? term) 0 1)]))
+
+(defn transient?
+  "Returns whether lines labelled `label` only show progress, which a person sees drawn over in place and
+  which the plain format leaves out."
+  [label]
+  (= "copying" label))
 
 (defn strip-ansi
   "Returns `s` without ANSI colour sequences."
@@ -52,13 +61,26 @@
 
 (defn- cell-text [c] (if (vector? c) (str (second c)) (str c)))
 
+(defn- clip
+  "Returns cell `c` cut to `n` characters, its end an ellipsis when cut."
+  [term n c]
+  (let [t   (cell-text c)
+        ell (if (:unicode? term) "…" "...")]
+    (if (<= (count t) n)
+      c
+      (let [cut (str (subs t 0 (max 0 (- n (count ell)))) ell)]
+        (if (vector? c) [(first c) cut] cut)))))
+
+(defn- column-widths [rows]
+  (apply mapv (fn [& cells] (apply max (map (comp count cell-text) cells))) rows))
+
 (defn table
   "Returns `rows` as aligned lines, two spaces apart. A cell is a text or `[style text]`. Columns whose
   index is in `right` align right."
   [term rows & {:keys [right indent] :or {right #{} indent ""}}]
   (let [n      (apply max (map count rows))
         rows   (map #(take n (concat % (repeat ""))) rows)
-        widths (apply mapv (fn [& cells] (apply max (map (comp count cell-text) cells))) rows)]
+        widths (column-widths rows)]
     (for [row rows]
       (-> (->> row
                (map-indexed (fn [i c]
@@ -129,8 +151,33 @@
 
 (defn- plural [n word] (str n " " word (when (not= 1 n) "s")))
 
+(def ^:private name-max
+  "The most characters a package or a version shows, ellipsis included, unless `:full?`."
+  25)
+
+(def ^:private name-min
+  "The fewest characters a package or a version is cut to, to fit a narrow terminal."
+  8)
+
+(defn- fit
+  "Returns `rows` of package changes, `[package old arrow new size]`, with the package and versions cut
+  to [[name-max]], then the widest of them cut further, to [[name-min]] at most, until the table at
+  `indent` fits the `:width` of `term`."
+  [term rows indent]
+  (let [[pkg old arrow new size] (column-widths rows)
+        gaps                     (if (pos? size) 4 3)
+        room                     (- (or (:width term) Long/MAX_VALUE) (count indent) arrow size (* 2 gaps))
+        [p o n]                  (loop [ws (mapv #(min name-max %) [pkg old new])]
+                                   (let [i (apply max-key ws (range (count ws)))]
+                                     (if (and (< room (reduce + ws)) (< name-min (ws i)))
+                                       (recur (update ws i dec))
+                                       ws)))]
+    (for [[package from mark to delta] rows]
+      [(clip term p package) (clip term o from) mark (clip term n to) delta])))
+
 (defn changes-lines
-  "Returns the package changes `lines` of a diff or a deploy as a summary and a table, at `indent`."
+  "Returns the package changes `lines` of a diff or a deploy as a summary and a table, at `indent`. The
+  table cuts long packages and versions ([[fit]]) unless `term` is `:full?`."
   [term lines indent]
   (let [parsed  (map (juxt identity parse-change) lines)
         changes (keep second parsed)
@@ -153,7 +200,8 @@
                                         (str/join ", " (cons (if (seq (:changed groups)) (first summary) (str (plural (count changes) "package") ":"))
                                                              (if (seq (:changed groups)) (rest summary) summary)))))])
      (when (seq changes)
-       (table term (map row (mapcat groups [:changed :added :removed])) :right #{4} :indent (str indent "  ")))
+       (let [rows (map row (mapcat groups [:changed :added :removed]))]
+         (table term (if (:full? term) rows (fit term rows indent)) :right #{4} :indent indent)))
      (for [[line] others :when (not= "none" line)]
        (str indent (paint term :yellow (str (sym term :warn) " package changes " line)))))))
 
@@ -455,6 +503,9 @@
           "run"      (if-let [[_ id run-target outcome] (re-matches #"(\S+) (\S+) (\S+)(?: \(amends unknown\))?" text)]
                        (outcome-lines state id run-target outcome)
                        [(assoc state :run (first (str/split text #" "))) [(str indent (paint term :dim (str "run " text)))]])
+          "copying"  (let [line (str indent "copying " text)
+                           line (if-let [w (:width term)] (cell-text (clip term (max 1 (dec w)) line)) line)]
+                       [(cond-> state (:live? term) (assoc :live (paint term :dim line))) []])
           "copy"     [state [(str indent (if (timed? text) (paint term :green (str (sym term :ok) " copied in " text))
                                              (paint term :dim (str "copy " text))))]]
           "activate" [state [(str indent (if (str/ends-with? text " s")
@@ -494,9 +545,10 @@
   {:term term :indent "" :changes nil})
 
 (defn finish
-  "Returns the lines `state` still holds back, the package changes, and the state without them."
+  "Returns the lines `state` still holds back, the package changes, and the state without them or its
+  live line."
   [{:keys [term indent changes] :as state}]
-  [(assoc state :changes nil)
+  [(-> state (assoc :changes nil) (dissoc :live))
    (when changes (concat [""] (changes-lines term changes (or indent "")) [""]))])
 
 (defn emit
@@ -504,8 +556,18 @@
   after. Holds package changes back until another line or [[finish]], to show them as one table."
   [state label text]
   (if (= "changes" label)
-    [(update state :changes (fnil conj []) text) []]
+    [(-> state (update :changes (fnil conj []) text) (dissoc :live)) []]
     (let [[state held]  (finish state)
           [state lines] (line-for state label text)
           held          (if (and (seq held) (= "" (first lines))) (butlast held) held)]
       [(assoc state :started? true) (concat held lines)])))
+
+(defn screen
+  "Returns what to write to turn the screen of printer state `before` into that of `after`, which [[emit]]
+  or [[finish]] returned with `lines`: blank out the live line of `before`, print `lines`, then draw the
+  live line of `after`, a transient line, without a newline. It moves only with a carriage return."
+  [before after lines]
+  (let [old (:live before)]
+    (str (when old (str "\r" (apply str (repeat (count (strip-ansi old)) \space)) "\r"))
+         (apply str (map #(str % "\n") lines))
+         (:live after))))
