@@ -123,24 +123,36 @@ func loadClient(path, redirect string) *client {
 	return &client{id: f.Web.ClientID, secret: f.Web.ClientSecret, redirect: redirect}
 }
 
+func (b *broker) browserOnly() bool { return b.cfg.login == b.cfg.browserLogin }
+
+func (b *broker) browserMember() (*broker, error) {
+	cfg := b.cfg
+	cfg.login = cfg.browserLogin
+	id := sha256.Sum256([]byte(cfg.login))
+	cfg.stateDir = filepath.Join(cfg.stateDir, "browser-"+hex.EncodeToString(id[:]))
+	if err := os.MkdirAll(cfg.stateDir, 0o700); err != nil {
+		return nil, err
+	}
+	return newBroker(cfg)
+}
+
 // serve listens on browser.sock (owner only, for the trusted ingress) and
 // agent.sock (owner and group) until ctx ends.
 func (b *broker) serve(ctx context.Context, runtimeDir string) error {
 	syscall.Umask(0o077)
 	handler := b.browserHandler()
 	if login := b.cfg.browserLogin; login != "" {
-		cfg := b.cfg
-		cfg.login = login
-		id := sha256.Sum256([]byte(login))
-		cfg.stateDir = filepath.Join(cfg.stateDir, "browser-"+hex.EncodeToString(id[:]))
-		if err := os.MkdirAll(cfg.stateDir, 0o700); err != nil {
-			return err
+		member, err := b.browserMember()
+		owner := handler
+		var other http.Handler
+		if err == nil {
+			other = member.browserHandler()
+		} else {
+			log.Print("browser-only member unavailable")
+			other = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+			})
 		}
-		member, err := newBroker(cfg)
-		if err != nil {
-			return err
-		}
-		owner, other := handler, member.browserHandler()
 		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("Tailscale-User-Login") == login {
 				other.ServeHTTP(w, r)

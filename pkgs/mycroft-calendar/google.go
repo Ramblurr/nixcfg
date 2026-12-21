@@ -33,11 +33,15 @@ func challengeFor(verifier string) string {
 }
 
 func (b *broker) authURL(state, verifier string) string {
+	scope := scopeCalendar
+	if !b.browserOnly() {
+		scope = scopeEvents + " " + scope
+	}
 	q := url.Values{
 		"response_type":         {"code"},
 		"client_id":             {b.cfg.client.id},
 		"redirect_uri":          {b.cfg.client.redirect},
-		"scope":                 {scopeEvents + " " + scopeCalendar},
+		"scope":                 {scope},
 		"state":                 {state},
 		"code_challenge":        {challengeFor(verifier)},
 		"code_challenge_method": {"S256"},
@@ -69,8 +73,7 @@ func (b *broker) tokenRequest(ctx context.Context, form url.Values) (tokenRespon
 	return tr, status, nil
 }
 
-// exchange trades an authorization code for an offline grant that covers
-// both scopes.
+// exchange checks the scopes required by this connection.
 func (b *broker) exchange(ctx context.Context, code, verifier string) (tokenResponse, error) {
 	tr, status, err := b.tokenRequest(ctx, url.Values{
 		"grant_type":    {"authorization_code"},
@@ -83,7 +86,7 @@ func (b *broker) exchange(ctx context.Context, code, verifier string) (tokenResp
 	}
 	scopes := strings.Fields(tr.Scope)
 	if status != http.StatusOK || tr.AccessToken == "" || tr.RefreshToken == "" ||
-		!slices.Contains(scopes, scopeEvents) || !slices.Contains(scopes, scopeCalendar) {
+		(!b.browserOnly() && !slices.Contains(scopes, scopeEvents)) || !slices.Contains(scopes, scopeCalendar) {
 		return tr, errors.New("token exchange")
 	}
 	return tr, nil

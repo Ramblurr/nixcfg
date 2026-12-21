@@ -42,7 +42,7 @@ var page = template.Must(template.New("page").Parse(`<!doctype html>
 <h1>Google Calendar</h1>
 {{- if eq .Kind "connect"}}
 {{- if .BrowserOnly}}
-<p>Test Google Calendar sign-in for Mycroft Dev. Choose one calendar after signing in. This test does not give a chat agent access to events.</p>
+<p>Test Google Calendar sign-in for Mycroft Dev. This test requests your calendar list, not access to events.</p>
 {{- else}}
 <p>Mycroft asked to connect your Google Calendar. Google will ask you to sign in and allow access. Afterwards you choose the one calendar Mycroft may use.</p>
 {{- end}}
@@ -73,7 +73,7 @@ var page = template.Must(template.New("page").Parse(`<!doctype html>
 <p>To disconnect, ask Mycroft.</p>
 {{- end}}
 {{- else if eq .Kind "elsewhere"}}
-<p>This connection was started in another browser. To start over here, ask Mycroft to connect Google Calendar again.</p>
+<p>This connection was started in another browser. Finish there or try again here after 15 minutes.</p>
 {{- else if eq .Kind "reconnect"}}
 <p>Google no longer accepts Mycroft's connection. Ask Mycroft to connect Google Calendar again, then reload this page.</p>
 {{- else if eq .Kind "failed"}}
@@ -117,7 +117,7 @@ func (b *broker) browserHandler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"status": b.status()})
 	})
-	if b.cfg.login == b.cfg.browserLogin {
+	if b.browserOnly() {
 		mux.HandleFunc("POST /disconnect", func(w http.ResponseWriter, r *http.Request) {
 			if _, err := b.disconnect(r.Context()); err != nil {
 				http.Error(w, "Could not disconnect. Please try again.", http.StatusBadGateway)
@@ -200,7 +200,7 @@ func (b *broker) home(w http.ResponseWriter, r *http.Request) {
 			Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode,
 		})
 	}
-	d := pageData{CSRF: b.csrf(sid), BrowserOnly: b.cfg.login == b.cfg.browserLogin}
+	d := pageData{CSRF: b.csrf(sid), BrowserOnly: b.browserOnly()}
 	b.mu.Lock()
 	f := b.currentFlow()
 	switch {
@@ -242,7 +242,7 @@ func (b *broker) connect(w http.ResponseWriter, r *http.Request) {
 	sid := session(r)
 	b.mu.Lock()
 	f := b.currentFlow()
-	if f == nil && b.cfg.login == b.cfg.browserLogin && b.cfg.client != nil && (b.grant == nil || b.grant.Reconnect) {
+	if f == nil && b.browserOnly() && b.cfg.client != nil && (b.grant == nil || b.grant.Reconnect) {
 		f = &flow{expires: b.cfg.now().Add(pendingFor)}
 		b.flow = f
 		b.failed = false

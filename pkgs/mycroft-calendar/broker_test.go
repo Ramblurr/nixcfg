@@ -364,7 +364,11 @@ func TestBrowserOnlyMember(t *testing.T) {
 		t.Fatal("unknown login")
 	}
 	h.browserLogin = h.cfg.browserLogin
+	h.google.set(func(f *fakeGoogle) { f.scope = scopeCalendar })
 	status("disconnected")
+	if h.beginConsent().Query().Get("scope") != scopeCalendar {
+		t.Fatal("browser-only flow requested more than calendar list access")
+	}
 	h.chooseCalendar("Family &lt;Kids&gt;")
 	status("connected")
 	h.restart()
