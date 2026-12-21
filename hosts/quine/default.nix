@@ -307,7 +307,6 @@ in
         onepassword.autostart.enable = true;
         onepassword.enable = true;
         opencloud.enable = true;
-        owncloud.enable = true;
         signal.enable = true;
         slack.enable = false;
         thunderbird-cli.enable = true;
