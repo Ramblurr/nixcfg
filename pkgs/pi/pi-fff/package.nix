@@ -8,18 +8,18 @@
 
 buildNpmPackage {
   pname = "pi-fff";
-  version = "0.11.0";
+  version = "0.12.1";
 
   src = fetchurl {
-    url = "https://registry.npmjs.org/@ff-labs/pi-fff/-/pi-fff-0.11.0.tgz";
-    hash = "sha256-0lystSl0qMmb4ez4igulVEWUAqiFB5jMci4IsIjSHeM=";
+    url = "https://registry.npmjs.org/@ff-labs/pi-fff/-/pi-fff-0.12.1.tgz";
+    hash = "sha256-AXC26urqlzIJr/8EruMfLNFg2OrGfl6/aZOAR3ckB38=";
   };
   sourceRoot = "package";
 
   postPatch = ''
     cp ${./package-lock.json} package-lock.json
   '';
-  npmDepsHash = "sha256-oRHf8WEIheZpxU8zQXRVOjcAt5aAgxvjvSqtkpOgHlE=";
+  npmDepsHash = "sha256-zmiY8INkzrgy6D3TF4mrGVts6v6qFj6hw/9Ko68Y5LY=";
   npmDepsFetcherVersion = 2;
   npmFlags = [ "--legacy-peer-deps" ];
   npmInstallFlags = [
