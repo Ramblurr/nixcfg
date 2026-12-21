@@ -7,7 +7,6 @@ in
   vllm-flash-attn = vllm.vllm-flash-attn.overrideAttrs (old: {
     postPatch = (old.postPatch or "") + ''
       substituteInPlace CMakeLists.txt \
-        --replace-fail '"3.12" "3.13")' '"3.12" "3.13" "3.14")' \
         --replace-fail 'set(FA3_ENABLED ON)' 'set(FA3_ENABLED OFF)'
     '';
   });
