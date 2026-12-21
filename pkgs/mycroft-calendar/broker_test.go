@@ -214,6 +214,9 @@ func (h *harness) do(br browserReq) response {
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(raw), "<form") && resp.Header.Get("Referrer-Policy") != "same-origin" {
+		h.t.Error("form pages must preserve Origin for same-origin submissions")
+	}
 	if br.cookie == nil {
 		for _, ck := range resp.Cookies() {
 			if ck.Name == sessionCookie {
@@ -444,6 +447,23 @@ func TestConsentInterrupted(t *testing.T) {
 			t.Errorf("failed page: %s", p.body)
 		}
 		wantReply(t, h.method("authorize", "{}"), `{"status":"pending"}`)
+	})
+
+	t.Run("a second tab cannot restart consent during exchange", func(t *testing.T) {
+		h := newHarness(t)
+		h.method("authorize", "{}")
+		auth := h.beginConsent()
+		h.google.set(func(f *fakeGoogle) {
+			f.beforeToken = func() {
+				if p := h.do(browserReq{method: "POST", path: "/connect"}); p.location != "/" {
+					t.Error("second tab started another exchange")
+				}
+			}
+		})
+		h.callback(auth, h.google.consent(auth.Query().Get("code_challenge")))
+		if p := h.do(browserReq{path: "/"}); !strings.Contains(p.body, "/choose") {
+			t.Error("first exchange lost its calendar choices")
+		}
 	})
 
 	t.Run("retried consent voids the earlier state", func(t *testing.T) {
@@ -794,6 +814,8 @@ func TestAgentProtocol(t *testing.T) {
 		`{"method":"create","args":{"summary":"x","start":"2026-12-22"}}`,
 		`{"method":"create","args":{"summary":"x","start":"2026-12-22","end":"2026-12-23","attendees":[]}}`,
 		`{"method":"create","args":{"summary":"x","start":"2026-12-22","end":"2026-12-23","location":null}}`,
+		`{"method":"update","args":{"id":"evt1","etag":"*","changes":{"summary":"x"}}}`,
+		`{"method":"update","args":{"id":"evt1","etag":"\"1\",\"2\"","changes":{"summary":"x"}}}`,
 		`{"method":"update","args":{"id":"evt1","etag":"\"1\"","changes":{}}}`,
 		`{"method":"update","args":{"id":"evt1","etag":"\"1\"\r\nX: y","changes":{"summary":"x"}}}`,
 		`{"method":"update","args":{"id":"evt1","etag":"\"1\"","changes":{"start":"2026-12-22"}}}`,

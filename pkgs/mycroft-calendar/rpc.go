@@ -185,11 +185,11 @@ func textOK(s string, min, max int, newlines bool) bool {
 }
 
 func etagOK(s string) bool {
-	if len(s) == 0 || len(s) > 256 {
+	if len(s) < 3 || len(s) > 256 || s[0] != '"' || s[len(s)-1] != '"' {
 		return false
 	}
-	for i := range len(s) {
-		if s[i] < 0x20 || s[i] > 0x7e {
+	for i := 1; i < len(s)-1; i++ {
+		if s[i] < 0x21 || s[i] == '"' || s[i] > 0x7e {
 			return false
 		}
 	}

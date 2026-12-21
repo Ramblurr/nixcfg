@@ -107,6 +107,10 @@ func (b *broker) browserHandler() http.Handler {
 		h := w.Header()
 		h.Set("Content-Security-Policy", csp)
 		h.Set("Referrer-Policy", "no-referrer")
+		if r.URL.Path == "/" {
+			// Chrome needs a non-null Origin for the consent and calendar forms.
+			h.Set("Referrer-Policy", "same-origin")
+		}
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
@@ -209,7 +213,7 @@ func (b *broker) connect(w http.ResponseWriter, r *http.Request) {
 	sid := session(r)
 	b.mu.Lock()
 	f := b.currentFlow()
-	if f == nil || f.refresh != "" || (f.session != "" && f.session != sid) {
+	if f == nil || (f.session != "" && (f.session != sid || f.state == "")) {
 		b.mu.Unlock()
 		seeHome(w, r)
 		return

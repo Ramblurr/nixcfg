@@ -30,8 +30,9 @@ type apiCall struct {
 // fakeGoogle implements the slice of Google OAuth and Calendar the broker
 // uses, and checks every request the way Google would.
 type fakeGoogle struct {
-	t   *testing.T
-	srv *httptest.Server
+	beforeToken func()
+	t           *testing.T
+	srv         *httptest.Server
 
 	mu         sync.Mutex
 	n          int
@@ -155,6 +156,9 @@ func reply(w http.ResponseWriter, status int, v any) {
 }
 
 func (f *fakeGoogle) token(w http.ResponseWriter, r *http.Request) {
+	if f.beforeToken != nil {
+		f.beforeToken()
+	}
 	if r.URL.RawQuery != "" || r.ParseForm() != nil ||
 		r.PostForm.Get("client_id") != clientID || r.PostForm.Get("client_secret") != clientSecret {
 		reply(w, 401, map[string]string{"error": "invalid_client"})
