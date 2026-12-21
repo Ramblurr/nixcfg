@@ -14,6 +14,7 @@ let
 in
 cli-proxy-api.overrideAttrs {
   inherit version src;
+  patches = [ ./cli-proxy-api-claude-5-6.patch ];
   vendorHash = "sha256-WUbMD30d1CU1KWFey8dIG0K/lO4TCObiuDJowITRwk8=";
   ldflags = [
     "-s"

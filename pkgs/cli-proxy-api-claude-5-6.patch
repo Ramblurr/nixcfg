@@ -1,0 +1,135 @@
+Temporary: add Claude Opus and Sonnet 5.6 until router-for-me/models lists them.
+
+The embedded and refreshed catalogs gain claude-opus-5-6 and claude-sonnet-5-6,
+cloned from the 5.5 entry of the same family, when they lack them; an upstream
+entry wins. The executor gives both the 5.5 request shape, except the
+claude-opus-4-8 refusal fallback, which stays Opus 5.5 only.
+Drop this patch on the first fork bump whose catalog carries both models.
+
+diff --git a/internal/registry/catalog_sources.go b/internal/registry/catalog_sources.go
+index 2f9838d42..a039fcf16 100644
+--- a/internal/registry/catalog_sources.go
++++ b/internal/registry/catalog_sources.go
+@@ -390,6 +390,7 @@ func publishCatalogBytes(data []byte) ([]string, error) {
+ 	if errValidate := validateModelsCatalog(&parsed); errValidate != nil {
+ 		return nil, errValidate
+ 	}
++	supplementClaude56(&parsed)
+ 	old := getModels()
+ 	if len(parsed.Meta) == 0 && old != nil {
+ 		parsed.Meta = old.Meta
+diff --git a/internal/registry/claude_56_supplement.go b/internal/registry/claude_56_supplement.go
+new file mode 100644
+index 000000000..4d8421ac6
+--- /dev/null
++++ b/internal/registry/claude_56_supplement.go
+@@ -0,0 +1,32 @@
++package registry
++
++import "strings"
++
++// claude56Supplements adds Claude 5.6 to catalogs that predate it, derived from
++// the 5.5 entry of the same family. An entry the catalog already carries wins.
++// Remove once router-for-me/models lists both models.
++var claude56Supplements = []struct{ id, from, name string }{
++	{id: "claude-opus-5-6", from: "claude-opus-5-5", name: "Claude Opus 5.6"},
++	{id: "claude-sonnet-5-6", from: "claude-sonnet-5-5", name: "Claude Sonnet 5.6"},
++}
++
++// claude56Created is the 5.6 release date, 2026-12-21 UTC.
++const claude56Created = 1797811200
++
++func supplementClaude56(data *staticModelsJSON) {
++	byID := make(map[string]*ModelInfo, len(data.Claude))
++	for _, model := range data.Claude {
++		byID[strings.TrimSpace(model.ID)] = model
++	}
++	for _, s := range claude56Supplements {
++		base := byID[s.from]
++		if base == nil || byID[s.id] != nil {
++			continue
++		}
++		model := cloneModelInfo(base)
++		model.ID = s.id
++		model.DisplayName = s.name
++		model.Created = claude56Created
++		data.Claude = append(data.Claude, model)
++	}
++}
+diff --git a/internal/registry/model_updater.go b/internal/registry/model_updater.go
+index 288bf11a1..5fcae5b5f 100644
+--- a/internal/registry/model_updater.go
++++ b/internal/registry/model_updater.go
+@@ -202,6 +202,7 @@ func loadModelsFromBytes(data []byte, source string) error {
+ 	if err := validateModelsCatalog(&parsed); err != nil {
+ 		return fmt.Errorf("%s: validate models catalog: %w", source, err)
+ 	}
++	supplementClaude56(&parsed)
+ 
+ 	modelsCatalogStore.mu.Lock()
+ 	modelsCatalogStore.data = &parsed
+diff --git a/internal/runtime/executor/claude_executor_request.go b/internal/runtime/executor/claude_executor_request.go
+index 134d5c835..78a78423c 100644
+--- a/internal/runtime/executor/claude_executor_request.go
++++ b/internal/runtime/executor/claude_executor_request.go
+@@ -331,7 +331,19 @@ func isClaudeOpus55Model(model string) bool {
+ 
+ func isClaudeSonnet55Model(model string) bool {
+ 	model = claudeCanonicalModel(model)
+-	return model == "claude-sonnet-5-5" || strings.HasPrefix(model, "claude-sonnet-5-5-") || strings.HasPrefix(model, "claude-sonnet-5-5[")
++	for _, id := range []string{"claude-sonnet-5-5", "claude-sonnet-5-6"} {
++		if model == id || strings.HasPrefix(model, id+"-") || strings.HasPrefix(model, id+"[") {
++			return true
++		}
++	}
++	return false
++}
++
++// isClaudeOpus56Model shares the Opus 5.5 request shape but not its
++// claude-opus-4-8 refusal fallback.
++func isClaudeOpus56Model(model string) bool {
++	model = claudeCanonicalModel(model)
++	return model == "claude-opus-5-6" || strings.HasPrefix(model, "claude-opus-5-6[")
+ }
+ 
+ func isClaudeSonnet5Model(model string) bool {
+@@ -370,7 +382,7 @@ func isClaudeFable51OnlyModel(model string) bool {
+ // prefix fails binding validation unless the request opts into dropping them.
+ // See https://platform.claude.com/docs/en/build-with-claude/preserved-thinking
+ func isClaudePreservedThinkingModel(model string) bool {
+-	return isClaudeOpus55Model(model) || isClaudeSonnet55Model(model) || isClaudeHaiku55Model(model) || isClaudeFable51OnlyModel(model) || isClaudeFable52Model(model)
++	return isClaudeOpus55Model(model) || isClaudeOpus56Model(model) || isClaudeSonnet55Model(model) || isClaudeHaiku55Model(model) || isClaudeFable51OnlyModel(model) || isClaudeFable52Model(model)
+ }
+ 
+ // claudeThinkingTypeAcceptsBlockBinding reports whether the body's thinking
+@@ -469,7 +481,7 @@ func applyClaudePreservedThinkingBindingDoc(doc *ojson.Doc) bool {
+ // thinking.display=updates unless the caller already chose a display mode.
+ // Claude Code 2.1.321 added Fable 5.2 and Haiku 5.5.
+ func claudeModelUsesProgressDisplay(model string) bool {
+-	return isClaudeOpus55Model(model) || isClaudeFable51Model(model) || isClaudeFable52Model(model) ||
++	return isClaudeOpus55Model(model) || isClaudeOpus56Model(model) || isClaudeFable51Model(model) || isClaudeFable52Model(model) ||
+ 		isClaudeSonnet5Model(model) || isClaudeSonnet55Model(model) || isClaudeHaiku55Model(model)
+ }
+ 
+@@ -513,7 +525,7 @@ func applyClaudeCloakThinkingDisplayDoc(doc *ojson.Doc, callerOwned bool) bool {
+ }
+ 
+ func claudeModelHasPerTurnEffort(model string) bool {
+-	return isClaudeOpus55Model(model) ||
++	return isClaudeOpus55Model(model) || isClaudeOpus56Model(model) ||
+ 		strings.HasPrefix(claudeCanonicalModel(model), "claude-fable-5-1") ||
+ 		isClaudeFable52Model(model) ||
+ 		isClaudeSonnet55Model(model) ||
+diff --git a/internal/runtime/executor/helps/claude_tool_choice.go b/internal/runtime/executor/helps/claude_tool_choice.go
+index 94cea4cb1..17049be91 100644
+--- a/internal/runtime/executor/helps/claude_tool_choice.go
++++ b/internal/runtime/executor/helps/claude_tool_choice.go
+@@ -9,7 +9,7 @@ import (
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+ )
+ 
+-var claude55Model = regexp.MustCompile(`^claude-(opus|sonnet)-5-5(?:-(high|reasoning))?(?:-[0-9]{8})?(?:\[[^\[\]]+\])?$`)
++var claude55Model = regexp.MustCompile(`^claude-(opus|sonnet)-5-[56](?:-(high|reasoning))?(?:-[0-9]{8})?(?:\[[^\[\]]+\])?$`)
+ 
+ // NormalizeClaudeToolChoice downgrades forced tool use on Claude 5.5 to auto.
+ // Use the routed upstream model, not the payload model, and run before thinking
