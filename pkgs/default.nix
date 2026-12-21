@@ -13,6 +13,7 @@ inputs: [
         inherit (inputs.nixpkgs.legacyPackages.${prev.stdenv.hostPlatform.system}) caddy;
       };
       cast-pick = prev.callPackage ./cast-pick/package.nix { };
+      fdroid-publish = prev.callPackage ./fdroid-publish/package.nix { };
       fleet-explorer = prev.callPackage ./fleet-explorer/package.nix { };
       footswitch-right = prev.callPackage ./footswitch-right/package.nix { };
       motd = prev.callPackage ./motd/package.nix { };

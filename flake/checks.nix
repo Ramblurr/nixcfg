@@ -30,6 +30,7 @@ let
     git-credential-cache = import ../tests/git-credential-cache.nix { inherit inputs pkgs; };
     neogrok = import ../tests/neogrok.nix { inherit pkgs; };
     motd = import ../tests/motd.nix { inherit inputs pkgs; };
+    fdroid-publish = import ../tests/fdroid-publish.nix { inherit pkgs; };
     private-network-services-vm = import ../tests/private-network-services-vm.nix { inherit pkgs; };
     standalone-services-vm = import ../tests/standalone-services-vm.nix { inherit inputs pkgs; };
     ha-mqtt = import ../tests/ha-mqtt.nix { inherit inputs pkgs; };
