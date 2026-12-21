@@ -18,6 +18,7 @@ in
     ./immich-home.nix
     ./moot-home-git.nix
     ./opencloud-home.nix
+    ./opencloud-work.nix
     ../../config
     ../../config/home-ops.nix
     ../../modules/site-net

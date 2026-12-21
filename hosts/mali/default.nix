@@ -15,6 +15,7 @@ in
     ./networking.nix
     ./nfs.nix
     ./opencloud-home.nix
+    ./opencloud-work.nix
     ./immich-home.nix
     ./samba.nix
     ./zrepl.nix
