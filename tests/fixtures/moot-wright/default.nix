@@ -25,6 +25,7 @@ in
       enable = true;
       name = "workstead";
       credentials = [ "GITHUB_TOKEN" ];
+      brokerCredentials.GH_TOKEN = "BRK_ABCDEFG2";
       extraPackages = [ pkgs.socat ];
     };
   };

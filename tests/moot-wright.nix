@@ -1244,6 +1244,8 @@ pkgs.testers.runNixOSTest {
         guest("! test -e /run/moot-wright")
         t3_env = guest(f"tr '\\0' '\\n' < /proc/{main_pid('t3-' + name)}/environ")
         assert "TS_EGRESS_PLACEHOLDER_GITHUB_TOKEN" in t3_env, t3_env
+        variables = dict(line.split("=", 1) for line in t3_env.splitlines() if "=" in line)
+        assert variables["GH_TOKEN"] == "TS_EGRESS_PLACEHOLDER_BRK_ABCDEFG2"
         assert f"HTTPS_PROXY=http://{tap_host}:1056" in t3_env, t3_env
         assert f"NO_PROXY=localhost,127.0.0.1,::1,{guest_addr}" in t3_env, t3_env
         trace = wright("strace -f -qq -v -s 512 -e trace=execve codex --version 2>&1")

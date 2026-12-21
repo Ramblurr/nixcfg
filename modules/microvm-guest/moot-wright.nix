@@ -533,6 +533,7 @@ let
         vm.proxyEnvFor user.proxyPort
         // caEnv
         // lib.genAttrs cfg.credentials (n: "TS_EGRESS_PLACEHOLDER_${n}")
+        // lib.mapAttrs (_: n: "TS_EGRESS_PLACEHOLDER_${n}") cfg.brokerCredentials
         // lib.optionalAttrs user.homeAssistant { HASS_SERVER = fronts.ha; }
         // lib.optionalAttrs (user.scope == "members") {
           SWAMP_SERVE_URL = fronts.swamp;
@@ -1193,6 +1194,12 @@ in
           SSH to Home Assistant is configured once it is set.
         '';
       };
+    };
+
+    brokerCredentials = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.strMatching "BRK_[A-Z2-7]{8}");
+      default = { };
+      description = "Environment variable names mapped to ts-broker credential names for this stead.";
     };
 
     credentials = lib.mkOption {
