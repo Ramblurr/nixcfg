@@ -86,7 +86,7 @@ in
       roon-server.enable = true;
       davis.enable = true;
       paperless.enable = true;
-      ocis-work.enable = true;
+      ocis-work.enable = false;
       jellyfin.enable = true;
       home-dl.enable = true;
       calibre.enable = false;

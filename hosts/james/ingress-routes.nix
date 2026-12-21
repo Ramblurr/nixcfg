@@ -44,6 +44,7 @@ in
     "clients.${work}"
     "matrix.${work}"
     "data.${work}"
+    "euro-office.${work}"
   ];
 
   t3HookHosts = {
