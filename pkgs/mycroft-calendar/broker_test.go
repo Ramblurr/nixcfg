@@ -46,18 +46,19 @@ func (c *clock) advance(d time.Duration) {
 // a transcript of everything the broker said to browsers, the agent and the
 // log.
 type harness struct {
-	t       *testing.T
-	google  *fakeGoogle
-	clock   *clock
-	cfg     config
-	runDir  string
-	cookie  string
-	stop    func()
-	mu      sync.Mutex
-	browser strings.Builder
-	agent   strings.Builder
-	logs    bytes.Buffer
-	states  []string // OAuth states seen in authorization URLs
+	t            *testing.T
+	google       *fakeGoogle
+	clock        *clock
+	cfg          config
+	runDir       string
+	cookie       string
+	browserLogin string
+	stop         func()
+	mu           sync.Mutex
+	browser      strings.Builder
+	agent        strings.Builder
+	logs         bytes.Buffer
+	states       []string // OAuth states seen in authorization URLs
 }
 
 func newHarness(t *testing.T) *harness {
@@ -195,7 +196,7 @@ func (h *harness) do(br browserReq) response {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	req.Header.Set("Tailscale-User-Login", login)
+	req.Header.Set("Tailscale-User-Login", cmp.Or(h.browserLogin, login))
 	req.Header.Set("X-Forwarded-Host", "calendar.test")
 	req.Header.Set("X-Forwarded-Proto", "https")
 	if method == http.MethodPost {
@@ -316,6 +317,11 @@ var choiceField = regexp.MustCompile(`value="([^"]+)" required> ([^<]+)</label>`
 func (h *harness) connect(name string) {
 	h.t.Helper()
 	wantReply(h.t, h.method("authorize", "{}"), `{"status":"pending"}`)
+	h.chooseCalendar(name)
+}
+
+func (h *harness) chooseCalendar(name string) {
+	h.t.Helper()
 	auth := h.beginConsent()
 	code := h.google.consent(auth.Query().Get("code_challenge"))
 	if p := h.callback(auth, code); p.status != http.StatusSeeOther || p.location != "/" {
@@ -340,6 +346,45 @@ func fileMode(t *testing.T, path string) os.FileMode {
 		t.Fatal(err)
 	}
 	return fi.Mode().Perm()
+}
+
+func TestBrowserOnlyMember(t *testing.T) {
+	h := newHarness(t)
+	h.cfg.browserLogin = "other@passkey"
+	h.restart()
+	status := func(want string) {
+		t.Helper()
+		p := h.do(browserReq{path: "/status"})
+		if p.status != 200 || strings.TrimSpace(p.body) != `{"status":"`+want+`"}` {
+			t.Fatalf("status: %d %q", p.status, p.body)
+		}
+	}
+	h.browserLogin = "unknown"
+	if h.do(browserReq{path: "/status"}).status != 403 {
+		t.Fatal("unknown login")
+	}
+	h.browserLogin = h.cfg.browserLogin
+	status("disconnected")
+	h.chooseCalendar("Family &lt;Kids&gt;")
+	status("connected")
+	h.restart()
+	status("connected")
+	if h.status() != "disconnected" {
+		t.Fatal("agent acquired browser member's grant")
+	}
+	h.browserLogin = login
+	status("disconnected")
+	h.method("authorize", "{}")
+	status("pending")
+	h.browserLogin = h.cfg.browserLogin
+	status("connected")
+	if p := h.do(browserReq{method: "POST", path: "/disconnect"}); p.status != 303 {
+		t.Fatalf("disconnect: %d", p.status)
+	}
+	status("disconnected")
+	if h.status() != "pending" {
+		t.Fatal("browser reset another member's pending consent")
+	}
 }
 
 func TestConsentFlow(t *testing.T) {

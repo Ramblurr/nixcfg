@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"html/template"
 	"log"
 	"net/http"
@@ -40,7 +41,11 @@ var page = template.Must(template.New("page").Parse(`<!doctype html>
 <main>
 <h1>Google Calendar</h1>
 {{- if eq .Kind "connect"}}
+{{- if .BrowserOnly}}
+<p>Test Google Calendar sign-in for Mycroft Dev. Choose one calendar after signing in. This test does not give a chat agent access to events.</p>
+{{- else}}
 <p>Mycroft asked to connect your Google Calendar. Google will ask you to sign in and allow access. Afterwards you choose the one calendar Mycroft may use.</p>
+{{- end}}
 <form method="post" action="/connect">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <button type="submit">Continue to Google</button>
@@ -57,8 +62,16 @@ var page = template.Must(template.New("page").Parse(`<!doctype html>
 <button type="submit">Use this calendar</button>
 </form>
 {{- else if eq .Kind "connected"}}
+{{- if .BrowserOnly}}
+<p>Connected to <strong>{{.Name}}</strong> for this test. Return to Mycroft Dev to check the card.</p>
+<form method="post" action="/disconnect">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<button type="submit">Disconnect test account</button>
+</form>
+{{- else}}
 <p>Connected. Mycroft can read and edit events in <strong>{{.Name}}</strong>.</p>
 <p>To disconnect, ask Mycroft.</p>
+{{- end}}
 {{- else if eq .Kind "elsewhere"}}
 <p>This connection was started in another browser. To start over here, ask Mycroft to connect Google Calendar again.</p>
 {{- else if eq .Kind "reconnect"}}
@@ -79,10 +92,11 @@ var page = template.Must(template.New("page").Parse(`<!doctype html>
 `))
 
 type pageData struct {
-	Kind      string
-	CSRF      string
-	Name      string
-	Calendars []choice
+	BrowserOnly bool
+	Kind        string
+	CSRF        string
+	Name        string
+	Calendars   []choice
 }
 
 type choice struct{ Handle, Name string }
@@ -99,6 +113,19 @@ func (b *broker) browserHandler() http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", b.home)
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": b.status()})
+	})
+	if b.cfg.login == b.cfg.browserLogin {
+		mux.HandleFunc("POST /disconnect", func(w http.ResponseWriter, r *http.Request) {
+			if _, err := b.disconnect(r.Context()); err != nil {
+				http.Error(w, "Could not disconnect. Please try again.", http.StatusBadGateway)
+				return
+			}
+			seeHome(w, r)
+		})
+	}
 	mux.HandleFunc("POST /connect", b.connect)
 	mux.HandleFunc("GET /oauth/callback", b.callback)
 	mux.HandleFunc("POST /choose", b.choose)
@@ -126,7 +153,7 @@ func (b *broker) browserHandler() http.Handler {
 		}
 		if r.Method == http.MethodPost {
 			r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
-			if r.Header.Get("Origin") != b.cfg.origin || r.ParseForm() != nil ||
+			if session(r) == "" || r.Header.Get("Origin") != b.cfg.origin || r.ParseForm() != nil ||
 				!hmac.Equal([]byte(r.PostForm.Get("csrf")), []byte(b.csrf(session(r)))) {
 				http.Error(w, "Forbidden", http.StatusForbidden)
 				return
@@ -173,7 +200,7 @@ func (b *broker) home(w http.ResponseWriter, r *http.Request) {
 			Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode,
 		})
 	}
-	d := pageData{CSRF: b.csrf(sid)}
+	d := pageData{CSRF: b.csrf(sid), BrowserOnly: b.cfg.login == b.cfg.browserLogin}
 	b.mu.Lock()
 	f := b.currentFlow()
 	switch {
@@ -188,6 +215,8 @@ func (b *broker) home(w http.ResponseWriter, r *http.Request) {
 		}
 		sort.Slice(d.Calendars, func(i, j int) bool { return d.Calendars[i].Name < d.Calendars[j].Name })
 	case f != nil:
+		d.Kind = "connect"
+	case d.BrowserOnly && (b.grant == nil || b.grant.Reconnect):
 		d.Kind = "connect"
 	case b.grant != nil && b.grant.Reconnect:
 		d.Kind = "reconnect"
@@ -213,6 +242,11 @@ func (b *broker) connect(w http.ResponseWriter, r *http.Request) {
 	sid := session(r)
 	b.mu.Lock()
 	f := b.currentFlow()
+	if f == nil && b.cfg.login == b.cfg.browserLogin && b.cfg.client != nil && (b.grant == nil || b.grant.Reconnect) {
+		f = &flow{expires: b.cfg.now().Add(pendingFor)}
+		b.flow = f
+		b.failed = false
+	}
 	if f == nil || (f.session != "" && (f.session != sid || f.state == "")) {
 		b.mu.Unlock()
 		seeHome(w, r)

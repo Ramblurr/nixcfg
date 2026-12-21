@@ -1,9 +1,10 @@
-// Command mycroft-calendar holds one member's Google Calendar grant and
-// serves a fixed calendar API to that member's agent over a Unix socket.
+// Command mycroft-calendar serves a member’s Calendar agent socket and browser consent.
 package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,13 +34,14 @@ type endpoints struct{ auth, token, revoke, api string }
 type client struct{ id, secret, redirect string }
 
 type config struct {
-	origin   string // https://host[:port], no path
-	login    string // exact Tailscale-User-Login allowed in the browser
-	stateDir string
-	client   *client // nil when credentials are missing or unusable
-	google   endpoints
-	http     *http.Client
-	now      func() time.Time
+	origin       string // https://host[:port], no path
+	login        string // owner of the agent socket
+	browserLogin string // optional browser-only member, never bound to an agent socket
+	stateDir     string
+	client       *client // nil when credentials are missing or unusable
+	google       endpoints
+	http         *http.Client
+	now          func() time.Time
 }
 
 func main() {
@@ -64,11 +66,12 @@ func main() {
 
 func configFromEnv() (config, error) {
 	cfg := config{
-		login:    os.Getenv("CALENDAR_LOGIN"),
-		stateDir: os.Getenv("STATE_DIRECTORY"),
-		google:   googleEndpoints,
-		http:     &http.Client{Timeout: 30 * time.Second},
-		now:      time.Now,
+		login:        os.Getenv("CALENDAR_LOGIN"),
+		browserLogin: os.Getenv("CALENDAR_BROWSER_LOGIN"),
+		stateDir:     os.Getenv("STATE_DIRECTORY"),
+		google:       googleEndpoints,
+		http:         &http.Client{Timeout: 30 * time.Second},
+		now:          time.Now,
 	}
 	origin, err := parseOrigin(os.Getenv("CALENDAR_ORIGIN"))
 	if err != nil {
@@ -77,6 +80,9 @@ func configFromEnv() (config, error) {
 	cfg.origin = origin
 	if cfg.login == "" || strings.ContainsAny(cfg.login, " \t\r\n") {
 		return cfg, errors.New("CALENDAR_LOGIN must be one login")
+	}
+	if cfg.browserLogin == cfg.login || strings.ContainsAny(cfg.browserLogin, " \t\r\n") {
+		return cfg, errors.New("invalid browser-only login")
 	}
 	for _, name := range []string{"STATE_DIRECTORY", "RUNTIME_DIRECTORY", "CREDENTIALS_DIRECTORY"} {
 		if v := os.Getenv(name); v == "" || !filepath.IsAbs(v) {
@@ -121,6 +127,28 @@ func loadClient(path, redirect string) *client {
 // agent.sock (owner and group) until ctx ends.
 func (b *broker) serve(ctx context.Context, runtimeDir string) error {
 	syscall.Umask(0o077)
+	handler := b.browserHandler()
+	if login := b.cfg.browserLogin; login != "" {
+		cfg := b.cfg
+		cfg.login = login
+		id := sha256.Sum256([]byte(login))
+		cfg.stateDir = filepath.Join(cfg.stateDir, "browser-"+hex.EncodeToString(id[:]))
+		if err := os.MkdirAll(cfg.stateDir, 0o700); err != nil {
+			return err
+		}
+		member, err := newBroker(cfg)
+		if err != nil {
+			return err
+		}
+		owner, other := handler, member.browserHandler()
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Tailscale-User-Login") == login {
+				other.ServeHTTP(w, r)
+				return
+			}
+			owner.ServeHTTP(w, r)
+		})
+	}
 	browserLn, err := listenUnix(filepath.Join(runtimeDir, "browser.sock"), 0o600)
 	if err != nil {
 		return err
@@ -131,7 +159,7 @@ func (b *broker) serve(ctx context.Context, runtimeDir string) error {
 		return err
 	}
 	srv := &http.Server{
-		Handler:           b.browserHandler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,

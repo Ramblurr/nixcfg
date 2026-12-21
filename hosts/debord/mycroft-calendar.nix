@@ -39,6 +39,7 @@ in
     environment = {
       CALENDAR_ORIGIN = origin;
       CALENDAR_LOGIN = "viki@passkey";
+      CALENDAR_BROWSER_LOGIN = "Ramblurr@github";
     };
     serviceConfig = {
       ExecStart = lib.getExe broker;
