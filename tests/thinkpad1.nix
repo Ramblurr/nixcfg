@@ -242,8 +242,9 @@ let
       && !builtins.elem "claude-direct" packageNames
       && !builtins.elem "pi" packageNames
       && !builtins.elem "agy" packageNames
-      && !(hm.xdg.configFile ? "codex/AGENTS.md")
-      && !(hm.xdg.configFile ? "claude/CLAUDE.md")
+      && llms.agents.extraText != ""
+      && hm.xdg.configFile."codex/AGENTS.md".text == llms.agents.extraText
+      && hm.xdg.configFile."claude/CLAUDE.md".text == llms.agents.extraText
       && hm.systemd.user.sessionVariables.CODEX_HOME == hm.home.sessionVariables.CODEX_HOME
       && hm.systemd.user.sessionVariables.CLAUDE_CONFIG_DIR == hm.home.sessionVariables.CLAUDE_CONFIG_DIR
       && lib.any (lib.hasSuffix "plugin add skills@viki-skills") hm.systemd.user.services.laptop-admin-update.Service.ExecStart;
