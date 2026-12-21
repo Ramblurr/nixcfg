@@ -191,11 +191,13 @@ func (h *harness) do(br browserReq) response {
 		}
 		body = strings.NewReader(form.Encode())
 	}
-	req, err := http.NewRequest(method, "http://calendar.test"+br.path, body)
+	req, err := http.NewRequest(method, "http://localhost"+br.path, body)
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	req.Header.Set("Tailscale-User-Login", login)
+	req.Header.Set("X-Forwarded-Host", "calendar.test")
+	req.Header.Set("X-Forwarded-Proto", "https")
 	if method == http.MethodPost {
 		req.Header.Set("Origin", origin)
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -553,6 +555,10 @@ func TestBrowserGuards(t *testing.T) {
 	h := newHarness(t)
 	h.method("authorize", "{}")
 	for name, header := range map[string]http.Header{
+		"no host":      {"X-Forwarded-Host": {}},
+		"wrong host":   {"X-Forwarded-Host": {"other.test"}},
+		"two hosts":    {"X-Forwarded-Host": {"calendar.test", "other.test"}},
+		"wrong scheme": {"X-Forwarded-Proto": {"http"}},
 		"no login":     {"Tailscale-User-Login": {}},
 		"wrong login":  {"Tailscale-User-Login": {"casey@passkey"}},
 		"two logins":   {"Tailscale-User-Login": {login, login}},
@@ -595,6 +601,8 @@ func TestWrongHost(t *testing.T) {
 	}
 	req, _ := http.NewRequest("GET", "http://evil.test/", nil)
 	req.Header.Set("Tailscale-User-Login", login)
+	req.Header.Set("X-Forwarded-Host", "calendar.test")
+	req.Header.Set("X-Forwarded-Proto", "https")
 	rec := &recorder{header: http.Header{}}
 	b.browserHandler().ServeHTTP(rec, req)
 	if rec.status != http.StatusForbidden {

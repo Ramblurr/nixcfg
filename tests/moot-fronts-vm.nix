@@ -211,6 +211,7 @@ pkgs.testers.runNixOSTest {
         ../hosts/debord/moot-hindsight.nix
         ../hosts/debord/moot-ha.nix
         ../hosts/debord/household-swamp.nix
+        ../hosts/debord/mycroft-calendar.nix
         ../hosts/mootforge/moot-ci.nix
         {
           _module.args.inputs = lib.recursiveUpdate inputs {
@@ -301,6 +302,20 @@ pkgs.testers.runNixOSTest {
           };
           moot-lan-swamp.wantedBy = lib.mkForce [ ];
           moot-swamp-proxy.wantedBy = lib.mkForce [ ];
+          mycroft-calendar-viki-serve.wantedBy = lib.mkForce [ ];
+          mycroft-calendar-viki.serviceConfig.LoadCredential =
+            let
+              client = pkgs.writeText "test-calendar-client" (
+                builtins.toJSON {
+                  web = {
+                    client_id = "fixture.apps.googleusercontent.com";
+                    client_secret = "fixture-only";
+                    redirect_uris = [ "https://debord.example.ts.net:8447/oauth/callback" ];
+                  };
+                }
+              );
+            in
+            lib.mkForce [ "google-client.json:${client}" ];
           household-swamp-install.serviceConfig = {
             ExecStart = lib.mkForce install;
             LoadCredential = lib.mkForce [ "swamp-api-key:${swampSecrets}/swamp-api-key" ];
@@ -405,6 +420,14 @@ pkgs.testers.runNixOSTest {
                 };
               message = "only the sync unit holds the Forgejo token";
             }
+            {
+              assertion =
+                consumers.mycroft-calendar-viki == {
+                  "google-client.json" = "op://home-ops-prod/mycroft-calendar-viki/google-client.json";
+                }
+                && builtins.elem "mycroft-calendar-viki" config.systemd.services.household-swamp.serviceConfig.SupplementaryGroups;
+              message = "only the calendar broker gets the Google client, and Swamp can reach its agent socket";
+            }
           ];
       };
     };
@@ -413,6 +436,22 @@ pkgs.testers.runNixOSTest {
     import json
 
     debord.wait_for_unit("multi-user.target")
+
+    with subtest("Calendar stays off until explicitly enabled"):
+        debord.fail("systemctl is-active mycroft-calendar-viki.service")
+        debord.succeed("test ! -S /run/mycroft-calendar-viki/agent.sock")
+        debord.succeed("test ! -S /run/mycroft-calendar-viki/browser.sock")
+
+    with subtest("Swamp can reach the agent socket but not browser consent or Google credentials"):
+        debord.succeed("touch /persist/etc/household-swamp/enable-mycroft-calendar-viki")
+        debord.succeed("systemctl start mycroft-calendar-viki.service")
+        debord.wait_until_succeeds("test -S /run/mycroft-calendar-viki/browser.sock && test -S /run/mycroft-calendar-viki/agent.sock")
+        as_swamp = "systemd-run --quiet --pipe --wait -p User=household-swamp -p SupplementaryGroups=mycroft-calendar-viki"
+        debord.succeed(f"{as_swamp} test -w /run/mycroft-calendar-viki/agent.sock")
+        debord.fail(f"{as_swamp} test -w /run/mycroft-calendar-viki/browser.sock")
+        debord.fail(f"{as_swamp} test -r /var/lib/mycroft-calendar-viki")
+        debord.fail("runuser -u household-swamp-sync -- test -w /run/mycroft-calendar-viki/agent.sock")
+        debord.succeed("systemctl stop mycroft-calendar-viki.service")
 
     # ---- moot-hindsight ----
     def test_moot_hindsight():

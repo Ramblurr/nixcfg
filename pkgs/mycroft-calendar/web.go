@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"time"
 )
@@ -111,8 +112,11 @@ func (b *broker) browserHandler() http.Handler {
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		h.Set("Cache-Control", "no-store")
-		logins := r.Header.Values("Tailscale-User-Login")
-		if r.Host != host || len(logins) != 1 || logins[0] != b.cfg.login {
+		// Serve rewrites Host to localhost for Unix upstreams and replaces these headers.
+		if r.Host != "localhost" ||
+			!slices.Equal(r.Header.Values("X-Forwarded-Host"), []string{host}) ||
+			!slices.Equal(r.Header.Values("X-Forwarded-Proto"), []string{"https"}) ||
+			!slices.Equal(r.Header.Values("Tailscale-User-Login"), []string{b.cfg.login}) {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
