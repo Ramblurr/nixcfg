@@ -14,8 +14,6 @@ let
 
   impliedModules = {
     immich-worker = [ "immich" ];
-    ocis-home = [ "ocis" ];
-    ocis-work = [ "ocis" ];
   };
 
   collectionModules = {

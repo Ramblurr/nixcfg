@@ -39,8 +39,6 @@ in
       davis.enable = lib.mkEnableOption "Davis, carddav and caldav server";
       invoiceninja.enable = lib.mkEnableOption "Invoice Ninja";
       paperless.enable = lib.mkEnableOption "Paperless";
-      ocis-work.enable = lib.mkEnableOption "oCIS Work";
-      ocis-home.enable = lib.mkEnableOption "oCIS Home";
       jellyfin.enable = lib.mkEnableOption "Jellyfin";
       tautulli.enable = lib.mkEnableOption "Tautulli";
       home-dl.enable = lib.mkEnableOption "Home *arr";
@@ -78,10 +76,6 @@ in
   ];
   config = lib.mkIf cfg.enable {
     assertions = [
-      {
-        assertion = !(cfg.apps.ocis-work.enable && cfg.apps.ocis-home.enable);
-        message = "OCIS Work and OCIS Home cannot be enabled at the same time on the same host";
-      }
       {
         assertion = !cfg.dns.resolveTailnet || config.modules.vpn.tailscale.enable;
         message = "home-ops.dns.resolveTailnet requires modules.vpn.tailscale.enable.";
@@ -556,51 +550,6 @@ in
     };
 
     modules.services.roon-server = lib.mkIf cfg.apps.roon-server.enable { enable = true; };
-
-    modules.services.ocis =
-      if cfg.apps.ocis-work.enable then
-        {
-          enable = true;
-          domain = "data.${home-ops.workDomain}";
-          ports.http = home-ops.ports.ocis-http;
-          user = home-ops.users.ocis-work;
-          group = home-ops.groups.ocis-work;
-          cspYaml = home-ops.ocis-work-csp;
-          oidc = {
-            issuer = "https://id.${home-ops.workDomain}";
-            clientId = "work-ocis";
-            scopes = [
-              "openid"
-              "profile"
-              "email"
-              "groups"
-            ];
-            autoProvisionAccounts = false;
-            userOidcClaim = "preferred_username";
-            userCs3Claim = "username";
-            roleAssignmentDriver = "default";
-            rewriteWellKnown = true;
-            accessTokenVerifyMethod = "jwt";
-          };
-          nfsShare = "tank2/services/work-ocis2";
-          subnet = home-ops.subnets.ocis-work;
-        }
-      else if cfg.apps.ocis-home.enable then
-        {
-          enable = true;
-          domain = "drive.${home-ops.homeDomain}";
-          ports.http = home-ops.ports.ocis-http;
-          user = home-ops.users.ocis-home;
-          group = home-ops.groups.ocis-home;
-          oidc = {
-            issuer = "https://id.${home-ops.homeDomain}";
-            clientId = "home-ocis";
-          };
-          nfsShare = "tank2/services/home-ocis2";
-          subnet = home-ops.subnets.ocis-home;
-        }
-      else
-        { };
 
     modules.services.forgejo = lib.mkIf cfg.apps.forgejo.enable {
       enable = true;
