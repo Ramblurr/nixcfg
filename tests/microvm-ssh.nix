@@ -53,7 +53,6 @@ let
       ];
     }).config;
   registered = builtins.attrNames registry.dewey.guests;
-  pinned = builtins.filter (name: registry.dewey.guests.${name} ? hostKeyFile) registered;
   checkGuest =
     name:
     let
@@ -79,10 +78,7 @@ assert lib.assertMsg (lib.all (
   name:
   host.programs.ssh.knownHosts."microvm-${name}".publicKeyFile
   == registry.dewey.guests.${name}.hostKeyFile
-) pinned) "Guest host identities must be pinned";
-assert lib.assertMsg (lib.all (name: !(host.programs.ssh.knownHosts ? "microvm-${name}")) (
-  lib.subtractLists pinned registered
-)) "Unpinned guests must have no trusted host key";
+) registered) "Guest host identities must be pinned";
 pkgs.runCommand "microvm-ssh-check"
   {
     nativeBuildInputs = [
