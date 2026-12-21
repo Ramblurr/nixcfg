@@ -64,6 +64,7 @@ in
       package = pkgs.haproxy;
       config = ''
         global
+          chroot /
           maxconn 4096
           user haproxy
           group haproxy
