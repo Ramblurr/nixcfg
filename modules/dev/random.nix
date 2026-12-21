@@ -92,7 +92,6 @@ in
         whois
         nmap
         prek
-        bridge-utils
         yq
         yamlfmt
         yamllint
