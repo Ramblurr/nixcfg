@@ -262,6 +262,8 @@ let
           llms.claude.finalPackage
         ]
       && t3.tailscaleServePort == null
+      && lib.hasInfix "T3CODE_PORT=3774 " hm.xdg.desktopEntries.t3code.exec
+      && lib.hasSuffix "serve --https=443 http://127.0.0.1:3774" c.systemd.services.t3-desktop-serve.serviceConfig.ExecStart
       && !t3.startAtBoot
       && !builtins.elem "--operator=${family}" c.services.tailscale.extraSetFlags
       && !(hm.systemd.user.services ? t3code)

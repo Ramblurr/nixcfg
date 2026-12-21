@@ -27,6 +27,11 @@ in
       description = "T3 settings, merged deeply across modules and into the user's settings file.";
     };
     desktop.enable = lib.mkEnableOption "the T3 Code desktop app";
+    desktop.port = lib.mkOption {
+      type = lib.types.nullOr lib.types.port;
+      default = null;
+      description = "Fixed loopback port for the Desktop backend, or null to scan for a free port.";
+    };
     desktop.manageSettings = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -132,7 +137,9 @@ in
         xdg.desktopEntries.t3code = lib.mkIf cfg.desktop.enable {
           name = "T3 Code";
           comment = "Control surface for coding agents";
-          exec = ''${pkgs.coreutils}/bin/env "T3CODE_HOME=${desktopHome}" T3CODE_TELEMETRY_ENABLED=false DO_NOT_TRACK=1 ${package.desktop}/bin/t3code-desktop %U'';
+          exec = ''${pkgs.coreutils}/bin/env "T3CODE_HOME=${desktopHome}" ${
+            lib.optionalString (cfg.desktop.port != null) "T3CODE_PORT=${toString cfg.desktop.port} "
+          }T3CODE_TELEMETRY_ENABLED=false DO_NOT_TRACK=1 ${package.desktop}/bin/t3code-desktop %U'';
           icon = "t3code";
           categories = [ "Development" ];
           settings.StartupWMClass = "t3code";
