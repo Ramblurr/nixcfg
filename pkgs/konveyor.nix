@@ -57,6 +57,7 @@ stdenv.mkDerivation {
   # The upstream installer also mutates the user's desktop and downloads widgets.
   # Build only the effect, settings module, and CLI through CMake instead.
   cmakeFlags = [ "-DKONVEYOR_BUILD_TESTS=OFF" ];
+  env.NIX_CFLAGS_COMPILE = "-Wno-error=deprecated-declarations";
   postPatch = ''
     substituteInPlace src/cheatsheet/konveyor-cheatsheet.in \
       --replace-fail '#!/usr/bin/env python3' '#!${python}/bin/python3'
