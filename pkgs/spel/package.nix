@@ -15,10 +15,8 @@
 let
   version = "0.9.52";
   rev = "v0.9.52";
-  # Java 1.64.0 and JS 1.64.1 use the same browser revisions.
-  # https://github.com/microsoft/playwright-java/releases/tag/v1.64.0
-  playwrightBrowserVersion = "1.64.1";
-  playwrightVersion = "1.64.0";
+  playwrightBrowserVersion = "1.65.2";
+  playwrightVersion = "1.65.2";
   driverPlatform =
     if stdenv.hostPlatform.isLinux then
       if stdenv.hostPlatform.isAarch64 then "linux-arm64" else "linux"

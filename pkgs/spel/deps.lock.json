@@ -184,8 +184,8 @@
     "com/google/code/gson/gson-parent/2.13.2/gson-parent-2.13.2.pom": {
       "sha256": "83ab528a9d50fd76aeb8ad6f727b3ee9cb766586255774ed16ca8c4c76d9dacd"
     },
-    "com/google/code/gson/gson-parent/2.14.0/gson-parent-2.14.0.pom": {
-      "sha256": "82b0f6694c5758ab8bb07e05630208d50f589d4b5e04fd0a046d59cdf7ba3d1d"
+    "com/google/code/gson/gson-parent/2.15.0/gson-parent-2.15.0.pom": {
+      "sha256": "337664b30ade9b66e373b6efca1aba7421c1f8ff63643b8aa8b6d05d8efe8e8b"
     },
     "com/google/code/gson/gson/2.13.2/gson-2.13.2.jar": {
       "sha256": "dd0ce1b55a3ed2080cb70f9c655850cda86c206862310009dcb5e5c95265a5e0"
@@ -193,11 +193,11 @@
     "com/google/code/gson/gson/2.13.2/gson-2.13.2.pom": {
       "sha256": "3aa06aa7c0f9af092961a42d09578e4324be146348a0ee6ed47857f7c2677b76"
     },
-    "com/google/code/gson/gson/2.14.0/gson-2.14.0.jar": {
-      "sha256": "2cbd119bf1961c28788310963dc80ba65f58cdeec1dd139c8bdb1240faa2c36f"
+    "com/google/code/gson/gson/2.15.0/gson-2.15.0.jar": {
+      "sha256": "96d3dd843dc2911de01cdabcd50064cb9e860353102a0a78c96fd833d396fc7d"
     },
-    "com/google/code/gson/gson/2.14.0/gson-2.14.0.pom": {
-      "sha256": "1fa0122c0e3733192642861c36be4c6f799a795327a23bdd2922691b6e9ba480"
+    "com/google/code/gson/gson/2.15.0/gson-2.15.0.pom": {
+      "sha256": "426bc968a4e521865a58dd17a60389fed6195a1c357e3eb8bcb7cae31387bcae"
     },
     "com/google/errorprone/error_prone_annotations/2.41.0/error_prone_annotations-2.41.0.jar": {
       "sha256": "a56e782b5b50811ac204073a355a21d915a2107fce13ec711331ad036f660fcc"
@@ -205,17 +205,17 @@
     "com/google/errorprone/error_prone_annotations/2.41.0/error_prone_annotations-2.41.0.pom": {
       "sha256": "a151df1e2e0b48618d8b06a180748a29b3abb39b1b2396f6a1c879a727488c6e"
     },
-    "com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar": {
-      "sha256": "b49c5c958316ed67a09c699dda9aa749caf434d51d863dea599ef36a49b9c855"
+    "com/google/errorprone/error_prone_annotations/2.50.0/error_prone_annotations-2.50.0.jar": {
+      "sha256": "4667724877f1d37a689202da191e23efa7657c62eef93ccdac406eccfe5cdd0a"
     },
-    "com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.pom": {
-      "sha256": "189e09ad0489c325e90daaa9d5c8f406330602fa366609bca07cbcdad03ab9da"
+    "com/google/errorprone/error_prone_annotations/2.50.0/error_prone_annotations-2.50.0.pom": {
+      "sha256": "71a0680d277324bab46bec4b00f6f111c1b794a931d0d8cda79bcb9246982f92"
     },
     "com/google/errorprone/error_prone_parent/2.41.0/error_prone_parent-2.41.0.pom": {
       "sha256": "c538388d760a5c1c98dcf06f6ed3cfe5f11a651827db5cbd2ed8288c795cad42"
     },
-    "com/google/errorprone/error_prone_parent/2.48.0/error_prone_parent-2.48.0.pom": {
-      "sha256": "b33fa8a45c9f1794a5008c0b2d83a84eb28b5d0117a6d156f003f9f09be7410f"
+    "com/google/errorprone/error_prone_parent/2.50.0/error_prone_parent-2.50.0.pom": {
+      "sha256": "abf45a019db125b50ff55134ec2af94ae3519761038adf0a60b9bd7b4b8b6254"
     },
     "com/jcraft/jsch.agentproxy.connector-factory/0.0.9/jsch.agentproxy.connector-factory-0.0.9.jar": {
       "sha256": "30fffe206fc598b464b255ae0300b1088fb9b47501e0266831c0167d36639884"
@@ -268,26 +268,26 @@
     "com/jcraft/jsch/0.1.55/jsch-0.1.55.pom": {
       "sha256": "747c748d1f01071ea3d0f8476f68d4a823a313b772701d8551c93eaaa57f9f99"
     },
-    "com/microsoft/playwright/driver-bundle/1.64.0/driver-bundle-1.64.0.jar": {
-      "sha256": "c04dce9bd95e758c2c5784dfb9b508ba8f4b7601aa1a4f738ae269e5c0bd49a9"
+    "com/microsoft/playwright/driver-bundle/1.65.2/driver-bundle-1.65.2.jar": {
+      "sha256": "d23c7c21ac3736b8025cafe048d017b27ee363bc7eb78e351fb78a486af265ba"
     },
-    "com/microsoft/playwright/driver-bundle/1.64.0/driver-bundle-1.64.0.pom": {
-      "sha256": "48f53e7ca7f2f108b255cda0276d25f663dc3bf3e3f03e7c8ebe5419414374a2"
+    "com/microsoft/playwright/driver-bundle/1.65.2/driver-bundle-1.65.2.pom": {
+      "sha256": "b6f20f235350c6b4a9abfb5e12d3f6c0148f56e22ea9886bdef034dff655ab7a"
     },
-    "com/microsoft/playwright/driver/1.64.0/driver-1.64.0.jar": {
-      "sha256": "116badd0cfc74d85bc58fef74fe492e63da72035d4ec8569ad88188332b839c5"
+    "com/microsoft/playwright/driver/1.65.2/driver-1.65.2.jar": {
+      "sha256": "710e06ecc44f04e9cbcffe810432b1784099ba200657e3beccf1f60069fc608c"
     },
-    "com/microsoft/playwright/driver/1.64.0/driver-1.64.0.pom": {
-      "sha256": "6305228b5c176607a35c01e0d638eebfe37c1c3278dc7c31a3250af0981febed"
+    "com/microsoft/playwright/driver/1.65.2/driver-1.65.2.pom": {
+      "sha256": "d0371735a50fbbb0713dd362bb975418d5e0e67f2e866146eb10e18c4b4995d6"
     },
-    "com/microsoft/playwright/parent-pom/1.64.0/parent-pom-1.64.0.pom": {
-      "sha256": "e54855c42e251d3931d8a27070cf12518a37e4d2e0ce148dcbb31ba201480b0a"
+    "com/microsoft/playwright/parent-pom/1.65.2/parent-pom-1.65.2.pom": {
+      "sha256": "ece93f32a02263eb719fd08a38205f9ad79ff820bc8d8a170e3243851b58930a"
     },
-    "com/microsoft/playwright/playwright/1.64.0/playwright-1.64.0.jar": {
-      "sha256": "b4a40f4af4b8e0b8aec0b461c2f475aed6a5e6693bdbf65de2fee6d31cd17c7b"
+    "com/microsoft/playwright/playwright/1.65.2/playwright-1.65.2.jar": {
+      "sha256": "ce6fe4f50644cc21c8d98b5b29d355497255f17cd51cbbd537c84cef53eb69a0"
     },
-    "com/microsoft/playwright/playwright/1.64.0/playwright-1.64.0.pom": {
-      "sha256": "3c11c81b2c5ad4a10f393a2529c8b6d24d6695ff4ca986027051054bfd8c996a"
+    "com/microsoft/playwright/playwright/1.65.2/playwright-1.65.2.pom": {
+      "sha256": "4d21e3f8d28eb30982e4753972c8c47cae97f7eb20dfccc0f5509e1c60ae636e"
     },
     "com/noahbogart/sinker/0.1.0/sinker-0.1.0.jar": {
       "sha256": "2598c11cd0645e677e305c1e16eecd3cdce5067252ec552c1b87953e3cad2460"
