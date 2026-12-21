@@ -22,6 +22,7 @@ def main():
         if not isinstance(prompts, dict) or prompts.keys() != {
             "dreamerPrompt",
             "reflectionPrompt",
+            "mailPrompt",
         }:
             raise ValueError
         tasks = {**prompts, "timeZone": zone}

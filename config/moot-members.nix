@@ -11,23 +11,25 @@ let
       "viki"
     ];
   };
-  member = stead: id: slot: {
-    inherit id;
-    name = "wright-${id}";
-    bank = "mycroft-${id}";
-    uid = 2101 + slot;
-    proxyPort = 1057 + slot;
-    t3Port = 3781 + slot;
-    splitterPort = 3881 + slot;
-    phoneMcpPort = 8881 + slot;
-    phone = builtins.elem id (phones.${stead} or [ ]);
-    phoneBootstrap = stead == "homestead" && id == "casey";
-    backgroundPromptsSha256 =
-      if stead == "homestead" && id == "casey" then
-        "fbea3337830e42c6969ad93960550644367bf014d3c92f58d4a687466d3d2e9b"
-      else
-        null;
-  };
+  member =
+    stead: id: slot:
+    let
+      phone = builtins.elem id (phones.${stead} or [ ]);
+    in
+    {
+      inherit id;
+      name = "wright-${id}";
+      bank = "mycroft-${id}";
+      uid = 2101 + slot;
+      proxyPort = 1057 + slot;
+      t3Port = 3781 + slot;
+      splitterPort = 3881 + slot;
+      phoneMcpPort = 8881 + slot;
+      inherit phone;
+      phoneBootstrap = phone;
+      backgroundPromptsSha256 =
+        if phone then "497a389c27f97b5179141e6d551eeb539cf9fa6030e62895a6f8a473dcc05d7d" else null;
+    };
   checked =
     stead: bySlot:
     let

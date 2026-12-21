@@ -41,6 +41,7 @@ let
   prompts = builtins.toJSON {
     dreamerPrompt = "test dreamer";
     reflectionPrompt = "test reflection";
+    mailPrompt = "test mail";
   };
   withPrompts = casey // {
     backgroundPromptsSha256 = builtins.hashString "sha256" prompts;
@@ -556,29 +557,25 @@ assert lib.assertMsg (
     && c.systemd.services."mycroft-server-${m.id}".serviceConfig.User == m.name
   ) homesteadMembers
 ) "homestead runs only the two member wrights and keeps root recovery and Home Assistant";
-assert lib.assertMsg
-  (
+assert lib.assertMsg (
+  let
+    services = homestead.config.systemd.services;
+    openaiModels = (import ../modules/dev/llms/models.nix).cliproxy.openai;
+  in
+  lib.all (
+    m:
     let
-      services = homestead.config.systemd.services;
-      caseyEnv = services.mycroft-server-casey.environment;
-      vikiEnv = services.mycroft-server-viki.environment;
-      openaiModels = (import ../modules/dev/llms/models.nix).cliproxy.openai;
+      service = services."mycroft-server-${m.id}";
+      env = service.environment;
     in
-    caseyEnv.MYCROFT_BOOTSTRAP_PROVIDER == "pi"
-    && caseyEnv.MYCROFT_BOOTSTRAP_MODEL == "cliproxy/gpt-6.3-astra"
-    && lib.assertMsg (builtins.elem caseyEnv.MYCROFT_BOOTSTRAP_MODEL (
-      map (model: "cliproxy/${model.id}") openaiModels
-    )) "Casey's Mycroft bootstrap model must be in Pi's cliproxy OpenAI catalog"
-    && caseyEnv.MYCROFT_BACKGROUND_TASKS_FILE == "/run/mycroft-server-casey/background-tasks.json"
-    && lib.hasInfix "mycroft-background.py" services.mycroft-server-casey.serviceConfig.ExecStartPre.text
-    && caseyEnv.MYCROFT_MAIN_THREAD_FILE == "/home/wright-casey/mycroft/casey/main-thread"
-    && !(vikiEnv ? MYCROFT_BOOTSTRAP_PROVIDER)
-    && !(vikiEnv ? MYCROFT_BOOTSTRAP_MODEL)
-    && !(vikiEnv ? MYCROFT_BACKGROUND_TASKS_FILE)
-    && !(lib.hasInfix "mycroft-background.py" services.mycroft-server-viki.serviceConfig.ExecStartPre.text)
-    && vikiEnv.MYCROFT_MAIN_THREAD_FILE == "/home/wright-viki/mycroft/viki/main-thread"
-  )
-  "only Casey's phone bootstraps a main thread and prepares background tasks while each phone follows its own main-thread file";
+    env.MYCROFT_BOOTSTRAP_PROVIDER == "pi"
+    && env.MYCROFT_BOOTSTRAP_MODEL == "cliproxy/gpt-6.3-astra"
+    && builtins.elem env.MYCROFT_BOOTSTRAP_MODEL (map (model: "cliproxy/${model.id}") openaiModels)
+    && env.MYCROFT_BACKGROUND_TASKS_FILE == "/run/mycroft-server-${m.id}/background-tasks.json"
+    && lib.hasInfix "mycroft-background.py" service.serviceConfig.ExecStartPre.text
+    && env.MYCROFT_MAIN_THREAD_FILE == "/home/${m.name}/mycroft/${m.id}/main-thread"
+  ) homesteadMembers
+) "each homestead phone prepares its own main thread and background tasks with a catalog model";
 assert lib.assertMsg (
   let
     bootstrap = mycroftCfg.systemd.services.mycroft-server-casey;
@@ -1772,6 +1769,7 @@ pkgs.testers.runNixOSTest {
                 "timeZone": "Europe/Berlin",
                 "dreamerPrompt": "test dreamer",
                 "reflectionPrompt": "test reflection",
+                "mailPrompt": "test mail",
             }
             mycroft_pid = main_pid(f"{mycroft_unit}.service")
 
