@@ -99,7 +99,6 @@ in
         nextcloud.enable = true;
         #nheko.enable = true;
         onepassword.enable = true;
-        #owncloud.enable = true;
         signal.enable = true;
         thunderbird.enable = true;
         thunderbird.work.enable = false;
