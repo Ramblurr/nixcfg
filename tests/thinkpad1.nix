@@ -18,6 +18,7 @@ let
     && old.systemd.user.timers.flatpak-auto-update.enable
     && old.systemd.user.timers.flatpak-auto-update.timerConfig.OnCalendar == "daily"
     && old.services.openssh.openFirewall
+    && oldHm.systemd.user.services.t3code.Install.WantedBy == [ "default.target" ]
     && !(oldHm.home.activation ? t3codeDesktopSettings)
     && !(oldHm.systemd.user.sessionVariables ? CODEX_HOME);
   checks = {
@@ -249,7 +250,7 @@ let
         inherit (llms) t3;
         package = lib.findFirst (p: p ? providerPackages) null hm.home.packages;
       in
-      t3.enable
+      !t3.enable
       && t3.desktop.enable
       &&
         package.providerPackages == [
@@ -259,7 +260,9 @@ let
       && t3.tailscaleServePort == null
       && !t3.startAtBoot
       && !builtins.elem "--operator=${family}" c.services.tailscale.extraSetFlags
-      && hm.systemd.user.services.t3code.Install.WantedBy == [ "default.target" ]
+      && !(hm.systemd.user.services ? t3code)
+      && !(hm.home.activation ? t3codeSettings)
+      && hm.home.sessionVariables.T3CODE_HOME == "${hm.xdg.configHome}/t3-desktop"
       && lib.hasInfix "T3CODE_HOME=${hm.xdg.configHome}/t3-desktop" hm.xdg.desktopEntries.t3code.exec
       && lib.hasInfix "${hm.xdg.configHome}/t3-desktop/userdata/settings.json" hm.home.activation.t3codeDesktopSettings.data;
     userOwnsPlasma =

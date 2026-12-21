@@ -4,9 +4,6 @@
     proxy.enable = true;
     codex.enable = true;
     claude.enable = true;
-    t3 = {
-      enable = true;
-      desktop.enable = true;
-    };
+    t3.desktop.enable = true;
   };
 }

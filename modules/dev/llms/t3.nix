@@ -21,7 +21,7 @@ let
 in
 {
   options.modules.dev.llms.t3 = {
-    enable = lib.mkEnableOption "T3 Code and its headless user service";
+    enable = lib.mkEnableOption "the T3 Code headless user service";
     settings = lib.mkOption {
       inherit (jsonFormat) type;
       default = { };
@@ -46,7 +46,7 @@ in
     startAtBoot = lib.mkEnableOption "the headless server at boot, without a login";
   };
 
-  config = lib.mkIf cfg.enable {
+  config = lib.mkIf (cfg.enable || cfg.desktop.enable) {
     modules.dev.llms.t3.settings = {
       enableProviderUpdateChecks = false;
       providerInstances = {
@@ -89,6 +89,10 @@ in
 
     assertions = [
       {
+        assertion = cfg.enable || (cfg.port == null && cfg.tailscaleServePort == null && !cfg.startAtBoot);
+        message = "T3 headless server options require modules.dev.llms.t3.enable.";
+      }
+      {
         assertion = cfg.tailscaleServePort == null || config.services.tailscale.enable;
         message = "T3 Code Tailscale Serve requires services.tailscale.enable.";
       }
@@ -98,6 +102,7 @@ in
       hm:
       let
         t3Home = "${hm.config.xdg.configHome}/t3";
+        desktopHome = "${hm.config.xdg.configHome}/t3-desktop";
         manageDesktop = cfg.desktop.enable && cfg.desktop.manageSettings;
         settingsMerger =
           home: name:
@@ -120,7 +125,7 @@ in
         ]
         ++ lib.optional cfg.desktop.enable (pkgs.t3code-desktop.override { t3code = package; });
         home.sessionVariables = {
-          T3CODE_HOME = t3Home;
+          T3CODE_HOME = if cfg.enable then t3Home else desktopHome;
           T3CODE_TELEMETRY_ENABLED = "false";
           DO_NOT_TRACK = "1";
         };
@@ -128,18 +133,19 @@ in
         xdg.desktopEntries.t3code = lib.mkIf cfg.desktop.enable {
           name = "T3 Code";
           comment = "Control surface for coding agents";
-          exec = ''${pkgs.coreutils}/bin/env "T3CODE_HOME=${hm.config.xdg.configHome}/t3-desktop" T3CODE_TELEMETRY_ENABLED=false DO_NOT_TRACK=1 ${package.desktop}/bin/t3code-desktop %U'';
+          exec = ''${pkgs.coreutils}/bin/env "T3CODE_HOME=${desktopHome}" T3CODE_TELEMETRY_ENABLED=false DO_NOT_TRACK=1 ${package.desktop}/bin/t3code-desktop %U'';
           icon = "t3code";
           categories = [ "Development" ];
           settings.StartupWMClass = "t3code";
         };
 
-        home.activation = {
-          t3codeSettings = settingsMerger t3Home "t3code-user-settings";
-        }
-        // lib.optionalAttrs manageDesktop {
-          t3codeDesktopSettings = settingsMerger "${hm.config.xdg.configHome}/t3-desktop" "t3code-desktop-user-settings";
-        };
+        home.activation =
+          lib.optionalAttrs cfg.enable {
+            t3codeSettings = settingsMerger t3Home "t3code-user-settings";
+          }
+          // lib.optionalAttrs manageDesktop {
+            t3codeDesktopSettings = settingsMerger desktopHome "t3code-desktop-user-settings";
+          };
 
         systemd.user.sessionVariables = lib.mkIf manageDesktop (
           lib.optionalAttrs llms.codex.enable { inherit (hm.config.home.sessionVariables) CODEX_HOME; }
@@ -153,7 +159,7 @@ in
           ManagedOOMMemoryPressureLimit = "60%";
         };
 
-        systemd.user.services.t3code = {
+        systemd.user.services.t3code = lib.mkIf cfg.enable {
           Unit = {
             Description = "T3 Code headless server";
             After = [ "network.target" ];
