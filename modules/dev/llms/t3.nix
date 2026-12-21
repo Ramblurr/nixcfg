@@ -7,13 +7,14 @@
 }:
 
 let
-  cfg = config.modules.dev.llms.t3;
-  inherit (config.modules.users.primaryUser) username uid;
+  llms = config.modules.dev.llms;
+  cfg = llms.t3;
+  inherit (config.modules.users.primaryUser) username uid homeDirectory;
   package = unstable.t3code.override {
     providerPackages =
-      lib.optional config.modules.dev.llms.codex.enable config.modules.dev.llms.codex.finalPackage
-      ++ lib.optional config.modules.dev.llms.claude.enable config.modules.dev.llms.claude.finalPackage
-      ++ lib.optional config.modules.dev.llms.pi.enable config.modules.dev.llms.pi.finalPackage;
+      lib.optional llms.codex.enable llms.codex.finalPackage
+      ++ lib.optional llms.claude.enable llms.claude.finalPackage
+      ++ lib.optional llms.pi.enable llms.pi.finalPackage;
   };
   jsonFormat = pkgs.formats.json { };
   json5 = pkgs.python3Packages.toPythonApplication pkgs.python3Packages.json5;
@@ -22,11 +23,16 @@ in
   options.modules.dev.llms.t3 = {
     enable = lib.mkEnableOption "T3 Code and its headless user service";
     settings = lib.mkOption {
-      type = lib.types.attrs;
+      inherit (jsonFormat) type;
       default = { };
-      description = "T3 settings merged with the managed provider defaults.";
+      description = "T3 settings, merged deeply across modules and into the user's settings file.";
     };
     desktop.enable = lib.mkEnableOption "the T3 Code desktop app";
+    desktop.manageSettings = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Merge `settings` into the desktop app's settings file and give user services the agent config directories.";
+    };
     port = lib.mkOption {
       type = lib.types.nullOr lib.types.port;
       default = null;
@@ -41,6 +47,30 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    modules.dev.llms.t3.settings = {
+      enableProviderUpdateChecks = false;
+      providerInstances = {
+        claudeAgent = {
+          driver = "claudeAgent";
+          enabled = llms.claude.enable;
+          config.homePath = "${homeDirectory}/.config/claude";
+        };
+        codex = {
+          driver = "codex";
+          enabled = llms.codex.enable;
+          config.homePath = "${homeDirectory}/.config/codex";
+        };
+        pi = {
+          driver = "pi";
+          enabled = llms.pi.enable;
+        };
+        antigravity = {
+          driver = "antigravity";
+          enabled = lib.mkDefault false;
+        };
+      };
+    };
+
     services.tailscale.extraSetFlags = lib.mkIf (cfg.tailscaleServePort != null) [
       "--operator=${username}"
     ];
@@ -68,7 +98,21 @@ in
       hm:
       let
         t3Home = "${hm.config.xdg.configHome}/t3";
-
+        manageDesktop = cfg.desktop.enable && cfg.desktop.manageSettings;
+        settingsMerger =
+          home: name:
+          hm.lib.hm.dag.entryAfter [ "linkGeneration" ] (
+            hm.lib.hm.generators.mkImpureConfigMerger {
+              inherit pkgs;
+              format = "json";
+              empty = "{}";
+              jqOperation = "$dynamic * $static";
+              path = "${home}/userdata/settings.json";
+              mode = "600";
+              staticSettings = jsonFormat.generate name cfg.settings;
+              reader = "${lib.getExe json5} --as-json";
+            }
+          );
       in
       {
         home.packages = [
@@ -90,16 +134,17 @@ in
           settings.StartupWMClass = "t3code";
         };
 
-        home.activation.t3codeSettings = hm.lib.hm.dag.entryAfter [ "linkGeneration" ] (
-          hm.lib.hm.generators.mkImpureConfigMerger {
-            inherit pkgs;
-            format = "json";
-            empty = "{}";
-            jqOperation = "$dynamic * $static";
-            path = "${t3Home}/userdata/settings.json";
-            mode = "600";
-            staticSettings = jsonFormat.generate "t3code-user-settings" cfg.settings;
-            reader = "${lib.getExe json5} --as-json";
+        home.activation = {
+          t3codeSettings = settingsMerger t3Home "t3code-user-settings";
+        }
+        // lib.optionalAttrs manageDesktop {
+          t3codeDesktopSettings = settingsMerger "${hm.config.xdg.configHome}/t3-desktop" "t3code-desktop-user-settings";
+        };
+
+        systemd.user.sessionVariables = lib.mkIf manageDesktop (
+          lib.optionalAttrs llms.codex.enable { inherit (hm.config.home.sessionVariables) CODEX_HOME; }
+          // lib.optionalAttrs llms.claude.enable {
+            inherit (hm.config.home.sessionVariables) CLAUDE_CONFIG_DIR;
           }
         );
 

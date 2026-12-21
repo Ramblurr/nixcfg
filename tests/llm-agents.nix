@@ -4,7 +4,10 @@ let
   evaluateSystem =
     overrides:
     lib.evalModules {
-      specialArgs = { inherit inputs pkgs; };
+      specialArgs = {
+        inherit inputs pkgs;
+        unstable = pkgs;
+      };
       modules = [
         ../modules/dev/llms/agents.nix
         ../modules/dev/llms/clients.nix
@@ -12,6 +15,7 @@ let
         ../modules/dev/llms/pi.nix
         ../modules/dev/llms/plugins-sync.nix
         ../modules/dev/llms/profile.nix
+        ../modules/dev/llms/t3.nix
         (
           { lib, ... }:
           {
@@ -41,9 +45,12 @@ let
                 default = [ ];
               };
               environment = lib.mkOption { type = lib.types.anything; };
-              modules.dev.llms.t3 = lib.mkOption { type = lib.types.anything; };
+              services = lib.mkOption { type = lib.types.anything; };
+              systemd = lib.mkOption { type = lib.types.anything; };
+              users = lib.mkOption { type = lib.types.anything; };
               modules.users.primaryUser.homeDirectory = lib.mkOption { default = "/home/test"; };
               modules.users.primaryUser.username = lib.mkOption { default = "test"; };
+              modules.users.primaryUser.uid = lib.mkOption { default = 1000; };
             };
             config.modules.dev.llms = lib.recursiveUpdate {
               enable = true;
@@ -145,6 +152,7 @@ let
   profileSystem = evaluateSystem {
     profile.enable = true;
     proxy.enable = true;
+    t3.desktop.enable = true;
   };
   profile = profileSystem.config.modules.dev.llms;
   profileHm = homeOf profileSystem;
@@ -253,6 +261,27 @@ let
     { antigravity.agents.enable = false; }
   ];
   antigravityAgents = home: home.home.file.".gemini/config/AGENTS.md".source;
+
+  minimalOverrides = {
+    enable = false;
+    agents.enable = false;
+    proxy.enable = true;
+    codex.enable = true;
+    claude.enable = true;
+    t3 = {
+      enable = true;
+      desktop.enable = true;
+    };
+  };
+  minimalSystem = evaluateSystem minimalOverrides;
+  minimal = minimalSystem.config.modules.dev.llms;
+  minimalHm = homeOf minimalSystem;
+  minimalActivation = name: pkgs.writeText name minimalHm.home.activation.${name}.data;
+  noClaudeSystem = evaluateSystem (lib.recursiveUpdate minimalOverrides { claude.enable = false; });
+  noClaude = noClaudeSystem.config.modules.dev.llms;
+  noClaudeHm = homeOf noClaudeSystem;
+  direct = (evaluateSystem { profile.enable = true; }).config.modules.dev.llms;
+  inherit ((import ../modules/dev/llms/models.nix)) defaults;
 in
 assert
   configured.xdg.configFile."codex/AGENTS.md".text
@@ -318,6 +347,38 @@ assert
     Persistent = true;
   };
 assert !(profileHm.systemd.user.services.harness-plugins-sync.Unit ? After);
+assert profile.codex.settings.model_provider == "cliproxy";
+assert profile.codex.settings.model_providers.cliproxy.base_url == "${profile.proxy.url}/v1";
+assert profile.t3.settings.providerInstances.pi.enabled;
+assert profile.t3.settings.providerInstances.antigravity.enabled;
+assert
+  profile.t3.settings.providerInstances.antigravity.config.binaryPath
+  == lib.getExe profile.antigravity.finalPackage;
+assert profile.t3.settings.storageCleanup.worktreeOnMerge;
+assert profileHm.home.activation ? t3codeSettings;
+assert !(profileHm.home.activation ? t3codeDesktopSettings);
+assert !(profileHm.systemd.user.sessionVariables ? CODEX_HOME);
+assert
+  direct.codex.settings.model_provider == "openai" && !(direct.codex.settings ? model_providers);
+assert !(direct.claude.settings.env ? ANTHROPIC_BASE_URL);
+assert builtins.elem [ "model_providers" "cliproxy" ] direct.codex.removeSettings;
+assert builtins.elem [ "env" "ANTHROPIC_BASE_URL" ] direct.claude.removeSettings;
+assert minimal.codex.settings.model == defaults.codex;
+assert minimal.claude.settings.model == defaults.claude;
+assert !(minimal.codex.settings ? approval_policy || minimal.codex.settings ? sandbox_mode);
+assert !(minimal.claude.settings ? editorMode);
+assert !(minimal.t3.settings ? storageCleanup);
+assert minimal.codex.settings.model_providers.cliproxy.base_url == "${minimal.proxy.url}/v1";
+assert
+  minimal.t3.settings.providerInstances.claudeAgent.config.homePath
+  == minimalHm.systemd.user.sessionVariables.CLAUDE_CONFIG_DIR;
+assert
+  minimal.t3.settings.providerInstances.codex.config.homePath
+  == minimalHm.systemd.user.sessionVariables.CODEX_HOME;
+assert !noClaude.t3.settings.providerInstances.claudeAgent.enabled;
+assert noClaude.t3.settings.providerInstances.codex.enabled;
+assert noClaudeHm.systemd.user.sessionVariables.CODEX_HOME == "/home/test/.config/codex";
+assert !(noClaudeHm.systemd.user.sessionVariables ? CLAUDE_CONFIG_DIR);
 pkgs.runCommand "llm-agents-test"
   {
     nativeBuildInputs = [
@@ -391,6 +452,34 @@ pkgs.runCommand "llm-agents-test"
     # Settings merge into the user's file, keep their own keys, and drop the removed paths.
     jq -e '.customSetting and .env.ANTHROPIC_AUTH_TOKEN == null and .env.ANTHROPIC_BASE_URL == "https://proxy.example.test"' "$home/.config/claude/settings.json"
     jaq --from toml -e '.model == "fixture-model" and .projects["/example"].trust_level == "trusted" and .model_providers.legacy == null' "$home/.config/codex/config.toml"
+
+    minimalHome="$TMPDIR/minimal-home"
+    mkdir -p "$minimalHome/.config/"{claude,codex,t3/userdata,t3-desktop/userdata}
+    printf '%s\n' '{"env":{"ANTHROPIC_AUTH_TOKEN":"old","ANTHROPIC_API_KEY":"old"}}' > "$minimalHome/.config/claude/settings.json"
+    printf '%s\n' '[model_providers.cliproxy]' 'experimental_bearer_token="old"' > "$minimalHome/.config/codex/config.toml"
+    for t3 in t3 t3-desktop; do
+      printf '%s\n' '{mine: true, providerInstances: {codex: {enabled: false}}}' > "$minimalHome/.config/$t3/userdata/settings.json"
+    done
+    chmod 600 "$minimalHome/.config/"{claude/settings.json,codex/config.toml,t3/userdata/settings.json,t3-desktop/userdata/settings.json}
+    for script in ${
+      lib.concatMapStringsSep " " minimalActivation [
+        "claudeSettings"
+        "codexSettings"
+        "t3codeSettings"
+        "t3codeDesktopSettings"
+      ]
+    }; do
+      sed "s|/home/test|$minimalHome|g" "$script" > activate.sh
+      bash activate.sh
+    done
+    jq -e '.env == {"ANTHROPIC_BASE_URL": "${minimal.proxy.url}"}' "$minimalHome/.config/claude/settings.json"
+    jaq --from toml -e '.model_provider == "cliproxy" and .model_providers.cliproxy.experimental_bearer_token == null
+      and .model_providers.cliproxy.env_key == "CLIPROXY_API_KEY"' "$minimalHome/.config/codex/config.toml"
+    for t3 in t3 t3-desktop; do
+      jq -e '.mine and .providerInstances.codex.enabled and .providerInstances.claudeAgent.enabled
+        and (.providerInstances.pi.enabled | not) and (.providerInstances.antigravity.enabled | not)' \
+        "$minimalHome/.config/$t3/userdata/settings.json"
+    done
 
     # Each marketplace is replaced by name, then the declared plugins are installed.
     printf '%s\n' \

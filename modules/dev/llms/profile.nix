@@ -133,7 +133,6 @@ let
     };
   };
   codexSettings = {
-    model = models.defaults.codex;
     model_reasoning_effort = "medium";
     web_search = "disabled";
     notice.hide_rate_limit_model_nudge = true;
@@ -143,27 +142,18 @@ let
     service_tier = "fast";
     approval_policy = "never";
     sandbox_mode = "danger-full-access";
-    model_provider = if cfg.proxy.enable then "cliproxy" else "openai";
     features = {
       hooks = true;
       memories = false;
     };
     tui.notifications = false;
   }
-  // lib.optionalAttrs cfg.proxy.enable {
-    model_providers.cliproxy = {
-      name = "CLIProxyAPI";
-      base_url = "${cfg.proxy.url}/v1";
-      wire_api = "responses";
-      requires_openai_auth = false;
-      supports_websockets = true;
-      env_key = "CLIPROXY_API_KEY";
-    };
+  // lib.optionalAttrs (!cfg.proxy.enable) {
+    model_provider = "openai";
   };
   claudeSettings = {
     cleanupPeriodDays = 99999;
     includeCoAuthoredBy = false;
-    model = models.defaults.claude;
     spinnerTipsEnabled = false;
     alwaysThinkingEnabled = true;
     autoMemoryEnabled = false;
@@ -178,13 +168,8 @@ let
   // lib.optionalAttrs cfg.proxy.enable {
     # Claude Code only picks the 1h cache TTL itself on direct subscription auth.
     promptCacheTtl = "1h";
-    env = {
-      ENABLE_CLAUDEAI_MCP_SERVERS = "false";
-      ANTHROPIC_BASE_URL = cfg.proxy.url;
-    };
   };
   t3Settings = {
-    enableProviderUpdateChecks = false;
     storageCleanup = {
       worktreeKeepWhen = "any-local-files";
       worktreeAfterDays = 90;
@@ -196,7 +181,6 @@ let
     idleCompaction = "onReturn";
     providerInstances = {
       pi = {
-        driver = "pi";
         displayName = "Pi";
         environment = [
           {
@@ -205,20 +189,8 @@ let
             sensitive = false;
           }
         ];
-        enabled = cfg.pi.enable;
-      };
-      claudeAgent = {
-        driver = "claudeAgent";
-        enabled = cfg.claude.enable;
-        config.homePath = "${agentConfigHome}/claude";
-      };
-      codex = {
-        driver = "codex";
-        enabled = cfg.codex.enable;
-        config.homePath = "${agentConfigHome}/codex";
       };
       antigravity = {
-        driver = "antigravity";
         enabled = true;
         config.binaryPath = lib.getExe antigravityPackage;
       };
@@ -314,6 +286,7 @@ in
       };
       t3 = {
         enable = lib.mkDefault true;
+        desktop.manageSettings = lib.mkDefault false;
         settings = t3Settings;
       };
       pi = {
@@ -379,33 +352,22 @@ in
             "skills"
           ]
         ]
-        ++ [
-          (
-            if cfg.proxy.enable then
-              [
-                "model_providers"
-                "cliproxy"
-                "experimental_bearer_token"
-              ]
-            else
-              [
-                "model_providers"
-                "cliproxy"
-              ]
-          )
+        ++ lib.optional (!cfg.proxy.enable) [
+          "model_providers"
+          "cliproxy"
         ];
       };
       claude = {
         enable = true;
         settings = claudeSettings;
-        removeSettings = [
+        removeSettings = lib.mkIf (!cfg.proxy.enable) [
           [
             "env"
             "ANTHROPIC_AUTH_TOKEN"
           ]
           [
             "env"
-            (if cfg.proxy.enable then "ANTHROPIC_API_KEY" else "ANTHROPIC_BASE_URL")
+            "ANTHROPIC_BASE_URL"
           ]
         ];
       };

@@ -11,12 +11,15 @@ let
     name:
     let
       old = nixosConfigurations.${name}.config;
+      oldHm = old.home-manager.users.ramblurr;
     in
     old.modules.users.primaryUser.username == "ramblurr"
     && old.systemd.user.services.flatpak-auto-update.enable
     && old.systemd.user.timers.flatpak-auto-update.enable
     && old.systemd.user.timers.flatpak-auto-update.timerConfig.OnCalendar == "daily"
-    && old.services.openssh.openFirewall;
+    && old.services.openssh.openFirewall
+    && !(oldHm.home.activation ? t3codeDesktopSettings)
+    && !(oldHm.systemd.user.sessionVariables ? CODEX_HOME);
   checks = {
     vmIsolation =
       let
@@ -227,6 +230,9 @@ let
       && providers.claudeAgent.config.homePath == hm.home.sessionVariables.CLAUDE_CONFIG_DIR
       && !providers.pi.enabled
       && !providers.antigravity.enabled
+      && !(llms.t3.settings ? storageCleanup)
+      && !(llms.codex.settings ? approval_policy)
+      && !(llms.claude.settings ? editorMode)
       && !llms.pi.enable
       && !builtins.elem "codex-direct" packageNames
       && !builtins.elem "claude-direct" packageNames

@@ -8,6 +8,7 @@
 let
   cfg = config.modules.dev.llms;
   packages = inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system};
+  models = import ./models.nix;
   json = pkgs.formats.json { };
   toml = pkgs.formats.toml { };
   wrap =
@@ -49,6 +50,49 @@ in
     };
   };
   config = lib.mkIf (cfg.codex.enable || cfg.claude.enable) {
+    modules.dev.llms.codex = lib.mkIf cfg.codex.enable {
+      settings = {
+        model = lib.mkDefault models.defaults.codex;
+      }
+      // lib.optionalAttrs cfg.proxy.enable {
+        model_provider = "cliproxy";
+        model_providers.cliproxy = {
+          name = "CLIProxyAPI";
+          base_url = "${cfg.proxy.url}/v1";
+          wire_api = "responses";
+          requires_openai_auth = false;
+          supports_websockets = true;
+          env_key = "CLIPROXY_API_KEY";
+        };
+      };
+      removeSettings = lib.mkIf cfg.proxy.enable (
+        lib.mkAfter [
+          [
+            "model_providers"
+            "cliproxy"
+            "experimental_bearer_token"
+          ]
+        ]
+      );
+    };
+    modules.dev.llms.claude = lib.mkIf cfg.claude.enable {
+      settings = {
+        model = lib.mkDefault models.defaults.claude;
+      }
+      // lib.optionalAttrs cfg.proxy.enable {
+        env.ANTHROPIC_BASE_URL = cfg.proxy.url;
+      };
+      removeSettings = lib.mkIf cfg.proxy.enable [
+        [
+          "env"
+          "ANTHROPIC_AUTH_TOKEN"
+        ]
+        [
+          "env"
+          "ANTHROPIC_API_KEY"
+        ]
+      ];
+    };
     environment.etc."codex/config.toml" = lib.mkIf (cfg.codex.enable && cfg.codex.systemHooks != { }) {
       source = toml.generate "codex-system-config.toml" { hooks = cfg.codex.systemHooks; };
     };
