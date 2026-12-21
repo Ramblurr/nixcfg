@@ -1,6 +1,7 @@
 {
   config,
   lib,
+  pkgs,
   ...
 }:
 let
@@ -51,6 +52,9 @@ in
     };
     services.forgejo = {
       enable = true;
+      package = pkgs.forgejo-lts.overrideAttrs (old: {
+        patches = old.patches ++ [ ../../patches/forgejo-reverse-proxy-auth-unix-socket.patch ];
+      });
       database.type = "sqlite3";
       settings = lib.mkMerge [
         {
