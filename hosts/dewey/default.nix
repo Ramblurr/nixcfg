@@ -107,6 +107,7 @@ in
       navidrome.enable = true;
       subwave.enable = true;
       kagi-search.enable = true;
+      fdroid-repo.enable = true;
     };
     dns.resolveTailnet = true;
   };

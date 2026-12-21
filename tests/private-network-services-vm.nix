@@ -5,6 +5,37 @@ let
   kagiKey = "vm-kagi-key";
   jq = lib.getExe pkgs.jq;
   editor = pkgs.callPackage ../pkgs/dependency-mirror.nix { };
+  fdroidFixture =
+    pkgs.runCommand "fdroid-repo-fixture"
+      {
+        nativeBuildInputs = [
+          pkgs.apksigner
+          pkgs.jdk_headless
+        ];
+      }
+      ''
+        mkdir -p $out/bin $out/secrets
+        keytool -genkeypair -keystore repo.jks -storetype JKS -storepass repo-pass -keypass repo-pass \
+          -alias fdroid -keyalg RSA -keysize 2048 -validity 3650 -dname CN=repo 2>/dev/null
+        base64 -w0 repo.jks > $out/secrets/keystore
+        printf repo-pass > $out/secrets/password
+        keytool -exportcert -alias fdroid -keystore repo.jks -storepass repo-pass \
+          | sha256sum | cut -c1-64 | tr a-f A-F | tr -d '\n' > $out/secrets/fingerprint
+        keytool -genkeypair -keystore app.jks -storepass app-pass -keypass app-pass \
+          -alias app -keyalg RSA -keysize 2048 -validity 3650 -dname CN=app 2>/dev/null
+        apksigner sign --ks app.jks --ks-pass pass:app-pass --out $out/app.apk \
+          ${pkgs.fdroidserver.src}/tests/repo/com.politedroid_4.apk
+        cat > $out/bin/op <<EOF
+        #!${pkgs.runtimeShell}
+        cat $out/secrets/\''${3##*/}
+        EOF
+        cat > $out/bin/ssh <<'EOF'
+        #!${pkgs.runtimeShell}
+        shift
+        exec ${pkgs.runtimeShell} -c "$*"
+        EOF
+        chmod +x $out/bin/*
+      '';
   certificates =
     pkgs.runCommand "immich-ml-proxy-test-certificates"
       {
@@ -95,6 +126,7 @@ pkgs.testers.runNixOSTest {
           ../modules/services/code-search-mcp.nix
           ../modules/services/neogrok.nix
           ../modules/services/immich-ml-proxy.nix
+          ../modules/services/fdroid-repo.nix
           (provisionCertificates "immich-ml-server-proxy")
         ];
         options = {
@@ -135,7 +167,7 @@ pkgs.testers.runNixOSTest {
             443
           ];
           networking.extraHosts = ''
-            ${config.networking.primaryIPAddress} search.example.test
+            ${config.networking.primaryIPAddress} search.example.test fdroid.example.test
             127.0.0.1 src.example.test
           '';
           modules.services.onepassword-systemd-credentials.enable = true;
@@ -161,6 +193,13 @@ pkgs.testers.runNixOSTest {
             domain = "src.example.test";
           };
           modules.services.caddy.routes.dependency-mirror.publicHost = "src-https.example.test";
+          modules.services.fdroid-repo = {
+            enable = true;
+            domain = "fdroid.example.test";
+            allowedRemoteIPs = [ "192.168.1.1/32" ];
+            owner = "publisher";
+          };
+          users.users.publisher.isNormalUser = true;
           modules.services.neogrok.enable = true;
           modules.services.code-search-mcp.enable = true;
           modules.services.immich-ml-proxy = {
@@ -252,6 +291,7 @@ pkgs.testers.runNixOSTest {
           };
           environment.systemPackages = [
             pkgs.curl
+            pkgs.fdroid-publish
             pkgs.git
             pkgs.python3
             pkgs.util-linux
@@ -267,7 +307,7 @@ pkgs.testers.runNixOSTest {
           (provisionCertificates "immich-ml-client-proxy")
         ];
         virtualisation.cores = 2;
-        networking.extraHosts = "${nodes.server.networking.primaryIPAddress} search.example.test";
+        networking.extraHosts = "${nodes.server.networking.primaryIPAddress} search.example.test fdroid.example.test";
         environment.systemPackages = [ pkgs.curl ];
         users.users = {
           immich = {
@@ -403,6 +443,31 @@ pkgs.testers.runNixOSTest {
           server.succeed("test $(systemctl show code-search-mcp -p TasksMax --value) = 128")
           server.succeed("grep -q 'NoNewPrivs:.*1' /proc/" + pid + "/status")
           server.succeed("test -f /var/lib/code-search-mcp/catalog.sqlite; systemctl is-active code-search-mcp neogrok zoekt caddy")
+
+      with subtest("fdroid-repo: owner publishes, Caddy serves only the current repo to allowed peers"):
+          def fdroid_status(machine, path, extra=""):
+              return machine.succeed("curl -sk --path-as-is -o /dev/null -w '%{http_code}' " + extra + " https://fdroid.example.test" + path)
+
+          assert fdroid_status(client, "/repo/entry.jar") == "404"
+          server.succeed(
+              "echo yes | runuser -u publisher -- env HOME=/home/publisher XDG_RUNTIME_DIR=/tmp "
+              "PATH=${fdroidFixture}/bin:/run/current-system/sw/bin "
+              "fdroid-publish --catalog /home/publisher/catalog --repo-url https://fdroid.example.test/repo "
+              "--remote local ${fdroidFixture}/app.apk"
+          )
+          entry = server.succeed("sha256sum /var/lib/fdroid/current/repo/entry.jar").split()[0]
+          assert entry in client.succeed("curl -skf https://fdroid.example.test/repo/entry.jar | sha256sum")
+          client.succeed("curl -skf https://fdroid.example.test/repo/com.politedroid_4.apk | cmp - ${fdroidFixture}/app.apk")
+          assert client.succeed("curl -sk -o /dev/null -w '%{redirect_url}' https://fdroid.example.test/").endswith("/repo/")
+          client.succeed("curl -skf https://fdroid.example.test/repo/ | grep -F 'https://fdroid.example.test/repo?fingerprint='")
+          for path in ["/SHA256SUMS", "/current/SHA256SUMS", "/releases/", "/staging/", "/repo/../SHA256SUMS", "/repo/status/update.json"]:
+              assert fdroid_status(client, path) == "404", path
+          assert fdroid_status(client, "/repo/entry.jar", "-X PUT --data probe") == "405"
+          assert fdroid_status(client, "/repo/probe", "-X PUT --data probe") == "404"
+          assert entry in server.succeed("sha256sum /var/lib/fdroid/current/repo/entry.jar")
+          server.succeed("test ! -e /var/lib/fdroid/current/repo/probe")
+          server.fail("runuser -u caddy -- touch /var/lib/fdroid/current/repo/probe")
+          assert fdroid_status(server, "/repo/entry.jar") == "403"
 
       # ---- immich-ml-proxy ----
       with subtest("immich-ml-proxy: mTLS, expiry check, UID isolation, IP allowlist, rotation"):

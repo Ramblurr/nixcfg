@@ -68,6 +68,7 @@ in
       navidrome.enable = lib.mkEnableOption "Navidrome";
       subwave.enable = lib.mkEnableOption "SUB/WAVE";
       kagi-search.enable = lib.mkEnableOption "kagi-search";
+      fdroid-repo.enable = lib.mkEnableOption "private F-Droid repository";
     };
   };
 
@@ -422,6 +423,13 @@ in
       navidromeUrl = lib.mkDefault "http://host.containers.internal:${toString home-ops.ports.navidrome}";
       user = { inherit (home-ops.users.subwave) name uid; };
       group = { inherit (home-ops.groups.subwave) name gid; };
+    };
+
+    modules.services.fdroid-repo = lib.mkIf cfg.apps.fdroid-repo.enable {
+      enable = true;
+      domain = "fdroid.${home-ops.homeDomain}";
+      allowedRemoteIPs = privateRemoteIPs;
+      owner = config.modules.users.primaryUser.username;
     };
 
     modules.services.kagi-search = lib.mkIf cfg.apps.kagi-search.enable {

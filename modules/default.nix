@@ -102,6 +102,7 @@
     ./services/databasus
     ./services/davis.nix
     ./services/docker.nix
+    ./services/fdroid-repo.nix
     ./services/filebrowser-quantum.nix
     ./services/flatpak.nix
     ./services/forgejo.nix
