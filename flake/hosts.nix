@@ -67,6 +67,7 @@
       guestHosts = {
         immich-home = "dewey";
         opencloud-home = "dewey";
+        opencloud-work = "dewey";
         ward = "debord";
         anvil = "mootforge";
       }

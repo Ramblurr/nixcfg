@@ -17,6 +17,7 @@
         cid = 4244;
         hostKeyFile = ./ssh/opencloud-home-host.pub;
       };
+      opencloud-work.cid = 4245;
     };
   };
   debord = {

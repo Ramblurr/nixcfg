@@ -262,6 +262,7 @@ in
       debord = [ "172.20.20.4" ];
       immich-home = [ "172.20.20.23" ];
       opencloud-home = [ "172.20.20.24" ];
+      opencloud-work = [ "172.20.20.25" ];
       ward = [ "172.20.20.27" ];
     };
     #hosts6.local = {

@@ -1,7 +1,13 @@
-{ pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   dataset = "tank2/services/opencloud-outskirtslabs";
   dataDir = "/mnt/${dataset}";
+  guestAddress = builtins.head config.site.net.svc.hosts4.opencloud-work;
 in
 {
   users.groups.opencloud-work.gid = 3101;
@@ -21,6 +27,7 @@ in
 
   systemd.services.opencloud-work-nfs-path = {
     wantedBy = [ "multi-user.target" ];
+    before = [ "nfs-server.service" ];
     unitConfig.AssertPathIsMountPoint = [ dataDir ];
     serviceConfig = {
       Type = "oneshot";
@@ -31,4 +38,11 @@ in
       ${pkgs.coreutils}/bin/chown opencloud-work:opencloud-work ${dataDir}
     '';
   };
+  systemd.services.nfs-server = {
+    wants = [ "opencloud-work-nfs-path.service" ];
+    after = [ "opencloud-work-nfs-path.service" ];
+  };
+  services.nfs.server.exports = lib.mkAfter ''
+    ${dataDir} ${guestAddress}(rw,sync,root_squash,no_subtree_check,mp)
+  '';
 }
