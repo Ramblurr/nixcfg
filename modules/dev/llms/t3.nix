@@ -2,7 +2,6 @@
   config,
   lib,
   pkgs,
-  unstable,
   ...
 }:
 
@@ -10,7 +9,7 @@ let
   llms = config.modules.dev.llms;
   cfg = llms.t3;
   inherit (config.modules.users.primaryUser) username uid homeDirectory;
-  package = unstable.t3code.override {
+  package = pkgs.t3code.override {
     providerPackages =
       lib.optional llms.codex.enable llms.codex.finalPackage
       ++ lib.optional llms.claude.enable llms.claude.finalPackage

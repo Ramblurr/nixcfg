@@ -4,10 +4,7 @@ let
   evaluateSystem =
     overrides:
     lib.evalModules {
-      specialArgs = {
-        inherit inputs pkgs;
-        unstable = pkgs;
-      };
+      specialArgs = { inherit inputs pkgs; };
       modules = [
         ../modules/dev/llms/agents.nix
         ../modules/dev/llms/clients.nix
