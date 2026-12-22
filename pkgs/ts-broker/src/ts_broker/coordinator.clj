@@ -353,8 +353,9 @@
 
 ;; Access tokens
 
-(defn- usable? [{:keys [^Instant expires-at generation]} cred ^Instant now]
+(defn- usable? [{:keys [^Instant expires-at connection generation]} cred ^Instant now]
   (and expires-at
+       (= connection (:connection cred))
        (= generation (:generation cred))
        (.isBefore (.plus now token-margin) expires-at)))
 
@@ -444,11 +445,15 @@
   (.toMillis (Duration/between ^Instant (clock) deadline)))
 
 (defn- authorize
-  "Answers [[access-token!]] without its outer deadline. Every read waits
-  for a reader only until `deadline`."
+  "Answers [[acquire-access-token!]] without its outer deadline. Every
+  read waits for a reader only until `deadline`."
   [{:keys [tokens clock] :as coord} member account-id deadline]
   (let [credential #(read-before coord deadline connections/link-credential member account-id)
-        answer (fn [{:keys [token expires-at]}] {:bearer token :expires-at expires-at})
+        answer (fn [{:keys [token expires-at connection generation]}]
+                 {:bearer     token
+                  :expires-at expires-at
+                  :connection connection
+                  :generation generation})
         cred (credential)
         cached (when cred (get @tokens (:connection cred)))]
     (cond
@@ -468,6 +473,25 @@
           {:error "stale"}
           :else (answer result))))))
 
+(defn ^:no-doc acquire-access-token!
+  "Internal entry point for [[ts-broker.authorize]]. Like
+  [[access-token!]], returning `{:bearer secret :expires-at instant
+  :connection id :generation n}` for the credential that produced the
+  bearer, or `{:error e}`. Callers must not expose or log `:connection`
+  or `:generation`."
+  [coord {:keys [member account-id deadline]}]
+  (if-not (pos? (remaining-ms coord deadline))
+    {:error "timeout"}
+    (let [work (future
+                 (try
+                   (authorize coord member account-id deadline)
+                   (catch Exception e
+                     {:error (if (= ::store/busy (:type (ex-data e))) "timeout" "unavailable")})))
+          answer (deref work (remaining-ms coord deadline) {:error "timeout"})]
+      (if (and (:bearer answer) (not (pos? (remaining-ms coord deadline))))
+        {:error "timeout"}
+        answer))))
+
 (defn access-token!
   "Returns an access token for `member`'s link `account-id` before
   `deadline`, an `Instant`: `{:bearer secret :expires-at instant}`, or
@@ -485,15 +509,5 @@
   a waiting caller's deadline is still ahead on the coordinator's clock;
   once called, it still fills the cache after the last deadline. A token is handed out only when the link still
   uses the credential generation that got it."
-  [coord {:keys [member account-id deadline]}]
-  (if-not (pos? (remaining-ms coord deadline))
-    {:error "timeout"}
-    (let [work (future
-                 (try
-                   (authorize coord member account-id deadline)
-                   (catch Exception e
-                     {:error (if (= ::store/busy (:type (ex-data e))) "timeout" "unavailable")})))
-          answer (deref work (remaining-ms coord deadline) {:error "timeout"})]
-      (if (and (:bearer answer) (not (pos? (remaining-ms coord deadline))))
-        {:error "timeout"}
-        answer))))
+  [coord req]
+  (dissoc (acquire-access-token! coord req) :connection :generation))

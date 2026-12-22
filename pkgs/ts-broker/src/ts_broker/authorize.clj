@@ -129,6 +129,12 @@
 (defn- facts [db {:keys [member account-id calendar-id]}]
   (connections/authorization db member account-id calendar-id))
 
+(defn- credential-matches?
+  [db {:keys [member account-id]} {:keys [connection generation] :as expected}]
+  (and (some? connection)
+       (some? generation)
+       (= expected (connections/link-generation db member account-id))))
+
 (defn- detail
   "Returns the audit detail of `request` with `decision` and `reason`:
   opaque references only."
@@ -207,15 +213,20 @@
   nil)
 
 (defmethod store/command :authorization/reserve
-  [tx {:keys [request registry budget handoff]}]
+  [tx {:keys [request credential registry budget handoff]}]
   (let [timeout-detail (detail request "deny" "timeout")
         check-result (if (or (expired? budget) (not= :open (:state @handoff)))
                        {:reason "timeout"}
                        (try
                          (let [f (facts (:conn tx) request)]
                            (cond
-                             (reason f request (setup-refusal registry request)) {:reason "stale"}
-                             (or (expired? budget) (not= :open (:state @handoff))) {:reason "timeout"}
+                             (or (reason f request (setup-refusal registry request))
+                                 (not (credential-matches? (:conn tx) request credential)))
+                             {:reason "stale"}
+
+                             (or (expired? budget) (not= :open (:state @handoff)))
+                             {:reason "timeout"}
+
                              :else {}))
                          (catch Exception e
                            {:recheck-error e :reason "unavailable"})))
@@ -224,12 +235,13 @@
     (assoc check-result :entry entry)))
 
 (defmethod store/command :authorization/finalize-allow
-  [tx {:keys [entry request registry allow-detail budget handoff]}]
+  [tx {:keys [entry request credential registry allow-detail budget handoff]}]
   (if (or (expired? budget) (not= :open (:state @handoff)))
     {:skipped true}
     (let [f (facts (:conn tx) request)]
       (cond
-        (reason f request (setup-refusal registry request))
+        (or (reason f request (setup-refusal registry request))
+            (not (credential-matches? (:conn tx) request credential)))
         {:stale true}
 
         (or (expired? budget) (not= :open (:state @handoff)))
@@ -409,11 +421,12 @@
         ::interrupted))))
 
 (defn- finalize-allow!
-  [{:keys [store registry]} request bearer entry budget handoff commit-allow?]
+  [{:keys [store registry]} request bearer credential entry budget handoff commit-allow?]
   (let [allow-detail (detail request "allow" nil)
         p2 (store/submit! store {:command      :authorization/finalize-allow
                                  :entry        entry
                                  :request      request
+                                 :credential   credential
                                  :registry     registry
                                  :allow-detail allow-detail
                                  :budget       budget
@@ -495,20 +508,21 @@
 (defn- recheck!
   "Checks `request` again on the store writer while committing a safe
   `deny`/`timeout` audit reservation row, then finalizes that same row
-  with the actual outcome. An allow rechecks the grant and commits its
-  `allow` audit row before invoking `commit-allow?` or returning the
-  bearer; insert, update or commit failures fail closed with
-  `unavailable`."
-  [{:keys [store registry] :as env} request bearer budget commit-allow?]
+  with the actual outcome. An allow rechecks the grant and acquired
+  credential binding and commits its `allow` audit row before invoking
+  `commit-allow?` or returning the bearer; insert, update or commit
+  failures fail closed with `unavailable`."
+  [{:keys [store registry] :as env} request bearer credential budget commit-allow?]
   (if (expired? budget)
     (do (audit! store (detail request "deny" "timeout"))
         (deny "timeout"))
     (let [handoff (atom {:state :open :reserved nil :allow-updated? false})
-          p1 (store/submit! store {:command  :authorization/reserve
-                                   :request  request
-                                   :registry registry
-                                   :budget   budget
-                                   :handoff  handoff})
+          p1 (store/submit! store {:command    :authorization/reserve
+                                   :request    request
+                                   :credential credential
+                                   :registry   registry
+                                   :budget     budget
+                                   :handoff    handoff})
           o1 (await-promise! p1 budget)]
       (cond
         (= ::interrupted o1)
@@ -544,7 +558,7 @@
                 (deny reason))
 
             :else
-            (finalize-allow! env request bearer entry budget handoff commit-allow?)))))))
+            (finalize-allow! env request bearer credential entry budget handoff commit-allow?)))))))
 
 (defn refuse!
   "Returns the deny answer for a connection refused before its line is
@@ -585,18 +599,18 @@
                 (= ::interrupted refused) (denied "timeout" true)
                 refused (denied refused false)
                 :else
-                (let [{:keys [bearer error interrupted?]}
+                (let [{:keys [bearer connection generation error interrupted?]}
                       (try
-                        (coordinator/access-token! coordinator
-                                                   {:member     (:member request)
-                                                    :account-id (:account-id request)
-                                                    :deadline   (effective-deadline env deadline budget)})
+                        (coordinator/acquire-access-token! coordinator
+                                                           {:member     (:member request)
+                                                            :account-id (:account-id request)
+                                                            :deadline   (effective-deadline env deadline budget)})
                         (catch InterruptedException _
                           {:error "timeout" :interrupted? true}))]
                   (cond
                     error (denied error interrupted?)
                     (Thread/interrupted) (denied "timeout" true)
-                    :else (recheck! env request bearer budget commit-allow?)))))))
+                    :else (recheck! env request bearer {:connection connection :generation generation} budget commit-allow?)))))))
         (let [ans (refuse! env "malformed")]
           (restore! pre-interrupted?)
           ans)))))

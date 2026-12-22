@@ -301,6 +301,25 @@
            (read connections/authorization "viki" viki cal))
         "another link's calendar ID is not selected here")))
 
+(deftest link-generation-tracks-rotations-and-replacements
+  (let [casey (:account-id (consent! "casey" "sub-1" :refresh-token "rt-1"))
+        initial (read connections/link-generation "casey" casey)]
+    (is (= 1 (:generation initial)))
+    (is (pos-int? (:connection initial)))
+    (is (nil? (read connections/link-generation "viki" casey)) "another member's link returns nil")
+    (is (= {:outcome "rotated" :generation 2}
+           (write! {:command       :google/credential-rotated
+                    :connection    (:connection initial)
+                    :generation    (:generation initial)
+                    :predecessor   "rt-1"
+                    :refresh-token "rt-2"})))
+    (is (= {:connection (:connection initial) :generation 2}
+           (read connections/link-generation "casey" casey)))
+    (is (= "replaced"
+           (:credential (consent! "casey" "sub-1" :intent "reconnect" :account-id casey :refresh-token "rt-3"))))
+    (is (= {:connection (:connection initial) :generation 3}
+           (read connections/link-generation "casey" casey)))))
+
 ;; Refresh outcomes
 
 (deftest refresh-outcomes-apply-only-to-the-credential-they-used

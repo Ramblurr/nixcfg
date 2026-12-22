@@ -317,6 +317,31 @@
       (access! "casey" account)
       (is (= 2 (count (fake-google/calls *google* :refresh)))))))
 
+(deftest internal-token-acquisition-carries-credential-binding-without-exposing-it-publicly
+  (let [account (:account-id (connect! "casey" "sub-1"))
+        acquire! #(coordinator/acquire-access-token! *coord*
+                                                     {:member     "casey"
+                                                      :account-id account
+                                                      :deadline   (.plus ^Instant (now) (Duration/ofSeconds 2))})
+        gen-1 (read connections/link-generation "casey" account)
+        refreshed (acquire!)
+        cached (acquire!)
+        public-ans (access! "casey" account)]
+    (is (= gen-1 (select-keys refreshed [:connection :generation])))
+    (is (= #{:bearer :expires-at :connection :generation} (set (keys refreshed))))
+    (is (= gen-1 (select-keys cached [:connection :generation])))
+    (is (= #{:bearer :expires-at} (set (keys public-ans))) "public access-token! omits internal binding keys")
+    (is (= 1 (count (fake-google/calls *google* :refresh))))
+    (advance! (Duration/ofHours 1))
+    (fake-google/script! *google* :refresh (constantly :rotate))
+    (let [rotated (acquire!)
+          gen-2 (read connections/link-generation "casey" account)
+          cached-after-rotate (acquire!)]
+      (is (= (update gen-1 :generation inc) gen-2))
+      (is (= gen-2 (select-keys rotated [:connection :generation])))
+      (is (= gen-2 (select-keys cached-after-rotate [:connection :generation])))
+      (is (= 2 (count (fake-google/calls *google* :refresh)))))))
+
 (deftest a-caller-waits-only-until-its-deadline
   (let [account (:account-id (connect! "casey" "sub-1"))
         release (latch)

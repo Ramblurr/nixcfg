@@ -1281,3 +1281,133 @@
         (is (= {:value {"decision" "deny" "reason" "timeout"} :interrupted? true} out)))
       (is (= [{:decision "deny" :reason "timeout"}]
              (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before)))))))
+
+(defn- rotate-in-store! [member account-id next-token]
+  (let [{:keys [connection generation refresh-token subject scopes]} (read connections/link-credential member account-id)]
+    (fake-google/grant! *google* subject scopes next-token)
+    (is (= {:outcome "rotated" :generation (inc generation)}
+           (store/write! *store* {:command       :google/credential-rotated
+                                  :connection    connection
+                                  :generation    generation
+                                  :predecessor   refresh-token
+                                  :refresh-token next-token})))))
+
+(defn- replace-in-store! [member account-id next-token]
+  (let [{:keys [issuer client-id subject]} (read connections/link-credential member account-id)
+        scopes [google/scope-openid "email" google/scope-list google/scope-events]]
+    (fake-google/grant! *google* subject scopes next-token)
+    (is (= {:outcome "reconnected" :credential "replaced" :ceiling "edit" :account-id account-id}
+           (store/write! *store* {:command       :google/consent
+                                  :actor         (str member "@example.test")
+                                  :member        member
+                                  :intent        "reconnect"
+                                  :account-id    account-id
+                                  :issuer        issuer
+                                  :client-id     client-id
+                                  :subject       subject
+                                  :scopes        scopes
+                                  :refresh-token next-token})))))
+
+(defn- with-store-mutation-before [target-cmd mutate! f]
+  (let [real-submit store/submit!
+        triggered? (atom false)]
+    (with-redefs [store/submit!
+                  (fn [st cmd]
+                    (when (and (= target-cmd (:command cmd))
+                               (compare-and-set! triggered? false true))
+                      (mutate!))
+                    (real-submit st cmd))]
+      (f))))
+
+(deftest credential-rotation-and-replacement-invalidate-in-flight-authorizations
+  (let [member "casey"
+        account "acct_caseypersonalaaaaaaaaaaaaa"
+        synthetic-tokens ["rt-test-rotate-cache-finalize"
+                          "rt-test-rotate-cache-reserve"
+                          "rt-test-replace-cache-finalize"
+                          "rt-test-rotate-refresh-finalize"
+                          "rt-test-replace-after-flight-rotate"]]
+    (testing "warm cache denies stale when real store rotates between reserve and finalize"
+      (let [warm (call! (auth-line))
+            before-audits (count (auth-audits))
+            commit-called? (atom false)]
+        (is (= "allow" (get warm "decision")))
+        (is (= #{"decision" "bearer" "resource"} (set (keys warm))))
+        (with-store-mutation-before :authorization/finalize-allow
+          #(rotate-in-store! member account (nth synthetic-tokens 0))
+          (fn []
+            (let [ans (authorize/authorize-handoff!
+                       (env) (auth-line) (.plus ^Instant (now) (Duration/ofSeconds 2))
+                       {:commit-allow? (fn [_] (reset! commit-called? true) true)})]
+              (is (= {"decision" "deny" "reason" "stale"} ans))
+              (is (false? @commit-called?) "stale bearer never reaches handoff"))))
+        (is (= [{:decision "deny" :reason "stale"}]
+               (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before-audits))))))
+
+    (testing "warm cache denies stale when real store rotates between acquire and reserve"
+      (let [warm (call! (auth-line))
+            before-audits (count (auth-audits))]
+        (is (= "allow" (get warm "decision")))
+        (with-store-mutation-before :authorization/reserve
+          #(rotate-in-store! member account (nth synthetic-tokens 1))
+          #(is (= {"decision" "deny" "reason" "stale"} (call! (auth-line)))))
+        (is (= [{:decision "deny" :reason "stale"}]
+               (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before-audits))))))
+
+    (testing "warm cache denies stale when real store consent replaces credential between reserve and finalize"
+      (let [warm (call! (auth-line))
+            before-audits (count (auth-audits))]
+        (is (= "allow" (get warm "decision")))
+        (with-store-mutation-before :authorization/finalize-allow
+          #(replace-in-store! member account (nth synthetic-tokens 2))
+          #(is (= {"decision" "deny" "reason" "stale"} (call! (auth-line)))))
+        (is (= [{:decision "deny" :reason "stale"}]
+               (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before-audits))))))
+
+    (testing "refresh path denies stale when real store rotates between reserve and finalize"
+      (fake-google/script! *google* :refresh (constantly :ok))
+      (advance! (Duration/ofHours 1))
+      (let [before-audits (count (auth-audits))]
+        (with-store-mutation-before :authorization/finalize-allow
+          #(rotate-in-store! member account (nth synthetic-tokens 3))
+          #(is (= {"decision" "deny" "reason" "stale"} (call! (auth-line)))))
+        (is (= [{:decision "deny" :reason "stale"}]
+               (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before-audits))))))
+
+    (testing "valid same-flight rotation allows and warms cache for the rotated generation"
+      (fake-google/script! *google* :refresh (constantly :rotate))
+      (advance! (Duration/ofHours 1))
+      (let [before-gen (:generation (read connections/link-generation member account))
+            before-refreshes (count (fake-google/calls *google* :refresh))
+            before-audits (count (auth-audits))
+            ans-1 (call! (auth-line))
+            after-gen (:generation (read connections/link-generation member account))
+            after-refreshes (count (fake-google/calls *google* :refresh))
+            ans-2 (call! (auth-line))]
+        (is (= (inc before-gen) after-gen))
+        (is (= (inc before-refreshes) after-refreshes))
+        (is (= "allow" (get ans-1 "decision")))
+        (is (= #{"decision" "bearer" "resource"} (set (keys ans-1))))
+        (is (= ans-1 ans-2) "subsequent request serves the rotated generation from cache")
+        (is (= after-refreshes (count (fake-google/calls *google* :refresh))) "cache hit made no extra refresh")
+        (is (= [{:decision "allow" :reason nil} {:decision "allow" :reason nil}]
+               (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before-audits))))))
+
+    (testing "same-flight rotation still denies stale if another replacement lands before finalize"
+      (fake-google/script! *google* :refresh (constantly :rotate))
+      (advance! (Duration/ofHours 1))
+      (let [before-gen (:generation (read connections/link-generation member account))
+            before-audits (count (auth-audits))]
+        (with-store-mutation-before :authorization/finalize-allow
+          #(replace-in-store! member account (nth synthetic-tokens 4))
+          #(is (= {"decision" "deny" "reason" "stale"} (call! (auth-line)))))
+        (is (= (+ 2 before-gen) (:generation (read connections/link-generation member account))))
+        (is (= [{:decision "deny" :reason "stale"}]
+               (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before-audits))))))
+
+    (let [audits (auth-audits)
+          all-tokens (concat world-sentinels synthetic-tokens (fake-google/tokens *google*))]
+      (is (every? #(not-any? (partial contains? %) [:connection :generation :bearer]) audits)
+          "audit rows omit internal credential binding and bearer fields")
+      (assert-no-leaks! "credential binding audits" (json/generate-string (read store/audit {} 200)) all-tokens)
+      (assert-no-leaks! "credential binding log" (str *log*) all-tokens))))

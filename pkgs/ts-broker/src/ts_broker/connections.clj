@@ -388,6 +388,17 @@
                           :access-role (:access_role calendar)
                           :google-id   (:google_id calendar)})))))
 
+(defn link-generation
+  "Returns `{:connection id :generation n}` for `member`'s link
+  `account-id`, or nil when the link is not the member's."
+  [db member account-id]
+  (when-let [row (first (query db "select l.connection, c.generation
+                                   from google_link l join google_connection c on c.id = l.connection
+                                   where l.account_id = ? and l.member = ?"
+                               account-id member))]
+    {:connection (:connection row)
+     :generation (:generation row)}))
+
 (defn pending-revocations
   "Returns `member`'s pending revocations as `{:retry-ref :label :attempts
   :created}`, oldest first."
