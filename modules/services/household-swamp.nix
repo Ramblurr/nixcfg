@@ -46,11 +46,14 @@ let
 
   connectUrl = tls.url (builtins.head config.site.net.mgmt.hosts4.onepassword-connect);
 
-  credentials = {
+  references = {
     ${unit}.swamp-api-key = "op://home-ops-prod/${unit}/swamp-api-key";
     ${installUnit}.swamp-api-key = "op://home-ops-prod/${unit}/swamp-api-key";
     ${syncUnit}.forgejo-token = "op://home-ops-prod/${unit}/forgejo-token";
     ${frontUnit}.ts-authkey = "op://home-ops-prod/moot-swamp/auth-key";
+  };
+  credentials = lib.recursiveUpdate references {
+    ${unit}.op-connect-token = cfg.connectTokenFile;
   };
   shareFile = service: id: "${service}-${id}";
   shareFiles = lib.concatMapAttrs (
@@ -315,7 +318,12 @@ in
     };
     connectTokenFile = lib.mkOption {
       type = lib.types.str;
-      description = "The server's own 1Password Connect token, loaded by the server unit only.";
+      default = "/persist/etc/op-connect-token-household-swamp";
+      description = ''
+        The server's own 1Password Connect token, a root-owned file on
+        debord, placed outside Nix. The server unit loads it on debord; on a
+        guest debord copies it into hostSecrets.
+      '';
     };
     hostSecrets = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -350,7 +358,7 @@ in
       type = lib.types.attrsOf lib.types.str;
       default = shareFiles;
       readOnly = true;
-      description = "1Password reference of each file the units load from hostSecrets, by file name.";
+      description = "Source of each file the units load from hostSecrets, by file name: a 1Password reference or a debord file.";
     };
   };
 
@@ -398,7 +406,7 @@ in
             ExecStart = serve;
             ExecStartPost = waitReady;
             TimeoutStartSec = "3min";
-            LoadCredential = [ "op-connect-token:${cfg.connectTokenFile}" ];
+            LoadCredential = lib.mkIf onHost [ "op-connect-token:${cfg.connectTokenFile}" ];
             Restart = "always";
             RestartSec = 10;
             TimeoutStopSec = "6m";
@@ -562,7 +570,7 @@ in
         ];
       })
       (lib.mkIf onHost {
-        modules.services.onepassword-systemd-credentials.consumers = removeAttrs credentials [ frontUnit ];
+        modules.services.onepassword-systemd-credentials.consumers = removeAttrs references [ frontUnit ];
       })
       (lib.mkIf (!onHost) {
         systemd.services = lib.mapAttrs (service: _: {

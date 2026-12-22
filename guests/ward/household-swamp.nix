@@ -13,7 +13,6 @@ in
 
   modules.services.household-swamp = {
     secretsDir = "/var/lib/household-swamp-secrets";
-    connectTokenFile = "${share}/household-swamp-op-connect-token";
     hostSecrets = share;
     memoryPeer = "${nodes.hindsight}.${tailnet}";
     limits = {

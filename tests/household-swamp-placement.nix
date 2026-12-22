@@ -9,7 +9,7 @@ let
     "moot-lan-swamp"
     "moot-swamp-proxy"
   ];
-  connectTokenNotInShare = [ "household-swamp-op-connect-token" ];
+  connectToken = "/persist/etc/op-connect-token-household-swamp";
 
   place = host: { modules.services.household-swamp.host = lib.mkForce host; };
 
@@ -59,6 +59,9 @@ let
       lib.filter (lib.hasInfix "/run/host-secrets/") (lib.concatMap (loads cfg) swampUnits)
     );
   wardShare = cfg: cfg.modules.services.onepassword-systemd-credentials.microvmSecrets.ward;
+  connectTokenLoads =
+    cfg:
+    lib.filter (lib.hasPrefix "household-swamp-op-connect-token:") (loads cfg "microvm-secrets-ward");
   persisted = cfg: lib.concatMap (p: p.directories) (builtins.attrValues cfg.environment.persistence);
 
   atDebord = {
@@ -106,9 +109,7 @@ let
       !(atWard.debord.systemd.services ? household-hindsight)
     ) "debord lost household-hindsight"
     ++ lib.optional (
-      lib.subtractLists (builtins.attrNames (wardShare atWard.debord) ++ connectTokenNotInShare) (
-        shareFiles w
-      ) != [ ]
+      lib.subtractLists (builtins.attrNames (wardShare atWard.debord)) (shareFiles w) != [ ]
     ) "ward loads share files debord does not fill: ${toString (shareFiles w)}"
     ++ lib.optional (
       lib.filterAttrs (
@@ -117,9 +118,16 @@ let
         household-swamp-swamp-api-key = "op://home-ops-prod/household-swamp/swamp-api-key";
         household-swamp-install-swamp-api-key = "op://home-ops-prod/household-swamp/swamp-api-key";
         household-swamp-sync-forgejo-token = "op://home-ops-prod/household-swamp/forgejo-token";
+        household-swamp-op-connect-token = connectToken;
         moot-lan-swamp-ts-authkey = "op://home-ops-prod/moot-swamp/auth-key";
       }
-    ) "debord fills ward's share with other references than the units use on debord"
+    ) "debord fills ward's share with other sources than the units use on debord"
+    ++ lib.optional (
+      !(lib.elem "op-connect-token:${connectToken}" (loads atDebord.debord "household-swamp"))
+    ) "the server on debord does not load its Connect token file as before"
+    ++ lib.optional (
+      connectTokenLoads atWard.debord != [ "household-swamp-op-connect-token:${connectToken}" ]
+    ) "debord does not copy the server's Connect token file, and only that, into ward's share"
     ++
       lib.optional
         (
