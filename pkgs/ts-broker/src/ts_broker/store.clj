@@ -608,6 +608,18 @@
     (.put ^LinkedBlockingQueue (:queue store) {:cmd cmd :promise p})
     p))
 
+(defn outcome
+  "Waits for the outcome of command promise `p` from [[submit!]] for as
+  long as the writer runs. Returns `{:result r}`, `{:error e}`, or
+  `::stopped` when the writer stopped without running the command."
+  [{:keys [^Thread thread]} p]
+  (loop []
+    (let [answer (deref p 1000 ::waiting)]
+      (cond
+        (not= ::waiting answer) answer
+        (.isAlive thread) (recur)
+        :else (deref p 0 ::stopped)))))
+
 (defn write!
   "Runs write command `cmd` and returns its result. Throws the command's
   exception, or when the writer does not answer within 10 seconds."

@@ -42,7 +42,7 @@
   |-----------------|-------------|
   | `:consent?`     | True to let members start consent (default false) |
   | `:clock`        | Function that returns the current `Instant` (default `Instant/now`) |
-  | `:write-wait`   | `Duration` to wait for the store writer before a write is unconfirmed (default 10 s) |
+  | `:write-wait`   | `Duration` to wait for the store writer before a write is unconfirmed (default 10 s); a rotation waits for its answer |
   | `:subject-wait` | `Duration` to wait for another call on the same Google subject (default 30 s) |"
   [store oauth {:keys [consent? clock write-wait subject-wait]
                 :or   {consent?     false
@@ -288,9 +288,9 @@
 
 (defn- revoke!
   "Revokes `member`'s pending record `retry-ref` with the record's own
-  credential, read under the subject's lock, and records Google's answer.
-  Concurrent calls for one record share one call to Google. Returns
-  `revoked`, `revocation_pending` or `not_found`."
+  credential, read under the subject's lock, and records Google's answer
+  for the credential presented. Concurrent calls for one record share one
+  call to Google. Returns `revoked`, `revocation_pending` or `not_found`."
   [{:keys [oauth] :as coord} actor member retry-ref]
   (let [credential #(read coord connections/revocation-credential member retry-ref)]
     (deref
@@ -308,7 +308,8 @@
                                                         :actor     actor
                                                         :member    member
                                                         :retry-ref retry-ref
-                                                        :upstream  upstream})
+                                                        :upstream  upstream
+                                                        :presented refresh-token})
                                          [:result :outcome]
                                          "revocation_pending"))
                                "not_found"))))
@@ -365,20 +366,24 @@
 (defn- refresh!
   "Gets an access token for stored credential `cred` from Google under its
   subject's lock and records a rotation or an invalid grant. Returns the
-  cache entry or `{:error e}`."
-  [{:keys [oauth clock] :as coord} {:keys [connection generation refresh-token issuer client-id subject]}]
+  cache entry or `{:error e}`.
+
+  The lock stays held until the store answers a rotation: while it is
+  queued, a revocation of the subject would present the predecessor."
+  [{:keys [store oauth clock] :as coord} {:keys [connection generation refresh-token issuer client-id subject]}]
   (with-subject coord [issuer client-id subject] {:error "unavailable"}
     (fn [_]
       (let [{:keys [outcome access-token expires-at] rotated :refresh-token}
             (oauth/refresh oauth (oauth/secret refresh-token) (clock))]
         (case outcome
           "ok"
-          (let [generation (if rotated
-                             (let [{:keys [result]} (write! coord {:command       :google/credential-rotated
-                                                                   :connection    connection
-                                                                   :generation    generation
-                                                                   :predecessor   refresh-token
-                                                                   :refresh-token (oauth/reveal rotated)})]
+          (let [rotation {:command       :google/credential-rotated
+                          :connection    connection
+                          :generation    generation
+                          :predecessor   refresh-token
+                          :refresh-token (some-> rotated oauth/reveal)}
+                generation (if rotated
+                             (let [{:keys [result]} (store/outcome store (store/submit! store rotation))]
                                (when (= "rotated" (:outcome result)) (:generation result)))
                              generation)]
             (if generation

@@ -170,11 +170,13 @@ enables it.
   the wait for a store reader and the reads. A token is handed out only
   while the link still uses the credential that got it.
 - Refresh, consent and revocation of one Google account take turns. A
-  refresh token that Google rotates after the last link's disconnect
-  replaces the pending record's credential, so the revocation presents the
-  successor.
-- Revocation presents the pending record's own refresh token. Concurrent
-  retries of one record call Google once.
+  refresh keeps its turn until the store has recorded a rotated refresh
+  token, however long the writer takes. A token that Google rotates after
+  the last link's disconnect replaces the pending record's credential, so
+  the revocation presents the successor.
+- Revocation presents the pending record's own refresh token, and Google's
+  answer finishes the record only while it still holds that token.
+  Concurrent retries of one record call Google once.
 
 The database, its WAL and every copy of it hold refresh tokens, so protect
 them as secrets. Audit rows of kind `account` record the actor, member,

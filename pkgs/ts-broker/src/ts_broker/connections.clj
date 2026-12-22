@@ -15,7 +15,8 @@
   connection's `generation`, so a stale refresh never touches a later
   credential. A rotation of a credential that a disconnect moved into a
   pending revocation replaces the record's credential, so the revocation
-  presents the successor."
+  presents the successor. A revocation's answer finishes the record only
+  while the record still holds the credential that was presented."
   (:require
    [babashka.sqlite :as sq]
    [cheshire.core :as json]
@@ -184,13 +185,16 @@
 (def ^:private upstream-outcomes #{"ok" "invalid_grant" "transient"})
 
 (defmethod store/command :google/revocation-finished
-  [tx {:keys [actor member retry-ref upstream]}]
-  (when-not (upstream-outcomes upstream)
+  [tx {:keys [actor member retry-ref upstream presented]}]
+  (when-not (and (upstream-outcomes upstream) (text? presented))
     (refuse! :google/revocation-finished))
   (let [db (:conn tx)
-        owned? (seq (query db "select 1 from google_revocation where retry_ref = ? and member = ?" retry-ref member))
+        held (:refresh_token (first (query db "select refresh_token from google_revocation where retry_ref = ? and member = ?"
+                                           retry-ref member)))
         outcome (cond
-                  (not owned?) "not_found"
+                  (nil? held) "not_found"
+
+                  (not= presented held) "revocation_pending"
 
                   (= "transient" upstream)
                   (do (sq/execute! db ["update google_revocation set attempts = attempts + 1, updated = ? where retry_ref = ?"

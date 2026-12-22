@@ -50,9 +50,14 @@
   (write! {:command :google/disconnect :actor (str member "@example.test") :member member
            :account-id account-id :confirm account-id}))
 
-(defn- finish! [member retry-ref upstream]
-  (write! {:command :google/revocation-finished :actor (str member "@example.test") :member member
-           :retry-ref retry-ref :upstream upstream}))
+(defn- finish!
+  "Records Google's `upstream` answer to revoking `member`'s record
+  `retry-ref`, presenting the record's own credential unless `:presented`
+  names another."
+  [member retry-ref upstream & {:keys [presented]}]
+  (write! {:command   :google/revocation-finished :actor (str member "@example.test") :member member
+           :retry-ref retry-ref :upstream upstream
+           :presented (or presented (:refresh-token (read connections/revocation-credential member retry-ref)) "rt-none")}))
 
 (defn- select!
   "Discovers `calendars` for the link and submits the ones with an
@@ -329,6 +334,22 @@
       (is (= {:outcome "stale"} (rotated! "rt-old" "rt-late")))
       (is (= "rt-new" (token-of "casey" again))))))
 
+(deftest a-revocation-finishes-only-the-credential-it-presented
+  (let [casey (:account-id (consent! "casey" "sub-1" :refresh-token "rt-old"))
+        {:keys [connection generation]} (read connections/link-credential "casey" casey)
+        {:keys [retry-ref]} (disconnect! "casey" casey)]
+    (write! {:command    :google/credential-rotated :connection connection :generation generation
+             :predecessor "rt-old" :refresh-token "rt-successor"})
+    (doseq [upstream ["ok" "invalid_grant" "transient"]]
+      (is (= {:outcome "revocation_pending"} (finish! "casey" retry-ref upstream :presented "rt-old"))
+          (str "a " upstream " answer for the predecessor leaves the successor pending")))
+    (is (= [{:retry-ref retry-ref :label nil :attempts 0}]
+           (mapv #(dissoc % :created) (read connections/pending-revocations "casey"))))
+    (is (= "rt-successor" (:refresh-token (read connections/revocation-credential "casey" retry-ref))))
+    (is (= {:outcome "revoked"} (finish! "casey" retry-ref "invalid_grant" :presented "rt-successor")))
+    (is (= [] (read connections/pending-revocations "casey")))
+    (is (thrown? Exception (finish! "casey" retry-ref "ok" :presented 42)) "a finish names its credential")))
+
 (deftest pending-revocation-keeps-the-exact-credential-for-its-owner
   (let [casey (:account-id (consent! "casey" "sub-1" :refresh-token "rt-casey"))
         viki (:account-id (consent! "viki" "sub-1"))]
@@ -440,14 +461,14 @@
     (let [{:keys [retry-ref]} (exec! {:command :google/disconnect :actor "viki@example.test" :member "viki"
                                       :account-id viki :confirm viki})]
       (exec! {:command :google/revocation-finished :actor "viki@example.test" :member "viki"
-              :retry-ref retry-ref :upstream "transient"})
+              :retry-ref retry-ref :upstream "transient" :presented "rt-secret-rotated"})
       (exec! {:command :google/revocation-finished :actor "viki@example.test" :member "viki"
-              :retry-ref retry-ref :upstream "ok"}))
+              :retry-ref retry-ref :upstream "ok" :presented "rt-secret-rotated"}))
     (let [refusals (for [cmd [(assoc (consent-cmd "casey" "sub-secret-subject" "rt-secret-casey") :intent "bogus")
                               {:command :google/credential-rotated :connection 1 :generation 1
                                :predecessor "rt-secret-viki" :refresh-token 42}
                               {:command :google/revocation-finished :member "viki" :retry-ref "rt-secret-viki"
-                               :upstream "maybe"}]]
+                               :upstream "maybe" :presented "rt-secret-viki"}]]
                      (try (write! cmd) nil (catch Exception e [(ex-message e) (ex-data e)])))]
       (is (= [] (leaks @results)) "command results")
       (is (= [] (leaks @*audits*)) "printed audit rows")

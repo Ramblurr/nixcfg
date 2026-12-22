@@ -347,7 +347,7 @@
           "a pending revocation still holds a grant")
       (let [st (store/start! path {:audit-out (fn [_])})]
         (store/write! st {:command :google/revocation-finished :actor "casey@example.test" :member "casey"
-                          :retry-ref retry-ref :upstream "ok"})
+                          :retry-ref retry-ref :upstream "ok" :presented "rt-downgrade-secret"})
         (store/stop! st)))
     (let [before (with-open-store path contents)]
       (store/downgrade! path)

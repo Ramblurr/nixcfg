@@ -414,12 +414,75 @@
     (let [[successor :as minted] (remove #{old} (filter #(str/starts-with? % "fake-refresh") (fake-google/tokens *google*)))]
       (is (= 1 (count minted)) "Google rotated once and retired the predecessor")
       (is (= [successor] (mapv :token (fake-google/calls *google* :revoke))) "the revocation presents the successor")
-      (is (fake-google/revoked? *google* successor)))
+      (is (= true (fake-google/revoked? *google* successor))))
     (is (= [] (read connections/pending-revocations "casey")))
     (testing "a later grant of the subject is untouched"
       (let [again (:account-id (connect! "casey" "sub-1"))]
         (is (some? (:bearer (access! "casey" again))))
         (is (= 1 (count (fake-google/calls *google* :revoke))))))))
+
+(defn- rotation-queued-behind-disconnect!
+  "Has fake Google rotate casey's only link and retire the predecessor
+  while its last disconnect commits, then holds the store writer so the
+  rotation's write stays queued past the coordinator's `:write-wait`.
+  Returns `{:refreshing :disconnecting :release :successor}`."
+  []
+  (let [casey (:account-id (connect! "casey" "sub-1"))
+        predecessor (:refresh-token (read connections/link-credential "casey" casey))
+        at-google (latch)
+        answer (latch)]
+    (fake-google/script! *google* :refresh (fn [_] (.countDown at-google) (await! answer) :replace))
+    (let [refreshing (future (access! "casey" casey :within (Duration/ofSeconds 5)))
+          _ (await! at-google)
+          disconnecting (future (disconnect! "casey" casey))
+          _ (is (eventually #(seq (read connections/pending-revocations "casey"))) "the last disconnect commits")
+          release (hold-writer!)]
+      (.countDown answer)
+      (is (eventually #(pos? (.size ^LinkedBlockingQueue (:queue *store*)))) "the rotation write is queued")
+      {:refreshing    refreshing
+       :disconnecting disconnecting
+       :release       release
+       :successor     (first (remove #{predecessor} (filter #(str/starts-with? % "fake-refresh")
+                                                            (fake-google/tokens *google*))))})))
+
+(defn- later-grant-untouched! []
+  (let [again (:account-id (connect! "casey" "sub-1"))
+        revokes (count (fake-google/calls *google* :revoke))]
+    (is (some? (:bearer (access! "casey" again))))
+    (is (= revokes (count (fake-google/calls *google* :revoke))) "a later grant of the subject is not revoked")))
+
+(defn- coordinator-with [opts]
+  (coordinator/coordinator *store* (fake-google/client *google*) (merge {:consent? true :clock (:clock *coord*)} opts)))
+
+(deftest a-rotation-delayed-in-the-writer-is-revoked-once-it-commits
+  (binding [*coord* (coordinator-with {:write-wait (Duration/ofMillis 100)})]
+    (let [{:keys [refreshing disconnecting release successor]} (rotation-queued-behind-disconnect!)]
+      (Thread/sleep 400)
+      (is (= [] (fake-google/calls *google* :revoke)) "nothing is presented while the rotation is unknown")
+      (release)
+      (is (= {:outcome "revoked"} (deref disconnecting 5000 ::hung)))
+      (is (= {:error "stale"} (deref refreshing 5000 ::hung)))
+      (is (= [successor] (mapv :token (fake-google/calls *google* :revoke))) "only the successor is presented")
+      (is (= true (fake-google/revoked? *google* successor)))
+      (is (= [] (read connections/pending-revocations "casey")))
+      (later-grant-untouched!))))
+
+(deftest a-rotation-still-queued-keeps-the-revocation-pending
+  (binding [*coord* (coordinator-with {:write-wait (Duration/ofMillis 100) :subject-wait (Duration/ofMillis 1000)})]
+    (let [{:keys [refreshing disconnecting release successor]} (rotation-queued-behind-disconnect!)
+          {:keys [outcome retry-ref]} (deref disconnecting 5000 ::hung)]
+      (is (= "revocation_pending" outcome) "the disconnect stops waiting for the subject")
+      (is (= [] (fake-google/calls *google* :revoke)) "nothing is presented while the rotation is unknown")
+      (release)
+      (is (= {:error "stale"} (deref refreshing 5000 ::hung)))
+      (is (= [{:retry-ref retry-ref :label nil :attempts 0}]
+             (mapv #(dissoc % :created) (read connections/pending-revocations "casey")))
+          "the committed rotation leaves the record pending")
+      (is (= {:outcome "revoked"} (coordinator/retry-revocation! *coord* {:actor (actor "casey") :member "casey"
+                                                                          :retry-ref retry-ref})))
+      (is (= [successor] (mapv :token (fake-google/calls *google* :revoke))))
+      (is (= true (fake-google/revoked? *google* successor)))
+      (later-grant-untouched!))))
 
 ;; Store limits
 
