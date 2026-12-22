@@ -675,3 +675,145 @@
       (finally
         (.countDown on-expire-release)
         (listener/stop! s)))))
+
+(deftest blocked-on-expire-and-saturated-completions-never-stall-other-expiries-and-drain-on-stop
+  (let [p (str (fs/path *dir* "expire-isolation.sock"))
+        entered (CountDownLatch. 1)
+        release (CountDownLatch. 1)
+        callback-threads (atom [])
+        s (listener/start! p {:name                  "iso"
+                              :serve                 (fn [conn] (listener/next-frame! conn))
+                              :on-expire             (fn [_]
+                                                       (swap! callback-threads conj (.getName (Thread/currentThread)))
+                                                       (.countDown entered)
+                                                       (await-uninterruptibly! release 5000))
+                              :read-timeout-ms       120
+                              :connection-timeout-ms 120
+                              :max-line              4096
+                              :max-connections       2
+                              :max-workers           4
+                              :max-completions       1
+                              :stop-timeout-ms       60})]
+    (try
+      (let [started (System/nanoTime)
+            c1 (future (with-open [ch (connect s)]
+                         (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+                         (read-all ch)))
+            c2 (future (with-open [ch (connect s)]
+                         (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+                         (read-all ch)))
+            r1 (deref c1 600 ::still-open)
+            r2 (deref c2 600 ::still-open)
+            elapsed (/ (- (System/nanoTime) started) 1e6)]
+        (is (= ["" ""] [r1 r2])
+            "a blocked on-expire callback never stalls another active connection's expiry")
+        (is (<= 90 elapsed 500) (str "both channels expired on time; ms: " elapsed))
+        (is (.await entered 1 TimeUnit/SECONDS))
+        (is (every? #(and (.contains ^String % "-expire-")
+                          (not (.contains ^String % "-timer-")))
+                    @callback-threads)
+            (str "on-expire ran off the timer thread; threads: " (pr-str @callback-threads)))
+        (is (= 2 (.availablePermits ^Semaphore (:slots s))))
+        (is (empty? @(:open s))))
+      (dotimes [_ 4]
+        (let [started (System/nanoTime)
+              raw (with-open [ch (connect s)]
+                    (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+                    (read-all ch))
+              elapsed (/ (- (System/nanoTime) started) 1e6)]
+          (is (= "" raw) "saturated completion pool drops overflow without caller-runs on timer")
+          (is (<= 90 elapsed 450) (str "overflow expiry elapsed ms: " elapsed))))
+      (is (<= (.getPoolSize ^ThreadPoolExecutor (:completions s)) 1)
+          "completion pool thread count stays within :max-completions")
+      (is (= 2 (.availablePermits ^Semaphore (:slots s))))
+      (let [ex (try
+                 (listener/stop! s {:stop-timeout-ms 60})
+                 nil
+                 (catch clojure.lang.ExceptionInfo e e))]
+        (is (= ::listener/drain-timeout (:type (ex-data ex)))
+            "stop! throws ::drain-timeout while blocked expiry completion remains")
+        (is (false? (:completions-terminated? (ex-data ex)))))
+      (.countDown release)
+      (is (nil? (listener/stop! s {:stop-timeout-ms 2000}))
+          "retrying stop! after releasing blocked completion drains cleanly")
+      (is (.isTerminated ^ThreadPoolExecutor (:completions s)))
+      (is (.isTerminated ^ThreadPoolExecutor (:workers s)))
+      (is (.isTerminated ^ScheduledExecutorService (:timer s)))
+      (finally
+        (.countDown release)
+        (try (listener/stop! s {:stop-timeout-ms 2000}) (catch Exception _ nil))))))
+
+(deftest complete-write-detaches-channel-and-slot-before-stalled-outcome-callback
+  (let [p (str (fs/path *dir* "detach-write.sock"))
+        stall-1-entered (CountDownLatch. 1)
+        stall-2-entered (CountDownLatch. 1)
+        release (CountDownLatch. 1)
+        calls (atom 0)
+        outcomes (atom [])
+        s (listener/start! p {:name                  "detach"
+                              :serve                 (fn [conn]
+                                                       (listener/next-frame! conn)
+                                                       (let [n (swap! calls inc)]
+                                                         (listener/write-encoded-outcome!
+                                                          conn
+                                                          (listener/encode-line {"n" n})
+                                                          (constantly true)
+                                                          (fn [outcome]
+                                                            (swap! outcomes conj [n outcome])
+                                                            (case n
+                                                              1 (do (.countDown stall-1-entered)
+                                                                    (await-uninterruptibly! release 5000))
+                                                              2 (do (.countDown stall-2-entered)
+                                                                    (await-uninterruptibly! release 5000))
+                                                              nil)))))
+                              :busy-answer           {"decision" "deny" "reason" "busy"}
+                              :read-timeout-ms       200
+                              :connection-timeout-ms 200
+                              :max-line              4096
+                              :max-connections       1
+                              :max-workers           2
+                              :stop-timeout-ms       60})]
+    (try
+      (let [r1 (with-open [ch (connect s)]
+                 (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":\"1\"}\n" "UTF-8")))
+                 (read-all ch))]
+        (is (= {:n 1} (json/parse-string r1 true))
+            "complete write closes channel with EOF before stalled outcome callback finishes")
+        (is (.await stall-1-entered 1 TimeUnit/SECONDS))
+        (is (= 1 (.availablePermits ^Semaphore (:slots s)))
+            "admission permit released immediately on complete write")
+        (is (empty? @(:open s)))
+        (is (= 1 (.availablePermits ^Semaphore (:worker-slots s)))
+            "one bounded worker permit remains held by stalled outcome callback"))
+      (Thread/sleep 230)
+      (let [r2 (with-open [ch (connect s)]
+                 (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":\"2\"}\n" "UTF-8")))
+                 (read-all ch))]
+        (is (= {:n 2} (json/parse-string r2 true))
+            "healthy replacement succeeds past original deadline before stalled callback is released")
+        (is (.await stall-2-entered 1 TimeUnit/SECONDS))
+        (is (= 1 (.availablePermits ^Semaphore (:slots s))))
+        (is (= 0 (.availablePermits ^Semaphore (:worker-slots s)))))
+      (let [busy (with-open [ch (connect s)]
+                   (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":\"3\"}\n" "UTF-8")))
+                   (read-all ch))]
+        (is (= {:decision "deny" :reason "busy"} (json/parse-string busy true))
+            "saturating bounded workers with stalled callbacks fails closed as busy")
+        (is (<= (.getPoolSize ^ThreadPoolExecutor (:workers s)) 2)))
+      (let [ex (try
+                 (listener/stop! s {:stop-timeout-ms 60})
+                 nil
+                 (catch clojure.lang.ExceptionInfo e e))]
+        (is (= ::listener/drain-timeout (:type (ex-data ex)))
+            "stop! throws ::drain-timeout while stalled outcome callbacks hold workers")
+        (is (false? (:workers-terminated? (ex-data ex)))))
+      (.countDown release)
+      (is (nil? (listener/stop! s {:stop-timeout-ms 2000}))
+          "retrying stop! after releasing stalled callbacks drains cleanly")
+      (is (= 1 (.availablePermits ^Semaphore (:slots s)))
+          "admission permit was released exactly once per connection, never double-released on worker exit")
+      (is (= 2 (.availablePermits ^Semaphore (:worker-slots s))))
+      (is (= [[1 :frame-written] [2 :frame-written]] @outcomes))
+      (finally
+        (.countDown release)
+        (try (listener/stop! s {:stop-timeout-ms 2000}) (catch Exception _ nil))))))

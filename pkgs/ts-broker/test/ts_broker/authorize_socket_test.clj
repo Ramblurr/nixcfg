@@ -18,7 +18,7 @@
    [ts-broker.socket :as decide-socket]
    [ts-broker.store :as store])
   (:import
-   [java.io ByteArrayOutputStream StringWriter]
+   [java.io ByteArrayOutputStream StringWriter Writer]
    [java.net StandardProtocolFamily UnixDomainSocketAddress]
    [java.nio ByteBuffer]
    [java.nio.channels Channels SocketChannel]
@@ -217,20 +217,53 @@
          (deref held 5000 nil)
          (flush-writer!))))
 
+(defn- await-idle!
+  "Waits until `server`'s worker and expiry-completion pools have no active
+  or queued tasks."
+  [{:keys [^ThreadPoolExecutor workers ^ThreadPoolExecutor completions ^Semaphore worker-slots max-workers]}]
+  (is (eventually #(and (= max-workers (.availablePermits worker-slots))
+                        (zero? (.getActiveCount workers))
+                        (.isEmpty (.getQueue workers))
+                        (or (nil? completions)
+                            (and (zero? (.getActiveCount completions))
+                                 (.isEmpty (.getQueue completions))))))))
+
 (defn- auth-audits []
   (flush-writer!)
   (vec (reverse (map :detail (read store/audit {:kind "authorization"} 200)))))
 
-(defn- latest-auth-audit []
-  (flush-writer!)
-  (let [from-cb (last (filter #(= "authorization" (:kind %)) @*audits*))
-        from-db (first (read store/audit {:kind "authorization"} 1))]
-    (is (= "unknown" (:delivery (:detail from-cb)))
-        "immutable policy callback always emits initial delivery unknown")
-    (is (= (dissoc (:detail from-cb) :delivery)
-           (dissoc (:detail from-db) :delivery))
-        "committed audit policy matches callback without rewriting policy")
-    (:detail from-db)))
+(defn- await-auth-audits!
+  "Waits until at least `n` authorization audit rows exist (and when
+  `settled?` is true, until the newest has settled delivery) and returns
+  all authorization audit details in insertion order."
+  ([n] (await-auth-audits! n true))
+  ([n settled?]
+   (eventually #(let [rows (auth-audits)]
+                  (and (>= (count rows) n)
+                       (or (not settled?)
+                           (zero? n)
+                           (#{"frame_written" "not_started"} (:delivery (peek rows)))))))
+   (auth-audits)))
+
+(defn- latest-auth-audit
+  ([] (latest-auth-audit nil))
+  ([min-count]
+   (eventually (fn []
+                 (flush-writer!)
+                 (let [cbs (filter #(= "authorization" (:kind %)) @*audits*)
+                       from-db (first (read store/audit {:kind "authorization"} 1))]
+                   (and from-db
+                        (seq cbs)
+                        (or (nil? min-count) (>= (count cbs) min-count))
+                        (#{"frame_written" "not_started"} (:delivery (:detail from-db)))))))
+   (let [from-cb (last (filter #(= "authorization" (:kind %)) @*audits*))
+         from-db (first (read store/audit {:kind "authorization"} 1))]
+     (is (= "unknown" (:delivery (:detail from-cb)))
+         "immutable policy callback always emits initial delivery unknown")
+     (is (= (dissoc (:detail from-cb) :delivery)
+            (dissoc (:detail from-db) :delivery))
+         "committed audit policy matches callback without rewriting policy")
+     (:detail from-db))))
 
 (def ^:private casey-list
   {"op"         "connector-authorize"
@@ -389,7 +422,7 @@
                             (exchange-raw target line)))
                     lines (mapv #(json/parse-string % true) (remove str/blank? (str/split-lines raw)))
                     after-refreshes (count (fake-google/calls *google* :refresh))
-                    audit (latest-auth-audit)]
+                    audit (latest-auth-audit 1)]
                 (if timeout-case?
                   (do
                     (is (= "" raw) "observed expiry writes no frame on the wire")
@@ -504,11 +537,13 @@
     (try
       (await-slots server 8)
       (doseq [_ (range 2)]
-        (let [started (System/nanoTime)
+        (let [before-audits (count (auth-audits))
+              started (System/nanoTime)
               ans (exchange server (auth-line))]
           (is (= {:decision "deny" :reason "busy"} ans))
           (is (< (millis-since started) 300) "busy answers immediately without queueing")
-          (is (= {:decision "deny" :reason "busy" :delivery "frame_written"} (latest-auth-audit)))))
+          (is (= {:decision "deny" :reason "busy" :delivery "frame_written"}
+                 (latest-auth-audit (inc before-audits))))))
       (is (= [] (fake-google/calls *google* :refresh)))
       (run! #(.close ^SocketChannel %) held)
       (is (eventually #(zero? (count @(:open server)))) "closing releases all 8 slots")
@@ -869,8 +904,9 @@
                 elapsed (millis-since started)]
             (is (= "" raw))
             (is (<= 150 elapsed 550) (str "slow peer elapsed ms: " elapsed))))
-        (is (= (inc before-audits) (auth-audit-count)) "single timeout audit written")
-        (is (= {:decision "deny" :reason "timeout" :delivery "not_started"} (latest-auth-audit)))
+        (let [rows (await-auth-audits! (inc before-audits))]
+          (is (= (inc before-audits) (count rows)) "single timeout audit written")
+          (is (= {:decision "deny" :reason "timeout" :delivery "not_started"} (peek rows))))
         (is (= before-refreshes (count (fake-google/calls *google* :refresh))))
         (is (eventually #(zero? (count @(:open server)))) "slot released at deadline")
         (let [started (System/nanoTime)
@@ -893,8 +929,9 @@
                 elapsed (millis-since started)]
             (is (= "" raw))
             (is (<= 150 elapsed 550) (str "stalled dispatch elapsed ms: " elapsed))))
-        (is (= (inc before-audits) (auth-audit-count)) "single timeout audit written")
-        (is (= {:decision "deny" :reason "timeout" :delivery "not_started"} (latest-auth-audit)))
+        (let [rows (await-auth-audits! (inc before-audits))]
+          (is (= (inc before-audits) (count rows)) "single timeout audit written")
+          (is (= {:decision "deny" :reason "timeout" :delivery "not_started"} (peek rows))))
         (is (= before-refreshes (count (fake-google/calls *google* :refresh))))
         (is (eventually #(zero? (count @(:open server)))) "slot released promptly")
         (let [started (System/nanoTime)
@@ -1416,7 +1453,7 @@
                 (is (= "" raw) "no frame or competing timeout written after observed expiry")
                 (is (not (str/includes? raw "ya29.")))
                 (is (<= 140 elapsed 500) (str "elapsed ms: " elapsed))))
-            (let [added (subvec (auth-audits) before)]
+            (let [added (subvec (await-auth-audits! (inc before)) before)]
               (is (= 1 (count added)) "exactly one immutable policy row")
               (is (= expected-policy (select-keys (first added) [:decision :reason :delivery]))))
             (is (eventually #(zero? (count @(:open server)))))
@@ -1436,7 +1473,7 @@
               (let [raw (exchange-raw server req-line)]
                 (is (= "" raw) "delayed watchdog still prevents writing after observed expiry")
                 (is (not (str/includes? raw "ya29.")))))
-            (let [added (subvec (auth-audits) before)]
+            (let [added (subvec (await-auth-audits! (inc before)) before)]
               (is (= 1 (count added)))
               (is (= expected-policy (select-keys (first added) [:decision :reason :delivery]))))
             (finally
@@ -1465,7 +1502,7 @@
               (let [raw (exchange-raw server req-line)]
                 (is (= "" raw) "pre-write callback expiry writes no bytes")
                 (is (not (str/includes? raw "ya29.")))))
-            (let [added (subvec (auth-audits) before)]
+            (let [added (subvec (await-auth-audits! (inc before)) before)]
               (is (= 1 (count added)))
               (is (= (assoc expected-base :delivery "not_started")
                      (select-keys (first added) [:decision :reason :delivery]))))
@@ -1489,6 +1526,7 @@
               (let [raw (exchange-raw server req-line)
                     lines (remove str/blank? (str/split-lines raw))]
                 (is (<= (count lines) 1) "never writes a second frame after completion callback expiry")))
+            (await-idle! server)
             (let [added (subvec (auth-audits) before)]
               (is (= 1 (count added)) "no competing timeout audit row")
               (is (= (assoc expected-base :delivery "unknown")
@@ -1663,6 +1701,7 @@
                   (is (< (count raw) (* 2 1024 1024)) "write stopped partially at monotonic deadline")
                   (is (not (str/includes? raw "\"timeout\"")) "no second timeout frame follows partial output")
                   (is (not (str/ends-with? raw "\n")) "partial frame was never completed"))))
+            (await-idle! server)
             (let [added (subvec (auth-audits) before)]
               (is (= 1 (count added)) "no competing timeout audit after partial output")
               (is (= expected-policy (select-keys (first added) [:decision :reason :delivery]))
@@ -1683,6 +1722,7 @@
         paused-once (atom false)]
     (try
       (is (= "allow" (:decision (exchange server (auth-line)))) "warm token cache")
+      (await-idle! server)
       (let [before (count (auth-audits))]
         (with-redefs [store/submit!
                       (fn [st cmd]
@@ -1708,6 +1748,7 @@
             (let [healthy (exchange server (auth-line))]
               (is (= "allow" (:decision healthy))
                   "healthy follow-up succeeds while paused submit! is still held"))
+            (is (eventually #(= 1 (.availablePermits ^Semaphore (:worker-slots server)))))
             (let [exp-start (System/nanoTime)
                   exp-raw (with-open [ch (connect server)]
                             (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
@@ -1922,3 +1963,225 @@
               (store/stop! local-store))
             (fake-google/stop! google)
             (fs/delete-tree local-dir)))))))
+
+(deftest blocked-expiry-delivery-submission-and-overload-logging-never-stall-other-expiries
+  (testing "blocked delivery submission on published decision expiry runs off timer and never stalls another active expiry"
+    (let [server (start! "expiry-delivery-iso.sock" {:deadline-ms 150 :max-connections 2 :max-completions 2})
+          real-encode listener/encode-line
+          real-submit store/submit!
+          encode-slowed (atom false)
+          delivery-blocked (atom false)
+          delivery-entered (latch)
+          delivery-release (latch)
+          delivery-thread (promise)]
+      (try
+        (is (= "allow" (:decision (exchange server (auth-line)))) "warm token cache")
+        (await-idle! server)
+        (let [before (count (auth-audits))]
+          (with-redefs [listener/encode-line
+                        (fn [resp]
+                          (when (and (= "allow" (get resp "decision"))
+                                     (compare-and-set! encode-slowed false true))
+                            (await-uninterruptibly! (latch) 350))
+                          (real-encode resp))
+                        store/submit!
+                        (fn [st cmd]
+                          (if (and (= :authorization/delivery (:command cmd))
+                                   (= "not_started" (:delivery cmd))
+                                   (compare-and-set! delivery-blocked false true))
+                            (do
+                              (deliver delivery-thread (.getName (Thread/currentThread)))
+                              (.countDown delivery-entered)
+                              (await-uninterruptibly! delivery-release 5000)
+                              (real-submit st cmd))
+                            (real-submit st cmd)))]
+            (let [started (System/nanoTime)
+                  c1 (future (exchange-raw server (auth-line)))
+                  c2 (future (with-open [ch (connect server)]
+                               (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+                               (read-all ch)))
+                  r1 (deref c1 600 ::still-open)
+                  r2 (deref c2 600 ::still-open)
+                  elapsed (millis-since started)]
+              (is (= ["" ""] [r1 r2])
+                  "other active connection expires on time while first expiry blocks in delivery submission")
+              (is (<= 110 elapsed 550) (str "both channels expired on time; ms: " elapsed))
+              (is (await! delivery-entered))
+              (let [tname (deref delivery-thread 1000 ::none)]
+                (is (str/includes? tname "-expire-") (str "delivery submission ran on expiry pool, not timer: " tname))
+                (is (not (str/includes? tname "-timer-"))))
+              (is (= 2 (.availablePermits ^Semaphore (:slots server))))
+              (is (empty? @(:open server))))
+            (let [ex (try
+                       (authorize-socket/stop! server {:stop-timeout-ms 60})
+                       nil
+                       (catch clojure.lang.ExceptionInfo e e))]
+              (is (= ::listener/drain-timeout (:type (ex-data ex)))
+                  "stop! throws ::drain-timeout while expiry completion is blocked")
+              (is (false? (:completions-terminated? (ex-data ex)))))
+            (.countDown delivery-release)
+            (is (nil? (authorize-socket/stop! server {:stop-timeout-ms 2000}))
+                "retrying stop! drains cleanly after delivery submission unblocks"))
+          (let [added (subvec (auth-audits) before)
+                summary (frequencies (map #(select-keys % [:decision :reason :delivery]) added))]
+            (is (= 2 (count added)))
+            (is (= {{:decision "allow" :reason nil :delivery "not_started"}      1
+                    {:decision "deny" :reason "timeout" :delivery "not_started"} 1}
+                   summary)))
+          (assert-no-leaks! "expiry delivery isolation log" (str *log*) world-sentinels))
+        (finally
+          (.countDown delivery-release)
+          (try (authorize-socket/stop! server {:stop-timeout-ms 2000}) (catch Exception _ nil))))))
+
+  (testing "blocked synchronous stderr overload logging during expiry runs off timer and never stalls another active expiry"
+    (let [limited-env (assoc (env) :max-pending-submissions 1)
+          server (authorize-socket/start! limited-env
+                                          (str (fs/path *dir* "expiry-stderr-iso.sock"))
+                                          {:peer-user       me
+                                           :deadline-ms     150
+                                           :max-connections 2
+                                           :max-completions 2})
+          release-writer (hold-writer!)
+          err-entered (latch)
+          err-release (latch)
+          err-blocked (atom false)
+          err-thread (promise)
+          prev-err *err*
+          delegate-log *log*
+          blocking-err (proxy [Writer] []
+                         (write
+                           ([x]
+                            (let [s (if (integer? x) (str (char x)) (str x))]
+                              (.write ^StringWriter delegate-log s)
+                              (when (and (str/includes? s "pending submission limit reached")
+                                         (compare-and-set! err-blocked false true))
+                                (deliver err-thread (.getName (Thread/currentThread)))
+                                (.countDown err-entered)
+                                (await-uninterruptibly! err-release 5000))))
+                           ([cbuf off len]
+                            (let [s (String. ^chars cbuf (int off) (int len))]
+                              (.write ^StringWriter delegate-log s)
+                              (when (and (str/includes? s "pending submission limit reached")
+                                         (compare-and-set! err-blocked false true))
+                                (deliver err-thread (.getName (Thread/currentThread)))
+                                (.countDown err-entered)
+                                (await-uninterruptibly! err-release 5000)))))
+                         (flush [])
+                         (close []))]
+      (try
+        (let [holder (future (with-open [ch (connect server)]
+                               (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+                               (read-all ch)))]
+          (is (= "" (deref holder 1000 ::still-open))
+              "first expiry occupies the single pending submission slot while store writer is held"))
+        (is (eventually #(and (= 2 (.availablePermits ^Semaphore (:slots server)))
+                              (zero? (.getActiveCount ^ThreadPoolExecutor (:completions server))))))
+        (alter-var-root #'*err* (constantly blocking-err))
+        (let [started (System/nanoTime)
+              c1 (future (with-open [ch (connect server)]
+                           (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+                           (read-all ch)))
+              c2 (future (with-open [ch (connect server)]
+                           (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+                           (read-all ch)))
+              r1 (deref c1 600 ::still-open)
+              r2 (deref c2 600 ::still-open)
+              elapsed (millis-since started)]
+          (is (= ["" ""] [r1 r2])
+              "other active connection expires on time while overload stderr logging blocks")
+          (is (<= 110 elapsed 550) (str "overload logging expiry elapsed ms: " elapsed))
+          (is (await! err-entered))
+          (let [tname (deref err-thread 1000 ::none)]
+            (is (str/includes? tname "-expire-") (str "overload logging ran on expiry pool, not timer: " tname))
+            (is (not (str/includes? tname "-timer-"))))
+          (is (= 2 (.availablePermits ^Semaphore (:slots server))))
+          (is (empty? @(:open server))))
+        (let [ex (try
+                   (authorize-socket/stop! server {:stop-timeout-ms 60})
+                   nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+          (is (= ::listener/drain-timeout (:type (ex-data ex))))
+          (is (false? (:completions-terminated? (ex-data ex)))))
+        (.countDown err-release)
+        (release-writer)
+        (is (nil? (authorize-socket/stop! server {:stop-timeout-ms 2000})))
+        (assert-no-leaks! "expiry stderr isolation log" (str *log*) world-sentinels)
+        (finally
+          (alter-var-root #'*err* (constantly prev-err))
+          (.countDown err-release)
+          (release-writer)
+          (try (authorize-socket/stop! server {:stop-timeout-ms 2000}) (catch Exception _ nil)))))))
+
+(deftest complete-write-detaches-before-stalled-delivery-bookkeeping-and-serves-replacement
+  (let [server (start! "detach-delivery.sock" {:deadline-ms 200 :max-connections 1 :max-workers 2})
+        real-submit store/submit!
+        stall-count (atom 0)
+        stall-1-entered (latch)
+        stall-2-entered (latch)
+        release (latch)]
+    (try
+      (is (= "allow" (:decision (exchange server (auth-line)))) "warm token cache")
+      (await-idle! server)
+      (let [before (count (auth-audits))]
+        (with-redefs [store/submit!
+                      (fn [st cmd]
+                        (if (and (= :authorization/delivery (:command cmd))
+                                 (= "frame_written" (:delivery cmd)))
+                          (let [n (swap! stall-count inc)]
+                            (case n
+                              1 (do (.countDown stall-1-entered)
+                                    (await-uninterruptibly! release 5000)
+                                    (real-submit st cmd))
+                              2 (do (.countDown stall-2-entered)
+                                    (await-uninterruptibly! release 5000)
+                                    (real-submit st cmd))
+                              (real-submit st cmd)))
+                          (real-submit st cmd)))]
+          (let [ans1 (exchange server (auth-line))]
+            (is (= "allow" (:decision ans1))
+                "client receives full allow frame and EOF before stalled frame_written bookkeeping finishes")
+            (is (string? (:bearer ans1)))
+            (is (await! stall-1-entered))
+            (is (= 1 (.availablePermits ^Semaphore (:slots server)))
+                "live admission permit released immediately on complete write")
+            (is (empty? @(:open server)))
+            (is (= 1 (.availablePermits ^Semaphore (:worker-slots server)))
+                "one bounded worker permit remains occupied by stalled delivery callback"))
+          (Thread/sleep 230)
+          (let [ans2 (exchange server (auth-line))]
+            (is (= "allow" (:decision ans2))
+                "healthy replacement succeeds past original deadline before stalled delivery callback is released")
+            (is (string? (:bearer ans2)))
+            (is (await! stall-2-entered))
+            (is (= 1 (.availablePermits ^Semaphore (:slots server))))
+            (is (= 0 (.availablePermits ^Semaphore (:worker-slots server)))))
+          (let [started (System/nanoTime)
+                busy (exchange server (auth-line))]
+            (is (= {:decision "deny" :reason "busy"} busy)
+                "saturating bounded workers with stalled delivery callbacks fails closed as busy")
+            (is (< (millis-since started) 300))
+            (is (<= (.getPoolSize ^ThreadPoolExecutor (:workers server)) 2)))
+          (let [ex (try
+                     (authorize-socket/stop! server {:stop-timeout-ms 60})
+                     nil
+                     (catch clojure.lang.ExceptionInfo e e))]
+            (is (= ::listener/drain-timeout (:type (ex-data ex)))
+                "stop! throws ::drain-timeout while stalled delivery callbacks hold workers")
+            (is (false? (:workers-terminated? (ex-data ex)))))
+          (.countDown release)
+          (is (nil? (authorize-socket/stop! server {:stop-timeout-ms 2000}))
+              "retrying stop! drains cleanly after stalled delivery callbacks exit"))
+        (is (= 1 (.availablePermits ^Semaphore (:slots server)))
+            "admission permit was released exactly once per connection, never double-released on worker exit")
+        (is (= 2 (.availablePermits ^Semaphore (:worker-slots server))))
+        (let [added (subvec (auth-audits) before)
+              summary (frequencies (map #(select-keys % [:decision :reason :delivery]) added))]
+          (is (= 3 (count added)))
+          (is (= {{:decision "allow" :reason nil :delivery "frame_written"}   2
+                  {:decision "deny" :reason "busy" :delivery "frame_written"} 1}
+                 summary)
+              "accurate frame_written delivery recorded once stalled callbacks finish"))
+        (assert-no-leaks! "detach delivery log" (str *log*) world-sentinels))
+      (finally
+        (.countDown release)
+        (try (authorize-socket/stop! server {:stop-timeout-ms 2000}) (catch Exception _ nil))))))

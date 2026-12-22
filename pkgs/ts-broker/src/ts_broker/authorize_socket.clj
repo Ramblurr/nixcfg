@@ -85,8 +85,8 @@
         (authorize/record-delivery! owner :frame_written {:await? false})))))
 
 (defn- record-not-started! [conn]
-  (authorize/record-delivery! (:owner conn) :not_started {:await? false})
-  (listener/expire! conn))
+  (listener/expire! conn)
+  (authorize/record-delivery! (:owner conn) :not_started {:await? false}))
 
 (defn- deliver-answer!
   [{:keys [owner clock-deadline] :as conn} clock {:keys [answer]}]
@@ -165,8 +165,9 @@
   | `:max-line`        | Longest request line in bytes, without its newline (default 4096) |
   | `:max-connections` | Live connections served at once (default 8) |
   | `:max-workers`     | Bounded worker pool threads (default `(* 2 max-connections)`) |
-  | `:stop-timeout-ms` | Milliseconds [[stop!]] waits for handlers to drain (default 5000) |"
-  [env path {:keys [peer-user deadline-ms max-line max-connections max-workers stop-timeout-ms]
+  | `:max-completions` | Bounded expiry completion pool threads (default `(max 2 (min 8 max-workers))`) |
+  | `:stop-timeout-ms` | Milliseconds [[stop!]] waits for handlers and completions to drain (default 5000) |"
+  [env path {:keys [peer-user deadline-ms max-line max-connections max-workers max-completions stop-timeout-ms]
              :or   {peer-user       "ts-egress"
                     deadline-ms     2000
                     max-line        4096
@@ -185,7 +186,8 @@
                                  :max-line              max-line
                                  :max-connections       max-connections
                                  :stop-timeout-ms       stop-timeout-ms}
-                          max-workers (assoc :max-workers max-workers))))
+                          max-workers (assoc :max-workers max-workers)
+                          max-completions (assoc :max-completions max-completions))))
 
 (defn- remaining-ms-until ^long [^long deadline-ns]
   (let [ns (- deadline-ns (System/nanoTime))]

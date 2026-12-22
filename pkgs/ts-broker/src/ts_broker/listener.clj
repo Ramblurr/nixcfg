@@ -8,14 +8,17 @@
   timeout and fit the line limit. When `:connection-timeout-ms` is set,
   one monotonic accept budget covers dispatch, peer lookup, reading,
   handling, serialization, writing and channel close. Expired
-  connections release their live connection permit once at expiry while
-  uninterruptible leftover work holds its worker thread until exit; if
+  connections release their live connection permit once at expiry or
+  after a complete budgeted write while uninterruptible leftover work or
+  stalled delivery bookkeeping holds its worker thread until exit; if
   repeated leftovers saturate all `:max-workers` threads, new
   connections fail closed as busy rather than spawning unbounded
-  workers. [[stop!]] stops accepting, closes open connections, drains
-  timers and handlers, and removes the socket file; it throws
-  `::drain-timeout` if active work remains so callers do not tear down
-  shared resources before draining."
+  workers. Expiry callbacks (`:on-expire`) run on a separate bounded
+  completion pool so blocked callbacks or logging cannot stall the
+  shared deadline timer. [[stop!]] stops accepting, closes open
+  connections, drains timers, handlers, and expiry completions, and
+  removes the socket file; it throws `::drain-timeout` if active work
+  remains so callers do not tear down shared resources before draining."
   (:require
    [cheshire.core :as json])
   (:import
@@ -163,29 +166,73 @@
   (let [{:keys [^ScheduledFuture watchdog]} @state]
     (when watchdog (.cancel watchdog false))))
 
+(defn- detach-connection! [{:keys [^SocketChannel channel] :as conn}]
+  (cancel-timers! conn)
+  (close-channel! channel)
+  (release-slot! conn))
+
+(defn write-nonblocking!
+  "Attempts one nonblocking write of pre-encoded `data` to `ch`. Returns
+  `:frame-written` when every byte is handed to the local socket send
+  buffer, or `:unknown` on partial write, backpressure, or I/O error."
+  [^SocketChannel ch ^bytes data]
+  (try
+    (.configureBlocking ch false)
+    (let [buf (ByteBuffer/wrap data)]
+      (.write ch buf)
+      (if (.hasRemaining buf) :unknown :frame-written))
+    (catch Exception _
+      :unknown)))
+
+(defn- run-expiry-completion!
+  [{:keys [^SocketChannel channel on-timeout on-expire timeout-written] :as conn} prev run-timeout? interrupt-worker?]
+  (when run-timeout?
+    (try
+      (try
+        (when-let [response (on-timeout (assoc conn :timed-out-phase prev))]
+          (write-nonblocking! channel (encode-line response)))
+        (catch Throwable _ nil))
+      (finally
+        (close-channel! channel)
+        (when timeout-written (deliver timeout-written true))
+        (when interrupt-worker?
+          (interrupt-worker! conn)))))
+  (when on-expire
+    (try
+      (on-expire (assoc conn :timed-out-phase prev))
+      (catch Throwable _ nil))))
+
+(defn- dispatch-expiry-completion!
+  [{:keys [^ThreadPoolExecutor completions ^SocketChannel channel timeout-written] :as conn}
+   prev run-timeout? interrupt-worker?]
+  (when (and completions (or run-timeout? (:on-expire conn)))
+    (try
+      (.execute completions
+                ^Runnable #(run-expiry-completion! conn prev run-timeout? interrupt-worker?))
+      (catch RuntimeException _
+        (when run-timeout?
+          (close-channel! channel)
+          (when timeout-written (deliver timeout-written true))
+          (when interrupt-worker?
+            (interrupt-worker! conn)))
+        nil))))
+
 (defn- expire-connection!
-  [{:keys [^SocketChannel channel on-timeout on-expire timeout-written] :as conn} interrupt-worker?]
+  [{:keys [^SocketChannel channel on-timeout timeout-written] :as conn} interrupt-worker?]
   (when-let [prev (transition! conn #{:queued :open :authorizing :encoding :refusing :writing}
                                :timed-out #(not (stopped? conn)))]
-    (try
-      (when (and on-timeout (contains? #{:queued :open :authorizing :encoding} prev))
-        (try
-          (when-let [response (on-timeout (assoc conn :timed-out-phase prev))]
-            (let [buf (ByteBuffer/wrap (encode-line response))]
-              (while (.hasRemaining buf)
-                (.write channel buf))))
-          (catch Exception _ nil)))
-      (finally
-        (release-slot! conn)
-        (close-channel! channel)
-        (when timeout-written (deliver timeout-written true))))
-    (when (and (not (abort-queued-worker! conn)) interrupt-worker?)
-      (interrupt-worker! conn))
-    (when on-expire
-      (try
-        (on-expire (assoc conn :timed-out-phase prev))
-        (catch Exception _ nil)))
-    true))
+    (let [run-timeout? (boolean (and on-timeout (contains? #{:queued :open :authorizing :encoding} prev)))
+          aborted? (abort-queued-worker! conn)
+          should-interrupt? (and (not aborted?) interrupt-worker?)]
+      (release-slot! conn)
+      (if run-timeout?
+        (try (.shutdownInput channel) (catch Exception _ nil))
+        (do (close-channel! channel)
+            (when timeout-written (deliver timeout-written true))
+            (when should-interrupt?
+              (interrupt-worker! conn))))
+      (dispatch-expiry-completion! conn prev run-timeout? (and run-timeout? should-interrupt?))
+      true)))
 
 (defn expire!
   "Ends `conn` as timed out when it has not already written or closed.
@@ -277,19 +324,6 @@
           (when-let [^Selector sel @sel-v]
             (try (.close sel) (catch Exception _ nil))))))))
 
-(defn write-nonblocking!
-  "Attempts one nonblocking write of pre-encoded `data` to `ch`. Returns
-  `:frame-written` when every byte is handed to the local socket send
-  buffer, or `:unknown` on partial write, backpressure, or I/O error."
-  [^SocketChannel ch ^bytes data]
-  (try
-    (.configureBlocking ch false)
-    (let [buf (ByteBuffer/wrap data)]
-      (.write ch buf)
-      (if (.hasRemaining buf) :unknown :frame-written))
-    (catch Exception _
-      :unknown)))
-
 (defn write-encoded-outcome!
   "Writes pre-encoded `data` to `conn` while its monotonic budget holds
   and `allow?` returns truthy, distinguishing local delivery outcomes:
@@ -303,11 +337,13 @@
   - `:unknown`: a socket write was attempted and then failed, stalled,
     wrote partially, or lost `:writing -> :done`.
 
-  When `on-outcome` is given, calls `(on-outcome outcome)` before closing
-  the channel on failure."
+  On a budgeted connection (`:connection-timeout-ms`), detaches the
+  connection (cancels timers, closes the channel, and releases the
+  admission permit once) before invoking `on-outcome`, so stalled
+  bookkeeping cannot hold the socket or admission slot."
   ([conn ^bytes data] (write-encoded-outcome! conn data (constantly true) nil))
   ([conn ^bytes data allow?] (write-encoded-outcome! conn data allow? nil))
-  ([{:keys [^SocketChannel channel ^OutputStream out state deadline-ns] :as conn} ^bytes data allow? on-outcome]
+  ([{:keys [^OutputStream out state deadline-ns] :as conn} ^bytes data allow? on-outcome]
    (if (and state deadline-ns)
      (if (transition! conn #{:open :authorizing :encoding :refusing} :writing
                       #(transition-budget-ok? conn allow?))
@@ -321,15 +357,20 @@
                          (transition! conn #{:writing} :done
                                       #(transition-budget-ok? conn allow?))))]
          (if done?
-           (do (when on-outcome (on-outcome :frame-written))
+           (do (detach-connection! conn)
+               (when on-outcome (on-outcome :frame-written))
                :frame-written)
            (let [outcome (if (or wrote? (boolean (:write-attempted @state))) :unknown :not-started)]
-             (when on-outcome (on-outcome outcome))
-             (close-channel! channel)
+             (detach-connection! conn)
              (when (budget-expired? conn)
                (expire-connection! conn false))
+             (when on-outcome (on-outcome outcome))
              outcome)))
-       (do (when on-outcome (on-outcome :not-started))
+       (do (if (and (:on-timeout conn) (= :timed-out (:phase @state)))
+             (do (cancel-timers! conn)
+                 (release-slot! conn))
+             (detach-connection! conn))
+           (when on-outcome (on-outcome :not-started))
            :not-started))
      (do (.write out data)
          (.flush out)
@@ -421,7 +462,12 @@
         (serve (assoc conn :channel ch :in in :out out))
         (finally
           (when (and state (= :timed-out (:phase @state)) timeout-written)
-            (deref timeout-written 200 nil)))))
+            (let [interrupted? (Thread/interrupted)]
+              (try
+                (deref timeout-written 200 nil)
+                (finally
+                  (when interrupted?
+                    (.interrupt (Thread/currentThread))))))))))
     (catch Exception e
       (when-not (or (stopped? conn)
                     (and state (#{:timed-out :stopped} (:phase @state))))
@@ -439,9 +485,7 @@
       (run-connection conn)
       (catch InterruptedException _ nil)
       (finally
-        (cancel-timers! conn)
-        (close-channel! (:channel conn))
-        (release-slot! conn)
+        (detach-connection! conn)
         (worker-finish! conn)))))
 
 (defn- daemon-factory [prefix]
@@ -457,6 +501,14 @@
                        0 TimeUnit/MILLISECONDS
                        (ArrayBlockingQueue. (max 16 (* 2 (int max-workers))))
                        (daemon-factory name)))
+
+(defn- completion-pool [name max-completions]
+  (doto (ThreadPoolExecutor. (int max-completions)
+                             (int max-completions)
+                             2 TimeUnit/SECONDS
+                             (ArrayBlockingQueue. (* 2 (int max-completions)))
+                             (daemon-factory (str name "-expire")))
+    (.allowCoreThreadTimeOut true)))
 
 (defn- make-timer [name]
   (doto (ScheduledThreadPoolExecutor. 1 (daemon-factory (str name "-timer")))
@@ -571,36 +623,44 @@
   | `:max-line`              | Longest request line in bytes |
   | `:max-connections`       | Live connections served at once |
   | `:max-workers`           | Bounded worker pool threads (default `(* 2 max-connections)` when `:connection-timeout-ms` is set, else `max-connections`) |
+  | `:max-completions`       | Bounded expiry completion pool threads when `:on-expire` or `:on-timeout` is set (default `(max 2 (min 8 max-workers))`) |
   | `:busy-answer`           | Response or 0-arg function returning one written to a connection over the limit before it closes, or nil |
   | `:on-busy`               | Optional 1-arg function of the excess `SocketChannel` called instead of `:busy-answer` before closing |
   | `:on-accept`             | Optional 1-arg function of the accepted connection map returning an updated connection map |
   | `:clock`                 | Optional 0-arg function called at accept; its value is passed as `:accepted-instant` |
   | `:connection-timeout-ms` | Optional total monotonic budget from accept through write and close |
-  | `:on-expire`             | Optional 1-arg nonblocking function called once on budget expiry after releasing the slot, closing the channel, and interrupting the worker; never writes a frame |
-  | `:on-timeout`            | Optional 1-arg function called once on budget expiry before write; returns a response map or nil |
-  | `:stop-timeout-ms`       | Milliseconds [[stop!]] waits for timers and workers to drain (default 5000) |"
-  [path {:keys [name max-connections max-workers connection-timeout-ms stop-timeout-ms]
+  | `:on-expire`             | Optional 1-arg function dispatched off the timer onto a bounded completion pool after releasing the slot, closing the channel, and interrupting the worker; never writes a frame |
+  | `:on-timeout`            | Optional 1-arg function dispatched off the timer onto a bounded completion pool once on budget expiry before write; returns a response map or nil |
+  | `:stop-timeout-ms`       | Milliseconds [[stop!]] waits for timers, workers, and completions to drain (default 5000) |"
+  [path {:keys [name max-connections max-workers max-completions connection-timeout-ms on-expire on-timeout stop-timeout-ms]
          :or   {stop-timeout-ms 5000}
          :as   opts}]
   (let [workers-count (int (or max-workers
                                (if connection-timeout-ms
                                  (* 2 (int max-connections))
-                                 (int max-connections))))]
+                                 (int max-connections))))
+        completions-count (when (or on-expire on-timeout)
+                            (int (or max-completions
+                                     (max 2 (min 8 workers-count)))))]
     (when (< workers-count (int max-connections))
       (throw (IllegalArgumentException. ":max-workers must be at least :max-connections")))
+    (when (and completions-count (< completions-count 1))
+      (throw (IllegalArgumentException. ":max-completions must be at least 1")))
     (let [p (Path/of path (into-array String []))
           _ (Files/deleteIfExists p)
           channel (doto (ServerSocketChannel/open StandardProtocolFamily/UNIX)
                     (.bind (UnixDomainSocketAddress/of p)))
-          listener (assoc opts
-                          :max-workers     workers-count
-                          :stop-timeout-ms stop-timeout-ms
-                          :stopping        (atom false)
-                          :timer           (make-timer name)
-                          :workers         (worker-pool name workers-count)
-                          :slots           (Semaphore. (int max-connections))
-                          :worker-slots    (Semaphore. workers-count)
-                          :open            (atom #{}))]
+          listener (cond-> (assoc opts
+                                  :max-workers     workers-count
+                                  :stop-timeout-ms stop-timeout-ms
+                                  :stopping        (atom false)
+                                  :timer           (make-timer name)
+                                  :workers         (worker-pool name workers-count)
+                                  :slots           (Semaphore. (int max-connections))
+                                  :worker-slots    (Semaphore. workers-count)
+                                  :open            (atom #{}))
+                     completions-count (assoc :max-completions completions-count
+                                              :completions     (completion-pool name completions-count)))]
       (Files/setPosixFilePermissions p (PosixFilePermissions/fromString "rw-rw----"))
       (assoc listener
              :channel channel
@@ -612,27 +672,41 @@
 (defn- await-remaining-ns ^long [^long deadline-ns]
   (max 0 (- deadline-ns (System/nanoTime))))
 
-(defn- drain-state [name ^Thread thread ^ScheduledExecutorService timer ^ThreadPoolExecutor workers open]
-  {:type                ::drain-timeout
-   :name                name
-   :accept-alive?       (boolean (and thread (.isAlive thread)))
-   :timer-terminated?   (.isTerminated timer)
-   :workers-terminated? (.isTerminated workers)
-   :open-connections    (count @open)})
+(defn- drain-executor! [^ThreadPoolExecutor pool ^long deadline-ns ^long grace-ns]
+  (when pool
+    (.shutdown pool)
+    (when-not (.isTerminated pool)
+      (let [grace (min grace-ns (await-remaining-ns deadline-ns))]
+        (when-not (and (pos? grace) (.awaitTermination pool grace TimeUnit/NANOSECONDS))
+          (.shutdownNow pool)
+          (let [left (await-remaining-ns deadline-ns)]
+            (when (pos? left)
+              (.awaitTermination pool left TimeUnit/NANOSECONDS))))))))
+
+(defn- drain-state [name ^Thread thread ^ScheduledExecutorService timer ^ThreadPoolExecutor workers
+                    ^ThreadPoolExecutor completions open]
+  {:type                    ::drain-timeout
+   :name                    name
+   :accept-alive?           (boolean (and thread (.isAlive thread)))
+   :timer-terminated?       (.isTerminated timer)
+   :workers-terminated?     (.isTerminated workers)
+   :completions-terminated? (or (nil? completions) (.isTerminated completions))
+   :open-connections        (count @open)})
 
 (defn stop!
-  "Stops accepting, closes open connections, drains timers and worker
-  threads, and removes the socket file. Idempotent once drained.
+  "Stops accepting, closes open connections, drains timers, worker
+  threads, and expiry completions, and removes the socket file.
+  Idempotent once drained.
 
   Throws `ex-info` with `:type ::drain-timeout` when the accept loop,
-  timer, or worker pool does not finish within `:stop-timeout-ms` (or
-  `:stop-timeout-ms` in `opts` on the 2-arity call), so callers cannot
-  proceed to close shared resources such as the store as if drained.
-  After blocked handlers exit, calling [[stop!]] again completes the
-  drain and returns nil."
+  timer, worker pool, or expiry completion pool does not finish within
+  `:stop-timeout-ms` (or `:stop-timeout-ms` in `opts` on the 2-arity
+  call), so callers cannot proceed to close shared resources such as the
+  store as if drained. After blocked handlers or callbacks exit, calling
+  [[stop!]] again completes the drain and returns nil."
   ([listener] (stop! listener nil))
   ([{:keys [name ^ServerSocketChannel channel ^Path path ^ScheduledExecutorService timer ^ThreadPoolExecutor workers
-            open ^Thread thread stopping stop-timeout-ms]}
+            ^ThreadPoolExecutor completions open ^Thread thread stopping stop-timeout-ms]}
     opts]
    (let [wait-ms (long (or (:stop-timeout-ms opts) stop-timeout-ms 5000))
          deadline-ns (+ (System/nanoTime) (* wait-ms 1000000))
@@ -649,25 +723,20 @@
          (.awaitTermination timer (await-remaining-ns deadline-ns) TimeUnit/NANOSECONDS))
        (doseq [^SocketChannel ch @open]
          (close-channel! ch))
-       (.shutdown workers)
-       (when-not (.isTerminated workers)
-         (let [grace (min grace-ns (await-remaining-ns deadline-ns))]
-           (when-not (and (pos? grace) (.awaitTermination workers grace TimeUnit/NANOSECONDS))
-             (.shutdownNow workers)
-             (let [left (await-remaining-ns deadline-ns)]
-               (when (pos? left)
-                 (.awaitTermination workers left TimeUnit/NANOSECONDS))))))
+       (drain-executor! workers deadline-ns grace-ns)
        (doseq [^SocketChannel ch @open]
          (close-channel! ch))
+       (when (and completions (or (.isTerminated workers) (pos? (await-remaining-ns deadline-ns))))
+         (drain-executor! completions deadline-ns grace-ns))
        (catch InterruptedException e
          (.interrupt (Thread/currentThread))
          (throw (ex-info (str name ": interrupted while draining active work")
-                         (assoc (drain-state name thread timer workers open) :interrupted? true)
+                         (assoc (drain-state name thread timer workers completions open) :interrupted? true)
                          e))))
-     (let [{:keys [accept-alive? timer-terminated? workers-terminated?] :as state}
-           (drain-state name thread timer workers open)]
+     (let [{:keys [accept-alive? timer-terminated? workers-terminated? completions-terminated?] :as state}
+           (drain-state name thread timer workers completions open)]
        (when-not accept-alive?
          (Files/deleteIfExists path))
-       (when-not (and (not accept-alive?) timer-terminated? workers-terminated?)
+       (when-not (and (not accept-alive?) timer-terminated? workers-terminated? completions-terminated?)
          (throw (ex-info (str name ": stop timed out with active work remaining") state)))
        nil))))
