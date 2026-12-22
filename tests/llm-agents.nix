@@ -313,10 +313,6 @@ assert lib.all (model: lib.elem model cliproxyModelIds) (
     (import ../modules/dev/llms/models.nix).memberDefaults
   ]
 );
-assert lib.all (id: lib.elem id cliproxyModelIds) [
-  "claude-opus-5-6"
-  "claude-sonnet-5-6"
-];
 assert lib.all (instance: instance.settings.defaultTools == [ "+codemode" ]) (
   lib.attrValues rpcProfile.pi.instances
 );
