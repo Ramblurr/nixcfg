@@ -19,6 +19,11 @@
       separateMinorPatch: true,
     },
     {
+      groupName: "Subwave",
+      matchDatasources: ["docker"],
+      matchPackageNames: ["ghcr.io/perminder-klair/subwave-*"],
+    },
+    {
       description: "Immich Group",
       groupName: "Immich",
       matchPackagePatterns: ["immich"],
