@@ -317,8 +317,6 @@ let
       oifname "lo" accept
       meta skuid ${unit} ip daddr . tcp dport @server accept
       meta skuid ${syncUnit} ip daddr . tcp dport @sync accept
-      meta skuid ${unit} ip daddr ${lan.resolver} meta l4proto { tcp, udp } th dport 53 accept
-      meta skuid ${syncUnit} ip daddr ${lan.resolver} meta l4proto { tcp, udp } th dport 53 accept
       ip daddr . th dport @guarded counter reject comment "household swamp LAN endpoints, other users"
       meta skuid ${syncUnit} counter reject comment "household swamp sync, not its forge"
       meta skuid ${unit} ip daddr { ${lib.concatStringsSep ", " private4} } counter reject comment "household swamp server, other private"
@@ -411,10 +409,6 @@ in
       type = lib.types.nullOr (
         lib.types.submodule {
           options = {
-            resolver = lib.mkOption {
-              type = lib.types.str;
-              description = "IPv4 address of the DNS server the units ask.";
-            };
             server = endpoints "LAN endpoints the server's user reaches: its behaviors, its 1Password lookups and the admin CLI.";
             sync = endpoints "LAN endpoints the sync unit fetches the repositories from.";
           };
@@ -694,10 +688,7 @@ in
             sed -i -e 's/skuid ${unit} /skuid nobody /' -e 's/skuid ${syncUnit} /skuid nobody /' ruleset.conf
           '';
         };
-        systemd.services.${installUnit}.serviceConfig = {
-          IPAddressDeny = private4 ++ private6;
-          IPAddressAllow = [ cfg.lan.resolver ];
-        };
+        systemd.services.${installUnit}.serviceConfig.IPAddressDeny = private4 ++ private6;
       })
     ]
   );

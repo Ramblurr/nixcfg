@@ -22,7 +22,7 @@ let
         {
           repo.secretFiles = {
             global = lib.mkForce ./fixtures/moot-wright/global.nix;
-            site = lib.mkForce ./fixtures/immich/site.nix;
+            site = lib.mkForce ./fixtures/household-swamp/site.nix;
             local = lib.mkForce ./fixtures/immich/local.nix;
           };
         }
@@ -48,6 +48,9 @@ let
         }
       ];
     }).config;
+
+  pairs = map (endpoint: "${endpoint.address}:${toString endpoint.port}");
+  laserPrinter = "10.9.5.1:631";
 
   units = cfg: builtins.filter (unit: cfg.systemd.services ? ${unit}) swampUnits;
   loads =
@@ -217,7 +220,11 @@ let
     ++ lib.optional (!(lanGuard w)) "ward does not guard Swamp's LAN endpoints"
     ++ lib.optional (
       (w.systemd.services.household-swamp-install.serviceConfig.IPAddressDeny or [ ]) == [ ]
-    ) "the installer may reach private addresses";
+    ) "the installer may reach private addresses"
+    ++ lib.optional (
+      !(lib.elem laserPrinter (pairs w.modules.services.household-swamp.lan.server))
+    ) "the server does not reach the laser printer"
+    ++ lib.optional (lib.elem laserPrinter (pairs w.modules.services.household-swamp.lan.sync)) "sync reaches the laser printer";
 in
 if failures == [ ] then
   pkgs.runCommand "household-swamp-placement" { } "touch $out"

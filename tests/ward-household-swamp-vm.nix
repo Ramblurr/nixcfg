@@ -115,6 +115,13 @@ pkgs.testers.runNixOSTest {
         home = "example.test";
         tailnet = "example.ts.net";
       };
+      repo.secrets.site.site.net.prim.dhcp.reservations = [
+        {
+          hostname = "brother-printer";
+          ip-address = "192.0.2.51";
+          hw-address = "02:00:00:00:00:01";
+        }
+      ];
       site.net = {
         mgmt.hosts4 = {
           onepassword-connect = [ "127.0.0.1" ];
@@ -124,13 +131,7 @@ pkgs.testers.runNixOSTest {
           dewey = [ "192.0.2.17" ];
           debord = [ "192.0.2.21" ];
         };
-        svc = {
-          hosts4 = {
-            dewey = [ "192.0.2.3" ];
-            addams = [ "192.0.2.1" ];
-          };
-          dhcp.router = "addams";
-        };
+        svc.hosts4.dewey = [ "192.0.2.3" ];
       };
       environment.systemPackages = [
         pkgs.curl

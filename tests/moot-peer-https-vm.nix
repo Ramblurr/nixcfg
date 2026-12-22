@@ -233,6 +233,13 @@ testPkgs.testers.runNixOSTest {
           home = "example.test";
           inherit tailnet;
         };
+        repo.secrets.site.site.net.prim.dhcp.reservations = [
+          {
+            hostname = "brother-printer";
+            ip-address = "192.0.2.51";
+            hw-address = "02:00:00:00:00:01";
+          }
+        ];
         site.net = {
           mgmt.hosts4 = {
             onepassword-connect = [ "127.0.0.1" ];
@@ -242,13 +249,7 @@ testPkgs.testers.runNixOSTest {
             dewey = [ "192.0.2.17" ];
             debord = [ "192.0.2.21" ];
           };
-          svc = {
-            hosts4 = {
-              dewey = [ "192.0.2.3" ];
-              addams = [ "192.0.2.1" ];
-            };
-            dhcp.router = "addams";
-          };
+          svc.hosts4.dewey = [ "192.0.2.3" ];
         };
         modules.services.onepassword-systemd-credentials = {
           enable = true;

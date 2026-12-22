@@ -13,6 +13,7 @@ let
     deweyPrim = "10.9.4.17";
     deweySvc = "172.20.20.3";
     printer = "10.9.4.21";
+    laserPrinter = "10.9.5.1";
     resolver = "172.20.20.1";
     otherLan = "10.9.8.99";
     registry = "198.51.100.20";
@@ -59,6 +60,7 @@ let
                   cidrs = lanCidrs;
                   ports = [
                     443
+                    631
                     8000
                     9443
                   ];
@@ -72,7 +74,7 @@ let
   );
 
   installProbe = pkgs.writeShellScript "household-swamp-install-probe" ''
-    for target in https://swamp-club.com/ https://${addr.otherLan}/ https://${addr.connect}:9443/ https://${addr.deweySvc}/; do
+    for target in https://swamp-club.com/ https://${addr.otherLan}/ https://${addr.connect}:9443/ https://${addr.deweySvc}/ https://${addr.resolver}/; do
       if ${lib.getExe pkgs.curl} -sk --max-time 5 -o /dev/null "$target"; then
         echo "$target reached"
       else
@@ -149,6 +151,7 @@ pkgs.testers.runNixOSTest {
           listen 443 ssl;
           listen 9443 ssl;
           listen 8000;
+          listen 631;
           ssl_certificate ${certs}/lan.pem;
           ssl_certificate_key ${certs}/lan.key;
           location = / { return 200 "$server_addr:$server_port\n"; }
@@ -192,6 +195,13 @@ pkgs.testers.runNixOSTest {
           home = "example.test";
           tailnet = "tailnet.test";
         };
+        repo.secrets.site.site.net.prim.dhcp.reservations = [
+          {
+            hostname = "brother-printer";
+            ip-address = addr.laserPrinter;
+            hw-address = "02:00:00:00:00:01";
+          }
+        ];
         site.net = {
           mgmt.hosts4 = {
             onepassword-connect = [ addr.connect ];
@@ -201,14 +211,9 @@ pkgs.testers.runNixOSTest {
             dewey = [ addr.deweyPrim ];
             debord = [ addr.printer ];
           };
-          svc = {
-            hosts4 = {
-              dewey = [ addr.deweySvc ];
-              addams = [ addr.resolver ];
-            };
-            dhcp.router = "addams";
-          };
+          svc.hosts4.dewey = [ addr.deweySvc ];
         };
+        services.resolved.enable = true;
         networking.nameservers = [ addr.resolver ];
         networking.defaultGateway = {
           address = nodes.lan.networking.primaryIPAddress;
@@ -271,8 +276,10 @@ pkgs.testers.runNixOSTest {
         "dewey prim": "https://${addr.deweyPrim}/",
         "dewey svc": "https://${addr.deweySvc}/",
         "label printer": "http://${addr.printer}:8000/",
+        "laser printer": "http://${addr.laserPrinter}:631/",
     }
     other_lan = "https://${addr.otherLan}/"
+    resolver_https = "https://${addr.resolver}/"
     registry = "https://swamp-club.com/"
 
     def reach(node, prefix, url):
@@ -330,12 +337,12 @@ pkgs.testers.runNixOSTest {
         for repo in ["household", "swamp-extensions"]:
             subject = ward.succeed(f"{sync} git -C /var/lib/household-swamp-sync/clones/{repo}.git log -1 --format=%s main")
             assert subject.strip() == repo, subject
-        for name in ["connect", "label printer"]:
+        for name in ["connect", "label printer", "laser printer"]:
             assert not reach(ward, sync, guarded[name]), f"sync reached {name}"
         assert not reach(ward, sync, registry)
         assert not reach(ward, sync, other_lan)
 
-    with subtest("the dynamic installer reaches the registry and no private address"):
+    with subtest("the dynamic installer resolves and reaches the registry, and reaches no private address, the resolver included"):
         ward.succeed("systemctl start household-swamp-install.service")
         probe = ward.succeed("cat /var/lib/private/household-swamp-install/probe")
         assert probe.splitlines() == [
@@ -343,12 +350,14 @@ pkgs.testers.runNixOSTest {
             "${"https://${addr.otherLan}/"} refused",
             "${"https://${addr.connect}:9443/"} refused",
             "${"https://${addr.deweySvc}/"} refused",
+            "${"https://${addr.resolver}/"} refused",
         ], probe
 
     with subtest("other users on ward keep the rest of the LAN and are refused Swamp's endpoints"):
         dynamic = "systemd-run --wait --pipe --quiet -p DynamicUser=yes --"
         for who in ["", as_user("moot-swamp"), dynamic]:
             assert reach(ward, who, other_lan), f"{who or 'root'} lost the LAN"
+            assert reach(ward, who, resolver_https), f"{who or 'root'} lost the resolver address"
             for name, url in guarded.items():
                 assert not reach(ward, who, url), f"{who or 'root'} reached {name}"
 
@@ -377,7 +386,7 @@ pkgs.testers.runNixOSTest {
             "journalctl -u ts-egress -o cat | grep '\"msg\":\"flow\"' || true").splitlines()]
         relayed = {f["dst"] for f in flows if f["verdict"] == "relay"}
         assert "${addr.registry}:443" in relayed, flows
-        assert not relayed & {"${addr.connect}:9443", "${addr.deweyMgmt}:443", "${addr.deweyPrim}:443", "${addr.deweySvc}:443", "${addr.printer}:8000"}, flows
+        assert not relayed & {"${addr.connect}:9443", "${addr.deweyMgmt}:443", "${addr.deweyPrim}:443", "${addr.deweySvc}:443", "${addr.printer}:8000", "${addr.laserPrinter}:631"}, flows
 
         # The same dynamic user name shares ts-egress's UID while it runs.
         egress_uid = ward.succeed("stat -c %u /proc/$(systemctl show -P MainPID ts-egress)").strip()

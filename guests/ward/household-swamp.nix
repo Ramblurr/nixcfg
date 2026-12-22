@@ -24,6 +24,14 @@ let
     address = lib.head net.prim.hosts4.debord;
     port = 8000;
   };
+  laserPrinter = {
+    address =
+      (lib.findFirst (reservation: reservation.hostname == "brother-printer")
+        (throw "no DHCP reservation for brother-printer")
+        config.repo.secrets.site.site.net.prim.dhcp.reservations
+      ).ip-address;
+    port = 631;
+  };
 in
 {
   imports = [
@@ -43,10 +51,10 @@ in
       CPUQuota = "150%";
     };
     lan = {
-      resolver = lib.head net.svc.hosts4.${net.svc.dhcp.router};
       server = [
         connect
         labelPrinter
+        laserPrinter
       ]
       ++ ingress;
       sync = ingress;
