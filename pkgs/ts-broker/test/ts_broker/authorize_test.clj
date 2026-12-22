@@ -968,3 +968,316 @@
                                     :when (fs/exists? f)]
                                 (String. ^bytes (fs/read-all-bytes f) "ISO-8859-1")))]
         (assert-no-leaks! "database file and WAL" db-text access-tokens)))))
+
+(defn- with-trigger [sql drop-sql f]
+  (let [db (sq/open (:path *store*))]
+    (sq/execute! db sql)
+    (try
+      (f)
+      (finally
+        (sq/execute! db drop-sql)
+        (sq/close! db)))))
+
+(defn- run-on-thread [f]
+  (let [res (promise)
+        t (Thread.
+           ^Runnable
+           (bound-fn []
+             (deliver res
+                      (try
+                        {:value (f) :interrupted? (.isInterrupted (Thread/currentThread))}
+                        (catch Throwable e
+                          {:thrown (.getName (class e))
+                           :interrupted? (.isInterrupted (Thread/currentThread))})))))]
+    {:thread t :result res}))
+
+(deftest durable-audit-required-before-issuing-bearer
+  (testing "warm cache fails closed when SQLite rejects audit inserts"
+    (is (= "allow" (get (call! (auth-line)) "decision")))
+    (let [before (count (auth-audits))]
+      (with-trigger
+        "create trigger reject_audit_ins before insert on audit begin select raise(abort, 'audit-secret-trigger'); end"
+        "drop trigger if exists reject_audit_ins"
+        #(is (= {"decision" "deny" "reason" "unavailable"} (call! (auth-line)))))
+      (is (= before (count (auth-audits))) "no audit row written when insert rejected")
+      (is (= 1 (count (re-seq #"authorize: store failed: ExceptionInfo" (str *log*)))))
+      (assert-no-leaks! "insert failure log" (str *log*) (concat world-sentinels ["audit-secret-trigger"]))))
+
+  (testing "warm cache fails closed when SQLite rejects audit updates and leaves only safe non-allow"
+    (let [before (count (auth-audits))]
+      (with-trigger
+        "create trigger reject_audit_upd before update on audit begin select raise(abort, 'update-secret-trigger'); end"
+        "drop trigger if exists reject_audit_upd"
+        (fn []
+          (is (= {"decision" "deny" "reason" "unavailable"} (call! (auth-line))))
+          (let [added (subvec (auth-audits) before)]
+            (is (= [{:decision "deny" :reason "timeout"}]
+                   (mapv #(select-keys % [:decision :reason]) added))))))
+      (assert-no-leaks! "update failure log" (str *log*) (concat world-sentinels ["update-secret-trigger"]))))
+
+  (testing "grant change between phase-1 reservation and phase-2 allow answers stale and never audits allow"
+    (let [before (count (auth-audits))
+          real-submit store/submit!
+          deselected? (atom false)]
+      (with-redefs [store/submit!
+                    (fn [st cmd]
+                      (when (and (= :authorization/finalize-allow (:command cmd))
+                                 (compare-and-set! deselected? false true))
+                        (apply-change! {:op         "deselect"
+                                        :accountId  "acct_caseypersonalaaaaaaaaaaaaa"
+                                        :calendarId "cal_familyaaaaaaaaaaaaaaaaaaaa"}))
+                      (real-submit st cmd))]
+        (is (= {"decision" "deny" "reason" "stale"} (call! (auth-line)))))
+      (let [added (subvec (auth-audits) before)]
+        (is (= [{:decision "deny" :reason "stale"}]
+               (mapv #(select-keys % [:decision :reason]) added))))
+      (apply-change! {:op "select" :calendarId "cal_familyaaaaaaaaaaaaaaaaaaaa"
+                      :name "Family" :accessRole "owner" :access "edit"})))
+
+  (testing "recovery succeeds once audit writes work again"
+    (is (= "allow" (get (call! (auth-line)) "decision")))
+    (is (= {:decision "allow" :reason nil} (select-keys (latest-auth-audit) [:decision :reason]))))
+
+  (testing "delayed phase-2 allow commit past deadline returns timeout and reverts same row to timeout"
+    (let [before (count (auth-audits))
+          phase2-submitted (latch)
+          hold-1-entered (latch)
+          hold-1-release (latch)
+          hold-2-entered (latch)
+          hold-2-release (latch)
+          real-submit store/submit!
+          hold-1 (atom nil)
+          hold-2 (atom nil)]
+      (with-redefs [store/submit!
+                    (fn [st cmd]
+                      (if (= :authorization/finalize-allow (:command cmd))
+                        (let [h1 (real-submit st {:command ::hold :entered hold-1-entered :release hold-1-release})]
+                          (reset! hold-1 h1)
+                          (await! hold-1-entered)
+                          (let [p (real-submit st cmd)
+                                h2 (real-submit st {:command ::hold :entered hold-2-entered :release hold-2-release})]
+                            (reset! hold-2 h2)
+                            (.countDown phase2-submitted)
+                            (.countDown hold-1-release)
+                            p))
+                        (real-submit st cmd)))]
+        (let [caller (future (call! (auth-line) (Duration/ofMillis 200)))]
+          (is (await! phase2-submitted))
+          (is (await! hold-2-entered) "phase-2 transaction held open before commit")
+          (is (= {"decision" "deny" "reason" "timeout"} (deref caller 2000 ::hung)))
+          (.countDown hold-2-release)
+          (deref @hold-1 5000 nil)
+          (deref @hold-2 5000 nil)))
+      (let [added (subvec (auth-audits) before)]
+        (is (= [{:decision "deny" :reason "timeout"}]
+               (mapv #(select-keys % [:decision :reason]) added)))))))
+
+(deftest interrupted-caller-returns-timeout-audits-once-and-restores-interrupt
+  (testing "pre-interrupted caller returns timeout, audits once, and restores interrupt"
+    (let [before (count (auth-audits))
+          {:keys [^Thread thread result]}
+          (run-on-thread (fn []
+                           (.interrupt (Thread/currentThread))
+                           (call! (auth-line))))]
+      (.start thread)
+      (let [out (deref result 5000 ::hung)]
+        (.join thread 5000)
+        (is (= {:value {"decision" "deny" "reason" "timeout"} :interrupted? true} out)))
+      (is (= [{:decision "deny" :reason "timeout"}]
+             (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before))))
+      (is (= [] (fake-google/calls *google* :refresh)))))
+
+  (testing "interrupted caller during await-check returns timeout, audits once, and restores interrupt"
+    (let [before (count (auth-audits))
+          entered (latch)
+          release (latch)
+          real-auth connections/authorization
+          {:keys [^Thread thread result]} (run-on-thread #(call! (auth-line)))]
+      (with-redefs [connections/authorization
+                    (fn [& args]
+                      (.countDown entered)
+                      (await-uninterruptibly! release)
+                      (apply real-auth args))]
+        (.start thread)
+        (is (await! entered))
+        (.interrupt thread)
+        (let [out (deref result 5000 ::hung)]
+          (.countDown release)
+          (.join thread 5000)
+          (is (= {:value {"decision" "deny" "reason" "timeout"} :interrupted? true} out))))
+      (is (eventually #(= (:limit (check-pool-stats)) (:available (check-pool-stats)))))
+      (is (= [{:decision "deny" :reason "timeout"}]
+             (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before))))))
+
+  (testing "interrupted caller waiting in acquire-slot returns timeout, audits once, and restores interrupt"
+    (let [{:keys [limit]} (check-pool-stats)
+          before (count (auth-audits))
+          entered (CountDownLatch. limit)
+          release (latch)
+          real-auth connections/authorization]
+      (with-redefs [connections/authorization
+                    (fn [& args]
+                      (.countDown entered)
+                      (await-uninterruptibly! release)
+                      (apply real-auth args))]
+        (let [holders (doall (repeatedly limit #(future (call! (auth-line) (Duration/ofMillis 120)))))]
+          (is (await! entered))
+          (let [{:keys [^Thread thread result]} (run-on-thread #(call! (auth-line) (Duration/ofSeconds 2)))]
+            (.start thread)
+            (Thread/sleep 40)
+            (.interrupt thread)
+            (let [out (deref result 5000 ::hung)]
+              (.join thread 5000)
+              (is (= {:value {"decision" "deny" "reason" "timeout"} :interrupted? true} out))))
+          (is (every? #(= {"decision" "deny" "reason" "timeout"} (deref % 2000 ::hung)) holders))
+          (.countDown release)))
+      (is (eventually #(= (:limit (check-pool-stats)) (:available (check-pool-stats)))))
+      (let [added (subvec (auth-audits) before)]
+        (is (= (inc limit) (count added)))
+        (is (every? #(= {:decision "deny" :reason "timeout"} (select-keys % [:decision :reason])) added)))))
+
+  (testing "interrupted caller during access-token returns timeout, audits once, and restores interrupt"
+    (let [before (count (auth-audits))
+          entered (latch)
+          release (latch)
+          {:keys [^Thread thread result]} (run-on-thread #(call! (auth-line)))]
+      (fake-google/script! *google* :refresh
+                           (fn [_]
+                             (.countDown entered)
+                             (await! release)
+                             :ok))
+      (.start thread)
+      (is (await! entered))
+      (.interrupt thread)
+      (let [out (deref result 5000 ::hung)]
+        (.countDown release)
+        (.join thread 5000)
+        (is (= {:value {"decision" "deny" "reason" "timeout"} :interrupted? true} out)))
+      (is (= [{:decision "deny" :reason "timeout"}]
+             (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before))))))
+
+  (testing "interrupted caller during recheck phase 1 and phase 2 returns timeout, audits once, and restores interrupt"
+    (is (= "allow" (get (call! (auth-line)) "decision")))
+    (let [before (count (auth-audits))
+          release (hold-writer!)
+          {:keys [^Thread thread result]} (run-on-thread #(call! (auth-line)))]
+      (.start thread)
+      (is (eventually #(pos? (.size ^LinkedBlockingQueue (:queue *store*)))))
+      (.interrupt thread)
+      (let [out (deref result 5000 ::hung)]
+        (release)
+        (.join thread 5000)
+        (is (= {:value {"decision" "deny" "reason" "timeout"} :interrupted? true} out)))
+      (is (= [{:decision "deny" :reason "timeout"}]
+             (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before)))))
+
+    (let [before (count (auth-audits))
+          phase2-entered (latch)
+          phase2-release (latch)
+          real-submit store/submit!
+          hold-p (atom nil)
+          {:keys [^Thread thread result]} (run-on-thread #(call! (auth-line)))]
+      (with-redefs [store/submit!
+                    (fn [st cmd]
+                      (if (= :authorization/finalize-allow (:command cmd))
+                        (let [h (real-submit st {:command ::hold :entered phase2-entered :release phase2-release})]
+                          (reset! hold-p h)
+                          (await! phase2-entered)
+                          (real-submit st cmd))
+                        (real-submit st cmd)))]
+        (.start thread)
+        (is (await! phase2-entered))
+        (Thread/sleep 40)
+        (.interrupt thread)
+        (let [out (deref result 5000 ::hung)]
+          (.countDown phase2-release)
+          (deref @hold-p 5000 nil)
+          (.join thread 5000)
+          (is (= {:value {"decision" "deny" "reason" "timeout"} :interrupted? true} out))))
+      (is (= [{:decision "deny" :reason "timeout"}]
+             (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before))))))
+
+  (testing "refuse! on an interrupted thread queues audit and preserves interrupt"
+    (let [before (count (auth-audits))
+          {:keys [^Thread thread result]}
+          (run-on-thread (fn []
+                           (.interrupt (Thread/currentThread))
+                           (authorize/refuse! (env) "peer")))]
+      (.start thread)
+      (let [out (deref result 5000 ::hung)]
+        (.join thread 5000)
+        (is (= {:value {"decision" "deny" "reason" "peer"} :interrupted? true} out)))
+      (is (= [{:decision "deny" :reason "peer"}]
+             (subvec (auth-audits) before))))))
+
+(deftest authorize-handoff-shares-final-decision-owner-and-monotonic-budget
+  (testing "handoff commits durable allow before invoking commit-allow? and claims allow once"
+    (let [before (count (auth-audits))
+          db-during-handoff (atom nil)
+          ans (authorize/authorize-handoff!
+               (env) (auth-line) (.plus ^Instant (now) (Duration/ofSeconds 2))
+               {:remaining-ns (constantly (.toNanos (Duration/ofSeconds 2)))
+                :commit-allow? (fn [allow-map]
+                                 (reset! db-during-handoff
+                                         (select-keys (:detail (first (read store/audit {:kind "authorization"} 1)))
+                                                      [:decision :reason]))
+                                 (= "allow" (get allow-map "decision")))})]
+      (is (= "allow" (get ans "decision")))
+      (is (string? (get ans "bearer")))
+      (is (= {:decision "allow" :reason nil} @db-during-handoff)
+          "allow audit row is already durably committed in SQLite before handoff accepts bearer")
+      (is (= [{:decision "allow" :reason nil}]
+             (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before))))))
+
+  (testing "handoff declining allow on late monotonic budget returns timeout and reverts same audit row"
+    (let [before (count (auth-audits))
+          row-id-during-handoff (atom nil)
+          left (atom (.toNanos (Duration/ofSeconds 2)))
+          ans (authorize/authorize-handoff!
+               (env) (auth-line) (.plus ^Instant (now) (Duration/ofSeconds 2))
+               {:remaining-ns #(deref left)
+                :commit-allow? (fn [_]
+                                 (reset! row-id-during-handoff (:id (first (read store/audit {:kind "authorization"} 1))))
+                                 (reset! left 0)
+                                 (pos? @left))})]
+      (is (= {"decision" "deny" "reason" "timeout"} ans))
+      (let [added (subvec (auth-audits) before)
+            latest-row (first (read store/audit {:kind "authorization"} 1))]
+        (is (= @row-id-during-handoff (:id latest-row)) "reverted the exact same audit row by identity")
+        (is (= [{:decision "deny" :reason "timeout"}]
+               (mapv #(select-keys % [:decision :reason]) added))))))
+
+  (testing "expired monotonic remaining-ns denies timeout even while wall clock has time left"
+    (let [before (count (auth-audits))
+          ans (authorize/authorize-handoff!
+               (env) (auth-line) (.plus ^Instant (now) (Duration/ofSeconds 10))
+               {:remaining-ns (constantly 0)
+                :commit-allow? (fn [_] (throw (ex-info "must not run" {})))})]
+      (is (= {"decision" "deny" "reason" "timeout"} ans))
+      (is (= [{:decision "deny" :reason "timeout"}]
+             (subvec (auth-audits) before)))))
+
+  (testing "commit-allow? exception fails closed with unavailable and reverts same row"
+    (let [before (count (auth-audits))
+          ans (authorize/authorize-handoff!
+               (env) (auth-line) (.plus ^Instant (now) (Duration/ofSeconds 2))
+               {:remaining-ns (constantly (.toNanos (Duration/ofSeconds 2)))
+                :commit-allow? (fn [_] (throw (ex-info "serialize-secret-boom" {})))})]
+      (is (= {"decision" "deny" "reason" "unavailable"} ans))
+      (is (= [{:decision "deny" :reason "unavailable"}]
+             (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before))))
+      (assert-no-leaks! "handoff error log" (str *log*) ["serialize-secret-boom"])))
+
+  (testing "commit-allow? InterruptedException returns timeout, reverts same row, and restores interrupt"
+    (let [before (count (auth-audits))
+          {:keys [^Thread thread result]}
+          (run-on-thread #(authorize/authorize-handoff!
+                           (env) (auth-line) (.plus ^Instant (now) (Duration/ofSeconds 2))
+                           {:remaining-ns (constantly (.toNanos (Duration/ofSeconds 2)))
+                            :commit-allow? (fn [_] (throw (InterruptedException. "stopped")))}))]
+      (.start thread)
+      (let [out (deref result 5000 ::hung)]
+        (.join thread 5000)
+        (is (= {:value {"decision" "deny" "reason" "timeout"} :interrupted? true} out)))
+      (is (= [{:decision "deny" :reason "timeout"}]
+             (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before)))))))
