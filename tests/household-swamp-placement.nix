@@ -10,6 +10,8 @@ let
     "moot-swamp-proxy"
   ];
   connectToken = "/persist/etc/op-connect-token-household-swamp";
+  optional = "/run/optional-host-secrets";
+  swampFile = name: lib.hasPrefix "household-swamp" name || lib.hasPrefix "moot-lan-swamp" name;
 
   place = host: { modules.services.household-swamp.host = lib.mkForce host; };
 
@@ -56,12 +58,13 @@ let
   shareFiles =
     cfg:
     map (entry: lib.last (lib.splitString "/" entry)) (
-      lib.filter (lib.hasInfix "/run/host-secrets/") (lib.concatMap (loads cfg) swampUnits)
+      lib.filter (lib.hasInfix "${optional}/") (lib.concatMap (loads cfg) swampUnits)
     );
-  wardShare = cfg: cfg.modules.services.onepassword-systemd-credentials.microvmSecrets.ward;
-  connectTokenLoads =
-    cfg:
-    lib.filter (lib.hasPrefix "household-swamp-op-connect-token:") (loads cfg "microvm-secrets-ward");
+  credentials = cfg: cfg.modules.services.onepassword-systemd-credentials;
+  wardShare = cfg: (credentials cfg).microvmOptionalSecrets.ward or { };
+  wardRequired = cfg: (credentials cfg).microvmSecrets.ward;
+  connectTokenLoads = cfg: loads cfg "microvm-secret-ward-household-swamp-op-connect-token";
+  optionalShare = cfg: cfg.modules.microvm-guest.optionalHostSecrets.enable;
   persisted = cfg: lib.concatMap (p: p.directories) (builtins.attrValues cfg.environment.persistence);
 
   atDebord = {
@@ -98,7 +101,13 @@ let
         }
       ]
     ++ lib.optional (units atDebord.ward != [ ]) "ward runs Swamp units while debord holds them"
-    ++ lib.optional (lib.any (lib.hasPrefix "household-swamp") (builtins.attrNames (wardShare atDebord.debord))) "debord fills Swamp files into ward's share before the move"
+    ++ lib.optional (
+      (credentials atDebord.debord).microvmOptionalSecrets != { }
+      || lib.any swampFile (builtins.attrNames (wardRequired atDebord.debord))
+    ) "debord fills Swamp files into a ward share before the move"
+    ++ lib.optional (optionalShare atDebord.ward) "ward mounts the optional share before the move"
+    ++ lib.optional (!optionalShare atWard.ward) "ward does not mount the optional share after the move"
+    ++ lib.optional (lib.any swampFile (builtins.attrNames (wardRequired atWard.debord))) "a Swamp file rides ward's required share, so its failure would stop ward"
     ++ lib.optional (
       !(atDebord.debord.users.users ? household-swamp)
     ) "debord lost the household-swamp user"
@@ -112,22 +121,20 @@ let
       lib.subtractLists (builtins.attrNames (wardShare atWard.debord)) (shareFiles w) != [ ]
     ) "ward loads share files debord does not fill: ${toString (shareFiles w)}"
     ++ lib.optional (
-      lib.filterAttrs (
-        name: _: lib.hasPrefix "household-swamp" name || lib.hasPrefix "moot-lan-swamp" name
-      ) (wardShare atWard.debord) != {
+      wardShare atWard.debord != {
         household-swamp-swamp-api-key = "op://home-ops-prod/household-swamp/swamp-api-key";
         household-swamp-install-swamp-api-key = "op://home-ops-prod/household-swamp/swamp-api-key";
         household-swamp-sync-forgejo-token = "op://home-ops-prod/household-swamp/forgejo-token";
         household-swamp-op-connect-token = connectToken;
         moot-lan-swamp-ts-authkey = "op://home-ops-prod/moot-swamp/auth-key";
       }
-    ) "debord fills ward's share with other sources than the units use on debord"
+    ) "debord fills ward's optional share with other sources than the units use on debord"
     ++ lib.optional (
       !(lib.elem "op-connect-token:${connectToken}" (loads atDebord.debord "household-swamp"))
     ) "the server on debord does not load its Connect token file as before"
     ++ lib.optional (
       connectTokenLoads atWard.debord != [ "household-swamp-op-connect-token:${connectToken}" ]
-    ) "debord does not copy the server's Connect token file, and only that, into ward's share"
+    ) "debord does not copy the server's Connect token file, and only that, into ward's optional share"
     ++
       lib.optional
         (
@@ -139,14 +146,14 @@ let
             "moot-swamp-proxy"
           ] (loads w) != {
             household-swamp = [
-              "op-connect-token:/run/host-secrets/household-swamp-op-connect-token"
-              "swamp-api-key:/run/host-secrets/household-swamp-swamp-api-key"
+              "op-connect-token:${optional}/household-swamp-op-connect-token"
+              "swamp-api-key:${optional}/household-swamp-swamp-api-key"
             ];
-            household-swamp-sync = [ "forgejo-token:/run/host-secrets/household-swamp-sync-forgejo-token" ];
+            household-swamp-sync = [ "forgejo-token:${optional}/household-swamp-sync-forgejo-token" ];
             household-swamp-install = [
-              "swamp-api-key:/run/host-secrets/household-swamp-install-swamp-api-key"
+              "swamp-api-key:${optional}/household-swamp-install-swamp-api-key"
             ];
-            moot-lan-swamp = [ "ts-authkey:/run/host-secrets/moot-lan-swamp-ts-authkey" ];
+            moot-lan-swamp = [ "ts-authkey:${optional}/moot-lan-swamp-ts-authkey" ];
             moot-swamp-proxy = [
               "token-casey:/var/lib/household-swamp-secrets/token-casey"
               "token-viki:/var/lib/household-swamp-secrets/token-viki"

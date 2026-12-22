@@ -79,7 +79,10 @@ pkgs.testers.runNixOSTest {
         default = { };
       };
       modules.impermanence.enable = lib.mkEnableOption "";
-      modules.microvm-guest.hostSecrets.mountPoint = lib.mkOption { default = share; };
+      modules.microvm-guest.optionalHostSecrets = {
+        enable = lib.mkEnableOption "";
+        mountPoint = lib.mkOption { default = share; };
+      };
       environment.persistence = lib.mkOption {
         type = lib.types.attrsOf (lib.types.attrsOf (lib.types.listOf lib.types.anything));
         default = { };
@@ -370,6 +373,18 @@ pkgs.testers.runNixOSTest {
         ward.succeed("systemctl restart household-swamp")
         ward.wait_for_unit("household-swamp.service")
         assert current() == first_release
+
+    with subtest("ward: without its Connect token only the server fails, and it starts on its own once the file is back"):
+        ward.succeed("rm /tmp/xchg/household-swamp-op-connect-token")
+        ward.fail("systemctl restart household-swamp")
+        ward.succeed("systemctl start household-swamp-sync")
+        ward.succeed("systemctl is-active egress-standin")
+        ward.succeed("printf connect-token-v2 > /tmp/xchg/household-swamp-op-connect-token")
+        ward.wait_until_succeeds("systemctl is-active household-swamp", timeout=60)
+        assert credentials("/var/lib/household-swamp") == {
+            "op-connect-token": "connect-token-v2",
+            "swamp-api-key": "server-key",
+        }
 
     with subtest("ward: a memory hog in Swamp's slice is killed there while the rest of ward keeps serving"):
         ward.execute("timeout 120 systemd-run --slice=household-swamp.slice --unit=swamp-hog --wait python3 -c 'b = bytearray(1700 * 1024 * 1024)'")

@@ -2,7 +2,8 @@
 let
   inherit (import ../../config/moot-lan.nix) nodes;
   inherit (config.repo.secrets.global.domain) tailnet;
-  share = config.modules.microvm-guest.hostSecrets.mountPoint;
+  swamp = config.modules.services.household-swamp;
+  share = config.modules.microvm-guest.optionalHostSecrets.mountPoint;
 in
 {
   imports = [
@@ -10,6 +11,8 @@ in
     ../../modules/services/moot-lan-fronts.nix
     ../../modules/services/household-swamp.nix
   ];
+
+  modules.microvm-guest.optionalHostSecrets.enable = swamp.host == config.networking.hostName;
 
   modules.services.household-swamp = {
     secretsDir = "/var/lib/household-swamp-secrets";

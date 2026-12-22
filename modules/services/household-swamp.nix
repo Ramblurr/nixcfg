@@ -322,16 +322,16 @@ in
       description = ''
         The server's own 1Password Connect token, a root-owned file on
         debord, placed outside Nix. The server unit loads it on debord; on a
-        guest debord copies it into hostSecrets.
+        guest debord copies it into the share at hostSecrets.
       '';
     };
     hostSecrets = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = ''
-        A MicroVM guest's read-only secrets share. When set, each unit loads
-        only its own files from it, named <unit>-<credential ID>, in place
-        of 1Password lookups on the host.
+        Where a MicroVM guest mounts the share debord fills from shareFiles.
+        When set, each unit loads only its own files from it, named
+        <unit>-<credential ID>, in place of 1Password lookups on the host.
       '';
     };
     memoryPeer = lib.mkOption {

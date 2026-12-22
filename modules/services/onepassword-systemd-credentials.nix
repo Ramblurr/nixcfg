@@ -27,18 +27,74 @@ let
     "systemd-networkd-wait-online"
   ];
   tokenFile = cfg.bootstrapTokenFile;
-  isReference = lib.hasPrefix "op://";
   microvmConsumers = lib.mapAttrs' (
-    guest: sources:
-    lib.nameValuePair "microvm-secrets-${guest}" (lib.filterAttrs (_: isReference) sources)
+    guest: credentials: lib.nameValuePair "microvm-secrets-${guest}" credentials
   ) cfg.microvmSecrets;
-  consumers = cfg.consumers // microvmConsumers;
+  isReference = lib.hasPrefix "op://";
+  optionalDirectory = guest: "/run/microvms/optional-secrets/${guest}";
+  optionalFiles = lib.concatLists (
+    lib.mapAttrsToList (
+      guest:
+      lib.mapAttrsToList (
+        file: source: {
+          inherit guest file source;
+          unit = "microvm-secret-${guest}-${file}";
+        }
+      )
+    ) cfg.microvmOptionalSecrets
+  );
+  optionalConsumers = lib.listToAttrs (
+    map (f: lib.nameValuePair f.unit { ${f.file} = f.source; }) (
+      lib.filter (f: isReference f.source) optionalFiles
+    )
+  );
+  consumers = cfg.consumers // microvmConsumers // optionalConsumers;
+  optionalSecretServices = lib.listToAttrs (
+    map (
+      {
+        guest,
+        file,
+        source,
+        unit,
+      }:
+      let
+        target = "${optionalDirectory guest}/${file}";
+      in
+      lib.nameValuePair unit {
+        description = "Materialize ${file} for MicroVM '${guest}'";
+        wantedBy = [ "microvm@${guest}.service" ];
+        before = [ "microvm@${guest}.service" ];
+        partOf = [ "microvm@${guest}.service" ];
+        restartIfChanged = false;
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          User = "root";
+          Group = "root";
+          UMask = "0077";
+          ExecStopPost = "${pkgs.coreutils}/bin/rm -f ${
+            lib.escapeShellArgs [
+              target
+              "${target}.new"
+            ]
+          }";
+        }
+        // lib.optionalAttrs (!isReference source) {
+          LoadCredential = "${file}:${source}";
+          ExecStartPre = "${pkgs.coreutils}/bin/test -s %d/${file}";
+        };
+        script = ''
+          ${pkgs.coreutils}/bin/install -m 0400 "$CREDENTIALS_DIRECTORY/${file}" ${lib.escapeShellArg "${target}.new"}
+          ${pkgs.coreutils}/bin/mv -f ${lib.escapeShellArg "${target}.new"} ${lib.escapeShellArg target}
+        '';
+      }
+    ) optionalFiles
+  );
   microvmSecretServices = lib.mapAttrs' (
     guest: credentials:
     let
       directory = "/run/microvms/secrets/${guest}";
       credentialNames = builtins.attrNames credentials;
-      files = lib.filterAttrs (_: source: !isReference source) credentials;
     in
     lib.nameValuePair "microvm-secrets-${guest}" {
       description = "Materialize 1Password credentials for MicroVM '${guest}'";
@@ -54,8 +110,6 @@ let
         User = "root";
         Group = "root";
         UMask = "0077";
-        LoadCredential = lib.mapAttrsToList (name: path: "${name}:${path}") files;
-        ExecStartPre = lib.mapAttrsToList (name: _: "${pkgs.coreutils}/bin/test -s %d/${name}") files;
         ExecStopPost = "${pkgs.coreutils}/bin/rm -rf ${lib.escapeShellArg directory}";
       };
       script = ''
@@ -301,18 +355,36 @@ in
     };
 
     microvmSecrets = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.attrsOf (lib.types.strMatching "^(op://|/).+"));
+      type = lib.types.attrsOf (lib.types.attrsOf (lib.types.strMatching "^op://.+"));
       default = { };
       example = {
         example-guest.API_TOKEN = "op://home-ops-prod/Example/token";
       };
       description = ''
-        Sources to materialize as volatile files for MicroVM guests: a
+        1Password references to materialize as volatile files for MicroVM guests.
+        Each guest gets a read-only virtiofs source directory at
+        /run/microvms/secrets/<guest>; each attribute name is the filename.
+        The corresponding guest must opt into modules.microvm-guest.hostSecrets.
+      '';
+    };
+
+    microvmOptionalSecrets = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.attrsOf (lib.types.strMatching "^(op://|/).+"));
+      default = { };
+      example = {
+        example-guest.API_TOKEN = "/persist/etc/example-token";
+      };
+      description = ''
+        Files for MicroVM guests that only some guest services need: a
         1Password reference, or the absolute path of a host file that systemd
-        reads at each materialization, never at evaluation. Each guest gets a
-        read-only virtiofs source directory at /run/microvms/secrets/<guest>;
-        each attribute name is the filename. The corresponding guest must opt
-        into modules.microvm-guest.hostSecrets.
+        reads at each start, never at evaluation. Each file has its own unit,
+        microvm-secret-<guest>-<file>, which the guest wants but does not
+        require. A failed lookup or a missing or empty host file removes that
+        file and fails that unit alone; the guest still starts. The files land
+        in /run/microvms/optional-secrets/<guest>, a directory that is never
+        replaced, so restarting a file's unit updates what a running guest
+        sees. The guest must opt into
+        modules.microvm-guest.optionalHostSecrets.
       '';
     };
 
@@ -355,31 +427,36 @@ in
           lib.all (credentialId: builtins.match "[A-Za-z0-9_.-]+" credentialId != null) (
             builtins.attrNames credentials
           )
-        ) (builtins.attrValues cfg.consumers ++ builtins.attrValues cfg.microvmSecrets);
+        ) (builtins.attrValues consumers ++ builtins.attrValues cfg.microvmOptionalSecrets);
         message = "1Password credential IDs may contain only letters, digits, dot, underscore, and hyphen.";
       }
       {
-        assertion =
-          lib.intersectLists (builtins.attrNames cfg.consumers) (builtins.attrNames microvmConsumers) == [ ];
+        assertion = lib.allUnique (
+          builtins.attrNames cfg.consumers
+          ++ builtins.attrNames microvmConsumers
+          ++ map (f: f.unit) optionalFiles
+        );
         message = "MicroVM 1Password secret service names must not overlap regular consumers.";
       }
       {
         assertion = lib.all (guest: builtins.match "[A-Za-z0-9][A-Za-z0-9_.-]*" guest != null) (
-          builtins.attrNames cfg.microvmSecrets
+          builtins.attrNames cfg.microvmSecrets ++ builtins.attrNames cfg.microvmOptionalSecrets
         );
         message = "MicroVM 1Password secret guest names contain invalid characters.";
-      }
-      {
-        assertion = lib.all (
-          sources: lib.all (source: !lib.hasPrefix builtins.storeDir source) (builtins.attrValues sources)
-        ) (builtins.attrValues cfg.microvmSecrets);
-        message = "A MicroVM secret file must not come from the Nix store.";
       }
       {
         assertion = lib.all (guest: cfg.microvmSecrets.${guest} != { }) (
           builtins.attrNames cfg.microvmSecrets
         );
         message = "Each MicroVM 1Password secret guest must define at least one file.";
+      }
+      {
+        assertion = lib.all (f: !lib.hasPrefix builtins.storeDir f.source) optionalFiles;
+        message = "A MicroVM secret file must not come from the Nix store.";
+      }
+      {
+        assertion = lib.all (f: !((cfg.microvmSecrets.${f.guest} or { }) ? ${f.file})) optionalFiles;
+        message = "A MicroVM's optional secret must not share a name with its required one.";
       }
     ];
 
@@ -395,10 +472,17 @@ in
       };
     };
 
-    systemd.tmpfiles.rules = lib.optionals (cfg.microvmSecrets != { }) [
-      "d /run/microvms 0755 root root -"
-      "d /run/microvms/secrets 0755 root root -"
-    ];
+    systemd.tmpfiles.rules =
+      lib.optionals (cfg.microvmSecrets != { } || cfg.microvmOptionalSecrets != { }) [
+        "d /run/microvms 0755 root root -"
+      ]
+      ++ lib.optional (cfg.microvmSecrets != { }) "d /run/microvms/secrets 0755 root root -"
+      ++ lib.optionals (cfg.microvmOptionalSecrets != { }) (
+        [ "d /run/microvms/optional-secrets 0755 root root -" ]
+        ++ map (guest: "d ${optionalDirectory guest} 0700 root root -") (
+          builtins.attrNames cfg.microvmOptionalSecrets
+        )
+      );
 
     systemd.services = lib.mkMerge [
       {
@@ -445,6 +529,7 @@ in
       consumerServices
       microvmSecretServices
       microvmSecretDependencies
+      optionalSecretServices
     ];
   };
 }

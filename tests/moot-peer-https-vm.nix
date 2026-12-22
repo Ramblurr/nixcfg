@@ -217,7 +217,10 @@ testPkgs.testers.runNixOSTest {
         repo.secrets = stub;
         site.net = stub;
         modules.impermanence.enable = lib.mkEnableOption "";
-        modules.microvm-guest.hostSecrets.mountPoint = lib.mkOption { default = "/run/host-secrets"; };
+        modules.microvm-guest.optionalHostSecrets = {
+          enable = lib.mkEnableOption "";
+          mountPoint = lib.mkOption { default = "/run/host-secrets"; };
+        };
         environment.persistence = lib.mkOption {
           type = lib.types.attrsOf (lib.types.attrsOf (lib.types.listOf lib.types.anything));
           default = { };

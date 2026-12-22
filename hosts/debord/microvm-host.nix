@@ -9,6 +9,9 @@ in
   };
 
   modules.microvm-host.selfDeployedGuests = [ "ward" ];
+  modules.services.onepassword-systemd-credentials.microvmOptionalSecrets = lib.optionalAttrs (
+    swamp.host == "ward"
+  ) { ward = swamp.shareFiles; };
   modules.services.onepassword-systemd-credentials.microvmSecrets.ward = {
     "ca-cert" = "op://mootward/ts-egress-ca/certificate";
     "ca-key" = "op://mootward/ts-egress-ca/private-key";
@@ -21,6 +24,5 @@ in
     "cliproxy-openrouter-key" = "op://mootward/OpenRouter/credential";
     "cliproxy-subq-key" = "op://mootward/Subq/credential";
     "cliproxy-mistral-key" = "op://mootward/Mistral/credential";
-  }
-  // lib.optionalAttrs (swamp.host == "ward") swamp.shareFiles;
+  };
 }

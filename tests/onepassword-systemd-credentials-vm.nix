@@ -5,8 +5,6 @@ let
   virtualAddress = "192.0.2.22";
   port = toString tls.port;
   outageClock = 1577836800;
-  shareToken = "/persist/etc/op-connect-token-household-swamp";
-  shareDir = "/run/microvms/secrets/ward";
   certificates =
     pkgs.runCommand "onepassword-provider-test-certificates"
       {
@@ -213,24 +211,6 @@ pkgs.testers.runNixOSTest {
           credential-oversized.password = "op://test/oversized/password";
           credential-failure.password = "op://test/failure/password";
         };
-        microvmSecrets.ward = {
-          from-file = shareToken;
-          from-op = "op://test/Example/password";
-        };
-      };
-
-      systemd.services = {
-        "microvm@" = {
-          wants = [ "microvm-virtiofsd@%i.service" ];
-          after = [ "microvm-virtiofsd@%i.service" ];
-          serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
-        };
-        "microvm-virtiofsd@" = {
-          partOf = [ "microvm@%i.service" ];
-          serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
-        };
-        "microvm@ward".overrideStrategy = "asDropin";
-        "microvm-virtiofsd@ward".overrideStrategy = "asDropin";
       };
 
       users.groups.listeners = { };
@@ -426,67 +406,10 @@ pkgs.testers.runNixOSTest {
 
     assert squatter_records("squatter-old-port.service") == [], "a client used the old Connect port"
 
-    swap(["squatter-plain.service"], ["connect-local.service"])
-    machine.wait_for_open_port(${port}, "127.0.0.1")
-
-    def share():
-        listing = machine.succeed("find ${shareDir} -mindepth 1 -printf '%f %u:%g %m\\n' | sort").strip()
-        return listing.splitlines(), {
-            name: machine.succeed(f"cat ${shareDir}/{name}")
-            for name in ["from-file", "from-op"]
-            if machine.execute(f"test -e ${shareDir}/{name}")[0] == 0
-        }
-
-    def put_token(value):
-        machine.succeed(f"install -d -m 0700 /persist/etc && printf %s {value} > ${shareToken} && chmod 0600 ${shareToken}")
-
-    with subtest("a host file and a 1Password reference reach the guest's share"):
-        put_token("file-token-v1")
-        machine.succeed("systemctl start microvm@ward.service")
-        machine.succeed("systemctl is-active microvm-secrets-ward.service microvm@ward.service")
-        assert machine.succeed("stat -c '%U:%G %a' ${shareDir}").strip() == "root:root 700"
-        listing, values = share()
-        assert listing == ["from-file root:root 400", "from-op root:root 400"], listing
-        assert values == {"from-file": "file-token-v1", "from-op": "local-credential-value"}, values
-
-    with subtest("the file goes to systemd, never to the 1Password provider"):
-        unit = machine.succeed("systemctl cat microvm-secrets-ward.service")
-        assert "LoadCredential=from-file:${shareToken}" in unit, unit
-        assert "LoadCredential=from-op:/run/onepassword-credential-provider.sock" in unit, unit
-        provider = machine.succeed("systemctl cat onepassword-credential-provider@.service")
-        credential_map = next(line.split(":", 1)[1] for line in provider.splitlines() if line.startswith("LoadCredential=credential-map:"))
-        authorized = json.loads(machine.succeed(f"cat {credential_map}"))["microvm-secrets-ward.service"]
-        assert authorized == {"from-op": "op://test/Example/password"}, authorized
-
-    with subtest("rotation: a guest restart copies the new file"):
-        put_token("file-token-v2")
-        assert share()[1]["from-file"] == "file-token-v1"
-        machine.succeed("systemctl restart microvm@ward.service")
-        machine.succeed("systemctl is-active microvm-secrets-ward.service microvm@ward.service")
-        assert share()[1] == {"from-file": "file-token-v2", "from-op": "local-credential-value"}
-
-    for case, prepare in [("missing", "rm ${shareToken}"), ("empty", ": > ${shareToken}")]:
-        with subtest(f"a {case} file stops the guest and leaves no stale share"):
-            machine.succeed(prepare)
-            machine.fail("systemctl restart microvm@ward.service")
-            machine.fail("systemctl is-active microvm-secrets-ward.service")
-            machine.fail("systemctl is-active microvm@ward.service")
-            machine.fail("test -e ${shareDir}")
-            machine.succeed("systemctl reset-failed microvm-secrets-ward.service microvm@ward.service")
-
-    with subtest("restoring the file starts the guest again"):
-        put_token("file-token-v3")
-        machine.succeed("systemctl start microvm@ward.service")
-        assert share()[1] == {"from-file": "file-token-v3", "from-op": "local-credential-value"}
-        machine.succeed("systemctl stop microvm@ward.service")
-        machine.wait_until_fails("test -e ${shareDir}")
-
     journal = machine.succeed(
         "journalctl --no-pager -u 'onepassword-credential-provider@*.service'"
     )
     assert "${token}" not in journal
-    everything = machine.succeed("journalctl --no-pager -b")
-    assert not any(f"file-token-v{n}" in everything for n in [1, 2, 3])
     assert "local-credential-value" not in journal
     assert "fallback-credential-value" not in journal
     assert "recovered-credential-value" not in journal

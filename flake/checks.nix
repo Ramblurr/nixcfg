@@ -43,6 +43,9 @@ let
     microvm-macvtap-parent-vm = import ../tests/microvm-macvtap-parent-vm.nix { inherit inputs pkgs; };
     microvm-zvol-overlay = import ../tests/microvm-zvol-overlay.nix { inherit inputs pkgs; };
     microvm-self-deployed = import ../tests/microvm-self-deployed.nix { inherit inputs pkgs; };
+    microvm-optional-secrets-vm = import ../tests/microvm-optional-secrets-vm.nix {
+      inherit inputs pkgs;
+    };
     moot-wright = import ../tests/moot-wright.nix { inherit inputs pkgs; };
     moot-builder = import ../tests/moot-builder.nix { inherit inputs pkgs; };
     moot-git-fronts-vm = import ../tests/moot-git-fronts-vm.nix { inherit pkgs; };
