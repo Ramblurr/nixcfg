@@ -988,3 +988,90 @@
             (is (= {:ok "still-live"} (read-answer ch))))
           (finally
             (listener/stop! live-srv)))))))
+
+(deftest reserve-admission-gates-before-accept-and-releases-unconsumed-permits
+  (let [permits (Semaphore. 2)
+        make-res (fn []
+                   (when (.tryAcquire permits)
+                     (let [state (atom :reserved)]
+                       {:state    state
+                        :consume! #(compare-and-set! state :reserved :consumed)
+                        :release! #(when (compare-and-set! state :reserved :released)
+                                     (.release permits)
+                                     true)})))
+        p (str (fs/path *dir* "reserve-adm.sock"))
+        held-consume (atom nil)
+        s (listener/start! p {:name                  "adm"
+                              :reserve-admission     make-res
+                              :busy-answer           {"decision" "deny" "reason" "busy"}
+                              :on-expire             (fn [{:keys [admission-reservation]}]
+                                                       (when (and admission-reservation @held-consume)
+                                                         ((:consume! admission-reservation))
+                                                         (@held-consume)))
+                              :read-timeout-ms       120
+                              :connection-timeout-ms 120
+                              :max-line              4096
+                              :max-connections       2
+                              :max-workers           4
+                              :max-completions       1
+                              :serve                 (fn [conn]
+                                                       (let [frame (listener/next-frame! conn)]
+                                                         (when (bytes? frame)
+                                                           (listener/answer! conn {:ok true}))))})]
+    (try
+      (testing "complete write releases unconsumed admission reservation"
+        (with-open [ch (connect s)]
+          (.write ch (ByteBuffer/wrap (.getBytes "hi\n" "UTF-8")))
+          (is (= {:ok true} (read-answer ch))))
+        (is (= 2 (.availablePermits permits))))
+
+      (testing "expired connection releases unconsumed reservation after on-expire finishes"
+        (with-open [ch (connect s)]
+          (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+          (is (= "" (read-all ch))))
+        (loop [n 100]
+          (when (and (pos? n) (< (.availablePermits permits) 2))
+            (Thread/sleep 10)
+            (recur (dec n))))
+        (is (= 2 (.availablePermits permits))))
+
+      (testing "consumed reservation stays held across on-expire exit and saturates admission before accept"
+        (let [released (atom 0)]
+          (reset! held-consume #(swap! released inc))
+          (dotimes [_ 2]
+            (with-open [ch (connect s)]
+              (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+              (is (= "" (read-all ch)))))
+          (loop [n 100]
+            (when (and (pos? n) (< @released 2))
+              (Thread/sleep 10)
+              (recur (dec n))))
+          (is (= 2 @released))
+          (is (= 0 (.availablePermits permits)))
+          (is (= {:decision "deny" :reason "busy"}
+                 (with-open [ch (connect s)]
+                   (read-answer ch)))
+              "saturated admission reservation fails closed as busy before admission")
+          (is (= 2 (.availablePermits ^Semaphore (:slots s))))
+          (is (= 4 (.availablePermits ^Semaphore (:worker-slots s))))
+          (is (= 3 (.availablePermits ^Semaphore (:completion-slots s))))
+          (.release permits 2)
+          (reset! held-consume nil)))
+
+      (testing "idle open connections closed by stop! release their unused admission reservations"
+        (let [idle-1 (connect s)
+              idle-2 (connect s)]
+          (try
+            (loop [n 100]
+              (when (and (pos? n) (pos? (.availablePermits permits)))
+                (Thread/sleep 10)
+                (recur (dec n))))
+            (is (= 0 (.availablePermits permits)))
+            (listener/stop! s)
+            (is (= 2 (.availablePermits permits))
+                "stop! returns unused admission reservations for closed idle connections")
+            (finally
+              (.close idle-1)
+              (.close idle-2)))))
+      (finally
+        (try (listener/stop! s) (catch Exception _ nil))))))

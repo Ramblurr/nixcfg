@@ -193,10 +193,14 @@
     (catch Exception _
       :unknown)))
 
+(defn- release-admission! [{:keys [admission-reservation]}]
+  (when-let [release! (:release! admission-reservation)]
+    (release!)))
+
 (defn- close-unexpired!
   "Atomically closes an unexpired `conn` to `:closed` and releases any
-  reserved completion permit once."
-  [{:keys [state ^Semaphore completion-slots]}]
+  reserved completion or admission permit once."
+  [{:keys [state ^Semaphore completion-slots] :as conn}]
   (let [[before after]
         (swap-vals! state
                     (fn [{:keys [phase completion] :as s}]
@@ -204,12 +208,15 @@
                         s
                         (cond-> (assoc s :phase :closed)
                           (= :reserved completion) (assoc :completion :released)))))]
-    (when (and completion-slots
-               (= :reserved (:completion before))
-               (= :released (:completion after)))
-      (.release completion-slots))))
+    (when (and (not= :closed (:phase before))
+               (= :closed (:phase after)))
+      (when (and completion-slots
+                 (= :reserved (:completion before))
+                 (= :released (:completion after)))
+        (.release completion-slots))
+      (release-admission! conn))))
 
-(defn- release-dispatched-completion! [{:keys [state ^Semaphore completion-slots]}]
+(defn- release-dispatched-completion! [{:keys [state ^Semaphore completion-slots] :as conn}]
   (when completion-slots
     (let [[before after]
           (swap-vals! state
@@ -219,13 +226,14 @@
                           s)))]
       (when (and (= :dispatched (:completion before))
                  (= :released (:completion after)))
-        (.release completion-slots)))))
+        (.release completion-slots))))
+  (release-admission! conn))
 
 (defn- complete-write!
   "Atomically moves `conn` from `:writing` to `:done` when `allow?`
-  returns truthy, releasing any reserved completion permit once because
-  a `:done` connection can never expire."
-  [{:keys [state ^Semaphore completion-slots]} allow?]
+  returns truthy, releasing any reserved completion or unconsumed
+  admission permit once because a `:done` connection can never expire."
+  [{:keys [state ^Semaphore completion-slots] :as conn} allow?]
   (let [[before after]
         (swap-vals! state
                     (fn [{:keys [phase completion] :as s}]
@@ -239,6 +247,7 @@
                  (= :reserved (:completion before))
                  (= :released (:completion after)))
         (.release completion-slots))
+      (release-admission! conn)
       true)))
 
 (defn- claim-expiry!
@@ -309,6 +318,8 @@
       (release-slot! conn)
       (when (and release-completion? completion-slots)
         (.release completion-slots))
+      (when-not dispatch?
+        (release-admission! conn))
       (if run-timeout?
         (try (.shutdownInput channel) (catch Exception _ nil))
         (do (close-channel! channel)
@@ -599,9 +610,16 @@
   (doto (ScheduledThreadPoolExecutor. 1 (daemon-factory (str name "-timer")))
     (.setRemoveOnCancelPolicy true)))
 
-(defn- send-busy! [listener ^SocketChannel ch]
+(defn- busy-log-message [reason]
+  (case reason
+    :workers     "refused a connection: worker limit reached"
+    :completions "refused a connection: expiry completion limit reached"
+    :admission   "refused a connection: policy submission limit reached"
+    "refused a connection: too many open"))
+
+(defn- send-busy! [listener ^SocketChannel ch reason]
   (try
-    (log! listener "refused a connection: too many open")
+    (log! listener (busy-log-message reason))
     (if-let [on-busy (:on-busy listener)]
       (try (on-busy ch) (catch Exception _ nil))
       (when-let [busy (:busy-answer listener)]
@@ -623,7 +641,8 @@
 (defn- accept-connection!
   [{:keys [open ^ScheduledExecutorService timer ^ThreadPoolExecutor workers completion-slots connection-timeout-ms on-accept]
     :as   listener}
-   ^SocketChannel ch]
+   ^SocketChannel ch
+   admission-reservation]
   (let [accepted-at (System/nanoTime)
         state (atom {:phase           :queued
                      :write-attempted false
@@ -633,12 +652,13 @@
                      :watchdog        nil
                      :completion      (if completion-slots :reserved :none)})
         base-conn (assoc listener
-                         :channel         ch
-                         :accepted-at     accepted-at
-                         :state           state
-                         :timeout-written (promise)
-                         :slot-released   (atom false)
-                         :worker-released (atom false))]
+                         :channel               ch
+                         :accepted-at           accepted-at
+                         :state                 state
+                         :admission-reservation admission-reservation
+                         :timeout-written       (promise)
+                         :slot-released         (atom false)
+                         :worker-released       (atom false))]
     (try
       (let [accepted-instant (when-let [clock (:clock listener)] (clock))
             deadline-ns (when connection-timeout-ms
@@ -683,29 +703,40 @@
         (when-not (stopped? listener)
           (throw t))))))
 
-(defn- try-admit! [{:keys [^Semaphore slots ^Semaphore worker-slots ^Semaphore completion-slots]}]
-  (when (.tryAcquire slots)
-    (if (.tryAcquire worker-slots)
-      (if (or (nil? completion-slots) (.tryAcquire completion-slots))
-        true
-        (do (.release worker-slots)
-            (.release slots)
-            false))
-      (do (.release slots)
-          false))))
+(defn- try-admit! [{:keys [^Semaphore slots ^Semaphore worker-slots ^Semaphore completion-slots reserve-admission]}]
+  (cond
+    (not (.tryAcquire slots))
+    {:admitted? false :reason :slots}
+
+    (not (.tryAcquire worker-slots))
+    (do (.release slots)
+        {:admitted? false :reason :workers})
+
+    (and completion-slots (not (.tryAcquire completion-slots)))
+    (do (.release worker-slots)
+        (.release slots)
+        {:admitted? false :reason :completions})
+
+    (nil? reserve-admission)
+    {:admitted? true :reservation nil}
+
+    :else
+    (if-let [res (try (reserve-admission) (catch Throwable _ nil))]
+      {:admitted? true :reservation res}
+      (do (when completion-slots (.release completion-slots))
+          (.release worker-slots)
+          (.release slots)
+          {:admitted? false :reason :admission}))))
 
 (defn- accept-loop [listener ^ServerSocketChannel channel]
   (loop []
     (when-let [ch (try (.accept channel) (catch Exception _ nil))]
-      (cond
-        (stopped? listener)
+      (if (stopped? listener)
         (close-channel! ch)
-
-        (try-admit! listener)
-        (accept-connection! listener ch)
-
-        :else
-        (send-busy! listener ch))
+        (let [{:keys [admitted? reservation reason]} (try-admit! listener)]
+          (if admitted?
+            (accept-connection! listener ch reservation)
+            (send-busy! listener ch reason))))
       (recur))))
 
 (def ^:private ^"[Ljava.nio.file.LinkOption;" nofollow
@@ -830,6 +861,7 @@
   | `:max-completions`       | Bounded expiry completion pool threads when `:on-expire` or `:on-timeout` is set (default `(max 2 (min 8 max-workers))`) |
   | `:busy-answer`           | Response or 0-arg function returning one written to a connection over the limit before it closes, or nil |
   | `:on-busy`               | Optional 1-arg function of the excess `SocketChannel` called instead of `:busy-answer` before closing |
+  | `:reserve-admission`     | Optional 0-arg nonblocking reservation function returning `{:release! fn}` or nil before admission; attached as `:admission-reservation` and released if unconsumed on terminal exit |
   | `:on-accept`             | Optional 1-arg function of the accepted connection map returning an updated connection map |
   | `:clock`                 | Optional 0-arg function called at accept; its value is passed as `:accepted-instant` |
   | `:connection-timeout-ms` | Optional total monotonic budget from accept through write and close |

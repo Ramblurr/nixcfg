@@ -375,8 +375,73 @@
                            (.put submission-pools k m)
                            m))]
         (or (get @by-limit limit)
-            (get (swap! by-limit #(if (contains? % limit) % (assoc % limit {:limit limit :slots (Semaphore. limit)})))
+            (get (swap! by-limit #(if (contains? % limit)
+                                    %
+                                    (assoc % limit {:limit         limit
+                                                    :slots         (Semaphore. limit)
+                                                    :delivery      (Semaphore. limit)
+                                                    :busy          (Semaphore. limit)
+                                                    :busy-delivery (Semaphore. limit)})))
                  limit))))))
+
+(defn- resolve-max-pending [env opts]
+  (or (:max-pending-submissions opts)
+      (:max-pending-submissions env)
+      default-max-pending-submissions))
+
+(defn- pool-semaphore ^Semaphore [store max-pending pool-kind]
+  (let [pool (submission-pool store max-pending)]
+    (case pool-kind
+      :policy        (:slots pool)
+      :delivery      (:delivery pool)
+      :busy          (:busy pool)
+      :busy-delivery (:busy-delivery pool))))
+
+(defn- submit-with-permit!
+  "Submits `cmd` to `store` using an already-acquired permit on `slots`,
+  settling and releasing the permit at most once on batch completion
+  (including pre-dispatch transaction setup failures, savepoint
+  rollbacks, and outer commit failures) or immediately when
+  `store/submit!` throws."
+  [store ^Semaphore slots cmd on-complete]
+  (let [settled? (atom false)
+        settle! (fn [outcome]
+                  (when (compare-and-set! settled? false true)
+                    (.release slots)
+                    (when on-complete (on-complete outcome))))]
+    (try
+      (store/submit! store (assoc cmd :on-complete settle!))
+      (catch Throwable t
+        (settle! {:error t})
+        (throw t)))))
+
+(defn reserve-policy-submission!
+  "Nonblockingly reserves one bounded policy submission permit on `env`'s
+  store before admitting a connection, returning a single-use reservation
+  token or nil when policy submission capacity is saturated.
+
+  Pass the reservation to [[open-request]] under `:policy-reservation`.
+  Its permit stays held through outer SQLite completion of the request's
+  one policy submission, or returns immediately via `(:release! res)`
+  when an admitted connection exits without submitting a policy
+  decision. Busy refusals and delivery updates never draw from this
+  pool."
+  ([env] (reserve-policy-submission! env nil))
+  ([env opts]
+   (let [^Semaphore slots (pool-semaphore (:store env) (resolve-max-pending env opts) :policy)]
+     (when (.tryAcquire slots)
+       (let [state (atom :reserved)]
+         {:pool-slots slots
+          :consume!   #(compare-and-set! state :reserved :consumed)
+          :release!   #(when (compare-and-set! state :reserved :released)
+                         (.release slots)
+                         true)})))))
+
+(defn- submit-pool!
+  [store max-pending pool-kind cmd on-complete]
+  (let [^Semaphore slots (pool-semaphore store max-pending pool-kind)]
+    (when (.tryAcquire slots)
+      (submit-with-permit! store slots cmd on-complete))))
 
 (defn- submit-bounded!
   "Submits `cmd` to `store` when under the pending submission limit,
@@ -387,18 +452,7 @@
   savepoint rollbacks, and outer commit failures), or immediately when
   `store/submit!` throws."
   [store max-pending cmd on-complete]
-  (let [{:keys [^Semaphore slots]} (submission-pool store max-pending)]
-    (when (.tryAcquire slots)
-      (let [settled? (atom false)
-            settle! (fn [outcome]
-                      (when (compare-and-set! settled? false true)
-                        (.release slots)
-                        (when on-complete (on-complete outcome))))]
-        (try
-          (store/submit! store (assoc cmd :on-complete settle!))
-          (catch Throwable t
-            (settle! {:error t})
-            (throw t)))))))
+  (submit-pool! store max-pending :policy cmd on-complete))
 
 (defn- owner-open? [owner]
   (= :open (:phase @(:state owner))))
@@ -597,16 +651,18 @@
                               :error    (or error "unavailable")}))))))
 
 (defn- dispatch-delivery!
-  [{:keys [env max-pending state]} decision-promise audit-id target tok pending-p]
+  [{:keys [env max-pending state]} decision-promise audit-id busy? target tok pending-p]
   (let [logged? (atom false)
+        pool-kind (if busy? :busy-delivery :delivery)
+        overload-kind (if busy? "busy-delivery" "delivery")
         on-complete #(settle-delivery-outcome! state target tok pending-p logged? %)
         dp (try
-             (submit-bounded! (:store env) max-pending
-                              {:command          :authorization/delivery
-                               :decision-promise decision-promise
-                               :audit-id-atom    audit-id
-                               :delivery         target}
-                              on-complete)
+             (submit-pool! (:store env) max-pending pool-kind
+                           {:command          :authorization/delivery
+                            :decision-promise decision-promise
+                            :audit-id-atom    audit-id
+                            :delivery         target}
+                           on-complete)
              (catch Throwable t
                (on-complete {:error t})
                ::submit-error))]
@@ -615,7 +671,7 @@
       {:updated? false :delivery "unknown" :error "unavailable"}
 
       (nil? dp)
-      (do (log-overload! "delivery")
+      (do (log-overload! overload-kind)
           (transition-pending-delivery! state tok {:status :unknown})
           (deliver pending-p {:updated? false :delivery "unknown" :error "busy"})
           {:updated? false :delivery "unknown" :error "busy"})
@@ -640,24 +696,28 @@
     (when (= :deferred (:status deferred))
       (let [{:keys [target token promise]} deferred]
         (if dispatchable?
-          (dispatch-delivery! owner (:promise submission) (:audit-id before) target token promise)
+          (dispatch-delivery! owner (:promise submission) (:audit-id before) (boolean (:busy? submission)) target token promise)
           (deliver promise {:updated? false
                             :delivery "unknown"
                             :error    (if (= :overloaded (:status submission)) "busy" "unavailable")}))))))
 
 (defn- submit-claimed!
   "Atomically claims `owner` and submits `(build-fn prior expired?)`
-  through the bounded store queue. `build-fn` returns `{:cmd cmd}` plus
+  through the bounded store queue (consuming any pre-admission policy
+  reservation attached to `owner`). `build-fn` returns `{:cmd cmd}` plus
   caller metadata. Returns `:already-decided`,
-  `{:overloaded true :expired? bool ...}`, or
+  `{:overloaded true :expired? bool ...}`,
+  `{:submit-error true :expired? bool ...}`, or
   `{:promise p :expired? bool ...}`."
-  [{:keys [env max-pending] :as owner} overload-kind build-fn]
+  [{:keys [env max-pending policy-reservation] :as owner} overload-kind build-fn]
   (if-let [{:keys [prior expired?]} (claim-decision! owner)]
     (let [logged? (atom false)
           failed? (atom false)
           built (try
                   (build-fn prior expired?)
                   (catch Throwable t
+                    (when-let [release! (:release! policy-reservation)]
+                      (release!))
                     (publish-submission! owner {:status :error :error t})
                     (throw t)))
           on-complete (fn [outcome]
@@ -666,16 +726,38 @@
                               (log-once! logged? log-failure! err))
                           (when-let [recheck-err (get-in outcome [:result :recheck-error])]
                             (log-once! logged? log-failure! recheck-err))))
+          pool-kind (or (:pool-kind built) :policy)
           p (try
-              (submit-bounded! (:store env) max-pending (:cmd built) on-complete)
+              (cond
+                policy-reservation
+                (when ((:consume! policy-reservation))
+                  (submit-with-permit! (:store env) (:pool-slots policy-reservation) (:cmd built) on-complete))
+
+                (= :policy pool-kind)
+                (submit-bounded! (:store env) max-pending (:cmd built) on-complete)
+
+                :else
+                (submit-pool! (:store env) max-pending pool-kind (:cmd built) on-complete))
+              (catch Exception e
+                (publish-submission! owner {:status :error :error e})
+                ::submit-error)
               (catch Throwable t
                 (publish-submission! owner {:status :error :error t})
                 (throw t)))]
-      (if-not p
+      (cond
+        (= ::submit-error p)
+        (assoc built :submit-error true :expired? expired?)
+
+        (nil? p)
         (do (log-overload! (or (:overload-kind built) overload-kind))
             (publish-submission! owner {:status :overloaded})
             (assoc built :overloaded true :expired? expired?))
-        (do (publish-submission! owner {:status :queued :promise p :failed? failed?})
+
+        :else
+        (do (publish-submission! owner {:status  :queued
+                                        :promise p
+                                        :failed? failed?
+                                        :busy?   (and (nil? policy-reservation) (= :busy pool-kind))})
             (assoc built :promise p :expired? expired?))))
     :already-decided))
 
@@ -683,29 +765,39 @@
   "Claims `owner` and submits one immutable sanitized deny audit row.
   When the budget is already expired at ownership claim (or
   `force-timeout?` is true), selects `timeout` instead of `reason`."
-  [{:keys [budget] :as owner} request reason {:keys [await? explicit-await? interrupted? force-timeout?]}]
+  [{:keys [budget policy-reservation] :as owner} request reason {:keys [await? explicit-await? interrupted? force-timeout?]}]
   (let [sub (submit-claimed! owner "deny"
                              (fn [{:keys [audit-id] prior-req :request} claim-expired?]
                                (let [timeout? (or claim-expired? force-timeout? (= "timeout" reason))
                                      chosen (if timeout? "timeout" reason)
                                      req (or request prior-req)
-                                     d (if req (detail req "deny" chosen) (refusal-detail chosen))]
+                                     d (if req (detail req "deny" chosen) (refusal-detail chosen))
+                                     busy-pool? (and (nil? policy-reservation) (= "busy" chosen))]
                                  {:cmd           {:command       :authorization/record-deny
                                                   :detail        d
                                                   :audit-id-atom audit-id}
                                   :reason        chosen
                                   :timeout?      timeout?
-                                  :overload-kind (if timeout? "timeout" "deny")})))]
+                                  :pool-kind     (if busy-pool? :busy :policy)
+                                  :overload-kind (cond
+                                                   busy-pool? "busy"
+                                                   timeout?   "timeout"
+                                                   :else      "deny")})))]
     (if (= :already-decided sub)
       (do (when interrupted? (.interrupt (Thread/currentThread)))
           already-decided)
-      (let [{:keys [promise overloaded expired? timeout?] chosen :reason} sub
+      (let [{:keys [promise overloaded submit-error expired? timeout?] chosen :reason} sub
             base {:decision "deny" :reason chosen}
             thread-int? (or interrupted? (.isInterrupted (Thread/currentThread)))
             should-await? (if explicit-await?
                             (boolean await?)
                             (and (not= "busy" chosen) (not timeout?) (not thread-int?)))]
         (cond
+          submit-error
+          (finalize-result budget interrupted? (or expired? timeout?) :decided
+                           (assoc base :persisted? false :error "unavailable")
+                           (deny chosen))
+
           overloaded
           (finalize-result budget interrupted? (or expired? timeout?) :decided
                            (assoc base :persisted? false :error "busy")
@@ -766,12 +858,19 @@
       already-decided
 
       (:claimed-deny? sub)
-      (let [{:keys [overloaded expired? interrupted?]} sub]
+      (let [{:keys [overloaded submit-error expired? interrupted?]} sub]
         (finalize-result budget interrupted? (or expired? (not interrupted?)) :expired
-                         (cond-> {:decision "deny" :reason "timeout"
-                                  :persisted? (if overloaded false :pending)}
-                           overloaded (assoc :error "busy"))
+                         (cond-> {:decision   "deny"
+                                  :reason     "timeout"
+                                  :persisted? (if (or overloaded submit-error) false :pending)}
+                           submit-error (assoc :error "unavailable")
+                           overloaded   (assoc :error "busy"))
                          nil))
+
+      (:submit-error sub)
+      (finalize-result budget false (:expired? sub) :persistence-failed
+                       {:decision "deny" :reason "unavailable" :persisted? false :error "unavailable"}
+                       (deny "unavailable"))
 
       (:overloaded sub)
       (finalize-result budget false (:expired? sub) :overloaded
@@ -821,23 +920,23 @@
   | key                        | description |
   |----------------------------|-------------|
   | `:remaining-ns`            | 0-arg monotonic budget function returning remaining nanoseconds, capped by `coordinator`'s clock until `deadline` |
-  | `:max-pending-submissions` | Positive bound on concurrent pending authorization store submissions for this store (default 64) |"
+  | `:max-pending-submissions` | Positive bound on concurrent pending authorization store submissions for this store (default 64) |
+  | `:policy-reservation`      | Optional pre-admission reservation from [[reserve-policy-submission!]] held through outer policy completion |"
   ([env deadline]
    (open-request env deadline nil))
-  ([env ^Instant deadline {:keys [remaining-ns max-pending-submissions]}]
-   {:env         env
-    :deadline    deadline
-    :budget      (if deadline
-                   (make-budget env deadline remaining-ns)
-                   (or remaining-ns (constantly Long/MAX_VALUE)))
-    :max-pending (or max-pending-submissions
-                     (:max-pending-submissions env)
-                     default-max-pending-submissions)
-    :state       (atom {:phase      :open
-                        :request    nil
-                        :submission nil
-                        :audit-id   (atom nil)
-                        :delivery   {:status :unknown}})}))
+  ([env ^Instant deadline {:keys [remaining-ns policy-reservation] :as opts}]
+   {:env                env
+    :deadline           deadline
+    :budget             (if deadline
+                          (make-budget env deadline remaining-ns)
+                          (or remaining-ns (constantly Long/MAX_VALUE)))
+    :max-pending        (resolve-max-pending env opts)
+    :policy-reservation policy-reservation
+    :state              (atom {:phase      :open
+                               :request    nil
+                               :submission nil
+                               :audit-id   (atom nil)
+                               :delivery   {:status :unknown}})}))
 
 (defn refuse-request!
   "Records an early pre-attribution refusal (`peer`, `busy`, `timeout` or
@@ -878,6 +977,10 @@
     (cond
       (= :already-decided sub)
       {:won? false :status :already-submitted}
+
+      (:submit-error sub)
+      (request-result {:won? true :status :persistence-failed :decision "deny" :reason "timeout"
+                       :persisted? false :error "unavailable"})
 
       (:overloaded sub)
       (request-result {:won? true :status :overloaded :decision "deny" :reason "timeout"
@@ -1060,7 +1163,7 @@
                    settled)))
 
              (= :pending next-status)
-             (let [dispatched (dispatch-delivery! owner (:promise submission) audit-id target tok pending-p)]
+             (let [dispatched (dispatch-delivery! owner (:promise submission) audit-id (boolean (:busy? submission)) target tok pending-p)]
                (cond
                  (not= :dispatched dispatched)
                  dispatched

@@ -6,6 +6,7 @@
    [cheshire.core :as json]
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing use-fixtures]]
+   [ts-broker.authorize :as authorize]
    [ts-broker.authorize-socket :as authorize-socket]
    [ts-broker.connections :as connections]
    [ts-broker.contract-world :as world]
@@ -2102,19 +2103,26 @@
           (.countDown delivery-release)
           (try (authorize-socket/stop! server {:stop-timeout-ms 2000}) (catch Exception _ nil))))))
 
-  (testing "blocked synchronous stderr overload logging during expiry runs off timer and never stalls another active expiry"
-    (let [limited-env (assoc (env) :max-pending-submissions 1)
+  (testing "blocked synchronous stderr overload logging during expiry runs off timer, never stalls another expiry, and preserves durable policy rows"
+    (let [limited-env (assoc (env) :max-pending-submissions 2)
           server (authorize-socket/start! limited-env
                                           (str (fs/path *dir* "expiry-stderr-iso.sock"))
                                           {:peer-user       me
                                            :deadline-ms     150
                                            :max-connections 2
                                            :max-completions 2})
+          d1 (authorize/open-request limited-env (.plus ^Instant ((:clock *coord*)) (Duration/ofSeconds 2)))
+          d2 (authorize/open-request limited-env (.plus ^Instant ((:clock *coord*)) (Duration/ofSeconds 2)))
+          _ (is (= :decided (:status (authorize/refuse-request! d1 "peer"))))
+          _ (is (= :decided (:status (authorize/refuse-request! d2 "peer"))))
+          before (count (auth-audits))
           release-writer (hold-writer!)
           err-entered (latch)
           err-release (latch)
           err-blocked (atom false)
           err-thread (promise)
+          admitted-owners (atom [])
+          real-open authorize/open-request
           prev-err *err*
           delegate-log *log*
           blocking-err (proxy [Writer] []
@@ -2138,33 +2146,36 @@
                          (flush [])
                          (close []))]
       (try
-        (let [holder (future (with-open [ch (connect server)]
-                               (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
-                               (read-all ch)))]
-          (is (= "" (deref holder 1000 ::still-open))
-              "first expiry occupies the single pending submission slot while store writer is held"))
-        (is (eventually #(and (= 2 (.availablePermits ^Semaphore (:slots server)))
-                              (zero? (.getActiveCount ^ThreadPoolExecutor (:completions server))))))
+        (is (= {:updated? false :delivery "unknown" :pending? true}
+               (authorize/record-delivery! d1 :frame_written {:await? false})))
+        (is (= {:updated? false :delivery "unknown" :pending? true}
+               (authorize/record-delivery! d2 :frame_written {:await? false})))
         (alter-var-root #'*err* (constantly blocking-err))
-        (let [started (System/nanoTime)
-              c1 (future (with-open [ch (connect server)]
-                           (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
-                           (read-all ch)))
-              c2 (future (with-open [ch (connect server)]
-                           (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
-                           (read-all ch)))
-              r1 (deref c1 600 ::still-open)
-              r2 (deref c2 600 ::still-open)
-              elapsed (millis-since started)]
-          (is (= ["" ""] [r1 r2])
-              "other active connection expires on time while overload stderr logging blocks")
-          (is (<= 110 elapsed 550) (str "overload logging expiry elapsed ms: " elapsed))
-          (is (await! err-entered))
-          (let [tname (deref err-thread 1000 ::none)]
-            (is (str/includes? tname "-expire-") (str "overload logging ran on expiry pool, not timer: " tname))
-            (is (not (str/includes? tname "-timer-"))))
-          (is (= 2 (.availablePermits ^Semaphore (:slots server))))
-          (is (empty? @(:open server))))
+        (with-redefs [authorize/open-request
+                      (fn [& args]
+                        (let [o (apply real-open args)]
+                          (when (:policy-reservation o)
+                            (swap! admitted-owners conj o))
+                          o))]
+          (let [started (System/nanoTime)
+                c1 (future (with-open [ch (connect server)]
+                             (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+                             (read-all ch)))
+                c2 (future (with-open [ch (connect server)]
+                             (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+                             (read-all ch)))
+                r1 (deref c1 600 ::still-open)
+                r2 (deref c2 600 ::still-open)
+                elapsed (millis-since started)]
+            (is (= ["" ""] [r1 r2])
+                "both admitted connections expire on time while delivery overload stderr logging blocks")
+            (is (<= 110 elapsed 550) (str "overload logging expiry elapsed ms: " elapsed))
+            (is (await! err-entered))
+            (let [tname (deref err-thread 1000 ::none)]
+              (is (str/includes? tname "-expire-") (str "overload logging ran on expiry pool, not timer: " tname))
+              (is (not (str/includes? tname "-timer-"))))
+            (is (= 2 (.availablePermits ^Semaphore (:slots server))))
+            (is (empty? @(:open server)))))
         (let [ex (try
                    (authorize-socket/stop! server {:stop-timeout-ms 60})
                    nil
@@ -2174,6 +2185,15 @@
         (.countDown err-release)
         (release-writer)
         (is (nil? (authorize-socket/stop! server {:stop-timeout-ms 2000})))
+        (let [added (subvec (auth-audits) before)
+              ids (mapv #(deref (:audit-id @(:state %))) @admitted-owners)]
+          (is (= 2 (count @admitted-owners)))
+          (is (every? integer? ids) "every admitted owner committed a durable row")
+          (is (= 2 (count (set ids))) "each admitted owner committed a distinct row")
+          (is (= [{:decision "deny" :reason "timeout" :delivery "unknown"}
+                  {:decision "deny" :reason "timeout" :delivery "unknown"}]
+                 (mapv #(select-keys % [:decision :reason :delivery]) added))
+              "delivery overload preserves both durable timeout policy rows with separate unknown delivery"))
         (assert-no-leaks! "expiry stderr isolation log" (str *log*) world-sentinels)
         (finally
           (alter-var-root #'*err* (constantly prev-err))
@@ -2498,3 +2518,423 @@
           (.countDown worker-release)
           (.countDown comp-release)
           (try (authorize-socket/stop! server {:stop-timeout-ms 2000}) (catch Exception _ nil)))))))
+
+(defn- policy-pool-permits [limit]
+  (let [{:keys [^Semaphore slots ^Semaphore delivery ^Semaphore busy ^Semaphore busy-delivery]}
+        (#'authorize/submission-pool *store* limit)]
+    {:policy        (.availablePermits slots)
+     :delivery      (.availablePermits delivery)
+     :busy          (.availablePermits busy)
+     :busy-delivery (.availablePermits busy-delivery)}))
+
+(defn- audit-rows-by-id []
+  (flush-writer!)
+  (into {} (map (juxt :id :detail)) (read store/audit {:kind "authorization"} 200)))
+
+(deftest held-writer-reserves-policy-admission-across-all-stages-with-per-owner-uniqueness
+  (testing "incomplete timeouts saturate policy admission, refuse excess before admission, and persist one unique row per admitted owner"
+    (let [limit 3
+          limited-env (assoc (env) :max-pending-submissions limit)
+          server (authorize-socket/start! limited-env
+                                          (str (fs/path *dir* "policy-adm-timeouts.sock"))
+                                          {:peer-user       me
+                                           :deadline-ms     120
+                                           :max-connections 2
+                                           :max-workers     4
+                                           :max-completions 1})
+          admitted-owners (atom [])
+          real-open authorize/open-request
+          before (count (auth-audits))
+          release (hold-writer!)]
+      (try
+        (with-redefs [authorize/open-request
+                      (fn [& args]
+                        (let [o (apply real-open args)]
+                          (when (:policy-reservation o)
+                            (swap! admitted-owners conj o))
+                          o))]
+          (let [admitted-raws (mapv (fn [_] (send-incomplete-frame server)) (range limit))]
+            (is (= (vec (repeat limit "")) admitted-raws)
+                "first three incomplete frames are admitted and expire cleanly"))
+          (is (eventually #(= 0 (:policy (policy-pool-permits limit)))))
+          (is (= 2 (.availablePermits ^Semaphore (:slots server)))
+              "live socket slots freed while policy permits stay held until SQLite outer completion")
+          (doseq [[label send-fn]
+                  [["excess incomplete frame" #(send-incomplete-frame server)]
+                   ["excess malformed frame" #(exchange-raw server "{bad")]
+                   ["excess valid frame" #(exchange-raw server (auth-line))]
+                   ["excess busy beyond busy-pool bound 1" #(exchange-raw server (auth-line))]
+                   ["excess busy beyond busy-pool bound 2" #(exchange-raw server "{bad")]]]
+            (let [t0 (System/nanoTime)
+                  raw (send-fn)
+                  elapsed (millis-since t0)]
+              (is (= {:decision "deny" :reason "busy"} (json/parse-string raw true))
+                  (str label " fails closed as busy before admission"))
+              (is (< elapsed 300) (str label " refused promptly; ms: " elapsed))))
+          (is (= limit (count @admitted-owners))
+              "excess requests never entered admitted owner creation"))
+        (is (= {:policy 0 :delivery 0 :busy 0 :busy-delivery 0}
+               (policy-pool-permits limit)))
+        (release)
+        (await-idle! server)
+        (is (= {:policy limit :delivery limit :busy limit :busy-delivery limit}
+               (policy-pool-permits limit))
+            "all policy, delivery, and busy permits return after outer SQLite completion")
+        (let [by-id (audit-rows-by-id)
+              owner-ids (mapv #(deref (:audit-id @(:state %))) @admitted-owners)
+              added (subvec (auth-audits) before)
+              summary (frequencies (map #(select-keys % [:decision :reason :delivery]) added))]
+          (is (= limit (count owner-ids)))
+          (is (every? integer? owner-ids) "every admitted owner committed a durable SQLite audit row")
+          (is (= limit (count (set owner-ids))) "every admitted owner has a distinct SQLite audit row ID")
+          (is (every? #(= {:decision "deny" :reason "timeout" :delivery "not_started"}
+                          (select-keys (get by-id %) [:decision :reason :delivery]))
+                      owner-ids))
+          (is (= (+ limit limit) (count added))
+              "three admitted timeouts plus three bounded busy audits; overflow busies stayed bounded")
+          (is (= {{:decision "deny" :reason "timeout" :delivery "not_started"} 3
+                  {:decision "deny" :reason "busy" :delivery "frame_written"}  3}
+                 summary)))
+        (is (= 5 (count (re-seq #"authorize: refused a connection: policy submission limit reached" (str *log*)))))
+        (is (= 2 (count (re-seq #"authorize: pending submission limit reached: busy" (str *log*)))))
+        (let [healthy (exchange server (auth-line))]
+          (is (= "allow" (:decision healthy)) "healthy subsequent allow succeeds after recovery")
+          (is (string? (:bearer healthy))))
+        (assert-no-leaks! "held writer policy admission log" (str *log*) world-sentinels)
+        (finally
+          (release)
+          (try (authorize-socket/stop! server {:stop-timeout-ms 2000}) (catch Exception _ nil))))))
+
+  (testing "all stages admitted before saturation persist unique rows and refuse excess before admission"
+    (let [limit 4
+          limited-env (assoc (env) :max-pending-submissions limit)
+          server (authorize-socket/start! limited-env
+                                          (str (fs/path *dir* "policy-adm-stages.sock"))
+                                          {:peer-user       me
+                                           :deadline-ms     220
+                                           :max-connections 4
+                                           :max-workers     8
+                                           :max-completions 2})
+          admitted-owners (atom [])
+          real-open authorize/open-request]
+      (try
+        (is (= "allow" (:decision (exchange server (auth-line)))) "warm token cache")
+        (await-idle! server)
+        (let [before (count (auth-audits))
+              release (hold-writer!)]
+          (try
+            (with-redefs [authorize/open-request
+                          (fn [& args]
+                            (let [o (apply real-open args)]
+                              (when (:policy-reservation o)
+                                (swap! admitted-owners conj o))
+                              o))]
+              (let [f-malformed (future (exchange-raw server "{bad"))
+                    f-not-found (future (exchange-raw server (auth-line {"calendarId" "cal_missingaaaaaaaaaaaaaaaaaaa"})))
+                    f-allow     (future (exchange-raw server (auth-line)))
+                    f-timeout   (future (send-incomplete-frame server))]
+                (is (eventually #(= limit (count @admitted-owners)))
+                    "all four stages admitted and holding their reserved policy permits")
+                (is (= 0 (:policy (policy-pool-permits limit))))
+                (is (= {:decision "deny" :reason "busy"}
+                       (exchange server (auth-line)))
+                    "fifth request fails closed as busy before admission")
+                (is (= ["" "" "" ""]
+                       [(deref f-malformed 2000 ::hung)
+                        (deref f-not-found 2000 ::hung)
+                        (deref f-allow 2000 ::hung)
+                        (deref f-timeout 2000 ::hung)])
+                    "all four admitted requests close at deadline without leaking bearer or waiting on held writer")))
+            (release)
+            (await-idle! server)
+            (let [by-id (audit-rows-by-id)
+                  owner-ids (mapv #(deref (:audit-id @(:state %))) @admitted-owners)
+                  owner-rows (mapv #(select-keys (get by-id %) [:operation :calendarId :decision :reason :delivery]) owner-ids)
+                  added (subvec (auth-audits) before)]
+              (is (= limit (count owner-ids)))
+              (is (every? integer? owner-ids))
+              (is (= limit (count (set owner-ids))) "all four stage owners committed distinct SQLite audit rows")
+              (is (= {{:decision "deny" :reason "malformed" :delivery "not_started"} 1
+                      {:operation "calendar.events.list"
+                       :calendarId "cal_missingaaaaaaaaaaaaaaaaaaa"
+                       :decision "deny" :reason "not_found" :delivery "not_started"} 1
+                      {:operation "calendar.events.list"
+                       :calendarId "cal_familyaaaaaaaaaaaaaaaaaaaa"
+                       :decision "deny" :reason "timeout" :delivery "not_started"} 1
+                      {:decision "deny" :reason "timeout" :delivery "not_started"} 1}
+                     (frequencies owner-rows))
+                  "each admitted stage preserved its single immutable policy decision with not_started delivery")
+              (is (= (inc limit) (count added)) "four admitted stage rows plus one pre-admission busy row"))
+            (is (= {:policy limit :delivery limit :busy limit :busy-delivery limit}
+                   (policy-pool-permits limit)))
+            (finally
+              (release))))
+        (finally
+          (try (authorize-socket/stop! server {:stop-timeout-ms 2000}) (catch Exception _ nil))))))
+
+  (testing "busy flood never steals reserved policy capacity from an already-admitted connection"
+    (let [limit 1
+          limited-env (assoc (env) :max-pending-submissions limit)
+          server (authorize-socket/start! limited-env
+                                          (str (fs/path *dir* "policy-adm-busy-iso.sock"))
+                                          {:peer-user       me
+                                           :deadline-ms     220
+                                           :max-connections 1
+                                           :max-workers     2
+                                           :max-completions 1})
+          admitted-owners (atom [])
+          real-open authorize/open-request
+          before (count (auth-audits))
+          release (hold-writer!)]
+      (try
+        (with-redefs [authorize/open-request
+                      (fn [& args]
+                        (let [o (apply real-open args)]
+                          (when (:policy-reservation o)
+                            (swap! admitted-owners conj o))
+                          o))]
+          (let [held (connect server)]
+            (try
+              (await-slots server 1)
+              (dotimes [_ 4]
+                (is (= {:decision "deny" :reason "busy"} (exchange server (auth-line)))))
+              (is (= "" (read-all held)) "admitted connection expires cleanly at deadline")
+              (finally
+                (.close held)))))
+        (release)
+        (await-idle! server)
+        (let [by-id (audit-rows-by-id)
+              owner-ids (mapv #(deref (:audit-id @(:state %))) @admitted-owners)
+              added (subvec (auth-audits) before)]
+          (is (= 1 (count owner-ids)))
+          (is (integer? (first owner-ids)))
+          (is (= {:decision "deny" :reason "timeout" :delivery "not_started"}
+                 (select-keys (get by-id (first owner-ids)) [:decision :reason :delivery]))
+              "admitted connection kept its reserved policy permit despite busy flood")
+          (is (= 2 (count added)) "one admitted timeout plus one bounded busy audit"))
+        (is (= {:policy limit :delivery limit :busy limit :busy-delivery limit}
+               (policy-pool-permits limit)))
+        (finally
+          (release)
+          (try (authorize-socket/stop! server {:stop-timeout-ms 2000}) (catch Exception _ nil)))))))
+
+(deftest policy-admission-recovers-across-disconnect-stop-retry-sql-failures-and-ordinary-decides
+  (testing "shutdown timeout, interrupted stop, and retry under held writer preserve every admitted timeout audit with unique owner IDs"
+    (let [limit 2
+          limited-env (assoc (env) :max-pending-submissions limit)
+          server (authorize-socket/start! limited-env
+                                          (str (fs/path *dir* "policy-adm-stop-retry.sock"))
+                                          {:peer-user       me
+                                           :deadline-ms     120
+                                           :max-connections 2
+                                           :max-workers     4
+                                           :max-completions 1
+                                           :stop-timeout-ms 60})
+          admitted-owners (atom [])
+          real-open authorize/open-request
+          real-submit store/submit!
+          blocked? (atom false)
+          entered (latch)
+          release-cb (latch)
+          before (count (auth-audits))
+          release-writer (hold-writer!)]
+      (try
+        (with-redefs [authorize/open-request
+                      (fn [& args]
+                        (let [o (apply real-open args)]
+                          (when (:policy-reservation o)
+                            (swap! admitted-owners conj o))
+                          o))
+                      store/submit!
+                      (fn [st cmd]
+                        (if (and (= :authorization/record-deny (:command cmd))
+                                 (= "timeout" (get-in cmd [:detail :reason]))
+                                 (compare-and-set! blocked? false true))
+                          (do (.countDown entered)
+                              (await-uninterruptibly! release-cb 5000)
+                              (real-submit st cmd))
+                          (real-submit st cmd)))]
+          (is (= "" (send-incomplete-frame server)))
+          (is (await! entered))
+          (is (= "" (send-incomplete-frame server)))
+          (is (= {:decision "deny" :reason "busy"}
+                 (json/parse-string (send-incomplete-frame server) true))
+              "third request rejected before admission while two admitted timeouts hold policy permits")
+          (let [ex1 (try (authorize-socket/stop! server {:stop-timeout-ms 60}) nil
+                         (catch clojure.lang.ExceptionInfo e e))]
+            (is (= ::listener/drain-timeout (:type (ex-data ex1))))
+            (is (false? (:completions-terminated? (ex-data ex1)))))
+          (let [stop-started (latch)
+                interrupted-stop (promise)
+                t (doto (Thread.
+                         (fn []
+                           (.countDown stop-started)
+                           (let [ex (try (authorize-socket/stop! server {:stop-timeout-ms 2000}) nil
+                                         (catch clojure.lang.ExceptionInfo e e))]
+                             (deliver interrupted-stop {:ex ex :flag (.isInterrupted (Thread/currentThread))}))))
+                    (.start))]
+            (is (await! stop-started))
+            (Thread/sleep 30)
+            (.interrupt t)
+            (.join t 2000)
+            (let [{:keys [ex flag]} (deref interrupted-stop 2000 nil)]
+              (is (= ::listener/drain-timeout (:type (ex-data ex))))
+              (is (true? (:interrupted? (ex-data ex))))
+              (is (true? flag))))
+          (.countDown release-cb)
+          (is (nil? (authorize-socket/stop! server {:stop-timeout-ms 2000}))))
+        (release-writer)
+        (let [by-id (audit-rows-by-id)
+              owner-ids (mapv #(deref (:audit-id @(:state %))) @admitted-owners)
+              added (subvec (auth-audits) before)]
+          (is (= limit (count owner-ids)))
+          (is (every? integer? owner-ids))
+          (is (= limit (count (set owner-ids))) "both admitted timeout owners persisted distinct SQLite rows")
+          (is (every? #(= {:decision "deny" :reason "timeout" :delivery "not_started"}
+                          (select-keys (get by-id %) [:decision :reason :delivery]))
+                      owner-ids))
+          (is (= 3 (count added))))
+        (is (= {:policy limit :delivery limit :busy limit :busy-delivery limit}
+               (policy-pool-permits limit)))
+        (finally
+          (.countDown release-cb)
+          (release-writer)
+          (try (authorize-socket/stop! server {:stop-timeout-ms 2000}) (catch Exception _ nil))))))
+
+  (testing "idle open connections closed on stop! and early disconnects return unused policy permits"
+    (let [limit 2
+          limited-env (assoc (env) :max-pending-submissions limit)
+          server (authorize-socket/start! limited-env
+                                          (str (fs/path *dir* "policy-adm-idle-stop.sock"))
+                                          {:peer-user       me
+                                           :deadline-ms     2000
+                                           :max-connections 2
+                                           :max-workers     4
+                                           :max-completions 1})
+          c1 (connect server)
+          c2 (connect server)]
+      (try
+        (await-slots server 2)
+        (is (= 0 (:policy (policy-pool-permits limit))))
+        (authorize-socket/stop! server)
+        (is (= {:policy limit :delivery limit :busy limit :busy-delivery limit}
+               (policy-pool-permits limit))
+            "stop! released unused policy permits for idle admitted connections")
+        (finally
+          (.close c1)
+          (.close c2)
+          (try (authorize-socket/stop! server) (catch Exception _ nil)))))
+    (let [limit 2
+          limited-env (assoc (env) :max-pending-submissions limit)
+          restarted (authorize-socket/start! limited-env
+                                             (str (fs/path *dir* "policy-adm-disconnect.sock"))
+                                             {:peer-user       me
+                                              :deadline-ms     2000
+                                              :max-connections 2
+                                              :max-workers     4
+                                              :max-completions 1})]
+      (try
+        (dotimes [_ 4]
+          (with-open [ch (connect restarted)]
+            (.shutdownOutput ch)
+            (read-all ch)))
+        (await-idle! restarted)
+        (flush-writer!)
+        (is (= {:policy limit :delivery limit :busy limit :busy-delivery limit}
+               (policy-pool-permits limit))
+            "client disconnects return all policy and delivery permits")
+        (is (= "allow" (:decision (exchange restarted (auth-line))))
+            "healthy request succeeds on restarted server after disconnect and stop recovery")
+        (finally
+          (authorize-socket/stop! restarted)))))
+
+  (testing "pre-dispatch SQLite failures return reserved permits, report unavailable distinct from busy, and recover"
+    (let [limit 2
+          limited-env (assoc (env) :max-pending-submissions limit)
+          server (authorize-socket/start! limited-env
+                                          (str (fs/path *dir* "policy-adm-sql-fail.sock"))
+                                          {:peer-user       me
+                                           :deadline-ms     2000
+                                           :max-connections 2
+                                           :max-workers     4
+                                           :max-completions 1})]
+      (try
+        (is (= "allow" (:decision (exchange server (auth-line)))) "warm cache")
+        (await-idle! server)
+        (doseq [[label failing-sql] [["begin immediate" "begin immediate"]
+                                     ["savepoint command" "savepoint command"]
+                                     ["outer commit" "commit"]]]
+          (let [before (count (auth-audits))
+                real-execute sq/execute!
+                failures (+ limit 2)
+                seen (atom 0)]
+            (with-redefs [sq/execute!
+                          (fn [conn sql]
+                            (if (and (= failing-sql sql) (<= (swap! seen inc) failures))
+                              (throw (ex-info (str "sock-sql-secret-" failing-sql) {:sql failing-sql}))
+                              (real-execute conn sql)))]
+              (dotimes [_ failures]
+                (let [ans (exchange server (auth-line))]
+                  (is (= {:decision "deny" :reason "unavailable"} ans)
+                      (str label " fails closed as unavailable, not busy"))
+                  (is (nil? (:bearer ans))))))
+            (await-idle! server)
+            (is (= {:policy limit :delivery limit :busy limit :busy-delivery limit}
+                   (policy-pool-permits limit))
+                (str label " leaked zero policy permits"))
+            (is (= before (count (auth-audits))))
+            (assert-no-leaks! label (str *log*) (concat world-sentinels [(str "sock-sql-secret-" failing-sql)]))))
+        (is (pos? (count (re-seq #"authorize: store failed: ExceptionInfo" (str *log*)))))
+        (is (= "allow" (:decision (exchange server (auth-line))))
+            "healthy subsequent allow succeeds after pre-dispatch SQLite failures")
+        (finally
+          (authorize-socket/stop! server)))))
+
+  (testing "ordinary decide.sock stays unaffected while authorize policy admission is saturated and recovers after held writer"
+    (seed-decide-credential!)
+    (let [limit 2
+          limited-env (assoc (env) :max-pending-submissions limit)
+          auth-server (authorize-socket/start! limited-env
+                                               (str (fs/path *dir* "policy-adm-decide-auth.sock"))
+                                               {:peer-user       me
+                                                :deadline-ms     200
+                                                :max-connections 2
+                                                :max-workers     4
+                                                :max-completions 1})
+          decide-server (decide-socket/start! *store* (str (fs/path *dir* "policy-adm-decide.sock")) {})
+          real-submit store/submit!
+          blocked? (atom false)
+          entered (latch)
+          release-cb (latch)]
+      (try
+        (with-redefs [store/submit!
+                      (fn [st cmd]
+                        (if (and (= :authorization/record-deny (:command cmd))
+                                 (= "timeout" (get-in cmd [:detail :reason]))
+                                 (compare-and-set! blocked? false true))
+                          (do (.countDown entered)
+                              (await-uninterruptibly! release-cb 5000)
+                              (real-submit st cmd))
+                          (real-submit st cmd)))]
+          (is (= "" (send-incomplete-frame auth-server)))
+          (is (await! entered))
+          (is (= "" (send-incomplete-frame auth-server)))
+          (is (= 0 (:policy (policy-pool-permits limit))))
+          (is (= {:decision "deny" :reason "busy"} (exchange auth-server (auth-line)))
+              "authorize refuses excess before admission while policy capacity is saturated")
+          (let [d-start (System/nanoTime)
+                decides (mapv #(deref % 1000 ::hung)
+                              (repeatedly 4 #(future (decide-exchange decide-server decide-request))))]
+            (is (< (millis-since d-start) 500) "ordinary decides answer promptly while authorize policy admission is saturated")
+            (is (every? #(= "allow" (:decision %)) decides)))
+          (.countDown release-cb))
+        (await-idle! auth-server)
+        (flush-writer!)
+        (is (= {:policy limit :delivery limit :busy limit :busy-delivery limit}
+               (policy-pool-permits limit)))
+        (is (= "allow" (:decision (exchange auth-server (auth-line)))))
+        (is (= "allow" (:decision (decide-exchange decide-server decide-request))))
+        (finally
+          (.countDown release-cb)
+          (decide-socket/stop! decide-server)
+          (authorize-socket/stop! auth-server))))))

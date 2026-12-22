@@ -193,6 +193,15 @@
   (let [{:keys [^Semaphore slots]} (#'authorize/submission-pool *store* limit)]
     {:limit limit :available (.availablePermits slots)}))
 
+(defn- all-submission-pool-stats [limit]
+  (let [{:keys [^Semaphore slots ^Semaphore delivery ^Semaphore busy ^Semaphore busy-delivery]}
+        (#'authorize/submission-pool *store* limit)]
+    {:limit         limit
+     :policy        (.availablePermits slots)
+     :delivery      (.availablePermits delivery)
+     :busy          (.availablePermits busy)
+     :busy-delivery (.availablePermits busy-delivery)}))
+
 (def ^:private ordinary-decide-request
   (domain/parse-request
    {:op "decide" :identity "tag:t3-casey" :node "t3-casey" :groups ["agents"]
@@ -1582,7 +1591,7 @@
       (is (= [{:decision "deny" :reason "timeout" :delivery "not_started"}]
              (subvec (auth-audits) before)))))
 
-  (testing "pending submission bound refuses overload promptly without bearer and recovers after drain"
+  (testing "pending submission bound refuses overload promptly without bearer, isolates delivery and busy, and recovers after drain"
     (let [limit 2
           before (count (auth-audits))
           release (hold-writer!)
@@ -1600,19 +1609,27 @@
         (is (nil? (get-in over [:answer "bearer"])))
         (is (false? (:persisted? over)))
         (is (< (millis-since started) 300) "overload refused promptly"))
-      (is (= {:updated? false :delivery "unknown" :error "busy"}
-             (authorize/record-delivery! o1 :frame_written))
-          "delivery update under pending submission overload stays unknown with sanitized busy error")
+      (is (= {:updated? false :delivery "unknown" :pending? true}
+             (authorize/record-delivery! o1 :frame_written {:await? false}))
+          "delivery uses its own bounded pool and is not starved by policy saturation")
+      (is (= {:updated? false :delivery "unknown" :pending? true}
+             (authorize/record-delivery! o2 :frame_written {:await? false})))
+      (let [o-extra (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2)))]
+        (swap! (:state o-extra) assoc :phase :submitted :submission {:status :queued :promise (promise) :failed? (atom false)})
+        (is (= {:updated? false :delivery "unknown" :error "busy"}
+               (authorize/record-delivery! o-extra :frame_written))
+            "delivery update under delivery pool overload stays unknown with sanitized busy error"))
       (release)
-      (is (eventually #(= limit (:available (submission-pool-stats limit))))
+      (is (eventually #(= {:limit limit :policy limit :delivery limit :busy limit :busy-delivery limit}
+                          (all-submission-pool-stats limit)))
           "all pending submission permits returned after writer drained")
       (let [o4 (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2)))
             ok (authorize/authorize-request! o4 (auth-line))]
         (is (= :decided (:status ok)))
         (is (= "allow" (get-in ok [:answer "decision"])))
         (is (:updated? (authorize/record-delivery! o4 :frame_written))))
-      (is (= [{:decision "deny" :reason "peer" :delivery "unknown"}
-              {:decision "deny" :reason "peer" :delivery "unknown"}
+      (is (= [{:decision "deny" :reason "peer" :delivery "frame_written"}
+              {:decision "deny" :reason "peer" :delivery "frame_written"}
               {:decision "allow" :reason nil :delivery "frame_written"}]
              (mapv #(select-keys % [:decision :reason :delivery]) (subvec (auth-audits) before)))))))
 
@@ -2131,7 +2148,8 @@
       (is (await! entered))
       (is (= {:updated? false :delivery "unknown" :pending? true}
              (authorize/record-delivery! owner :frame_written {:await? false})))
-      (is (= {:limit limit :available 0} (submission-pool-stats limit)))
+      (is (= {:limit limit :policy limit :delivery 0 :busy limit :busy-delivery limit}
+             (all-submission-pool-stats limit)))
       (with-redefs [sq/execute!
                     (fn [conn sql]
                       (if (and (= "begin immediate" sql) (compare-and-set! failed? false true))
@@ -2142,7 +2160,8 @@
         (deref held 5000 nil)
         (is (await! boom)))
       (flush-writer!)
-      (is (= {:limit limit :available limit} (submission-pool-stats limit)))
+      (is (= {:limit limit :policy limit :delivery limit :busy limit :busy-delivery limit}
+             (all-submission-pool-stats limit)))
       (is (= "unknown" (:delivery (:detail (first (read store/audit {:kind "authorization"} 1))))))
       (is (= {:updated? true :delivery "frame_written" :audit-id (:audit-id res)}
              (authorize/record-delivery! owner :frame_written)))
@@ -2164,7 +2183,8 @@
             del (authorize/record-delivery! owner :not_started {:await? false})]
         (is (true? (:won? exp)))
         (is (= {:updated? false :delivery "unknown" :pending? true} del))
-        (is (= {:limit limit :available 0} (submission-pool-stats limit)))
+        (is (= {:limit limit :policy (dec limit) :delivery (dec limit) :busy limit :busy-delivery limit}
+               (all-submission-pool-stats limit)))
         (with-redefs [sq/execute!
                       (fn [conn sql]
                         (if (and (= "commit" sql) (= 2 (swap! commits inc)))
@@ -2175,7 +2195,8 @@
           (deref held 5000 nil)
           (is (await! boom)))
         (flush-writer!)
-        (is (= {:limit limit :available limit} (submission-pool-stats limit)))
+        (is (= {:limit limit :policy limit :delivery limit :busy limit :busy-delivery limit}
+               (all-submission-pool-stats limit)))
         (is (= before (count (auth-audits))))
         (is (= {:updated? false :delivery "unknown" :error "unavailable"}
                (authorize/record-delivery! owner :not_started)))
@@ -2246,3 +2267,88 @@
           (.countDown release)
           (blocker-release)))
       (is (= {:limit limit :available limit} (submission-pool-stats limit))))))
+
+(deftest policy-reservation-guarantees-submission-isolates-busy-delivery-and-recovers
+  (let [limit 2
+        limited-env (assoc (env) :max-pending-submissions limit)]
+    (testing "pre-admission reservation holds policy capacity across busy and delivery floods until outer completion"
+      (let [before (count (auth-audits))
+            release (hold-writer!)
+            r1 (authorize/reserve-policy-submission! limited-env)
+            r2 (authorize/reserve-policy-submission! limited-env)]
+        (try
+          (is (some? r1))
+          (is (some? r2))
+          (is (nil? (authorize/reserve-policy-submission! limited-env))
+              "third reservation fails closed before admission while policy pool is saturated")
+          (is (= {:limit limit :policy 0 :delivery limit :busy limit :busy-delivery limit}
+                 (all-submission-pool-stats limit)))
+          (dotimes [_ (+ limit 2)]
+            (let [bo (authorize/open-request limited-env nil)
+                  br (authorize/refuse-request! bo "busy" {:await? false})]
+              (is (= {"decision" "deny" "reason" "busy"} (:answer br)))
+              (when (not= false (:persisted? br))
+                (authorize/record-delivery! bo :frame_written {:await? false}))))
+          (is (= {:limit limit :policy 0 :delivery limit :busy 0 :busy-delivery 0}
+                 (all-submission-pool-stats limit))
+              "busy refusals and busy deliveries stay strictly in their own bounded pools")
+          (let [o1 (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2))
+                                           {:policy-reservation r1})
+                o2 (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2))
+                                           {:policy-reservation r2})
+                e1 (authorize/expire-request! o1)
+                e2 (authorize/refuse-request! o2 "malformed" {:await? false})]
+            (is (= {:won? true :status :decided :decision "deny" :reason "timeout" :persisted? :pending}
+                   (select-keys e1 [:won? :status :decision :reason :persisted?])))
+            (is (= {:status :decided :decision "deny" :reason "malformed" :persisted? :pending}
+                   (select-keys e2 [:status :decision :reason :persisted?])))
+            (is (nil? ((:release! r1))) "releasing a consumed reservation is a no-op")
+            (is (nil? ((:release! r2))) "releasing a consumed reservation is a no-op")
+            (is (= 0 (:policy (all-submission-pool-stats limit)))
+                "consumed permits stay held until outer SQLite completion")
+            (authorize/record-delivery! o1 :not_started {:await? false})
+            (authorize/record-delivery! o2 :not_started {:await? false})
+            (release)
+            (is (= {:limit limit :policy limit :delivery limit :busy limit :busy-delivery limit}
+                   (all-submission-pool-stats limit)))
+            (let [id1 @(:audit-id @(:state o1))
+                  id2 @(:audit-id @(:state o2))]
+              (is (integer? id1))
+              (is (integer? id2))
+              (is (not= id1 id2) "each admitted owner committed its own distinct audit row"))
+            (let [added (subvec (auth-audits) before)
+                  summary (frequencies (map #(select-keys % [:decision :reason :delivery]) added))]
+              (is (= 4 (count added)))
+              (is (= {{:decision "deny" :reason "busy" :delivery "frame_written"}      2
+                      {:decision "deny" :reason "timeout" :delivery "not_started"}     1
+                      {:decision "deny" :reason "malformed" :delivery "not_started"}   1}
+                     summary))))
+          (finally
+            (when r1 ((:release! r1)))
+            (when r2 ((:release! r2)))
+            (release)))))
+
+    (testing "unconsumed reservation returns its permit once and ignores duplicate release"
+      (let [r1 (authorize/reserve-policy-submission! limited-env)]
+        (is (= 1 (:policy (all-submission-pool-stats limit))))
+        (is (true? ((:release! r1))))
+        (is (nil? ((:release! r1))))
+        (is (= {:limit limit :policy limit :delivery limit :busy limit :busy-delivery limit}
+               (all-submission-pool-stats limit)))))
+
+    (testing "synchronous store/submit! error releases reserved permit and reports unavailable distinct from busy"
+      (let [before (count (auth-audits))
+            r1 (authorize/reserve-policy-submission! limited-env)
+            o1 (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2))
+                                       {:policy-reservation r1})]
+        (with-redefs [store/submit! (fn [_ _] (throw (ex-info "sync-submit-secret" {:kind :sync})))]
+          (let [res (authorize/expire-request! o1)]
+            (is (= {:won? true :status :persistence-failed :decision "deny" :reason "timeout"
+                    :persisted? false :error "unavailable"}
+                   (select-keys res [:won? :status :decision :reason :persisted? :error])))))
+        (is (= {:limit limit :policy limit :delivery limit :busy limit :busy-delivery limit}
+               (all-submission-pool-stats limit))
+            "synchronous submit! failure returned reserved policy permit without leak")
+        (is (= before (count (auth-audits))))
+        (is (str/includes? (str *log*) "authorize: store failed: ExceptionInfo"))
+        (assert-no-leaks! "sync submit error log" (str *log*) ["sync-submit-secret"])))))

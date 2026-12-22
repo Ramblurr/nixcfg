@@ -58,31 +58,39 @@
 
 (defn- attach-owner [env deadline-ms conn]
   (let [deadline (.plusMillis ^Instant (:accepted-instant conn) (long deadline-ms))
-        owner (authorize/open-request env deadline {:remaining-ns #(listener/remaining-ns conn)})]
+        owner (authorize/open-request env deadline
+                                      {:remaining-ns       #(listener/remaining-ns conn)
+                                       :policy-reservation (:admission-reservation conn)})]
     (assoc conn :owner owner :clock-deadline deadline)))
 
 (defn- on-expire
   "Handles monotonic deadline expiry without waiting on SQLite or writing
   to the socket. Before submission, claims `deny`/`timeout` on the single
-  request owner; after submission, leaves the submitted policy untouched.
-  Records `not_started` only when expiry happened before entering
-  `:writing`."
+  request owner using its pre-admission policy reservation; after
+  submission, leaves the submitted policy untouched. Records
+  `not_started` only when expiry happened before entering `:writing` and
+  a policy submission exists."
   [{:keys [owner timed-out-phase]}]
   (when owner
-    (authorize/expire-request! owner)
-    (when-not (= :writing timed-out-phase)
-      (authorize/record-delivery! owner :not_started {:await? false}))))
+    (let [{:keys [status]} (authorize/expire-request! owner)]
+      (when (and (not= :writing timed-out-phase)
+                 (#{:decided :already-submitted} status))
+        (authorize/record-delivery! owner :not_started {:await? false})))))
 
 (defn- on-busy
-  "Handles an excess connection without waiting on SQLite, recording
-  `frame_written` only on a complete nonblocking write and leaving
-  `unknown` on partial write, backpressure, or peer disconnect."
+  "Handles a pre-admission excess connection without waiting on SQLite or
+  stealing admitted policy capacity, recording `frame_written` only on a
+  complete nonblocking write when the busy audit was queued, and leaving
+  `unknown` on partial write, backpressure, peer disconnect, or delivery
+  overload."
   [env ^SocketChannel ch]
   (let [owner (authorize/open-request env nil)
-        {:keys [answer]} (authorize/refuse-request! owner "busy" {:await? false})]
+        {:keys [answer persisted?]} (authorize/refuse-request! owner "busy" {:await? false})]
     (if (nil? answer)
-      (authorize/record-delivery! owner :not_started {:await? false})
-      (when (= :frame-written (listener/write-nonblocking! ch (listener/encode-line answer)))
+      (when (not= false persisted?)
+        (authorize/record-delivery! owner :not_started {:await? false}))
+      (when (and (= :frame-written (listener/write-nonblocking! ch (listener/encode-line answer)))
+                 (not= false persisted?))
         (authorize/record-delivery! owner :frame_written {:await? false})))))
 
 (defn- record-not-started! [conn]
@@ -178,6 +186,7 @@
                                  :serve                 serve-connection
                                  :env                   env
                                  :peer-user             peer-user
+                                 :reserve-admission     #(authorize/reserve-policy-submission! env)
                                  :on-accept             #(attach-owner env deadline-ms %)
                                  :on-busy               #(on-busy env %)
                                  :on-expire             on-expire
