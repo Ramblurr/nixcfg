@@ -1807,21 +1807,45 @@
       (is (= [{:decision "deny" :reason "timeout" :delivery "unknown"}]
              (mapv #(select-keys % [:decision :reason :delivery]) (subvec (auth-audits) before)))))))
 
+(defn- run-expired-outer-commit [target-cmd secret f]
+  (let [caller (Thread/currentThread)
+        submitted? (atom false)
+        awaiting-commit (latch)
+        awaited? (atom false)
+        left (atom (.toNanos (Duration/ofSeconds 2)))
+        owner (authorize/open-request
+               (env) (.plus ^Instant (now) (Duration/ofSeconds 2))
+               {:remaining-ns (fn []
+                                (let [v @left]
+                                  (when (and @submitted? (= caller (Thread/currentThread)))
+                                    (.countDown awaiting-commit))
+                                  v))})
+        real-submit store/submit!
+        real-execute sq/execute!
+        failed? (atom false)
+        res (with-redefs [store/submit!
+                          (fn [st cmd]
+                            (when (= target-cmd (:command cmd))
+                              (reset! submitted? true))
+                            (real-submit st cmd))
+                          sq/execute!
+                          (fn [conn sql]
+                            (if (and (= "commit" sql) (compare-and-set! failed? false true))
+                              (do (reset! awaited? (await! awaiting-commit))
+                                  (reset! left 0)
+                                  (throw (ex-info secret {:kind :outer})))
+                              (real-execute conn sql)))]
+              (f owner))]
+    (is @awaited? "outer commit waited for caller to enter await-promise!")
+    {:owner owner :res res}))
+
 (deftest failed-outer-commit-crossing-deadline-and-pre-interrupted-malformed-suppress-frames
   (testing "failed outer commit crossing deadline in authorize-request! never yields writable unavailable"
     (let [before (count (auth-audits))
-          left (atom (.toNanos (Duration/ofSeconds 2)))
-          owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2))
-                                        {:remaining-ns #(deref left)})
-          real-execute sq/execute!
-          failed? (atom false)
-          res (with-redefs [sq/execute!
-                            (fn [conn sql]
-                              (if (and (= "commit" sql) (compare-and-set! failed? false true))
-                                (do (reset! left 0)
-                                    (throw (ex-info "outer-commit-expired-secret" {:kind :outer})))
-                                (real-execute conn sql)))]
-                (authorize/authorize-request! owner (auth-line)))]
+          {:keys [owner res]}
+          (run-expired-outer-commit :authorization/decide
+                                    "outer-commit-expired-secret"
+                                    #(authorize/authorize-request! % (auth-line)))]
       (is (= {:status :expired :decision "deny" :reason "unavailable" :answer nil :persisted? false :error "unavailable"}
              (select-keys res [:status :decision :reason :answer :persisted? :error])))
       (is (= before (count (auth-audits))))
@@ -1860,18 +1884,10 @@
 
   (testing "failed outer commit crossing deadline in refuse-request! never yields writable denial"
     (let [before (count (auth-audits))
-          left (atom (.toNanos (Duration/ofSeconds 2)))
-          owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2))
-                                        {:remaining-ns #(deref left)})
-          real-execute sq/execute!
-          failed? (atom false)
-          res (with-redefs [sq/execute!
-                            (fn [conn sql]
-                              (if (and (= "commit" sql) (compare-and-set! failed? false true))
-                                (do (reset! left 0)
-                                    (throw (ex-info "refuse-commit-expired-secret" {:kind :outer})))
-                                (real-execute conn sql)))]
-                (authorize/refuse-request! owner "peer" {:await? true}))]
+          {:keys [res]}
+          (run-expired-outer-commit :authorization/record-deny
+                                    "refuse-commit-expired-secret"
+                                    #(authorize/refuse-request! % "peer" {:await? true}))]
       (is (= {:status :expired :decision "deny" :reason "peer" :answer nil :persisted? false :error "unavailable"}
              (select-keys res [:status :decision :reason :answer :persisted? :error])))
       (is (= before (count (auth-audits))))
