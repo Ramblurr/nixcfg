@@ -734,6 +734,37 @@
     (is (= [stored stored] (mapv :token (fake-google/calls *google* :revoke))))
     (is (= [] @wrong))))
 
+(defn- hold-answered-withdrawals!
+  "Makes the coordinator keep a revocation that has answered among the
+  running ones until `release`, widening the window in which a later
+  call could join it."
+  [release]
+  (let [inflight (:inflight *coord*)]
+    (set-validator! inflight (fn [running]
+                               (when (some (fn [[k p]] (and (not (contains? running k)) (realized? p))) @inflight)
+                                 (await! release))
+                               true))))
+
+(deftest a-retry-after-an-answer-asks-google-again
+  (let [casey (:account-id (connect! "casey" "sub-1"))
+        stored (:refresh-token (read connections/link-credential "casey" casey))
+        wrong (atom [])
+        _ (revoke-expecting! stored "transient" wrong)
+        {:keys [retry-ref]} (disconnect! "casey" casey)
+        retry! #(:outcome (coordinator/retry-revocation! *coord* {:actor (actor "casey") :member "casey" :retry-ref retry-ref}))
+        release (latch)]
+    (hold-answered-withdrawals! release)
+    (try
+      (let [outcomes [(retry!)
+                      (do (revoke-expecting! stored "ok" wrong) (retry!))
+                      (retry!)]]
+        (is (= ["revocation_pending" "revoked" "not_found"] outcomes)))
+      (finally
+        (.countDown release)))
+    (is (= [stored stored stored] (mapv :token (fake-google/calls *google* :revoke)))
+        "the disconnect and the first two retries each reach Google")
+    (is (= [] @wrong))))
+
 (deftest consent-overlapping-a-revocation-of-its-subject-is-refused
   (let [casey (:account-id (connect! "casey" "sub-1"))
         {:keys [location cookie]} (start! "viki")

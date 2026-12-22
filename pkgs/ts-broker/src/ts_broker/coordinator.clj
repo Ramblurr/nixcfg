@@ -108,17 +108,19 @@
 (defn- single-flight
   "Returns the promise of the call under `k`, starting `f` on a thread of
   its own when none runs. The promise receives the result of `f`, or
-  `failed` when `f` throws."
+  `failed` when `f` throws. The call leaves `inflight` before it answers,
+  so a caller that has its answer starts the next call afresh."
   [{:keys [inflight]} k failed f]
   (let [p (promise)
         [_ now-running] (swap-vals! inflight #(if (contains? % k) % (assoc % k p)))
         running (get now-running k)]
     (when (identical? p running)
       (future
-        (try
-          (deliver p (try (f) (catch Throwable _ failed)))
-          (finally
-            (swap! inflight #(if (identical? p (get % k)) (dissoc % k) %))))))
+        (let [result (try (f) (catch Throwable _ failed))]
+          (try
+            (swap! inflight #(if (identical? p (get % k)) (dissoc % k) %))
+            (finally
+              (deliver p result))))))
     running))
 
 ;; Consent
