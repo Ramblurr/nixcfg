@@ -223,6 +223,10 @@ let
   ++ lib.optionals connectEnabled [
     "-http-proxy"
     "unix:${proxySocket}"
+  ]
+  ++ lib.optionals connectorsEnabled [
+    "-child-shutdown-timeout"
+    "105s"
   ];
   # tsnet reads the auth key from TS_AUTHKEY for its first login.
   start = pkgs.writeShellScript "ts-broker-start" (
@@ -753,6 +757,11 @@ in
         }
         // lib.optionalAttrs (listenerDirs != [ ]) {
           ReadWritePaths = listenerDirs;
+        }
+        // lib.optionalAttrs connectorsEnabled {
+          KillMode = "mixed";
+          KillSignal = "SIGTERM";
+          TimeoutStopSec = "120s";
         };
       };
     }

@@ -361,6 +361,12 @@ assert minimal.config.users.groups.ts-broker-clients.members == [ ];
 assert !(lib.any (lib.hasInfix "ts-broker-connector") minimal.config.systemd.tmpfiles.rules);
 assert !(lib.any (lib.hasInfix "ts-broker-authorize") minimal.config.systemd.tmpfiles.rules);
 assert !(minimalUnit.serviceConfig ? ReadWritePaths);
+assert !(minimalUnit.serviceConfig ? KillMode);
+assert !(minimalUnit.serviceConfig ? KillSignal);
+assert !(minimalUnit.serviceConfig ? TimeoutStopSec);
+assert !(opUnit.serviceConfig ? KillMode);
+assert !(opUnit.serviceConfig ? KillSignal);
+assert !(opUnit.serviceConfig ? TimeoutStopSec);
 assert builtins.isString minimalUnit.serviceConfig.ExecStartPre;
 assert !(minimalUnit.serviceConfig ? SupplementaryGroups);
 assert !(minimal.config.systemd.sockets ? ts-broker-google-client);
@@ -403,6 +409,9 @@ assert connUnit.serviceConfig.UMask == "0077";
 assert connUnit.serviceConfig.NoNewPrivileges;
 assert connUnit.serviceConfig.RestrictSUIDSGID;
 assert connUnit.serviceConfig.CapabilityBoundingSet == "";
+assert connUnit.serviceConfig.KillMode == "mixed";
+assert connUnit.serviceConfig.KillSignal == "SIGTERM";
+assert connUnit.serviceConfig.TimeoutStopSec == "120s";
 assert
   connUnit.serviceConfig.LoadCredential == [
     "ts-authkey:/run/host-secrets/ts-broker-authkey"
@@ -452,6 +461,9 @@ assert
     "/run/ts-broker-connector"
     "/run/ts-broker-authorize"
   ];
+assert socketsUnit.serviceConfig.KillMode == "mixed";
+assert socketsUnit.serviceConfig.KillSignal == "SIGTERM";
+assert socketsUnit.serviceConfig.TimeoutStopSec == "120s";
 
 pkgs.runCommand "ts-broker-evaluation"
   {
@@ -483,7 +495,7 @@ pkgs.runCommand "ts-broker-evaluation"
     grep -qF "head -c 65537" "$google_reader"
     grep -qF "head -c 8193" "$discovery_reader"
 
-    for flag in --connector-socket --setup-socket --authorize-socket --google-origin --google-client-file --google-consent --swamp-url --discovery-token-file; do
+    for flag in -child-shutdown-timeout --connector-socket --setup-socket --authorize-socket --google-origin --google-client-file --google-consent --swamp-url --discovery-token-file; do
       if grep -qF -- "$flag" "$minimal_start"; then
         echo "default ts-broker-start must not contain $flag" >&2
         exit 1
@@ -491,6 +503,8 @@ pkgs.runCommand "ts-broker-evaluation"
     done
 
     for expected in \
+      "-child-shutdown-timeout" \
+      "105s" \
       "--connector-socket" \
       "/run/ts-broker-connector/connector.sock" \
       "--connector-peer-user" \
@@ -522,6 +536,8 @@ pkgs.runCommand "ts-broker-evaluation"
         exit 1
       fi
     done
+    grep -qF -- "-child-shutdown-timeout" "$sockets_start"
+    grep -qF -- "105s" "$sockets_start"
 
     minimal_members=$(grep -oE "/nix/store/[^[:space:]'\"]+-ts-broker-members\.json" "$minimal_start" | head -n1)
     conn_members=$(grep -oE "/nix/store/[^[:space:]'\"]+-ts-broker-members\.json" "$conn_start" | head -n1)

@@ -21,6 +21,94 @@ let
   siblingSecretSentinel = "synthetic-sibling-secret-sentinel";
   authKeySentinel = "tskey-auth-synthetic-sentinel";
 
+  fakeGoogleCerts =
+    pkgs.runCommand "ts-broker-vm-fake-google-certs"
+      {
+        nativeBuildInputs = [
+          pkgs.openssl
+          pkgs.babashka
+        ];
+      }
+      ''
+        mkdir -p "$out"
+        openssl req -x509 -newkey rsa:2048 -nodes \
+          -keyout "$out/key.pem" -out "$out/cert.pem" -days 365 \
+          -subj "/CN=oauth2.googleapis.com" \
+          -addext "subjectAltName=DNS:oauth2.googleapis.com" 2>/dev/null
+        bb -e '
+          (import [java.io FileInputStream FileOutputStream]
+                  [java.security KeyStore]
+                  [java.security.cert CertificateFactory])
+          (let [cf (CertificateFactory/getInstance "X.509")
+                cert (with-open [in (FileInputStream. "'"$out/cert.pem"'")] (.generateCertificate cf in))
+                ks (doto (KeyStore/getInstance "PKCS12") (.load nil nil))]
+            (.setCertificateEntry ks "fake-google" cert)
+            (with-open [out (FileOutputStream. "'"$out/trust.p12"'")]
+              (.store ks out (.toCharArray "changeit"))))
+        '
+      '';
+
+  tsBrokerWithTestCA = pkgs.runCommand "ts-broker-with-test-ca" { meta.mainProgram = "ts-broker"; } ''
+    mkdir -p "$out/bin"
+    cp ${pkgs.ts-broker}/bin/ts-broker "$out/bin/ts-broker"
+    chmod +w "$out/bin/ts-broker"
+    sed -i "s|--config|-Djavax.net.ssl.trustStore=${fakeGoogleCerts}/trust.p12 -Djavax.net.ssl.trustStoreType=PKCS12 -Djavax.net.ssl.trustStorePassword=changeit --config|" "$out/bin/ts-broker"
+  '';
+
+  fakeGoogleServer = pkgs.writers.writePython3 "fake-google-oauth" { flakeIgnore = [ "E501" ]; } ''
+    import json
+    import ssl
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from pathlib import Path
+    from urllib.parse import parse_qs
+
+    STATE_DIR = Path("/run/fake-google")
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            form = parse_qs(raw)
+            if self.path != "/token" or form.get("grant_type") != ["refresh_token"]:
+                self.send_response(400)
+                self.end_headers()
+                return
+            (STATE_DIR / "entered").write_text(f"{time.monotonic():.3f}\n")
+            deadline = time.monotonic() + 30.0
+            while not (STATE_DIR / "release").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            body = json.dumps({
+                "access_token": "synthetic-access-token-gen-2",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "refresh_token": "synthetic-refresh-token-gen-2",
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+                self.wfile.flush()
+                (STATE_DIR / "responded").write_text(f"{time.monotonic():.3f}\n")
+            except OSError as exc:
+                (STATE_DIR / "write-error").write_text(f"{type(exc).__name__}: {exc}\n")
+
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 443), Handler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain("${fakeGoogleCerts}/cert.pem", "${fakeGoogleCerts}/key.pem")
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    (STATE_DIR / "ready").write_text("ready\n")
+    srv.serve_forever()
+  '';
+
   googleClientPayload = builtins.toJSON {
     web = {
       client_id = "synthetic-client-id.apps.googleusercontent.com";
@@ -215,6 +303,7 @@ pkgs.testers.runNixOSTest {
         memorySize = 1536;
       };
       networking.firewall.enable = false;
+      networking.hosts."127.0.0.1" = [ "oauth2.googleapis.com" ];
 
       repo.secrets.global.domain = {
         home = "example.test";
@@ -226,6 +315,7 @@ pkgs.testers.runNixOSTest {
         pkgs.curl
         pkgs.jq
         pkgs.python3
+        pkgs.sqlite
         pkgs.util-linux
       ];
 
@@ -257,6 +347,7 @@ pkgs.testers.runNixOSTest {
 
       modules.services.ts-broker = {
         enable = true;
+        package = tsBrokerWithTestCA;
         hostname = "moot-broker";
         members = {
           "alice@example" = "alice";
@@ -283,6 +374,10 @@ pkgs.testers.runNixOSTest {
       };
 
       systemd.services = {
+        fake-google = {
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig.ExecStart = fakeGoogleServer;
+        };
         moot-lan-swamp.wantedBy = lib.mkForce [ ];
         moot-swamp-proxy.wantedBy = lib.mkForce [ ];
         household-swamp.serviceConfig.TimeoutStartSec = lib.mkForce "20s";
@@ -306,6 +401,7 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     import json
     import shlex
+    import time
     from datetime import timedelta
 
     DECIDE_SOCK = "/run/ts-broker/decide.sock"
@@ -467,6 +563,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("default baseline leaves connector sockets, groups, readers, and client unit memberships absent"):
         assert ward.succeed(f"stat -c '%U:%G %a' {DECIDE_SOCK}").strip() == "ts-broker:ts-broker-clients 660"
+        assert ward.succeed("systemctl show -P KillMode ts-broker.service").strip() == "control-group"
+        assert ward.succeed("systemctl show -P TimeoutStopUSec ts-broker.service").strip() == "1min 30s"
         ward.fail("test -e /run/ts-broker-connector")
         ward.fail("test -e /run/ts-broker-authorize")
         ward.fail("test -e /run/ts-egress-connector")
@@ -492,6 +590,9 @@ pkgs.testers.runNixOSTest {
 
         exec_pre = ward.succeed("systemctl show -P ExecStartPre ts-broker.service").strip()
         assert "rm " not in exec_pre and "ts-broker-prepare" not in exec_pre, exec_pre
+        assert ward.succeed("systemctl show -P KillMode ts-broker.service").strip() == "mixed"
+        assert ward.succeed("systemctl show -P KillSignal ts-broker.service").strip() == "15"
+        assert ward.succeed("systemctl show -P TimeoutStopUSec ts-broker.service").strip() == "2min"
 
         assert ward.succeed("stat -c '%U:%G %a' /run/ts-broker").strip() == "ts-broker:ts-broker-clients 750"
         assert ward.succeed(f"stat -c '%U:%G %a' {DECIDE_SOCK}").strip() == "ts-broker:ts-broker-clients 660"
@@ -884,5 +985,90 @@ pkgs.testers.runNixOSTest {
             guarded_failures.append("regular_file_authorize_missing_google: did not survive")
 
         assert guarded_failures == [], "runtime-owned guarded socket cleanup failures:\n" + "\n".join(guarded_failures)
+
+    with subtest("systemd stop drains delayed synthetic Google rotation through ts-plug and persists generation across restart"):
+        DB = "/var/lib/ts-broker/broker.db"
+        ward.wait_for_file("/run/fake-google/ready")
+        write_optional_secrets(google=${builtins.toJSON googleClientPayload}, discovery=${builtins.toJSON discoveryTokenSentinel})
+        ward.succeed("systemctl stop ts-broker.service")
+        ward.succeed(f"rm -rf {AUTH_SOCK} /run/fake-google/entered /run/fake-google/release /run/fake-google/responded /run/fake-google/write-error")
+        seed_sql = """
+        DELETE FROM google_selection;
+        DELETE FROM google_calendar;
+        DELETE FROM google_link;
+        DELETE FROM google_connection;
+        INSERT INTO google_connection (id, issuer, client_id, subject, refresh_token, scopes, working, generation, created, updated)
+        VALUES (1, 'https://accounts.google.com', 'synthetic-client-id.apps.googleusercontent.com', '100000000000000000001',
+                'synthetic-refresh-token-gen-1',
+                '["openid","email","https://www.googleapis.com/auth/calendar.calendarlist.readonly","https://www.googleapis.com/auth/calendar.events"]',
+                1, 1, '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z');
+        INSERT INTO google_link (account_id, member, connection, label, ceiling, state, revision, created, updated)
+        VALUES ('acct_aaaaaaaaaaaaaaaaaaaaaaaaaa', 'alice', 1, 'Personal', 'edit', 'ok', 'rev-1', '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z');
+        INSERT INTO google_calendar (calendar_id, account_id, google_id)
+        VALUES ('cal_aaaaaaaaaaaaaaaaaaaaaaaaaa', 'acct_aaaaaaaaaaaaaaaaaaaaaaaaaa', 'family@group.calendar.example.test');
+        INSERT INTO google_selection (calendar_id, name, access_role, access)
+        VALUES ('cal_aaaaaaaaaaaaaaaaaaaaaaaaaa', 'Family', 'writer', 'read');
+        """
+        ward.succeed(f"sqlite3 {DB} {shlex.quote(seed_sql)}")
+        ward.succeed("systemctl start ts-broker.service")
+        ward.wait_for_unit("ts-broker.service")
+        ward.wait_until_succeeds(
+            f"test -S {DECIDE_SOCK} && test -S {UI_SOCK} && test -S {CONN_SOCK} && test -S {SETUP_SOCK} && test -S {AUTH_SOCK}",
+            timeout=timedelta(seconds=60),
+        )
+
+        probe_body = json.dumps({"socket": AUTH_SOCK, "payload": AUTHORIZE_REQ})
+        ward.succeed(
+            "systemd-run --unit=drain-auth-probe --no-block -- "
+            f"${pkgs.curl}/bin/curl -sf -X POST -H 'Content-Type: application/json' "
+            f"-d {shlex.quote(probe_body)} {EGRESS_PROBE_URL}/probe"
+        )
+        ward.wait_for_file("/run/fake-google/entered")
+
+        ward.succeed(
+            "systemd-run --unit=drain-release --no-block -- "
+            "${pkgs.bash}/bin/sh -c "
+            "'${pkgs.coreutils}/bin/sleep 1 && "
+            "${pkgs.systemd}/bin/systemctl kill -s SIGTERM --kill-who=main ts-broker.service || true; "
+            "${pkgs.coreutils}/bin/sleep 3 && "
+            "${pkgs.coreutils}/bin/touch /run/fake-google/release'"
+        )
+
+        cursor = current_cursor()
+        t0 = time.monotonic()
+        ward.succeed("systemctl stop ts-broker.service")
+        elapsed = time.monotonic() - t0
+        assert elapsed >= 3.5, f"systemctl stop returned too quickly ({elapsed:.2f}s); child did not drain"
+        ward.succeed("test -e /run/fake-google/release")
+        ward.succeed("test -e /run/fake-google/responded")
+        ward.fail("test -e /run/fake-google/write-error")
+        for sock in [CONN_SOCK, SETUP_SOCK, AUTH_SOCK]:
+            ward.fail(f"test -e {sock}")
+
+        log = broker_journal_since(cursor)
+        assert "stopping command gracefully" in log, log
+        assert "command exited cleanly" in log, log
+        assert "shutdown incomplete" not in log, log
+        assert "sending SIGKILL" not in log, log
+        assert "ts-broker.service: Deactivated successfully." in log, log
+
+        ward.succeed("systemctl start ts-broker.service")
+        ward.wait_for_unit("ts-broker.service")
+        ward.wait_until_succeeds(
+            f"test -S {DECIDE_SOCK} && test -S {UI_SOCK} && test -S {CONN_SOCK} && test -S {SETUP_SOCK} && test -S {AUTH_SOCK}",
+            timeout=timedelta(seconds=60),
+        )
+        persisted = ward.succeed(
+            f"sqlite3 {DB} 'select generation, refresh_token from google_connection where id = 1;'"
+        ).strip()
+        assert persisted == "2|synthetic-refresh-token-gen-2", persisted
+
+    with subtest("rollback to baseline restores default wrapper shutdown and keeps ordinary broker running"):
+        ward.succeed(f"{shlex.quote(baseline_gen)}/bin/switch-to-configuration test", timeout=timedelta(seconds=180))
+        wait_real_units()
+        ward.wait_until_succeeds(f"test -S {DECIDE_SOCK} && test -S {UI_SOCK}", timeout=timedelta(seconds=60))
+        assert ward.succeed("systemctl show -P KillMode ts-broker.service").strip() == "control-group"
+        assert ward.succeed("systemctl show -P TimeoutStopUSec ts-broker.service").strip() == "1min 30s"
+        verify_ordinary_broker()
   '';
 }
