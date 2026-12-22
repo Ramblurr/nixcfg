@@ -71,7 +71,7 @@ in
     virtualisation.oci-containers.containers.calibre = {
       autoStart = true;
       # renovate: docker-image
-      image = "lscr.io/linuxserver/calibre:9.11.0@sha256:150db5b3789125a31589a6d296c7419b61ad692e541ee1da78609d8bec9cd4c9";
+      image = "lscr.io/linuxserver/calibre:9.21.0@sha256:dc3f07af6c3e015b8e7a81355aa03de6c9041cd0d35548d123d454a8f9ac9d7a";
       ports = [
         "127.0.0.1:${toString cfg.ports.gui}:8080"
         "127.0.0.1:${toString cfg.ports.server}:8081"
