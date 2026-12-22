@@ -267,7 +267,10 @@ command immediately when shutting down. With a positive
 `-child-shutdown-timeout <duration>`, ts-plug sends `SIGTERM` to the
 command on shutdown or startup/runtime failure, ignores repeated
 shutdown signals while waiting up to that duration, and escalates to
-`SIGKILL` if the command has not exited in time.
+`SIGKILL` if the command has not exited in time. During shutdown, exit
+status `0` and expected `SIGTERM` termination (including status `143`)
+exit cleanly; unexpected exit statuses, other signals such as `SIGKILL`,
+or timeout escalation exit non-zero.
 
 ### Local Proxies
 

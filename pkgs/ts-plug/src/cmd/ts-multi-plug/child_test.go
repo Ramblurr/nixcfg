@@ -27,6 +27,7 @@ func TestChildHelperProcess(t *testing.T) {
 	}
 
 	readyFile := os.Getenv("TS_PLUG_TEST_READY_FILE")
+	termFile := os.Getenv("TS_PLUG_TEST_TERM_FILE")
 	markerFile := os.Getenv("TS_PLUG_TEST_MARKER_FILE")
 	pidFile := os.Getenv("TS_PLUG_TEST_PID_FILE")
 	delayMs, _ := strconv.Atoi(os.Getenv("TS_PLUG_TEST_DELAY_MS"))
@@ -47,12 +48,16 @@ func TestChildHelperProcess(t *testing.T) {
 		os.Exit(exitCode)
 
 	case "drain":
+		signal.Reset(syscall.SIGINT)
 		sigCh := make(chan os.Signal, 4)
 		signal.Notify(sigCh, syscall.SIGTERM)
 		if readyFile != "" {
 			_ = os.WriteFile(readyFile, []byte("ready"), 0o600)
 		}
 		<-sigCh
+		if termFile != "" {
+			_ = os.WriteFile(termFile, []byte("term"), 0o600)
+		}
 		if delayMs > 0 {
 			time.Sleep(time.Duration(delayMs) * time.Millisecond)
 		}
@@ -60,6 +65,13 @@ func TestChildHelperProcess(t *testing.T) {
 			_ = os.WriteFile(markerFile, []byte("drained"), 0o600)
 		}
 		os.Exit(exitCode)
+
+	case "default-term":
+		signal.Reset(syscall.SIGTERM)
+		if readyFile != "" {
+			_ = os.WriteFile(readyFile, []byte("ready"), 0o600)
+		}
+		select {}
 
 	case "ignore-term":
 		sigCh := make(chan os.Signal, 4)
@@ -199,12 +211,13 @@ func TestChildSupervisorHungEscalation(t *testing.T) {
 
 func TestChildSupervisorNormalAndErrorExit(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		exitCode string
-		wantErr  bool
+		name        string
+		exitCode    string
+		wantExitErr bool
+		wantStopErr bool
 	}{
-		{"normal-exit-0", "0", false},
-		{"error-exit-7", "7", true},
+		{"normal-exit-0", "0", false, false},
+		{"error-exit-7", "7", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := helperChildCmd(t, map[string]string{
@@ -222,14 +235,266 @@ func TestChildSupervisorNormalAndErrorExit(t *testing.T) {
 				t.Fatal("timed out waiting for child exit")
 			}
 			<-onExitCalled
-			if gotErr := childExitResult(child.WaitErr()); (gotErr != nil) != tc.wantErr {
-				t.Fatalf("childExitResult = %v, wantErr = %v", gotErr, tc.wantErr)
+			if gotErr := childExitResult(child.WaitErr()); (gotErr != nil) != tc.wantExitErr {
+				t.Fatalf("childExitResult = %v, wantErr = %v", gotErr, tc.wantExitErr)
 			}
-			if err := child.Stop(); err != nil {
-				t.Fatalf("Stop() after exit = %v, want nil", err)
+			if gotErr := child.Stop(); (gotErr != nil) != tc.wantStopErr {
+				t.Fatalf("Stop() after exit = %v, wantErr = %v", gotErr, tc.wantStopErr)
 			}
 		})
 	}
+}
+
+func TestChildSupervisorUnexpectedShutdownExit(t *testing.T) {
+	t.Run("non-zero-exit-before-deadline", func(t *testing.T) {
+		for _, code := range []string{"1", "7", "137"} {
+			t.Run("exit-"+code, func(t *testing.T) {
+				dir := t.TempDir()
+				ready := filepath.Join(dir, "ready")
+				cmd := helperChildCmd(t, map[string]string{
+					"TS_PLUG_TEST_CHILD_MODE": "drain",
+					"TS_PLUG_TEST_READY_FILE": ready,
+					"TS_PLUG_TEST_DELAY_MS":   "50",
+					"TS_PLUG_TEST_EXIT_CODE":  code,
+				})
+				child, err := startChild(cmd, 3*time.Second, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitForFile(t, ready, 5*time.Second)
+				if err := child.Stop(); err == nil {
+					t.Fatalf("Stop() = nil for child exiting %s during drain, want error", code)
+				}
+			})
+		}
+	})
+
+	t.Run("external-signal-before-deadline", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			sig  syscall.Signal
+		}{
+			{"sigkill", syscall.SIGKILL},
+			{"sigint", syscall.SIGINT},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				ready := filepath.Join(dir, "ready")
+				termFile := filepath.Join(dir, "term")
+				pidFile := filepath.Join(dir, "pid")
+				cmd := helperChildCmd(t, map[string]string{
+					"TS_PLUG_TEST_CHILD_MODE": "drain",
+					"TS_PLUG_TEST_READY_FILE": ready,
+					"TS_PLUG_TEST_TERM_FILE":  termFile,
+					"TS_PLUG_TEST_PID_FILE":   pidFile,
+					"TS_PLUG_TEST_DELAY_MS":   "5000",
+					"TS_PLUG_TEST_EXIT_CODE":  "0",
+				})
+				child, err := startChild(cmd, 5*time.Second, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitForFile(t, ready, 5*time.Second)
+				childPID := readPIDFile(t, pidFile)
+
+				stopErrCh := make(chan error, 1)
+				go func() { stopErrCh <- child.Stop() }()
+				waitForFile(t, termFile, 5*time.Second)
+				if err := syscall.Kill(childPID, tc.sig); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-stopErrCh; err == nil {
+					t.Fatalf("Stop() = nil after child died from %s during drain, want error", tc.sig)
+				}
+			})
+		}
+	})
+
+	t.Run("direct-sigterm-is-normal", func(t *testing.T) {
+		dir := t.TempDir()
+		ready := filepath.Join(dir, "ready")
+		cmd := helperChildCmd(t, map[string]string{
+			"TS_PLUG_TEST_CHILD_MODE": "default-term",
+			"TS_PLUG_TEST_READY_FILE": ready,
+		})
+		child, err := startChild(cmd, 3*time.Second, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForFile(t, ready, 5*time.Second)
+		if err := child.Stop(); err != nil {
+			t.Fatalf("Stop() = %v for child terminated by SIGTERM, want nil", err)
+		}
+	})
+}
+
+func TestChildSupervisorStopAfterPriorExit(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mode     string
+		exitCode string
+		killSig  syscall.Signal
+		wantErr  bool
+	}{
+		{"exit-0", "exit", "0", 0, false},
+		{"exit-143", "exit", "143", 0, false},
+		{"sigterm", "default-term", "", syscall.SIGTERM, false},
+		{"exit-7", "exit", "7", 0, true},
+		{"sigkill", "ignore-term", "", syscall.SIGKILL, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ready := filepath.Join(dir, "ready")
+			pidFile := filepath.Join(dir, "pid")
+			cmd := helperChildCmd(t, map[string]string{
+				"TS_PLUG_TEST_CHILD_MODE": tc.mode,
+				"TS_PLUG_TEST_READY_FILE": ready,
+				"TS_PLUG_TEST_PID_FILE":   pidFile,
+				"TS_PLUG_TEST_EXIT_CODE":  tc.exitCode,
+			})
+			child, err := startChild(cmd, 2*time.Second, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.killSig != 0 {
+				waitForFile(t, ready, 5*time.Second)
+				if err := syscall.Kill(readPIDFile(t, pidFile), tc.killSig); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-child.Done():
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for child exit")
+			}
+			if err := child.Stop(); (err != nil) != tc.wantErr {
+				t.Fatalf("Stop() after prior %s = %v, wantErr = %v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestChildSupervisorErrProcessDoneRaces(t *testing.T) {
+	cases := []struct {
+		name     string
+		mode     string
+		exitCode string
+		finish   func(pid int) error
+		wantErr  bool
+	}{
+		{
+			name:     "exit-0",
+			mode:     "drain",
+			exitCode: "0",
+			finish:   func(pid int) error { return syscall.Kill(pid, syscall.SIGTERM) },
+			wantErr:  false,
+		},
+		{
+			name:     "exit-143",
+			mode:     "drain",
+			exitCode: "143",
+			finish:   func(pid int) error { return syscall.Kill(pid, syscall.SIGTERM) },
+			wantErr:  false,
+		},
+		{
+			name:    "sigterm",
+			mode:    "default-term",
+			finish:  func(pid int) error { return syscall.Kill(pid, syscall.SIGTERM) },
+			wantErr: false,
+		},
+		{
+			name:     "exit-7",
+			mode:     "drain",
+			exitCode: "7",
+			finish:   func(pid int) error { return syscall.Kill(pid, syscall.SIGTERM) },
+			wantErr:  true,
+		},
+		{
+			name:    "sigkill",
+			mode:    "ignore-term",
+			finish:  func(pid int) error { return syscall.Kill(pid, syscall.SIGKILL) },
+			wantErr: true,
+		},
+	}
+
+	t.Run("signal-term-err-process-done", func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				ready := filepath.Join(dir, "ready")
+				pidFile := filepath.Join(dir, "pid")
+				cmd := helperChildCmd(t, map[string]string{
+					"TS_PLUG_TEST_CHILD_MODE": tc.mode,
+					"TS_PLUG_TEST_READY_FILE": ready,
+					"TS_PLUG_TEST_PID_FILE":   pidFile,
+					"TS_PLUG_TEST_EXIT_CODE":  tc.exitCode,
+				})
+				child, err := startChild(cmd, 2*time.Second, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitForFile(t, ready, 5*time.Second)
+				pid := readPIDFile(t, pidFile)
+
+				origSignal := child.signalTerm
+				child.signalTerm = func() error {
+					if err := tc.finish(pid); err != nil {
+						return err
+					}
+					<-child.Done()
+					err := origSignal()
+					if !errors.Is(err, os.ErrProcessDone) {
+						t.Errorf("expected os.ErrProcessDone from Signal after reap, got %v", err)
+					}
+					return err
+				}
+
+				if err := child.Stop(); (err != nil) != tc.wantErr {
+					t.Fatalf("Stop() on SIGTERM ErrProcessDone (%s) = %v, wantErr = %v", tc.name, err, tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("timeout-kill-err-process-done", func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				ready := filepath.Join(dir, "ready")
+				pidFile := filepath.Join(dir, "pid")
+				cmd := helperChildCmd(t, map[string]string{
+					"TS_PLUG_TEST_CHILD_MODE": tc.mode,
+					"TS_PLUG_TEST_READY_FILE": ready,
+					"TS_PLUG_TEST_PID_FILE":   pidFile,
+					"TS_PLUG_TEST_EXIT_CODE":  tc.exitCode,
+				})
+				child, err := startChild(cmd, 40*time.Millisecond, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitForFile(t, ready, 5*time.Second)
+				pid := readPIDFile(t, pidFile)
+
+				child.signalTerm = func() error { return nil }
+				origKill := child.kill
+				child.kill = func() error {
+					if err := tc.finish(pid); err != nil {
+						return err
+					}
+					<-child.Done()
+					err := origKill()
+					if !errors.Is(err, os.ErrProcessDone) {
+						t.Errorf("expected os.ErrProcessDone from Kill after reap, got %v", err)
+					}
+					return err
+				}
+
+				if err := child.Stop(); (err != nil) != tc.wantErr {
+					t.Fatalf("Stop() on Kill ErrProcessDone (%s) = %v, wantErr = %v", tc.name, err, tc.wantErr)
+				}
+			})
+		}
+	})
 }
 
 var (
@@ -450,6 +715,7 @@ func TestPlugChildExitDuringStartup(t *testing.T) {
 	}{
 		{"normal-exit-0", "0", false},
 		{"rollback-refusal-exit-2", "2", true},
+		{"unexpected-exit-143-without-shutdown", "143", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd, out := plugCmdWithHelper(t,
@@ -510,5 +776,219 @@ func TestPlugDefaultLegacyImmediateKill(t *testing.T) {
 	waitForPIDGone(t, childPID, 2*time.Second)
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatalf("legacy mode (timeout 0) waited for drain marker; expected immediate kill")
+	}
+}
+
+func TestPlugDrainNormalAndExpectedTermExits(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mode     string
+		exitCode string
+	}{
+		{"exit-0", "drain", "0"},
+		{"exit-143", "drain", "143"},
+		{"direct-sigterm", "default-term", "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ready := filepath.Join(dir, "ready")
+			pidFile := filepath.Join(dir, "pid")
+
+			cmd, out := plugCmdWithHelper(t,
+				[]string{"-child-shutdown-timeout", "5s"},
+				map[string]string{
+					"TS_PLUG_TEST_CHILD_MODE": tc.mode,
+					"TS_PLUG_TEST_READY_FILE": ready,
+					"TS_PLUG_TEST_PID_FILE":   pidFile,
+					"TS_PLUG_TEST_DELAY_MS":   "50",
+					"TS_PLUG_TEST_EXIT_CODE":  tc.exitCode,
+				},
+			)
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waitForFile(t, ready, 5*time.Second)
+			childPID := readPIDFile(t, pidFile)
+
+			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Wait(); err != nil {
+				t.Fatalf("ts-plug exited with error for %s: %v\noutput:\n%s", tc.name, err, out.String())
+			}
+			if !strings.Contains(out.String(), "command exited cleanly") {
+				t.Fatalf("expected clean exit log for %s, got:\n%s", tc.name, out.String())
+			}
+			waitForPIDGone(t, childPID, 2*time.Second)
+		})
+	}
+}
+
+func TestPlugDrainUnexpectedExitStatusPropagates(t *testing.T) {
+	for _, code := range []string{"1", "7", "137"} {
+		t.Run("exit-"+code, func(t *testing.T) {
+			dir := t.TempDir()
+			ready := filepath.Join(dir, "ready")
+			pidFile := filepath.Join(dir, "pid")
+
+			cmd, out := plugCmdWithHelper(t,
+				[]string{"-child-shutdown-timeout", "5s"},
+				map[string]string{
+					"TS_PLUG_TEST_CHILD_MODE": "drain",
+					"TS_PLUG_TEST_READY_FILE": ready,
+					"TS_PLUG_TEST_PID_FILE":   pidFile,
+					"TS_PLUG_TEST_DELAY_MS":   "50",
+					"TS_PLUG_TEST_EXIT_CODE":  code,
+				},
+			)
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waitForFile(t, ready, 5*time.Second)
+			childPID := readPIDFile(t, pidFile)
+
+			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			err := cmd.Wait()
+			if err == nil {
+				t.Fatalf("ts-plug exited 0 when child exited %s during drain, want non-zero\noutput:\n%s", code, out.String())
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("ts-plug exit err = %v, want exit status 1\noutput:\n%s", err, out.String())
+			}
+			if strings.Contains(out.String(), "command exited cleanly") {
+				t.Fatalf("ts-plug logged clean exit when child exited %s during drain:\n%s", code, out.String())
+			}
+			waitForPIDGone(t, childPID, 2*time.Second)
+		})
+	}
+}
+
+func TestPlugDrainExternalSignalPropagates(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sig  syscall.Signal
+	}{
+		{"sigkill", syscall.SIGKILL},
+		{"sigabrt", syscall.SIGABRT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ready := filepath.Join(dir, "ready")
+			termFile := filepath.Join(dir, "term")
+			pidFile := filepath.Join(dir, "pid")
+
+			cmd, out := plugCmdWithHelper(t,
+				[]string{"-child-shutdown-timeout", "5s"},
+				map[string]string{
+					"TS_PLUG_TEST_CHILD_MODE": "drain",
+					"TS_PLUG_TEST_READY_FILE": ready,
+					"TS_PLUG_TEST_TERM_FILE":  termFile,
+					"TS_PLUG_TEST_PID_FILE":   pidFile,
+					"TS_PLUG_TEST_DELAY_MS":   "5000",
+					"TS_PLUG_TEST_EXIT_CODE":  "0",
+				},
+			)
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waitForFile(t, ready, 5*time.Second)
+			childPID := readPIDFile(t, pidFile)
+
+			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			waitForFile(t, termFile, 5*time.Second)
+			if err := syscall.Kill(childPID, tc.sig); err != nil {
+				t.Fatal(err)
+			}
+			err := cmd.Wait()
+			if err == nil {
+				t.Fatalf("ts-plug exited 0 when child died from %s during drain, want non-zero\noutput:\n%s", tc.sig, out.String())
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("ts-plug exit err = %v, want exit status 1\noutput:\n%s", err, out.String())
+			}
+			if strings.Contains(out.String(), "command exited cleanly") {
+				t.Fatalf("ts-plug logged clean exit when child died from %s during drain:\n%s", tc.sig, out.String())
+			}
+			waitForPIDGone(t, childPID, 2*time.Second)
+		})
+	}
+}
+
+func TestPlugChildSIGKILLRacingCancellationPropagates(t *testing.T) {
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "ready")
+	pidFile := filepath.Join(dir, "pid")
+
+	cmd, out := plugCmdWithHelper(t,
+		[]string{"-child-shutdown-timeout", "5s"},
+		map[string]string{
+			"TS_PLUG_TEST_CHILD_MODE": "ignore-term",
+			"TS_PLUG_TEST_READY_FILE": ready,
+			"TS_PLUG_TEST_PID_FILE":   pidFile,
+		},
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitForFile(t, ready, 5*time.Second)
+	childPID := readPIDFile(t, pidFile)
+
+	if err := syscall.Kill(childPID, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+
+	err := cmd.Wait()
+	if err == nil {
+		t.Fatalf("ts-plug exited 0 when child SIGKILL raced cancellation, want non-zero\noutput:\n%s", out.String())
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("ts-plug exit err = %v, want exit status 1\noutput:\n%s", err, out.String())
+	}
+	if strings.Contains(out.String(), "command exited cleanly") {
+		t.Fatalf("ts-plug logged clean exit on child SIGKILL racing cancellation:\n%s", out.String())
+	}
+	waitForPIDGone(t, childPID, 2*time.Second)
+}
+
+func TestPlugExplicitZeroTimeoutPreservesLegacyImmediateKill(t *testing.T) {
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "ready")
+	marker := filepath.Join(dir, "drained")
+	pidFile := filepath.Join(dir, "pid")
+
+	cmd, out := plugCmdWithHelper(t,
+		[]string{"-child-shutdown-timeout", "0"},
+		map[string]string{
+			"TS_PLUG_TEST_CHILD_MODE":  "drain",
+			"TS_PLUG_TEST_READY_FILE":  ready,
+			"TS_PLUG_TEST_MARKER_FILE": marker,
+			"TS_PLUG_TEST_PID_FILE":    pidFile,
+			"TS_PLUG_TEST_DELAY_MS":    "500",
+			"TS_PLUG_TEST_EXIT_CODE":   "0",
+		},
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitForFile(t, ready, 5*time.Second)
+	childPID := readPIDFile(t, pidFile)
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("legacy ts-plug (-child-shutdown-timeout 0) exited with error: %v\noutput:\n%s", err, out.String())
+	}
+	waitForPIDGone(t, childPID, 2*time.Second)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatalf("legacy mode (-child-shutdown-timeout 0) waited for drain marker; expected immediate kill")
 	}
 }

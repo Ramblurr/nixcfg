@@ -19,10 +19,12 @@ import (
 // childSupervisor manages a child command with bounded SIGTERM-then-SIGKILL
 // shutdown so the child can flush durable state before ts-plug exits.
 type childSupervisor struct {
-	cmd     *exec.Cmd
-	grace   time.Duration
-	done    chan struct{}
-	exitErr error
+	cmd        *exec.Cmd
+	grace      time.Duration
+	done       chan struct{}
+	exitErr    error
+	signalTerm func() error
+	kill       func() error
 }
 
 func startChild(cmd *exec.Cmd, grace time.Duration, onExit func()) (*childSupervisor, error) {
@@ -30,9 +32,11 @@ func startChild(cmd *exec.Cmd, grace time.Duration, onExit func()) (*childSuperv
 		return nil, err
 	}
 	c := &childSupervisor{
-		cmd:   cmd,
-		grace: grace,
-		done:  make(chan struct{}),
+		cmd:        cmd,
+		grace:      grace,
+		done:       make(chan struct{}),
+		signalTerm: func() error { return cmd.Process.Signal(syscall.SIGTERM) },
+		kill:       cmd.Process.Kill,
 	}
 	go func() {
 		c.exitErr = cmd.Wait()
@@ -62,20 +66,54 @@ func (c *childSupervisor) WaitErr() error {
 	return c.exitErr
 }
 
+func isExpectedShutdownExit(err error) bool {
+	if err == nil {
+		return true
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return false
+	}
+	ws, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok {
+		return exitErr.ExitCode() == 128+int(syscall.SIGTERM)
+	}
+	if ws.Signaled() {
+		return ws.Signal() == syscall.SIGTERM
+	}
+	return ws.Exited() && (ws.ExitStatus() == 0 || ws.ExitStatus() == 128+int(syscall.SIGTERM))
+}
+
+func shutdownExitError(err error) error {
+	if isExpectedShutdownExit(err) {
+		return nil
+	}
+	return fmt.Errorf("command exited unexpectedly during shutdown: %w", err)
+}
+
+func (c *childSupervisor) finishExited() error {
+	if err := shutdownExitError(c.exitErr); err != nil {
+		slog.Warn("command exited unexpectedly during shutdown", "error", c.exitErr)
+		return err
+	}
+	slog.Info("command exited cleanly")
+	return nil
+}
+
 // Stop sends SIGTERM to a still-running child, waits up to grace for it to
 // exit, and escalates to SIGKILL if it does not. Safe to call after exit.
 func (c *childSupervisor) Stop() error {
 	if c.Exited() {
-		return nil
+		return shutdownExitError(c.exitErr)
 	}
 	slog.Info("stopping command gracefully", "timeout", c.grace)
-	if err := c.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+	if err := c.signalTerm(); err != nil {
 		if errors.Is(err, os.ErrProcessDone) {
 			<-c.done
-			return nil
+			return c.finishExited()
 		}
 		slog.Warn("failed to send SIGTERM to command, sending SIGKILL", "error", err)
-		_ = c.cmd.Process.Kill()
+		_ = c.kill()
 		<-c.done
 		return fmt.Errorf("signal command with SIGTERM: %w", err)
 	}
@@ -84,15 +122,16 @@ func (c *childSupervisor) Stop() error {
 	defer timer.Stop()
 	select {
 	case <-c.done:
-		slog.Info("command exited cleanly")
-		return nil
+		return c.finishExited()
 	case <-timer.C:
 		slog.Warn("command did not exit before shutdown timeout, sending SIGKILL", "timeout", c.grace)
-		killErr := c.cmd.Process.Kill()
+		killErr := c.kill()
 		<-c.done
 		if errors.Is(killErr, os.ErrProcessDone) {
-			slog.Info("command exited cleanly")
-			return nil
+			return c.finishExited()
+		}
+		if killErr != nil {
+			return fmt.Errorf("command did not exit within %s, kill failed: %w", c.grace, killErr)
 		}
 		return fmt.Errorf("command did not exit within %s, killed", c.grace)
 	}
