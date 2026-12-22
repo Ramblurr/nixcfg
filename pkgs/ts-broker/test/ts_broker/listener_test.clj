@@ -5,11 +5,12 @@
    [clojure.test :refer [deftest is use-fixtures]]
    [ts-broker.listener :as listener])
   (:import
-   [java.io BufferedReader InputStreamReader StringWriter]
+   [java.io BufferedReader ByteArrayOutputStream InputStreamReader StringWriter]
    [java.net StandardProtocolFamily UnixDomainSocketAddress]
    [java.nio ByteBuffer]
    [java.nio.channels Channels SocketChannel]
-   [java.util.concurrent CountDownLatch TimeUnit]))
+   [java.time Instant]
+   [java.util.concurrent CountDownLatch ScheduledExecutorService Semaphore ThreadPoolExecutor TimeUnit]))
 
 (def ^:dynamic *dir* nil)
 
@@ -147,7 +148,7 @@
                                                                    (listener/answer! conn line)))})
                      clients (vec (repeatedly 2 #(connect server)))]]
            (try
-             (.await entered 2000 TimeUnit/MILLISECONDS)
+             (is (.await entered 2000 TimeUnit/MILLISECONDS))
              (let [stopper (future
                              (loop [k 0] (when (< k i) (recur (unchecked-inc k))))
                              (listener/stop! server))]
@@ -184,3 +185,464 @@
             (listener/stop! restarted))))
       (finally
         (run! #(.close ^SocketChannel %) clients)))))
+
+(defn- read-all [^SocketChannel ch]
+  (let [in (Channels/newInputStream ch)
+        out (ByteArrayOutputStream.)]
+    (try (.transferTo in out) (catch java.io.IOException _ nil))
+    (.toString out "UTF-8")))
+
+(defn- await-uninterruptibly! [^CountDownLatch l ms]
+  (let [end (+ (System/nanoTime) (* (long ms) 1000000))]
+    (loop []
+      (let [left (- end (System/nanoTime))]
+        (when (pos? left)
+          (when-not (try (.await l left TimeUnit/NANOSECONDS)
+                         (catch InterruptedException _ false))
+            (recur)))))))
+
+(deftest stop-signals-drain-timeout-when-worker-remains-and-drains-on-retry
+  (let [path (str (fs/path *dir* "drain-fail.sock"))
+        entered (CountDownLatch. 1)
+        release (CountDownLatch. 1)
+        server (listener/start! path {:name            "test"
+                                      :read-timeout-ms 5000
+                                      :max-line        1024
+                                      :max-connections 2
+                                      :stop-timeout-ms 50
+                                      :serve           (fn [_]
+                                                         (.countDown entered)
+                                                         (await-uninterruptibly! release 5000))})]
+    (try
+      (with-open [_ch (connect server)]
+        (is (.await entered 2000 TimeUnit/MILLISECONDS))
+        (let [ex (try
+                   (listener/stop! server)
+                   nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+          (is (some? ex) "stop! throws when a worker does not drain within stop-timeout-ms")
+          (is (= ::listener/drain-timeout (:type (ex-data ex))))
+          (is (false? (:workers-terminated? (ex-data ex))))
+          (is (not (.isTerminated ^ThreadPoolExecutor (:workers server)))))
+        (.countDown release)
+        (is (nil? (listener/stop! server {:stop-timeout-ms 2000}))
+            "retrying stop! after releasing the worker drains cleanly")
+        (is (.isTerminated ^ThreadPoolExecutor (:workers server)))
+        (is (.isTerminated ^ScheduledExecutorService (:timer server)))
+        (is (not (fs/exists? path))))
+      (finally
+        (.countDown release)
+        (try (listener/stop! server {:stop-timeout-ms 2000}) (catch Exception _ nil))))))
+
+(deftest watchdog-uses-remaining-monotonic-time-from-accept
+  (let [p1 (str (fs/path *dir* "rem-watch.sock"))
+        s1 (listener/start! p1 {:name                  "rem"
+                                :serve                 (fn [conn] (listener/next-frame! conn))
+                                :clock                 (fn [] (Thread/sleep 150) (Instant/now))
+                                :on-timeout            (fn [_] {"decision" "deny" "reason" "timeout"})
+                                :read-timeout-ms       200
+                                :connection-timeout-ms 200
+                                :max-line              4096
+                                :max-connections       2})]
+    (try
+      (let [t0 (System/nanoTime)
+            ans (with-open [ch (connect s1)] (read-all ch))
+            elapsed (/ (- (System/nanoTime) t0) 1e6)]
+        (is (= {:decision "deny" :reason "timeout"} (json/parse-string ans true)))
+        (is (<= 175 elapsed 290) (str "watchdog must use remaining time, not full 200ms again; elapsed ms: " elapsed)))
+      (finally
+        (listener/stop! s1))))
+
+  (let [p2 (str (fs/path *dir* "over-accept.sock"))
+        served (atom 0)
+        s2 (listener/start! p2 {:name                  "over"
+                                :serve                 (fn [_] (swap! served inc))
+                                :clock                 (fn [] (Thread/sleep 230) (Instant/now))
+                                :on-timeout            (fn [_] {"decision" "deny" "reason" "timeout"})
+                                :read-timeout-ms       150
+                                :connection-timeout-ms 150
+                                :max-line              4096
+                                :max-connections       2})]
+    (try
+      (let [ans (with-open [ch (connect s2)] (read-all ch))]
+        (is (= {:decision "deny" :reason "timeout"} (json/parse-string ans true)))
+        (is (zero? @served) "expired accept never dispatches a worker")
+        (is (= 2 (.availablePermits ^Semaphore (:slots s2))))
+        (is (= 4 (.availablePermits ^Semaphore (:worker-slots s2)))))
+      (finally
+        (listener/stop! s2)))))
+
+(deftest write-encoded-enforces-budget-at-io-boundary-and-strict-done-transition
+  (let [real-write @#'listener/write-channel!]
+    (let [p (str (fs/path *dir* "delayed-wd.sock"))
+          write-ret (promise)
+          phase-after (promise)
+          s (listener/start! p {:name                  "delayed"
+                                :serve                 (fn [conn]
+                                                         (listener/next-frame! conn)
+                                                         (.execute ^ScheduledExecutorService (:timer conn) #(Thread/sleep 500))
+                                                         (Thread/sleep 30)
+                                                         (let [ok (listener/write-encoded!
+                                                                   conn
+                                                                   (listener/encode-line {"decision" "allow" "bearer" "ya29.LATE-BEARER"})
+                                                                   (constantly true))]
+                                                           (deliver write-ret ok)
+                                                           (deliver phase-after (:phase @(:state conn)))))
+                                :on-timeout            (fn [_] {"decision" "deny" "reason" "timeout"})
+                                :read-timeout-ms       120
+                                :connection-timeout-ms 120
+                                :max-line              4096
+                                :max-connections       2})]
+      (try
+        (with-redefs [listener/write-channel! (fn [conn data allow?]
+                                                (Thread/sleep 180)
+                                                (real-write conn data allow?))]
+          (let [raw (with-open [ch (connect s)]
+                      (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":\"x\"}\n" "UTF-8")))
+                      (read-all ch))]
+            (is (= "" raw) "delayed watchdog + I/O boundary check writes no late bearer")
+            (is (false? (deref write-ret 2000 ::none)))
+            (is (= :timed-out (deref phase-after 2000 ::none)))))
+        (finally
+          (listener/stop! s))))
+
+    (let [p (str (fs/path *dir* "stalled-buf.sock"))
+          write-ret (promise)
+          write-elapsed (promise)
+          big-payload (byte-array (* 2 1024 1024) (byte 97))
+          s (listener/start! p {:name                  "stalled"
+                                :serve                 (fn [conn]
+                                                         (listener/next-frame! conn)
+                                                         (.execute ^ScheduledExecutorService (:timer conn) #(Thread/sleep 600))
+                                                         (let [t0 (System/nanoTime)
+                                                               ok (listener/write-encoded! conn big-payload (constantly true))]
+                                                           (deliver write-elapsed (/ (- (System/nanoTime) t0) 1e6))
+                                                           (deliver write-ret ok)))
+                                :on-timeout            (fn [_] {"decision" "deny" "reason" "timeout"})
+                                :read-timeout-ms       150
+                                :connection-timeout-ms 150
+                                :max-line              4096
+                                :max-connections       2})]
+      (try
+        (with-open [ch (connect s)]
+          (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":\"x\"}\n" "UTF-8")))
+          (is (false? (deref write-ret 2000 ::hung)) "stalled socket write returns false at budget")
+          (let [elapsed (deref write-elapsed 2000 9999)]
+            (is (< elapsed 350) (str "stalled write aborted at monotonic budget, not delayed watchdog; ms: " elapsed))))
+        (finally
+          (listener/stop! s))))
+
+    (let [p (str (fs/path *dir* "late-done.sock"))
+          write-ret (promise)
+          phase-after (promise)
+          s (listener/start! p {:name                  "late-done"
+                                :serve                 (fn [conn]
+                                                         (listener/next-frame! conn)
+                                                         (.execute ^ScheduledExecutorService (:timer conn) #(Thread/sleep 500))
+                                                         (let [ok (listener/write-encoded!
+                                                                   conn
+                                                                   (listener/encode-line {"decision" "allow" "bearer" "ya29.LATE"})
+                                                                   (constantly true))]
+                                                           (deliver write-ret ok)
+                                                           (deliver phase-after (:phase @(:state conn)))))
+                                :on-timeout            (fn [_] {"decision" "deny" "reason" "timeout"})
+                                :read-timeout-ms       100
+                                :connection-timeout-ms 100
+                                :max-line              4096
+                                :max-connections       2})]
+      (try
+        (with-redefs [listener/write-channel! (fn [_ _ _]
+                                                (await-uninterruptibly! (CountDownLatch. 1) 180)
+                                                true)]
+          (with-open [ch (connect s)]
+            (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":\"x\"}\n" "UTF-8")))
+            (read-all ch))
+          (is (false? (deref write-ret 2000 ::none)) "late completion after deadline never claims success")
+          (is (= :timed-out (deref phase-after 2000 ::none))))
+        (finally
+          (listener/stop! s))))
+
+    (let [p (str (fs/path *dir* "lost-race.sock"))
+          write-ret (promise)
+          phase-after (promise)
+          s (listener/start! p {:name                  "lost-race"
+                                :serve                 (fn [conn]
+                                                         (listener/next-frame! conn)
+                                                         (let [ok (listener/write-encoded!
+                                                                   conn
+                                                                   (listener/encode-line {"decision" "allow" "bearer" "ya29.LOST"})
+                                                                   (constantly true))]
+                                                           (deliver write-ret ok)
+                                                           (deliver phase-after (:phase @(:state conn)))))
+                                :on-timeout            (fn [_] {"decision" "deny" "reason" "timeout"})
+                                :read-timeout-ms       100
+                                :connection-timeout-ms 100
+                                :max-line              4096
+                                :max-connections       2})]
+      (try
+        (with-redefs [listener/write-channel! (fn [_ _ _]
+                                                (await-uninterruptibly! (CountDownLatch. 1) 180)
+                                                true)]
+          (with-open [ch (connect s)]
+            (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":\"x\"}\n" "UTF-8")))
+            (read-all ch))
+          (is (false? (deref write-ret 2000 ::none)) "losing writing->done to watchdog never claims success")
+          (is (= :timed-out (deref phase-after 2000 ::none))))
+        (finally
+          (listener/stop! s))))))
+
+(defn- run-write-with-callback
+  "Runs one budgeted `write-encoded!` request with `allow-fn` and
+  optional delayed watchdog, returning the client bytes, `write-encoded!`
+  result, phase immediately after `write-encoded!`, and total `allow?`
+  invocations."
+  [sock-name {:keys [budget-ms delay-watchdog-ms payload allow-fn]}]
+  (let [p (str (fs/path *dir* sock-name))
+        calls (atom 0)
+        write-ret (promise)
+        phase-after (promise)
+        s (listener/start! p {:name                  "cb-deadline"
+                              :serve                 (fn [conn]
+                                                       (listener/next-frame! conn)
+                                                       (when delay-watchdog-ms
+                                                         (.execute ^ScheduledExecutorService (:timer conn)
+                                                                   #(Thread/sleep (long delay-watchdog-ms))))
+                                                       (let [ok (listener/write-encoded!
+                                                                 conn
+                                                                 payload
+                                                                 (fn []
+                                                                   (let [n (swap! calls inc)]
+                                                                     (allow-fn n conn))))]
+                                                         (deliver write-ret ok)
+                                                         (deliver phase-after (:phase @(:state conn)))))
+                              :on-timeout            (fn [_] {"decision" "deny" "reason" "timeout"})
+                              :read-timeout-ms       budget-ms
+                              :connection-timeout-ms budget-ms
+                              :max-line              4096
+                              :max-connections       2})]
+    (try
+      (let [raw (with-open [ch (connect s)]
+                  (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":\"x\"}\n" "UTF-8")))
+                  (read-all ch))]
+        {:raw       raw
+         :write-ret (deref write-ret 2000 ::none)
+         :phase     (deref phase-after 2000 ::none)
+         :calls     @calls})
+      (finally
+        (listener/stop! s)))))
+
+(deftest write-encoded-writes-no-bytes-when-pre-write-callback-expires-with-delayed-watchdog
+  (let [payload (listener/encode-line {"decision" "allow" "bearer" "ya29.LATE-PREWRITE"})
+        baseline (run-write-with-callback "prewrite-probe.sock"
+                                          {:budget-ms 500
+                                           :payload   payload
+                                           :allow-fn  (fn [_ _] true)})
+        total-calls (:calls baseline)]
+    (is (true? (:write-ret baseline)))
+    (is (>= total-calls 2) "write-encoded! checks allow? before writing and at completion")
+    (doseq [k (range 1 total-calls)]
+      (let [res (run-write-with-callback (str "prewrite-delay-" k ".sock")
+                                         {:budget-ms         100
+                                          :delay-watchdog-ms 500
+                                          :payload           payload
+                                          :allow-fn          (fn [n _]
+                                                               (when (= n k)
+                                                                 (await-uninterruptibly! (CountDownLatch. 1) 180))
+                                                               true)})]
+        (is (= {:raw "" :write-ret false}
+               (select-keys res [:raw :write-ret]))
+            (str "pre-write callback expiry at call " k "/" total-calls " must write no bytes and return false"))
+        (is (not (#{:writing :done} (:phase res)))
+            (str "pre-write callback expiry at call " k "/" total-calls " must not stay in :writing or :done"))))))
+
+(deftest write-encoded-returns-false-when-completion-callback-expires-with-delayed-watchdog
+  (let [payload (listener/encode-line {"decision" "allow" "bearer" "ya29.LATE-COMPLETE"})
+        baseline (run-write-with-callback "complete-probe.sock"
+                                          {:budget-ms 500
+                                           :payload   payload
+                                           :allow-fn  (fn [_ _] true)})
+        final-call (:calls baseline)
+        res (run-write-with-callback "complete-delay.sock"
+                                     {:budget-ms         100
+                                      :delay-watchdog-ms 500
+                                      :payload           payload
+                                      :allow-fn          (fn [n _]
+                                                           (when (= n final-call)
+                                                             (await-uninterruptibly! (CountDownLatch. 1) 180))
+                                                           true)})]
+    (is (true? (:write-ret baseline)))
+    (is (= {:write-ret false :phase :timed-out}
+           (select-keys res [:write-ret :phase]))
+        "completion callback expiry must never report success or :done")))
+
+(deftest write-encoded-preserves-nonblocking-bounds-when-callback-delays-during-stalled-write
+  (let [p (str (fs/path *dir* "stalled-cb-delay.sock"))
+        big-payload (byte-array (* 2 1024 1024) (byte 97))
+        calls (atom 0)
+        delayed? (atom false)
+        write-ret (promise)
+        write-elapsed (promise)
+        phase-after (promise)
+        s (listener/start! p {:name                  "stalled-cb"
+                              :serve                 (fn [conn]
+                                                       (listener/next-frame! conn)
+                                                       (.execute ^ScheduledExecutorService (:timer conn) #(Thread/sleep 900))
+                                                       (let [t0 (System/nanoTime)
+                                                             ok (listener/write-encoded!
+                                                                 conn
+                                                                 big-payload
+                                                                 (fn []
+                                                                   (let [n (swap! calls inc)]
+                                                                     (when (and (>= n 3) (compare-and-set! delayed? false true))
+                                                                       (await-uninterruptibly! (CountDownLatch. 1) 200))
+                                                                     true)))]
+                                                         (deliver write-elapsed (/ (- (System/nanoTime) t0) 1e6))
+                                                         (deliver write-ret ok)
+                                                         (deliver phase-after (:phase @(:state conn)))))
+                              :on-timeout            (fn [_] {"decision" "deny" "reason" "timeout"})
+                              :read-timeout-ms       150
+                              :connection-timeout-ms 150
+                              :max-line              4096
+                              :max-connections       2})]
+    (try
+      (with-open [ch (connect s)]
+        (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":\"x\"}\n" "UTF-8")))
+        (is (false? (deref write-ret 2000 ::hung))
+            "callback expiry during a stalled nonblocking write must abort and return false")
+        (is (= :timed-out (deref phase-after 2000 ::none)))
+        (is (true? @delayed?) "stalled send buffer reached the post-partial-write callback")
+        (let [elapsed (deref write-elapsed 2000 9999)]
+          (is (< elapsed 280)
+              (str "post-callback expiry must abort immediately without entering a stale selector wait; ms: " elapsed))))
+      (finally
+        (listener/stop! s)))))
+
+(deftest write-encoded-aborts-when-listener-stops-during-callback
+  (let [payload (listener/encode-line {"decision" "allow" "bearer" "ya29.STOP-DURING-CB"})
+        baseline (run-write-with-callback "stop-probe.sock"
+                                          {:budget-ms 500
+                                           :payload   payload
+                                           :allow-fn  (fn [_ _] true)})
+        total-calls (:calls baseline)
+        pre-write (run-write-with-callback "stop-prewrite.sock"
+                                           {:budget-ms 500
+                                            :payload   payload
+                                            :allow-fn  (fn [n conn]
+                                                         (when (= n (dec total-calls))
+                                                           (reset! (:stopping conn) true))
+                                                         true)})
+        completion (run-write-with-callback "stop-complete.sock"
+                                            {:budget-ms 500
+                                             :payload   payload
+                                             :allow-fn  (fn [n conn]
+                                                          (when (= n total-calls)
+                                                            (reset! (:stopping conn) true))
+                                                          true)})]
+    (is (= {:raw "" :write-ret false}
+           (select-keys pre-write [:raw :write-ret]))
+        "stop during pre-write callback writes no bytes and returns false")
+    (is (false? (:write-ret completion)) "stop during completion callback never claims success")
+    (is (not= :done (:phase completion)))))
+
+(deftest write-encoded-outcome-distinguishes-frame-written-not-started-and-unknown
+  (let [payload (listener/encode-line {"decision" "allow" "bearer" "ya29.OUTCOME-TEST"})]
+    (let [p (str (fs/path *dir* "outcome-ok.sock"))
+          outcome (promise)
+          s (listener/start! p {:name                  "outcome-ok"
+                                :serve                 (fn [conn]
+                                                         (listener/next-frame! conn)
+                                                         (deliver outcome (listener/write-encoded-outcome! conn payload (constantly true))))
+                                :read-timeout-ms       500
+                                :connection-timeout-ms 500
+                                :max-line              4096
+                                :max-connections       2})]
+      (try
+        (let [raw (with-open [ch (connect s)]
+                    (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":\"x\"}\n" "UTF-8")))
+                    (read-all ch))]
+          (is (= :frame-written (deref outcome 2000 ::none)))
+          (is (= {:decision "allow" :bearer "ya29.OUTCOME-TEST"} (json/parse-string raw true))))
+        (finally
+          (listener/stop! s))))
+
+    (let [p (str (fs/path *dir* "outcome-prewrite.sock"))
+          outcome (promise)
+          calls (atom 0)
+          s (listener/start! p {:name                  "outcome-prewrite"
+                                :serve                 (fn [conn]
+                                                         (listener/next-frame! conn)
+                                                         (.execute ^ScheduledExecutorService (:timer conn) #(Thread/sleep 500))
+                                                         (deliver outcome
+                                                                  (listener/write-encoded-outcome!
+                                                                   conn
+                                                                   payload
+                                                                   (fn []
+                                                                     (when (= 2 (swap! calls inc))
+                                                                       (await-uninterruptibly! (CountDownLatch. 1) 180))
+                                                                     true))))
+                                :read-timeout-ms       100
+                                :connection-timeout-ms 100
+                                :max-line              4096
+                                :max-connections       2})]
+      (try
+        (let [raw (with-open [ch (connect s)]
+                    (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":\"x\"}\n" "UTF-8")))
+                    (read-all ch))]
+          (is (= "" raw))
+          (is (= :not-started (deref outcome 2000 ::none))))
+        (finally
+          (listener/stop! s))))
+
+    (let [p (str (fs/path *dir* "outcome-complete.sock"))
+          outcome (promise)
+          calls (atom 0)
+          s (listener/start! p {:name                  "outcome-complete"
+                                :serve                 (fn [conn]
+                                                         (listener/next-frame! conn)
+                                                         (.execute ^ScheduledExecutorService (:timer conn) #(Thread/sleep 500))
+                                                         (deliver outcome
+                                                                  (listener/write-encoded-outcome!
+                                                                   conn
+                                                                   payload
+                                                                   (fn []
+                                                                     (when (= 3 (swap! calls inc))
+                                                                       (await-uninterruptibly! (CountDownLatch. 1) 180))
+                                                                     true))))
+                                :read-timeout-ms       100
+                                :connection-timeout-ms 100
+                                :max-line              4096
+                                :max-connections       2})]
+      (try
+        (with-open [ch (connect s)]
+          (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":\"x\"}\n" "UTF-8")))
+          (read-all ch))
+        (is (= :unknown (deref outcome 2000 ::none)))
+        (finally
+          (listener/stop! s))))
+
+    (let [p (str (fs/path *dir* "outcome-disconnect.sock"))
+          outcome (promise)
+          received (CountDownLatch. 1)
+          proceed (CountDownLatch. 1)
+          s (listener/start! p {:name                  "outcome-disconnect"
+                                :serve                 (fn [conn]
+                                                         (listener/next-frame! conn)
+                                                         (.countDown received)
+                                                         (.await proceed 2 TimeUnit/SECONDS)
+                                                         (deliver outcome (listener/write-encoded-outcome! conn payload (constantly true))))
+                                :read-timeout-ms       2000
+                                :connection-timeout-ms 2000
+                                :max-line              4096
+                                :max-connections       2})]
+      (try
+        (let [ch (connect s)]
+          (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":\"x\"}\n" "UTF-8")))
+          (is (.await received 2 TimeUnit/SECONDS))
+          (.close ch)
+          (Thread/sleep 30)
+          (.countDown proceed))
+        (is (= :unknown (deref outcome 2000 ::none))
+            "failed socket write after peer disconnect reports :unknown, never :not-started")
+        (finally
+          (.countDown proceed)
+          (listener/stop! s))))))

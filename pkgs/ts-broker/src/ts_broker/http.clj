@@ -354,6 +354,6 @@
   "Stops the UI server and removes its socket file."
   [{:keys [server ^Path path ctx]}]
   (store/unlisten! (:store ctx) ::ui)
-  @(server/server-stop! server {:timeout 1000})
+  (some-> (server/server-stop! server {:timeout 1000}) deref)
   (Files/deleteIfExists path)
   nil)

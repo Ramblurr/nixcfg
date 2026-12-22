@@ -2,6 +2,7 @@
   "Runs every test namespace of ts-broker."
   (:require
    [clojure.test :as t]
+   [ts-broker.authorize-socket-test]
    [ts-broker.authorize-test]
    [ts-broker.connect-test]
    [ts-broker.connector-test]
@@ -18,5 +19,5 @@
 (defn run
   "Runs the tests and returns the number of failures and errors."
   []
-  (let [{:keys [fail error]} (t/run-tests 'ts-broker.authorize-test 'ts-broker.connect-test 'ts-broker.connector-test 'ts-broker.connections-test 'ts-broker.coordinator-test 'ts-broker.discovery-test 'ts-broker.domain-test 'ts-broker.lib-test 'ts-broker.listener-test 'ts-broker.setup-test 'ts-broker.store-test 'ts-broker.ui-test)]
+  (let [{:keys [fail error]} (t/run-tests 'ts-broker.authorize-socket-test 'ts-broker.authorize-test 'ts-broker.connect-test 'ts-broker.connector-test 'ts-broker.connections-test 'ts-broker.coordinator-test 'ts-broker.discovery-test 'ts-broker.domain-test 'ts-broker.lib-test 'ts-broker.listener-test 'ts-broker.setup-test 'ts-broker.store-test 'ts-broker.ui-test)]
     (+ fail error)))

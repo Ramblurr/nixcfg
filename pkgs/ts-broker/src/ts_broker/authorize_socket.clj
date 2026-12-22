@@ -1,0 +1,193 @@
+(ns ts-broker.authorize-socket
+  "The authorization socket of `connector-transport/1`: ts-egress asks for
+  a bearer and Google calendar ID for one Calendar operation, and the
+  broker answers one JSON line and closes.
+
+  The server reads the peer user from `SO_PEERCRED` on accept and serves
+  only `ts-egress`; another peer gets `peer` and the connection closes.
+  At most 8 live connections run at once on a separate bounded worker
+  pool (default 16 threads); a ninth live connection gets `busy` at once
+  without queueing. Expired connections release their live connection
+  permit once at the deadline while uninterruptible leftover work holds
+  its worker thread until exit; if repeated leftovers saturate all
+  `:max-workers` threads, new connections fail closed with `busy` rather
+  than spawning unbounded workers.
+
+  One monotonic deadline, 2 seconds from accept, covers dispatch, the
+  peer check, reading the one frame of at most 4 KiB, store checks, any
+  token refresh, recheck, serialization, writing and closing. One
+  request owner ([[ts-broker.authorize/open-request]]) chooses at most
+  one immutable policy decision across early refusals, watchdog expiry
+  before submission, and full authorization. Before decision submission,
+  expiry chooses `timeout`; after submission, expiry closes without
+  substituting a decision or rewriting policy. No new write starts after
+  observed expiry, no second frame follows partial output, and no bearer
+  is written before confirmed outer SQLite commit. Local delivery on the
+  audit row is set to `not_started` only when no write was attempted,
+  `frame_written` only on a complete on-time local write, and stays
+  `unknown` otherwise. The watchdog never waits on SQLite. [[stop!]]
+  drains timers and handlers before returning and throws
+  `::listener/drain-timeout` if active work remains. Log lines name no
+  request content, bearer or Google ID."
+  (:require
+   [ts-broker.authorize :as authorize]
+   [ts-broker.listener :as listener])
+  (:import
+   [java.nio ByteBuffer]
+   [java.nio.channels SocketChannel]
+   [java.nio.charset CodingErrorAction StandardCharsets]
+   [java.time Instant]))
+
+(defn- decode-utf8
+  "Returns `frame` as a string, or nil when it is not valid UTF-8."
+  [^bytes frame]
+  (try
+    (str (.decode (doto (.newDecoder StandardCharsets/UTF_8)
+                    (.onMalformedInput CodingErrorAction/REPORT)
+                    (.onUnmappableCharacter CodingErrorAction/REPORT))
+                  (ByteBuffer/wrap frame)))
+    (catch Exception _ nil)))
+
+(defn- budget-open? [conn clock ^Instant clock-deadline]
+  (and (not (listener/expired? conn))
+       (.isBefore ^Instant (clock) clock-deadline)))
+
+(defn- attach-owner [env deadline-ms conn]
+  (let [deadline (.plusMillis ^Instant (:accepted-instant conn) (long deadline-ms))
+        owner (authorize/open-request env deadline {:remaining-ns #(listener/remaining-ns conn)})]
+    (assoc conn :owner owner :clock-deadline deadline)))
+
+(defn- on-expire
+  "Handles monotonic deadline expiry without waiting on SQLite or writing
+  to the socket. Before submission, claims `deny`/`timeout` on the single
+  request owner; after submission, leaves the submitted policy untouched.
+  Records `not_started` only when expiry happened before entering
+  `:writing`."
+  [{:keys [owner timed-out-phase]}]
+  (when owner
+    (authorize/expire-request! owner)
+    (when-not (= :writing timed-out-phase)
+      (authorize/record-delivery! owner :not_started {:await? false}))))
+
+(defn- on-busy
+  "Handles an excess connection without waiting on SQLite, recording
+  `frame_written` only on a complete nonblocking write and leaving
+  `unknown` on partial write, backpressure, or peer disconnect."
+  [env ^SocketChannel ch]
+  (let [owner (authorize/open-request env nil)
+        {:keys [answer]} (authorize/refuse-request! owner "busy" {:await? false})]
+    (if (nil? answer)
+      (authorize/record-delivery! owner :not_started {:await? false})
+      (when (= :frame-written (listener/write-nonblocking! ch (listener/encode-line answer)))
+        (authorize/record-delivery! owner :frame_written {:await? false})))))
+
+(defn- record-not-started! [conn]
+  (authorize/record-delivery! (:owner conn) :not_started {:await? false})
+  (listener/expire! conn))
+
+(defn- deliver-answer!
+  [{:keys [owner clock-deadline] :as conn} clock {:keys [answer]}]
+  (let [allow-write? #(budget-open? conn clock clock-deadline)
+        record! (fn [outcome]
+                  (case outcome
+                    :frame-written (authorize/record-delivery! owner :frame_written {:await? false})
+                    :not-started   (authorize/record-delivery! owner :not_started {:await? false})
+                    :unknown       nil))]
+    (if (or (nil? answer) (not (allow-write?)))
+      (record-not-started! conn)
+      (let [payload (listener/encode-line answer)]
+        (if-not (allow-write?)
+          (record-not-started! conn)
+          (when-not (= :frame-written
+                       (listener/write-encoded-outcome! conn payload allow-write? record!))
+            (listener/expire! conn)))))))
+
+(defn- refuse-connection! [conn clock reason]
+  (if (listener/claim-refusal! conn)
+    (deliver-answer! conn clock (authorize/refuse-request! (:owner conn) reason))
+    (listener/expire! conn)))
+
+(defn- respond-authorized! [{:keys [owner] :as conn} clock line]
+  (if (listener/claim-authorize! conn)
+    (let [result (authorize/authorize-request! owner line)]
+      (if (listener/claim-encode! conn)
+        (deliver-answer! conn clock result)
+        (record-not-started! conn)))
+    (listener/expire! conn)))
+
+(defn- serve-connection
+  [{:keys [peer-user env clock-deadline] :as conn}]
+  (let [clock (get-in env [:coordinator :clock])
+        peer (listener/peer-user (:channel conn))]
+    (cond
+      (not (budget-open? conn clock clock-deadline))
+      (listener/expire! conn)
+
+      (not (and (string? peer) (= peer-user peer)))
+      (if (listener/claim-refusal! conn)
+        (do (listener/log! conn "refused peer" (pr-str peer))
+            (deliver-answer! conn clock (authorize/refuse-request! (:owner conn) "peer")))
+        (listener/expire! conn))
+
+      :else
+      (let [frame (listener/next-frame! conn)]
+        (cond
+          (or (= ::listener/timeout frame)
+              (not (budget-open? conn clock clock-deadline)))
+          (listener/expire! conn)
+
+          (bytes? frame)
+          (if-let [line (decode-utf8 frame)]
+            (respond-authorized! conn clock line)
+            (refuse-connection! conn clock "malformed"))
+
+          :else
+          (refuse-connection! conn clock "malformed"))))))
+
+(defn start!
+  "Listens on the unix socket at `path` and answers authorization requests
+  through [[ts-broker.authorize/open-request]]. Replaces a stale socket
+  file and sets its mode to 0660; the group comes from the setgid
+  directory. Each connection carries one frame and gets at most one
+  answer. Returns a server for [[stop!]].
+
+  `env` is the environment map for [[ts-broker.authorize/open-request]].
+
+  Options:
+
+  | key                | description |
+  |--------------------|-------------|
+  | `:peer-user`       | The only user served (default `ts-egress`) |
+  | `:deadline-ms`     | Total monotonic budget from accept in milliseconds (default 2000) |
+  | `:max-line`        | Longest request line in bytes, without its newline (default 4096) |
+  | `:max-connections` | Live connections served at once (default 8) |
+  | `:max-workers`     | Bounded worker pool threads (default `(* 2 max-connections)`) |
+  | `:stop-timeout-ms` | Milliseconds [[stop!]] waits for handlers to drain (default 5000) |"
+  [env path {:keys [peer-user deadline-ms max-line max-connections max-workers stop-timeout-ms]
+             :or   {peer-user       "ts-egress"
+                    deadline-ms     2000
+                    max-line        4096
+                    max-connections 8
+                    stop-timeout-ms 5000}}]
+  (listener/start! path (cond-> {:name                  "authorize"
+                                 :serve                 serve-connection
+                                 :env                   env
+                                 :peer-user             peer-user
+                                 :on-accept             #(attach-owner env deadline-ms %)
+                                 :on-busy               #(on-busy env %)
+                                 :on-expire             on-expire
+                                 :clock                 (get-in env [:coordinator :clock])
+                                 :read-timeout-ms       deadline-ms
+                                 :connection-timeout-ms deadline-ms
+                                 :max-line              max-line
+                                 :max-connections       max-connections
+                                 :stop-timeout-ms       stop-timeout-ms}
+                          max-workers (assoc :max-workers max-workers))))
+
+(defn stop!
+  "Stops accepting, closes open connections, drains timers and handlers,
+  and removes the socket file. Throws `::listener/drain-timeout` when
+  active work remains so callers do not close the store before draining,
+  and may be retried after blocked handlers exit."
+  ([server] (listener/stop! server))
+  ([server opts] (listener/stop! server opts)))

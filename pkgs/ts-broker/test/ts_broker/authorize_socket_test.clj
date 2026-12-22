@@ -1,0 +1,1675 @@
+(ns ts-broker.authorize-socket-test
+  (:refer-clojure :exclude [read])
+  (:require
+   [babashka.fs :as fs]
+   [babashka.sqlite :as sq]
+   [cheshire.core :as json]
+   [clojure.string :as str]
+   [clojure.test :refer [deftest is testing use-fixtures]]
+   [ts-broker.authorize-socket :as authorize-socket]
+   [ts-broker.contract-world :as world]
+   [ts-broker.coordinator :as coordinator]
+   [ts-broker.fake-google :as fake-google]
+   [ts-broker.http :as http]
+   [ts-broker.listener :as listener]
+   [ts-broker.main :as main]
+   [ts-broker.setup :as setup]
+   [ts-broker.socket :as decide-socket]
+   [ts-broker.store :as store])
+  (:import
+   [java.io ByteArrayOutputStream StringWriter]
+   [java.net StandardProtocolFamily UnixDomainSocketAddress]
+   [java.nio ByteBuffer]
+   [java.nio.channels Channels SocketChannel]
+   [java.time Duration Instant]
+   [java.util.concurrent CountDownLatch LinkedBlockingQueue ScheduledExecutorService Semaphore ThreadPoolExecutor TimeUnit]))
+
+(def overlay (world/fixture "transport-world"))
+
+(def transport-world (assoc world/world :calendars (:calendars overlay)))
+
+(def definitions
+  (set (map (juxt :id :name :member) (:definitions world/world))))
+
+(def ^:private base-sim (Instant/parse (:now overlay)))
+
+(def ^:private me (System/getProperty "user.name"))
+
+(def ^:dynamic *dir* nil)
+(def ^:dynamic *store* nil)
+(def ^:dynamic *google* nil)
+(def ^:dynamic *coord* nil)
+(def ^:dynamic *reg* nil)
+(def ^:dynamic *audits* nil)
+(def ^:dynamic *log* nil)
+(def ^:dynamic *offset* nil)
+(def ^:dynamic *base-wall* nil)
+
+(defn- advance! [^Duration d]
+  (swap! *offset* #(.plus ^Duration % d)))
+
+(defn- set-clock! [^Instant target]
+  (let [elapsed (Duration/between ^Instant *base-wall* (Instant/now))]
+    (reset! *offset* (Duration/between (.plus ^Instant base-sim elapsed) target))))
+
+(defn- read [f & args]
+  (store/read *store* #(apply f % args)))
+
+(defn- seed-sessions! [reg]
+  (reset! (:sessions reg)
+          (update-vals (update-keys (:setupSessions overlay) name)
+                       (fn [{:keys [member accountId definition state expiresAt]}]
+                         {:member     member
+                          :account-id accountId
+                          :definition definition
+                          :state      state
+                          :expires-at (Instant/parse expiresAt)
+                          :candidates []}))))
+
+(defn- seed-google! [google]
+  (doseq [[sub {:keys [credentialHandle scopes working]}] (:connections transport-world)
+          :when working]
+    (fake-google/grant! google (name sub) scopes credentialHandle))
+  (fake-google/script! google :access #(get-in overlay [:tokens (keyword %) :bearer])))
+
+(defn- with-system [f]
+  (let [dir (fs/create-temp-dir {:prefix "ts-broker-auth-socket"})
+        path (str (fs/path dir "broker.db"))
+        base-wall (Instant/now)
+        offset (atom Duration/ZERO)
+        clock #(-> base-sim
+                   (.plus (Duration/between base-wall (Instant/now)))
+                   (.plus ^Duration @offset))
+        audits (atom [])
+        log (StringWriter.)
+        err *err*
+        google (fake-google/start! :clock clock)
+        st (store/start! path {:audit-out #(swap! audits conj %) :clock clock})
+        coord (coordinator/coordinator st (fake-google/client google) {:consent? true :clock clock})
+        reg (setup/registry st definitions {:clock clock})]
+    (world/seed! path transport-world)
+    (seed-google! google)
+    (seed-sessions! reg)
+    (alter-var-root #'*err* (constantly log))
+    (try
+      (binding [*err*       log
+                *dir*       dir
+                *store*     st
+                *google*    google
+                *coord*     coord
+                *reg*       reg
+                *audits*    audits
+                *log*       log
+                *offset*    offset
+                *base-wall* base-wall]
+        (f))
+      (finally
+        (alter-var-root #'*err* (constantly err))
+        (setup/stop! reg)
+        (store/stop! st)
+        (fake-google/stop! google)
+        (fs/delete-tree dir)))))
+
+(use-fixtures :each with-system)
+
+(defn- env []
+  {:store       *store*
+   :coordinator *coord*
+   :registry    *reg*
+   :definitions definitions})
+
+(defn- start!
+  "Starts an authorization server at `name` in the test directory, serving
+  the test user unless `:peer-user` overrides it."
+  ([name] (start! name {}))
+  ([name opts]
+   (authorize-socket/start! (env) (str (fs/path *dir* name)) (merge {:peer-user me} opts))))
+
+(defn- connect ^SocketChannel [server]
+  (doto (SocketChannel/open StandardProtocolFamily/UNIX)
+    (.connect (UnixDomainSocketAddress/of (str (:path server))))))
+
+(defn- read-all
+  "Returns everything `ch` sends until EOF or reset, as a UTF-8 string."
+  [^SocketChannel ch]
+  (let [in (Channels/newInputStream ch)
+        out (ByteArrayOutputStream.)]
+    (try
+      (.transferTo in out)
+      (catch java.io.IOException _ nil))
+    (.toString out "UTF-8")))
+
+(defn- exchange-bytes
+  "Sends `bytes` on a new connection, shuts down output when `end?`, and
+  returns the parsed JSON answer lines read until the server closes."
+  [server ^bytes bytes end?]
+  (with-open [ch (connect server)]
+    (let [sent (future (try
+                         (when (pos? (alength bytes))
+                           (.write ch (ByteBuffer/wrap bytes)))
+                         (when end? (.shutdownOutput ch))
+                         (catch java.io.IOException _ nil)))
+          raw (read-all ch)
+          lines (remove str/blank? (str/split-lines raw))]
+      (deref sent 5000 nil)
+      (mapv #(json/parse-string % true) lines))))
+
+(defn- exchange-raw
+  "Sends `line` terminated with LF on a new connection and returns the
+  raw UTF-8 bytes received before the server closes."
+  [server ^String line]
+  (with-open [ch (connect server)]
+    (let [sent (future (try
+                         (.write ch (ByteBuffer/wrap (.getBytes (str line "\n") "UTF-8")))
+                         (catch java.io.IOException _ nil)))
+          raw (read-all ch)]
+      (deref sent 5000 nil)
+      raw)))
+
+(defn- exchange
+  "Sends `line` terminated with LF on a new connection and returns the
+  single parsed answer, asserting the server writes one line and closes."
+  [server ^String line]
+  (let [answers (exchange-bytes server (.getBytes (str line "\n") "UTF-8") false)]
+    (is (= 1 (count answers)) (str "expected one answer line, got " (pr-str answers)))
+    (first answers)))
+
+(defn- closed-within? [^SocketChannel ch ms]
+  (let [r (future (try (.read ch (ByteBuffer/allocate 1)) (catch java.io.IOException _ -1)))]
+    (= -1 (deref r ms ::open))))
+
+(defn- latch []
+  (CountDownLatch. 1))
+
+(defn- await! [^CountDownLatch l]
+  (.await l 10 TimeUnit/SECONDS))
+
+(defn- millis-since [start]
+  (/ (- (System/nanoTime) start) 1e6))
+
+(defn- eventually [f]
+  (loop [n 200]
+    (or (f) (when (pos? n) (Thread/sleep 10) (recur (dec n))))))
+
+(defn- await-slots
+  "Waits until `server` holds `n` accepted connections."
+  [server n]
+  (is (eventually #(>= (count @(:open server)) n)) (str "expected " n " active slots")))
+
+(defmethod store/command ::barrier [_ _] nil)
+
+(defn- flush-writer! []
+  (store/write! *store* {:command ::barrier})
+  (store/write! *store* {:command ::barrier}))
+
+(defmethod store/command ::hold [_ {:keys [^CountDownLatch entered ^CountDownLatch release]}]
+  (.countDown entered)
+  (await! release)
+  nil)
+
+(defn- hold-writer! []
+  (let [entered (latch)
+        release (latch)
+        held (store/submit! *store* {:command ::hold :entered entered :release release})]
+    (await! entered)
+    #(do (.countDown release)
+         (deref held 5000 nil)
+         (flush-writer!))))
+
+(defn- auth-audits []
+  (flush-writer!)
+  (vec (reverse (map :detail (read store/audit {:kind "authorization"} 200)))))
+
+(defn- latest-auth-audit []
+  (flush-writer!)
+  (let [from-cb (last (filter #(= "authorization" (:kind %)) @*audits*))
+        from-db (first (read store/audit {:kind "authorization"} 1))]
+    (is (= "unknown" (:delivery (:detail from-cb)))
+        "immutable policy callback always emits initial delivery unknown")
+    (is (= (dissoc (:detail from-cb) :delivery)
+           (dissoc (:detail from-db) :delivery))
+        "committed audit policy matches callback without rewriting policy")
+    (:detail from-db)))
+
+(def ^:private casey-list
+  {"op"         "connector-authorize"
+   "operation"  "calendar.events.list"
+   "access"     "read"
+   "definition" {"id" "11111111-2222-4333-8444-555555555555" "name" "google-calendar-casey"}
+   "member"     "casey"
+   "accountId"  "acct_caseypersonalaaaaaaaaaaaaa"
+   "calendarId" "cal_familyaaaaaaaaaaaaaaaaaaaa"
+   "setup"      nil})
+
+(defn- auth-line
+  ([] (json/generate-string casey-list))
+  ([overrides] (json/generate-string (merge casey-list overrides))))
+
+(def ^:private world-sentinels
+  (mapv str/lower-case
+        (concat (vals (:calendars overlay))
+                (:foreignCalendars overlay)
+                (map :bearer (vals (:tokens overlay)))
+                (map :credentialHandle (vals (:connections transport-world))))))
+
+(defn- assert-no-leaks! [label text sentinels]
+  (let [lower (str/lower-case text)]
+    (doseq [s sentinels]
+      (is (not (str/includes? lower s)) (str label " leaked " s)))))
+
+(defn- link-owner [account-id]
+  (read #(some-> (first (sq/query % ["select member from google_link where account_id = ?" account-id])) :member)))
+
+(defn- apply-change!
+  [{:keys [op accountId calendarId access sub working scopes] stp :setup :as c}]
+  (case op
+    "deselect"
+    (let [db (sq/open (:path *store*))]
+      (try (sq/execute! db ["delete from google_selection where calendar_id = ?" calendarId])
+           (finally (sq/close! db))))
+
+    "select"
+    (let [db (sq/open (:path *store*))]
+      (try
+        (sq/execute! db ["insert or replace into google_selection (calendar_id, name, access_role, access)
+                          values (?, ?, ?, ?)"
+                         calendarId (:name c) (:accessRole c) access])
+        (finally (sq/close! db))))
+
+    "setAccess"
+    (let [db (sq/open (:path *store*))]
+      (try (sq/execute! db ["update google_selection set access = ? where calendar_id = ?" access calendarId])
+           (finally (sq/close! db))))
+
+    "disconnect"
+    (let [member (link-owner accountId)]
+      (store/write! *store* {:command    :google/disconnect
+                             :actor      (str member "@example.test")
+                             :member     member
+                             :account-id accountId
+                             :confirm    accountId}))
+
+    "credential"
+    (if (false? working)
+      (let [{:keys [id generation]}
+            (read #(first (sq/query % ["select id, generation from google_connection where subject = ?" sub])))]
+        (store/write! *store* {:command :google/credential-invalid :connection id :generation generation}))
+      (let [db (sq/open (:path *store*))]
+        (try
+          (when scopes
+            (sq/execute! db ["update google_connection set scopes = ? where subject = ?"
+                             (json/generate-string scopes) sub]))
+          (when (some? working)
+            (sq/execute! db ["update google_connection set working = ? where subject = ?" (if working 1 0) sub]))
+          (finally (sq/close! db)))))
+
+    "consumeSetup"
+    (let [{:keys [member account-id definition]} (get @(:sessions *reg*) stp)
+          def-name (some (fn [[id nm m]] (when (and (= id definition) (= m member)) nm)) definitions)
+          frame (json/generate-string {"v"          1
+                                       "op"         "report"
+                                       "definition" {"id" definition "name" def-name}
+                                       "member"     member
+                                       "accountId"  account-id
+                                       "setup"      stp
+                                       "complete"   true
+                                       "calendars"  []})]
+      (is (= {"v" 1 "ok" true "state" "reported" "count" 0}
+             (setup/report! *reg* (.getBytes frame "UTF-8")))))
+
+    "clock"
+    (set-clock! (Instant/parse (:now c)))))
+
+(defn- reconnect-required-accounts []
+  (vec (sort (read #(mapv :account_id (sq/query % "select account_id from google_link where state = 'reconnect_required'"))))))
+
+(defn- script-refresh! [{:keys [token between clock]}]
+  (let [{:keys [queueMs refreshMs] :or {queueMs 0 refreshMs 0}} clock
+        outcome (get token :outcome "ok")
+        st *store*
+        reg *reg*
+        offset *offset*
+        base-wall *base-wall*
+        coord *coord*
+        google *google*
+        audits *audits*
+        log *log*]
+    (fake-google/script! google :refresh
+                         (fn [_]
+                           (binding [*store*     st
+                                     *reg*       reg
+                                     *offset*    offset
+                                     *base-wall* base-wall
+                                     *coord*     coord
+                                     *google*    google
+                                     *audits*    audits
+                                     *log*       log
+                                     *err*       log]
+                             (when (pos? (+ queueMs refreshMs))
+                               (advance! (Duration/ofMillis (+ queueMs refreshMs))))
+                             (doseq [c between]
+                               (apply-change! c))
+                             (case outcome
+                               "ok" :ok
+                               "invalid_grant" :invalid-grant
+                               :error))))))
+
+(deftest frozen-authorize-cases-over-the-real-unix-socket
+  (doseq [{:keys [case input expect]} (world/fixture "authorize")]
+    (testing case
+      (with-system
+        (fn []
+          (when-let [clock-change (first (filter #(= "clock" (:op %)) (:between input)))]
+            (set-clock! (.minusMillis (Instant/parse (:now clock-change)) 500)))
+          (let [line-ms (get-in input [:clock :lineMs] 0)
+                late-line? (> line-ms 2000)
+                served (start! "served.sock" (if late-line? {:deadline-ms 150} {}))
+                foreign (start! "foreign.sock" {:peer-user "ts-egress"})
+                held (vec (repeatedly (or (:slotsInUse input) 0) #(connect served)))
+                before-marked (set (reconnect-required-accounts))
+                before-refreshes (count (fake-google/calls *google* :refresh))]
+            (try
+              (when (seq held) (await-slots served (count held)))
+              (script-refresh! input)
+              (let [target (if (= (:egressUser overlay) (:peer input)) served foreign)
+                    line (or (:raw input) (json/generate-string (:line input)))
+                    timeout-case? (= "timeout" (get-in expect [:answer :reason]))
+                    raw (if late-line?
+                          (with-open [ch (connect target)]
+                            (read-all ch))
+                          (if (pos? line-ms)
+                            (with-open [ch (connect target)]
+                              (await-slots target 1)
+                              (advance! (Duration/ofMillis line-ms))
+                              (try
+                                (.write ch (ByteBuffer/wrap (.getBytes (str line "\n") "UTF-8")))
+                                (catch java.io.IOException _ nil))
+                              (read-all ch))
+                            (exchange-raw target line)))
+                    lines (mapv #(json/parse-string % true) (remove str/blank? (str/split-lines raw)))
+                    after-refreshes (count (fake-google/calls *google* :refresh))
+                    audit (latest-auth-audit)]
+                (if timeout-case?
+                  (do
+                    (is (= "" raw) "observed expiry writes no frame on the wire")
+                    (is (= "not_started" (:delivery audit)))
+                    (is (= {:tokenRequests (:tokenRequests expect)
+                            :audit         (:audit expect)}
+                           {:tokenRequests (- after-refreshes before-refreshes)
+                            :audit         (dissoc audit :delivery)})))
+                  (do
+                    (is (= 1 (count lines)) (str "expected one answer line, got " (pr-str lines)))
+                    (is (= "frame_written" (:delivery audit)))
+                    (let [answer (first lines)
+                          got {:answer        answer
+                               :tokenRequests (- after-refreshes before-refreshes)
+                               :audit         (dissoc audit :delivery)}]
+                      (is (= (select-keys expect [:answer :tokenRequests :audit]) got))
+                      (when (= "deny" (:decision answer))
+                        (assert-no-leaks! (str case " deny") (json/generate-string answer) world-sentinels)))))
+                (when-let [marked (:marked expect)]
+                  (is (= marked (vec (sort (remove before-marked (reconnect-required-accounts)))))))
+                (assert-no-leaks! (str case " audit") (json/generate-string audit) world-sentinels)
+                (assert-no-leaks! (str case " log") (str *log*) world-sentinels))
+              (finally
+                (run! #(.close ^SocketChannel %) held)
+                (authorize-socket/stop! served)
+                (authorize-socket/stop! foreign)))))))))
+
+(deftest exact-peer-check-uses-real-so-peercred
+  (testing "default peer-user is ts-egress and refuses the test user before a line is sent"
+    (let [server (authorize-socket/start! (env) (str (fs/path *dir* "default.sock")) {})]
+      (try
+        (with-open [ch (connect server)]
+          (let [raw (read-all ch)
+                lines (remove str/blank? (str/split-lines raw))]
+            (is (= [{:decision "deny" :reason "peer"}] (mapv #(json/parse-string % true) lines)))))
+        (is (= {:decision "deny" :reason "peer" :delivery "frame_written"} (latest-auth-audit)))
+        (is (= [] (fake-google/calls *google* :refresh)))
+        (is (str/includes? (str *log*) (str "authorize: refused peer " (pr-str me))))
+        (finally
+          (authorize-socket/stop! server)))))
+
+  (testing "exact matching peer user is served"
+    (let [server (start! "matched.sock")]
+      (try
+        (is (= {:decision "allow"
+                :bearer   "ya29.FIXTURE-sub1-SENTINEL"
+                :resource "c_casey-family@group.calendar.example.test"}
+               (exchange server (auth-line))))
+        (finally
+          (authorize-socket/stop! server)))))
+
+  (testing "unreadable SO_PEERCRED is refused as peer even when configured peer is nil"
+    (let [server (start! "nil-peer.sock" {:peer-user nil})
+          before (count (fake-google/calls *google* :refresh))]
+      (try
+        (with-redefs [listener/peer-user (constantly nil)]
+          (is (= {:decision "deny" :reason "peer"} (exchange server (auth-line)))))
+        (is (= {:decision "deny" :reason "peer" :delivery "frame_written"} (latest-auth-audit)))
+        (is (= before (count (fake-google/calls *google* :refresh))))
+        (finally
+          (authorize-socket/stop! server))))))
+
+(deftest one-frame-at-most-4kib-strict-utf8-and-close
+  (let [server (start! "frame.sock")
+        base (auth-line)
+        exact-4k (str base (apply str (repeat (- 4096 (alength (.getBytes base "UTF-8"))) " ")))
+        over-4k (str exact-4k " ")
+        utf8-over-4k (str "{\"pa\":\"" (apply str (repeat 2044 "é")) "\"}")
+        huge-64k (str "{\"pad\":\"" (apply str (repeat 65536 "a")) "\"}")]
+    (try
+      (is (= [4096 4097 4097]
+             (mapv #(alength (.getBytes ^String % "UTF-8")) [exact-4k over-4k utf8-over-4k])))
+      (is (= {:decision "allow"
+              :bearer   "ya29.FIXTURE-sub1-SENTINEL"
+              :resource "c_casey-family@group.calendar.example.test"}
+             (exchange server exact-4k))
+          "exact 4096-byte line is accepted")
+      (doseq [[label bytes end?]
+              [["4097 ASCII bytes" (.getBytes (str over-4k "\n") "UTF-8") false]
+               ["4097 UTF-8 bytes" (.getBytes (str utf8-over-4k "\n") "UTF-8") false]
+               ["64 KiB frame" (.getBytes (str huge-64k "\n") "UTF-8") false]
+               ["unterminated line" (.getBytes base "UTF-8") true]
+               ["empty EOF" (byte-array 0) true]
+               ["invalid UTF-8" (byte-array [(unchecked-byte 0xff) (unchecked-byte 0xfe) 10]) false]]]
+        (testing label
+          (is (= [{:decision "deny" :reason "malformed"}] (exchange-bytes server bytes end?)))
+          (is (= {:decision "deny" :reason "malformed" :delivery "frame_written"} (latest-auth-audit)))))
+      (testing "4097 bytes without LF refuses immediately at the socket frame limit without waiting for timeout"
+        (let [started (System/nanoTime)
+              answers (exchange-bytes server (.getBytes over-4k "UTF-8") false)]
+          (is (= [{:decision "deny" :reason "malformed"}] answers))
+          (is (< (millis-since started) 500))
+          (is (= {:decision "deny" :reason "malformed" :delivery "frame_written"} (latest-auth-audit)))))
+      (testing "only one frame per connection is answered before closing"
+        (let [before-audits (count (filter #(= "authorization" (:kind %)) @*audits*))
+              two-lines (.getBytes (str base "\n" base "\n") "UTF-8")
+              answers (exchange-bytes server two-lines false)]
+          (flush-writer!)
+          (is (= [{:decision "allow"
+                   :bearer   "ya29.FIXTURE-sub1-SENTINEL"
+                   :resource "c_casey-family@group.calendar.example.test"}]
+                 answers))
+          (is (= (inc before-audits)
+                 (count (filter #(= "authorization" (:kind %)) @*audits*))))))
+      (is (= 1 (count (fake-google/calls *google* :refresh))) "malformed frames trigger no refreshes")
+      (finally
+        (authorize-socket/stop! server)))))
+
+(deftest eight-independent-slots-and-immediate-busy-without-queueing
+  (let [server (start! "slots.sock")
+        held (vec (repeatedly 8 #(connect server)))]
+    (try
+      (await-slots server 8)
+      (doseq [_ (range 2)]
+        (let [started (System/nanoTime)
+              ans (exchange server (auth-line))]
+          (is (= {:decision "deny" :reason "busy"} ans))
+          (is (< (millis-since started) 300) "busy answers immediately without queueing")
+          (is (= {:decision "deny" :reason "busy" :delivery "frame_written"} (latest-auth-audit)))))
+      (is (= [] (fake-google/calls *google* :refresh)))
+      (run! #(.close ^SocketChannel %) held)
+      (is (eventually #(zero? (count @(:open server)))) "closing releases all 8 slots")
+      (is (= "allow" (:decision (exchange server (auth-line)))) "a new request succeeds once slots free")
+      (finally
+        (run! #(.close ^SocketChannel %) held)
+        (authorize-socket/stop! server)))))
+
+(defn- seed-decide-credential! []
+  (store/write! *store* {:command    :credential/create
+                         :actor      "casey@example.test"
+                         :credential {:name        "BRK_DECIDE01"
+                                      :vault       "v1"
+                                      :item        "i1"
+                                      :field       "f1"
+                                      :vault-title "Vault"
+                                      :item-title  "Item"
+                                      :field-label "Token"
+                                      :header      "Authorization"
+                                      :hosts       ["api.example.test"]}})
+  (store/write! *store* {:command     :assignment/assign
+                         :actor       "casey@example.test"
+                         :credentials ["BRK_DECIDE01"]
+                         :subjects    ["tag:t3-casey"]
+                         :mode        "inject"
+                         :approval    "auto"}))
+
+(def ^:private decide-request
+  (json/generate-string {:op         "decide"
+                         :identity   "tag:t3-casey"
+                         :node       "t3-casey"
+                         :groups     ["agents"]
+                         :modes      ["inject"]
+                         :credential "BRK_DECIDE01"
+                         :host       "api.example.test"
+                         :header     "Authorization"
+                         :mode       "inject"}))
+
+(defn- decide-exchange [server line]
+  (with-open [ch (connect server)]
+    (.write ch (ByteBuffer/wrap (.getBytes (str line "\n") "UTF-8")))
+    (.shutdownOutput ch)
+    (let [lines (remove str/blank? (str/split-lines (read-all ch)))]
+      (is (= 1 (count lines)))
+      (json/parse-string (first lines) true))))
+
+(deftest ordinary-decide-responds-independently-during-eight-slow-refresh-waits
+  (seed-decide-credential!)
+  (let [auth-server (start! "authorize.sock")
+        decide-server (decide-socket/start! *store* (str (fs/path *dir* "decide.sock")) {})
+        requests [(auth-line)
+                  (auth-line {"accountId" "acct_caseysharedaaaaaaaaaaaaaaa"
+                              "calendarId" "cal_familyaaaaaaaaaaaaaaaaaaab"})
+                  (auth-line {"definition" {"id" "66666666-7777-4888-8999-aaaaaaaaaaaa" "name" "google-calendar-viki"}
+                              "member" "viki"
+                              "accountId" "acct_vikisharedaaaaaaaaaaaaaaaa"
+                              "calendarId" "cal_familyaaaaaaaaaaaaaaaaaaac"})
+                  (auth-line {"accountId" "acct_caseyclubaaaaaaaaaaaaaaaaa"
+                              "calendarId" "cal_clubaaaaaaaaaaaaaaaaaaaaaa"})
+                  (auth-line {"definition" {"id" "66666666-7777-4888-8999-aaaaaaaaaaaa" "name" "google-calendar-viki"}
+                              "member" "viki"
+                              "accountId" "acct_vikiclubaaaaaaaaaaaaaaaaaa"
+                              "calendarId" "cal_clubaaaaaaaaaaaaaaaaaaaaab"})
+                  (auth-line {"definition" {"id" "66666666-7777-4888-8999-aaaaaaaaaaaa" "name" "google-calendar-viki"}
+                              "member" "viki"
+                              "operation" "calendar.calendarList.list"
+                              "access" "setup"
+                              "accountId" "acct_vikinewaaaaaaaaaaaaaaaaaaa"
+                              "calendarId" nil
+                              "setup" "stp_vikinewopenaaaaaaaaaaaaaa"})
+                  (auth-line)
+                  (auth-line {"accountId" "acct_caseyclubaaaaaaaaaaaaaaaaa"
+                              "calendarId" "cal_clubaaaaaaaaaaaaaaaaaaaaaa"})]]
+    (try
+      (testing "while all 8 authorize slots block on slow refreshes, decide answers immediately and 9th gets busy"
+        (let [refreshes-started (CountDownLatch. 4)
+              release (latch)]
+          (fake-google/script! *google* :refresh
+                               (fn [_]
+                                 (.countDown refreshes-started)
+                                 (await! release)
+                                 :ok))
+          (let [slow (mapv #(future (exchange auth-server %)) requests)]
+            (try
+              (await-slots auth-server 8)
+              (is (.await refreshes-started 5 TimeUnit/SECONDS) "all four distinct subjects are refreshing")
+              (let [started (System/nanoTime)
+                    decides (vec (repeatedly 8 #(future (decide-exchange decide-server decide-request))))
+                    results (mapv #(deref % 2000 ::hung) decides)
+                    elapsed (millis-since started)]
+                (is (< elapsed 1000) (str "ordinary decides answered independently in ms: " elapsed))
+                (is (every? #(= {:decision "allow"
+                                 :approval nil
+                                 :secret   {:vault "v1" :item "i1" :field "f1"}
+                                 :inject   {:header "Authorization"}}
+                                %)
+                            results))
+                (is (= {:decision "deny" :reason "malformed"}
+                       (decide-exchange decide-server (auth-line)))
+                    "decide.sock refuses connector-authorize and never returns a bearer"))
+              (let [started (System/nanoTime)]
+                (is (= {:decision "deny" :reason "busy"} (exchange auth-server (auth-line))))
+                (is (< (millis-since started) 300)))
+              (finally
+                (.countDown release)))
+            (let [auth-results (mapv #(deref % 5000 ::hung) slow)]
+              (is (every? #(= "allow" (:decision %)) auth-results))
+              (is (eventually #(zero? (count @(:open auth-server)))))))))
+
+      (testing "when all 8 slow refreshes exceed the 2 s deadline, all 8 time out, free slots, and decide stays fast"
+        (advance! (Duration/ofHours 2))
+        (let [{fresh-stp :setup} (setup/open! *reg* "viki" "acct_vikinewaaaaaaaaaaaaaaaaaaa")
+              timeout-requests (assoc requests 5
+                                      (auth-line {"definition" {"id" "66666666-7777-4888-8999-aaaaaaaaaaaa" "name" "google-calendar-viki"}
+                                                  "member" "viki"
+                                                  "operation" "calendar.calendarList.list"
+                                                  "access" "setup"
+                                                  "accountId" "acct_vikinewaaaaaaaaaaaaaaaaaaa"
+                                                  "calendarId" nil
+                                                  "setup" fresh-stp}))
+              refreshes-started (CountDownLatch. 4)
+              release (latch)]
+          (fake-google/script! *google* :refresh
+                               (fn [_]
+                                 (.countDown refreshes-started)
+                                 (await! release)
+                                 :ok))
+          (let [started (System/nanoTime)
+                slow (mapv #(future (exchange-raw auth-server %)) timeout-requests)]
+            (try
+              (await-slots auth-server 8)
+              (is (.await refreshes-started 5 TimeUnit/SECONDS))
+              (let [decide-start (System/nanoTime)
+                    decides (vec (repeatedly 8 #(future (decide-exchange decide-server decide-request))))
+                    results (mapv #(deref % 1000 ::hung) decides)]
+                (is (< (millis-since decide-start) 800))
+                (is (every? #(= "allow" (:decision %)) results)))
+              (is (= {:decision "deny" :reason "busy"} (exchange auth-server (auth-line))))
+              (let [auth-results (mapv #(deref % 4000 ::hung) slow)
+                    elapsed (millis-since started)]
+                (is (= (vec (repeat 8 "")) auth-results)
+                    "all 8 close without writing a late frame or bearer")
+                (is (<= 1800 elapsed 2800) (str "elapsed ms: " elapsed))
+                (is (eventually #(zero? (count @(:open auth-server)))) "all 8 slots freed at deadline"))
+              (finally
+                (.countDown release))))
+          (is (eventually #(contains? @(:tokens *coord*) 1)) "late refresh still fills cache")
+          (is (= "allow" (:decision (exchange auth-server (auth-line)))) "subsequent request succeeds")))
+      (finally
+        (decide-socket/stop! decide-server)
+        (authorize-socket/stop! auth-server)))))
+
+(deftest two-second-total-deadline-from-accept-covers-all-stages-and-blocks-late-allow
+  (testing "stalled frame closes at the default 2 s deadline from accept with no frame and not_started audit"
+    (let [server (start! "slow-frame.sock")]
+      (try
+        (let [started (System/nanoTime)
+              raw (with-open [ch (connect server)]
+                    (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+                    (read-all ch))
+              elapsed (millis-since started)]
+          (is (= "" raw))
+          (is (<= 1800 elapsed 2600) (str "elapsed ms: " elapsed))
+          (is (= {:decision "deny" :reason "timeout" :delivery "not_started"} (latest-auth-audit)))
+          (is (= [] (fake-google/calls *google* :refresh)))
+          (is (eventually #(zero? (count @(:open server))))))
+        (finally
+          (authorize-socket/stop! server)))))
+
+  (testing "slow peer lookup consumes the total budget across frame read and refresh"
+    (let [server (start! "slow-peer.sock" {:deadline-ms 600})
+          real-peer listener/peer-user]
+      (try
+        (with-redefs [listener/peer-user (fn [ch] (Thread/sleep 350) (real-peer ch))]
+          (fake-google/script! *google* :refresh (fn [_] (Thread/sleep 400) :ok))
+          (let [started (System/nanoTime)
+                raw (exchange-raw server (auth-line))
+                elapsed (millis-since started)]
+            (is (= "" raw))
+            (is (<= 550 elapsed 900) (str "elapsed ms: " elapsed))
+            (is (= {:decision "deny" :reason "timeout" :delivery "not_started"}
+                   (select-keys (latest-auth-audit) [:decision :reason :delivery])))))
+        (finally
+          (authorize-socket/stop! server)))))
+
+  (testing "peer lookup past the deadline refuses before reading buffered input"
+    (let [server (start! "peer-over.sock" {:deadline-ms 200})
+          before-refreshes (count (fake-google/calls *google* :refresh))
+          real-peer listener/peer-user]
+      (try
+        (with-redefs [listener/peer-user (fn [ch] (Thread/sleep 300) (real-peer ch))]
+          (is (= "" (exchange-raw server (auth-line))))
+          (is (= {:decision "deny" :reason "timeout" :delivery "not_started"} (latest-auth-audit)))
+          (is (= before-refreshes (count (fake-google/calls *google* :refresh)))))
+        (finally
+          (authorize-socket/stop! server)))))
+
+  (testing "queued refresh behind a held subject lock times out at the deadline without calling Google"
+    (let [server (start! "queued.sock" {:deadline-ms 400})
+          shared-line (auth-line {"accountId" "acct_caseysharedaaaaaaaaaaaaaaa"
+                                  "calendarId" "cal_familyaaaaaaaaaaaaaaaaaaab"})
+          before-refreshes (count (fake-google/calls *google* :refresh))
+          release (hold-writer!)
+          {:keys [location cookie]} (coordinator/start-consent! *coord* {:member "viki" :intent "add"})
+          consent (future (coordinator/finish-consent! *coord*
+                                                       {:member "viki"
+                                                        :actor  "viki@example.test"
+                                                        :cookie cookie
+                                                        :params (fake-google/consent! *google* location "100000000000000000002")}))]
+      (try
+        (is (eventually #(pos? (.size ^LinkedBlockingQueue (:queue *store*)))))
+        (let [started (System/nanoTime)
+              raw (exchange-raw server shared-line)
+              elapsed (millis-since started)]
+          (is (= "" raw))
+          (is (<= 350 elapsed 750) (str "elapsed ms: " elapsed)))
+        (finally
+          (release)
+          (deref consent 5000 nil)
+          (authorize-socket/stop! server)))
+      (Thread/sleep 150)
+      (is (= before-refreshes (count (fake-google/calls *google* :refresh))))))
+
+  (testing "blocked store writer during recheck times out without auditing allow and watchdog does not wait on SQLite"
+    (let [server (start! "recheck.sock" {:deadline-ms 350})
+          _ (fake-google/script! *google* :refresh (constantly :ok))
+          release (hold-writer!)]
+      (try
+        (let [started (System/nanoTime)
+              raw (exchange-raw server (auth-line))
+              elapsed (millis-since started)]
+          (is (= "" raw))
+          (is (< elapsed 750) (str "watchdog closed without waiting on SQLite writer; ms: " elapsed))
+          (is (eventually #(zero? (count @(:open server))))
+              "live slot released while SQLite writer is still held"))
+        (finally
+          (release)
+          (authorize-socket/stop! server)))
+      (is (= {:decision "deny" :reason "timeout" :delivery "not_started"}
+             (select-keys (latest-auth-audit) [:decision :reason :delivery]))))))
+
+(deftest stop-cleans-up-socket-closes-open-connections-and-restart-serves
+  (let [path (fs/path *dir* "authorize.sock")
+        server (start! "authorize.sock")
+        stalled (connect server)]
+    (try
+      (is (= "rw-rw----" (fs/posix->str (fs/posix-file-permissions path))))
+      (await-slots server 1)
+      (is (= "allow" (:decision (exchange server (auth-line)))))
+      (authorize-socket/stop! server)
+      (is (not (fs/exists? path)) "stop removes the socket file")
+      (is (closed-within? stalled 2000) "stop closes open connections")
+      (finally
+        (.close stalled)))
+    (fs/create-file path)
+    (let [restarted (start! "authorize.sock")]
+      (try
+        (is (= "rw-rw----" (fs/posix->str (fs/posix-file-permissions path))))
+        (is (= {:decision "allow"
+                :bearer   "ya29.FIXTURE-sub1-SENTINEL"
+                :resource "c_casey-family@group.calendar.example.test"}
+               (exchange restarted (auth-line)))
+            "restart replaces a stale file and serves again")
+        (finally
+          (authorize-socket/stop! restarted))))))
+
+(deftest audit-and-redaction-leak-no-secrets-to-audit-logs-denies-or-db
+  (let [served (start! "served.sock" {:deadline-ms 250})
+        foreign (start! "foreign.sock" {:peer-user "ts-egress"})
+        planted-bearer "ya29.PLANTED-CALLER-SENTINEL"
+        planted-cal "c_planted-caller@group.calendar.example.test"
+        planted-refresh "1//PLANTED-REFRESH-SENTINEL"
+        deny-answers (atom [])
+        record-deny! (fn [ans] (when (= "deny" (:decision ans)) (swap! deny-answers conj ans)) ans)]
+    (try
+      (let [allow-ans (exchange served (auth-line))]
+        (is (= "allow" (:decision allow-ans)))
+        (is (= "ya29.FIXTURE-sub1-SENTINEL" (:bearer allow-ans)) "positive control: allow carries bearer")
+        (is (= "c_casey-family@group.calendar.example.test" (:resource allow-ans)) "positive control: allow carries resource"))
+      (is (= "allow" (:decision (exchange served (auth-line {"operation" "calendar.calendarList.list"
+                                                             "access" "setup"
+                                                             "calendarId" nil
+                                                             "setup" "stp_caseypersonalopenaaaaaaaa"})))))
+      (fake-google/script! *google* :refresh (constantly :rotate))
+      (advance! (Duration/ofHours 1))
+      (is (= "allow" (:decision (exchange served (auth-line)))))
+      (fake-google/script! *google* :refresh (constantly :invalid-grant))
+      (record-deny! (exchange served (auth-line {"accountId" "acct_caseysharedaaaaaaaaaaaaaaa"
+                                                 "calendarId" "cal_familyaaaaaaaaaaaaaaaaaaab"})))
+      (record-deny! (exchange foreign (auth-line)))
+      (record-deny! (exchange served (json/generate-string {"op" "connector-authorize"
+                                                            "bad" planted-bearer
+                                                            "cal" planted-cal
+                                                            "ref" planted-refresh})))
+      (record-deny! (exchange served (str "{\"pad\":\"" planted-bearer (apply str (repeat 4096 "x")) "\"}")))
+      (with-open [ch (connect served)]
+        (is (= "" (read-all ch))))
+      (let [held (vec (repeatedly 8 #(connect served)))]
+        (try
+          (await-slots served 8)
+          (record-deny! (exchange served (auth-line)))
+          (finally
+            (run! #(.close ^SocketChannel %) held))))
+      (finally
+        (authorize-socket/stop! served)
+        (authorize-socket/stop! foreign)))
+    (flush-writer!)
+    (let [all-tokens (map str/lower-case (concat (fake-google/tokens *google*)
+                                                 (map :bearer (vals (:tokens overlay)))))
+          access-tokens (map str/lower-case (concat (filter #(str/starts-with? % "fake-access")
+                                                            (fake-google/tokens *google*))
+                                                    (map :bearer (vals (:tokens overlay)))))
+          planted (map str/lower-case [planted-bearer planted-cal planted-refresh])
+          all-sentinels (concat world-sentinels ["stp_caseypersonalopenaaaaaaaa" "fixture-grant-"] all-tokens planted)
+          audit-rows (read store/audit {:kind "authorization"} 100)
+          reasons (set (map #(get-in % [:detail :reason]) audit-rows))
+          log-text (str *log*)]
+      (is (pos? (count access-tokens)) "positive control: access tokens were minted")
+      (is (= #{nil "reconnect_required" "peer" "malformed" "timeout" "busy"} reasons)
+          "every refusal and allow wrote its authorization audit row")
+      (is (str/includes? log-text "authorize: refused peer") "positive control: scan reads stderr log")
+      (is (str/includes? log-text "authorize: refused a connection: too many open"))
+      (assert-no-leaks! "all audit rows" (json/generate-string (read store/audit {} 200)) all-sentinels)
+      (assert-no-leaks! "deny wire answers" (json/generate-string @deny-answers) all-sentinels)
+      (assert-no-leaks! "stderr log" log-text
+                        (concat all-sentinels ["acct_" "cal_" "1111" "6666" "google-calendar" "xxxx"]))
+      (let [db (sq/open (:path *store*))]
+        (sq/query db "pragma wal_checkpoint(truncate)")
+        (sq/close! db))
+      (let [db-text (str/join (for [f [(:path *store*) (str (:path *store*) "-wal")]
+                                    :when (fs/exists? f)]
+                                (String. ^bytes (fs/read-all-bytes f) "ISO-8859-1")))]
+        (assert-no-leaks! "database file and WAL" db-text (concat access-tokens [planted-bearer]))))))
+
+(defn- auth-audit-count []
+  (flush-writer!)
+  (count (filter #(= "authorization" (:kind %)) @*audits*)))
+
+(defn- await-uninterruptibly! [^CountDownLatch l ms]
+  (let [end (+ (System/nanoTime) (* (long ms) 1000000))]
+    (loop []
+      (let [left (- end (System/nanoTime))]
+        (when (pos? left)
+          (when-not (try (.await l left TimeUnit/NANOSECONDS)
+                         (catch InterruptedException _ false))
+            (recur)))))))
+
+(deftest stalled-dispatch-peer-and-clock-skew-bound-elapsed-time-and-recover-capacity
+  (testing "slow peer lookup times out at the monotonic budget and frees capacity immediately"
+    (let [server (start! "slow-peer-bound.sock" {:deadline-ms 200 :max-connections 1})
+          real-peer listener/peer-user
+          before-audits (auth-audit-count)
+          before-refreshes (count (fake-google/calls *google* :refresh))]
+      (try
+        (with-redefs [listener/peer-user (fn [ch] (Thread/sleep 1500) (real-peer ch))]
+          (let [started (System/nanoTime)
+                raw (exchange-raw server (auth-line))
+                elapsed (millis-since started)]
+            (is (= "" raw))
+            (is (<= 150 elapsed 550) (str "slow peer elapsed ms: " elapsed))))
+        (is (= (inc before-audits) (auth-audit-count)) "single timeout audit written")
+        (is (= {:decision "deny" :reason "timeout" :delivery "not_started"} (latest-auth-audit)))
+        (is (= before-refreshes (count (fake-google/calls *google* :refresh))))
+        (is (eventually #(zero? (count @(:open server)))) "slot released at deadline")
+        (let [started (System/nanoTime)
+              ans (exchange server (auth-line))
+              elapsed (millis-since started)]
+          (is (= "allow" (:decision ans)) "worker and single slot recover immediately")
+          (is (< elapsed 500) (str "recovery request elapsed ms: " elapsed)))
+        (finally
+          (authorize-socket/stop! server)))))
+
+  (testing "stalled worker dispatch times out at the accept budget and frees capacity immediately"
+    (let [server (start! "stalled-dispatch.sock" {:deadline-ms 200 :max-connections 1})
+          real-run @#'listener/run-connection
+          before-audits (auth-audit-count)
+          before-refreshes (count (fake-google/calls *google* :refresh))]
+      (try
+        (with-redefs [listener/run-connection (fn [conn] (Thread/sleep 1500) (real-run conn))]
+          (let [started (System/nanoTime)
+                raw (exchange-raw server (auth-line))
+                elapsed (millis-since started)]
+            (is (= "" raw))
+            (is (<= 150 elapsed 550) (str "stalled dispatch elapsed ms: " elapsed))))
+        (is (= (inc before-audits) (auth-audit-count)) "single timeout audit written")
+        (is (= {:decision "deny" :reason "timeout" :delivery "not_started"} (latest-auth-audit)))
+        (is (= before-refreshes (count (fake-google/calls *google* :refresh))))
+        (is (eventually #(zero? (count @(:open server)))) "slot released promptly")
+        (let [started (System/nanoTime)
+              ans (exchange server (auth-line))
+              elapsed (millis-since started)]
+          (is (= "allow" (:decision ans)) "worker recovers cleanly after dispatch cancel")
+          (is (< elapsed 500) (str "recovery request elapsed ms: " elapsed)))
+        (finally
+          (authorize-socket/stop! server)))))
+
+  (testing "backward wall-clock jump does not extend the monotonic accept budget"
+    (advance! (Duration/ofHours 2))
+    (let [server (start! "clock-backward.sock" {:deadline-ms 250 :max-connections 1})
+          offset *offset*
+          release (latch)]
+      (try
+        (fake-google/script! *google* :refresh
+                             (fn [_]
+                               (swap! offset #(.plus ^Duration % (Duration/ofSeconds -30)))
+                               (await! release)
+                               :ok))
+        (let [started (System/nanoTime)
+              raw (exchange-raw server (auth-line))
+              elapsed (millis-since started)]
+          (is (= "" raw))
+          (is (<= 200 elapsed 650) (str "backward clock elapsed ms: " elapsed))
+          (is (eventually #(zero? (count @(:open server)))) "slot released at monotonic deadline")
+          (is (= {:decision "deny" :reason "timeout" :delivery "not_started"}
+                 (select-keys (latest-auth-audit) [:decision :reason :delivery]))))
+        (finally
+          (.countDown release)
+          (authorize-socket/stop! server))))))
+
+(deftest serialization-and-write-delays-stay-within-monotonic-budget-with-no-late-allow
+  (testing "slow serialization after committed allow closes at monotonic budget with no bearer, immutable allow, and not_started"
+    (let [server (start! "slow-encode.sock" {:deadline-ms 250 :max-connections 1})
+          real-encode listener/encode-line
+          before-audits (auth-audit-count)]
+      (try
+        (with-redefs [listener/encode-line (fn [resp]
+                                             (when (= "allow" (get resp "decision"))
+                                               (Thread/sleep 1200))
+                                             (real-encode resp))]
+          (let [started (System/nanoTime)
+                raw (exchange-raw server (auth-line))
+                elapsed (millis-since started)]
+            (is (= "" raw))
+            (is (not (str/includes? raw "ya29.")))
+            (is (<= 200 elapsed 650) (str "slow encode elapsed ms: " elapsed))))
+        (is (= (inc before-audits) (auth-audit-count)) "no competing timeout audit after committed allow")
+        (is (= {:decision "allow" :reason nil :delivery "not_started"}
+               (select-keys (latest-auth-audit) [:decision :reason :delivery])))
+        (is (eventually #(zero? (count @(:open server)))) "slot released at deadline")
+        (let [started (System/nanoTime)
+              ans (exchange server (auth-line))
+              elapsed (millis-since started)]
+          (is (= "allow" (:decision ans)) "worker recovers cleanly after encode timeout")
+          (is (< elapsed 500) (str "recovery elapsed ms: " elapsed)))
+        (finally
+          (authorize-socket/stop! server)))))
+
+  (testing "stalled socket write closes channel at monotonic budget with no allow, no second audit, and immediate recovery"
+    (let [server (start! "stalled-write.sock" {:deadline-ms 250 :max-connections 1})
+          real-write @#'listener/write-channel!
+          before-audits (auth-audit-count)]
+      (try
+        (with-redefs [listener/write-channel! (fn [conn ^bytes data allow?]
+                                                (when (str/includes? (String. data "UTF-8") "\"allow\"")
+                                                  (Thread/sleep 1500))
+                                                (real-write conn data allow?))]
+          (let [started (System/nanoTime)
+                raw (exchange-raw server (auth-line))
+                elapsed (millis-since started)]
+            (is (= "" raw) "stalled write aborts without writing a late allow or partial interleaved reply")
+            (is (<= 200 elapsed 650) (str "stalled write elapsed ms: " elapsed))))
+        (is (= (inc before-audits) (auth-audit-count)) "socket does not emit a second audit on write abort")
+        (is (= {:decision "allow" :reason nil :delivery "not_started"}
+               (select-keys (latest-auth-audit) [:decision :reason :delivery]))
+            "write-channel! exited before attempting any socket write")
+        (is (eventually #(zero? (count @(:open server)))) "slot released at deadline")
+        (let [started (System/nanoTime)
+              ans (exchange server (auth-line))
+              elapsed (millis-since started)]
+          (is (= "allow" (:decision ans)) "worker recovers cleanly after write abort")
+          (is (< elapsed 500) (str "recovery elapsed ms: " elapsed)))
+        (finally
+          (authorize-socket/stop! server)))))
+
+  (testing "delayed watchdog still blocks late allow bearer at the write boundary"
+    (let [server (start! "delayed-write-wd.sock" {:deadline-ms 150 :max-connections 1})
+          real-write @#'listener/write-channel!
+          before-audits (auth-audit-count)]
+      (try
+        (with-redefs [listener/write-channel! (fn [conn ^bytes data allow?]
+                                                (.execute ^ScheduledExecutorService (:timer conn) #(Thread/sleep 500))
+                                                (Thread/sleep 220)
+                                                (real-write conn data allow?))]
+          (let [raw (exchange-raw server (auth-line))]
+            (is (= "" raw) "delayed watchdog cannot leak a late bearer past the monotonic deadline")
+            (is (not (str/includes? raw "ya29.")))))
+        (is (= (inc before-audits) (auth-audit-count)))
+        (is (= {:decision "allow" :reason nil :delivery "not_started"}
+               (select-keys (latest-auth-audit) [:decision :reason :delivery])))
+        (finally
+          (authorize-socket/stop! server))))))
+
+(deftest bounded-leftover-work-and-reader-worker-recovery
+  (testing "8 expired blocked peer lookups release live permits once at expiry, allow healthy requests before release, and bound repeated leftovers"
+    (let [server (start! "bounded-leftover.sock" {:deadline-ms 150 :max-connections 8})
+          real-peer listener/peer-user
+          entered1 (CountDownLatch. 8)
+          entered2 (CountDownLatch. 8)
+          release (latch)
+          mode (atom :wave1)]
+      (try
+        (with-redefs [listener/peer-user (fn [ch]
+                                           (case @mode
+                                             :wave1 (do (.countDown entered1)
+                                                        (await-uninterruptibly! release 5000)
+                                                        (real-peer ch))
+                                             :wave2 (do (.countDown entered2)
+                                                        (await-uninterruptibly! release 5000)
+                                                        (real-peer ch))
+                                             :healthy (real-peer ch)))]
+          (let [started (System/nanoTime)
+                w1 (vec (repeatedly 8 #(future (exchange-raw server (auth-line)))))
+                w1-results (mapv #(deref % 2000 ::hung) w1)
+                elapsed (millis-since started)]
+            (is (= (vec (repeat 8 "")) w1-results))
+            (is (<= 120 elapsed 600) (str "all 8 timed out at monotonic deadline, ms: " elapsed))
+            (is (.await entered1 1 TimeUnit/SECONDS))
+            (is (= 8 (.availablePermits ^Semaphore (:slots server)))
+                "all 8 live connection permits are released at expiry before leftover workers exit")
+            (is (zero? (count @(:open server))))
+            (is (= 8 (.availablePermits ^Semaphore (:worker-slots server)))
+                "8 of 16 bounded worker permits remain occupied by leftover lookups")
+            (reset! mode :healthy)
+            (let [hstart (System/nanoTime)
+                  healthy (exchange server (auth-line))]
+              (is (= "allow" (:decision healthy))
+                  "healthy request succeeds after 8 expired blocked lookups before releasing them")
+              (is (< (millis-since hstart) 500)))
+            (is (eventually #(= 8 (.availablePermits ^Semaphore (:worker-slots server)))))
+            (reset! mode :wave2)
+            (let [w2 (vec (repeatedly 8 #(future (exchange-raw server (auth-line)))))
+                  w2-results (mapv #(deref % 2000 ::hung) w2)]
+              (is (= (vec (repeat 8 "")) w2-results))
+              (is (.await entered2 1 TimeUnit/SECONDS)))
+            (reset! mode :healthy)
+            (doseq [_ (range 3)]
+              (let [bstart (System/nanoTime)
+                    ans (exchange server (auth-line))]
+                (is (= {:decision "deny" :reason "busy"} ans)
+                    "repeated pathological leftovers exhaust bounded worker pool and fail closed with busy")
+                (is (< (millis-since bstart) 300))))
+            (is (<= (.getPoolSize ^ThreadPoolExecutor (:workers server)) 16)
+                "worker pool size never exceeds bounded max-workers")))
+        (.countDown release)
+        (is (eventually #(= 16 (.availablePermits ^Semaphore (:worker-slots server))))
+            "all worker permits return once leftover lookups finish")
+        (is (= 8 (.availablePermits ^Semaphore (:slots server)))
+            "live connection permits were released exactly once at expiry, never double-released on worker exit")
+        (let [recovered (mapv #(deref % 2000 ::hung)
+                              (vec (repeatedly 4 #(future (exchange server (auth-line))))))]
+          (is (= (vec (repeat 4 "allow")) (mapv :decision recovered))
+              "server recovers cleanly after all leftover lookups exit"))
+        (finally
+          (.countDown release)
+          (authorize-socket/stop! server)))))
+
+  (testing "store reader exhaustion times out within budget and recovers both readers and workers"
+    (let [server (start! "reader-exhaust.sock" {:deadline-ms 200 :max-connections 4})
+          held (CountDownLatch. 4)
+          release (latch)
+          holders (vec (repeatedly 4 #(future (store/read *store* (fn [_]
+                                                                    (.countDown held)
+                                                                    (await! release))))))]
+      (try
+        (is (.await held 2 TimeUnit/SECONDS) "all 4 store readers are held")
+        (let [started (System/nanoTime)
+              reqs (vec (repeatedly 4 #(future (exchange-raw server (auth-line)))))
+              results (mapv #(deref % 2000 ::hung) reqs)
+              elapsed (millis-since started)]
+          (is (= (vec (repeat 4 "")) results))
+          (is (<= 150 elapsed 650) (str "reader exhaustion timeout elapsed ms: " elapsed))
+          (is (eventually #(zero? (count @(:open server)))) "all 4 listener slots released"))
+        (.countDown release)
+        (run! #(deref % 2000 nil) holders)
+        (let [recovered (mapv #(deref % 2000 ::hung)
+                              (vec (repeatedly 4 #(future (exchange server (auth-line))))))]
+          (is (= (vec (repeat 4 "allow")) (mapv :decision recovered))
+              "store readers and listener workers all recover"))
+        (finally
+          (.countDown release)
+          (run! #(deref % 2000 nil) holders)
+          (authorize-socket/stop! server))))))
+
+(deftest stop-drains-active-handlers-before-closing-store
+  (let [local-dir (fs/create-temp-dir {:prefix "ts-broker-auth-drain"})
+        db-path (str (fs/path local-dir "broker.db"))
+        clock #(Instant/now)
+        google (fake-google/start! :clock clock)
+        local-store (store/start! db-path {:audit-out (constantly nil) :clock clock :readers 2})
+        local-coord (coordinator/coordinator local-store (fake-google/client google) {:consent? true :clock clock})
+        local-reg (setup/registry local-store definitions {:clock clock})
+        local-env {:store local-store :coordinator local-coord :registry local-reg :definitions definitions}
+        in-handler (latch)
+        handler-done (atom false)
+        real-peer listener/peer-user]
+    (world/seed! db-path transport-world)
+    (seed-google! google)
+    (let [server (authorize-socket/start! local-env
+                                          (str (fs/path local-dir "drain.sock"))
+                                          {:peer-user me :deadline-ms 5000 :max-connections 2})]
+      (try
+        (with-redefs [listener/peer-user (fn [ch]
+                                           (store/read local-store
+                                                       (fn [_]
+                                                         (.countDown in-handler)
+                                                         (await-uninterruptibly! (latch) 180)
+                                                         (reset! handler-done true)))
+                                           (real-peer ch))]
+          (let [client (future (exchange-bytes server (.getBytes (str (auth-line) "\n") "UTF-8") false))]
+            (is (.await in-handler 2 TimeUnit/SECONDS) "handler holds a store reader")
+            (let [stop-start (System/nanoTime)]
+              (authorize-socket/stop! server)
+              (is @handler-done "stop! waited for active handler and store reader to finish before returning")
+              (is (>= (millis-since stop-start) 120) "stop! actually drained the active handler")
+              (is (.isTerminated ^java.util.concurrent.ThreadPoolExecutor (:workers server)))
+              (is (.isTerminated ^java.util.concurrent.ScheduledExecutorService (:timer server)))
+              (is (empty? @(:open server)))
+              (is (not (fs/exists? (:path server)))))
+            (deref client 2000 nil)))
+        (let [store-stop-start (System/nanoTime)]
+          (store/stop! local-store)
+          (is (< (millis-since store-stop-start) 1500)
+              "store/stop! closes cleanly with all readers returned"))
+        (is (nil? (authorize-socket/stop! server)) "second stop! call is idempotent")
+        (finally
+          (authorize-socket/stop! server)
+          (setup/stop! local-reg)
+          (fake-google/stop! google)
+          (fs/delete-tree local-dir))))))
+
+(deftest stop-signals-drain-failure-before-store-close-and-recovers-on-retry
+  (testing "authorize-socket/stop! with 50ms drain and held worker throws ::drain-timeout, prevents premature store/stop!, and drains on retry"
+    (let [local-dir (fs/create-temp-dir {:prefix "ts-broker-auth-drain-fail"})
+          db-path (str (fs/path local-dir "broker.db"))
+          clock #(Instant/now)
+          google (fake-google/start! :clock clock)
+          local-store (store/start! db-path {:audit-out (constantly nil) :clock clock :readers 2})
+          local-coord (coordinator/coordinator local-store (fake-google/client google) {:consent? true :clock clock})
+          local-reg (setup/registry local-store definitions {:clock clock})
+          local-env {:store local-store :coordinator local-coord :registry local-reg :definitions definitions}
+          in-handler (latch)
+          release (latch)
+          closed-prematurely (atom false)
+          real-peer listener/peer-user]
+      (world/seed! db-path transport-world)
+      (seed-google! google)
+      (let [server (authorize-socket/start! local-env
+                                            (str (fs/path local-dir "drain-fail.sock"))
+                                            {:peer-user       me
+                                             :deadline-ms     5000
+                                             :max-connections 2
+                                             :stop-timeout-ms 50})]
+        (try
+          (with-redefs [listener/peer-user (fn [ch]
+                                             (store/read local-store
+                                                         (fn [_]
+                                                           (.countDown in-handler)
+                                                           (await-uninterruptibly! release 5000)))
+                                             (real-peer ch))]
+            (let [client (future (exchange-bytes server (.getBytes (str (auth-line) "\n") "UTF-8") false))]
+              (is (.await in-handler 2 TimeUnit/SECONDS) "handler holds a store reader")
+              (let [ex (try
+                         (authorize-socket/stop! server)
+                         (store/stop! local-store)
+                         (reset! closed-prematurely true)
+                         nil
+                         (catch clojure.lang.ExceptionInfo e e))]
+                (is (some? ex) "stop! threw on undrained worker")
+                (is (= ::listener/drain-timeout (:type (ex-data ex))))
+                (is (false? (:workers-terminated? (ex-data ex))))
+                (is (false? @closed-prematurely) "caller did not fall through into store/stop!")
+                (is (.isAlive ^Thread (:thread local-store)) "store writer stayed open"))
+              (.countDown release)
+              (deref client 2000 nil)
+              (is (nil? (authorize-socket/stop! server {:stop-timeout-ms 2000}))
+                  "retrying stop! after release drains cleanly")
+              (is (.isTerminated ^ThreadPoolExecutor (:workers server)))
+              (is (= 2 (.size ^LinkedBlockingQueue (:pool local-store))))
+              (store/stop! local-store)
+              (is (not (.isAlive ^Thread (:thread local-store))))))
+          (finally
+            (.countDown release)
+            (try (authorize-socket/stop! server {:stop-timeout-ms 2000}) (catch Exception _ nil))
+            (setup/stop! local-reg)
+            (when (.isAlive ^Thread (:thread local-store))
+              (store/stop! local-store))
+            (fake-google/stop! google)
+            (fs/delete-tree local-dir))))))
+
+  (testing "main/stop! aborts before store/stop! on listener drain timeout and succeeds on retry after release"
+    (let [local-dir (fs/create-temp-dir {:prefix "ts-broker-main-drain-fail"})
+          db-path (str (fs/path local-dir "broker.db"))
+          local-store (store/start! db-path {:audit-out (constantly nil) :readers 2})
+          ui (http/start! {:socket      (str (fs/path local-dir "ui.sock"))
+                           :ctx         {:store local-store :clock #(Instant/now)}
+                           :pages       {}
+                           :actions     {}
+                           :css         ""
+                           :datastar-js ""
+                           :members     nil})
+          decide (assoc (decide-socket/start! local-store (str (fs/path local-dir "decide.sock")) {})
+                        :stop-timeout-ms 50)
+          system {:store local-store :socket decide :http ui}
+          in-handler (latch)
+          release (latch)
+          real-next-line listener/next-line!]
+      (try
+        (with-redefs [listener/next-line! (fn [conn]
+                                            (store/read local-store
+                                                        (fn [_]
+                                                          (.countDown in-handler)
+                                                          (await-uninterruptibly! release 5000)))
+                                            (real-next-line conn))]
+          (with-open [_ch (connect decide)]
+            (is (.await in-handler 2 TimeUnit/SECONDS))
+            (let [ex (try
+                       (main/stop! system)
+                       nil
+                       (catch clojure.lang.ExceptionInfo e e))]
+              (is (= ::listener/drain-timeout (:type (ex-data ex))))
+              (is (.isAlive ^Thread (:thread local-store))
+                  "main/stop! did not close store while decide worker was still active"))
+            (.countDown release)
+            (is (nil? (main/stop! (assoc system :socket (assoc decide :stop-timeout-ms 2000))))
+                "retrying main/stop! after worker release succeeds and closes store")
+            (is (not (.isAlive ^Thread (:thread local-store))))))
+        (finally
+          (.countDown release)
+          (try (decide-socket/stop! (assoc decide :stop-timeout-ms 2000)) (catch Exception _ nil))
+          (try (http/stop! ui) (catch Exception _ nil))
+          (when (.isAlive ^Thread (:thread local-store))
+            (store/stop! local-store))
+          (fs/delete-tree local-dir))))))
+
+(defn- with-trigger [sql drop-sql f]
+  (let [db (sq/open (:path *store*))]
+    (sq/execute! db sql)
+    (try
+      (f)
+      (finally
+        (sq/execute! db drop-sql)
+        (sq/close! db)))))
+
+(deftest expiry-before-submission-without-sqlite-wait-in-watchdog
+  (testing "accept already past deadline closes with no bytes, records unattributed timeout not_started, and frees permits"
+    (let [before (count (auth-audits))
+          slow-clock (let [real-clock (get-in (env) [:coordinator :clock])]
+                       (fn [] (Thread/sleep 220) (real-clock)))
+          slow-env (assoc-in (env) [:coordinator :clock] slow-clock)
+          server (authorize-socket/start! slow-env
+                                          (str (fs/path *dir* "accept-expired.sock"))
+                                          {:peer-user me :deadline-ms 120 :max-connections 2})]
+      (try
+        (let [raw (exchange-raw server (auth-line))]
+          (is (= "" raw))
+          (is (= 2 (.availablePermits ^Semaphore (:slots server))))
+          (is (= 4 (.availablePermits ^Semaphore (:worker-slots server)))))
+        (is (= [{:decision "deny" :reason "timeout" :delivery "not_started"}]
+               (subvec (auth-audits) before)))
+        (finally
+          (authorize-socket/stop! server)))))
+
+  (testing "watchdog closes socket and releases live slot before submission while SQLite writer is held"
+    (let [before (count (auth-audits))
+          server (start! "wd-no-sqlite-wait.sock" {:deadline-ms 150 :max-connections 2})
+          release (hold-writer!)]
+      (try
+        (let [started (System/nanoTime)
+              raw (with-open [ch (connect server)]
+                    (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+                    (read-all ch))
+              elapsed (millis-since started)]
+          (is (= "" raw))
+          (is (<= 120 elapsed 450) (str "watchdog closed without waiting on SQLite writer; ms: " elapsed))
+          (is (eventually #(= 2 (.availablePermits ^Semaphore (:slots server))))
+              "live slot released while SQLite writer is still held")
+          (is (zero? (count @(:open server)))))
+        (finally
+          (release)
+          (authorize-socket/stop! server)))
+      (is (= [{:decision "deny" :reason "timeout" :delivery "not_started"}]
+             (subvec (auth-audits) before))))))
+
+(deftest expiry-after-recheck-before-commit-preserves-immutable-policy-and-withholds-bearer
+  (testing "allow candidate expiring after recheck before outer commit sends no bearer, never waits on SQLite in watchdog, and keeps immutable allow with not_started"
+    (let [server (start! "recheck-allow.sock" {:deadline-ms 200 :max-connections 2})]
+      (try
+        (is (= "allow" (:decision (exchange server (auth-line)))) "warm token cache")
+        (let [before (count (auth-audits))
+              decide-submitted (latch)
+              hold-1-entered (latch)
+              hold-1-release (latch)
+              hold-2-entered (latch)
+              hold-2-release (latch)
+              real-submit store/submit!
+              hold-1 (atom nil)
+              hold-2 (atom nil)]
+          (with-redefs [store/submit!
+                        (fn [st cmd]
+                          (if (= :authorization/decide (:command cmd))
+                            (let [h1 (real-submit st {:command ::hold :entered hold-1-entered :release hold-1-release})]
+                              (reset! hold-1 h1)
+                              (await! hold-1-entered)
+                              (let [p (real-submit st cmd)
+                                    h2 (real-submit st {:command ::hold :entered hold-2-entered :release hold-2-release})]
+                                (reset! hold-2 h2)
+                                (.countDown decide-submitted)
+                                (.countDown hold-1-release)
+                                p))
+                            (real-submit st cmd)))]
+            (let [started (System/nanoTime)
+                  client (future (exchange-raw server (auth-line)))]
+              (is (await! decide-submitted))
+              (is (await! hold-2-entered) "recheck ran and outer commit is now held open")
+              (let [raw (deref client 2000 ::hung)
+                    elapsed (millis-since started)]
+                (is (= "" raw) "no bearer or competing timeout frame sent before confirmed outer commit")
+                (is (not (str/includes? raw "ya29.")))
+                (is (<= 150 elapsed 600) (str "watchdog closed without waiting on outer commit; ms: " elapsed))
+                (is (eventually #(= 2 (.availablePermits ^Semaphore (:slots server))))
+                    "live slot released while outer commit is still held"))
+              (.countDown hold-2-release)
+              (deref @hold-1 5000 nil)
+              (deref @hold-2 5000 nil)))
+          (let [added (subvec (auth-audits) before)]
+            (is (= 1 (count added)) "no competing timeout audit row")
+            (is (= {:decision "allow" :reason nil :delivery "not_started"}
+                   (select-keys (first added) [:decision :reason :delivery])))))
+        (finally
+          (authorize-socket/stop! server)))))
+
+  (testing "stale deny expiring after recheck before outer commit keeps immutable stale denial with not_started"
+    (let [server (start! "recheck-stale.sock" {:deadline-ms 200 :max-connections 2})]
+      (try
+        (is (= "allow" (:decision (exchange server (auth-line)))) "warm token cache")
+        (let [before (count (auth-audits))
+              decide-submitted (latch)
+              hold-1-entered (latch)
+              hold-1-release (latch)
+              hold-2-entered (latch)
+              hold-2-release (latch)
+              real-submit store/submit!
+              hold-1 (atom nil)
+              hold-2 (atom nil)]
+          (let [test-store *store*]
+            (with-redefs [store/submit!
+                          (fn [st cmd]
+                            (if (= :authorization/decide (:command cmd))
+                              (do
+                                (binding [*store* test-store]
+                                  (apply-change! {:op         "deselect"
+                                                  :accountId  "acct_caseypersonalaaaaaaaaaaaaa"
+                                                  :calendarId "cal_familyaaaaaaaaaaaaaaaaaaaa"}))
+                                (let [h1 (real-submit st {:command ::hold :entered hold-1-entered :release hold-1-release})]
+                                  (reset! hold-1 h1)
+                                  (await! hold-1-entered)
+                                  (let [p (real-submit st cmd)
+                                        h2 (real-submit st {:command ::hold :entered hold-2-entered :release hold-2-release})]
+                                    (reset! hold-2 h2)
+                                    (.countDown decide-submitted)
+                                    (.countDown hold-1-release)
+                                    p)))
+                              (real-submit st cmd)))]
+              (let [started (System/nanoTime)
+                    client (future (exchange-raw server (auth-line)))]
+                (is (await! decide-submitted))
+                (is (await! hold-2-entered) "recheck ran stale and outer commit is held open")
+                (let [raw (deref client 2000 ::hung)
+                      elapsed (millis-since started)]
+                  (is (= "" raw) "no frame written after observed expiry")
+                  (is (<= 150 elapsed 600) (str "watchdog closed without waiting on outer commit; ms: " elapsed))
+                  (is (eventually #(= 2 (.availablePermits ^Semaphore (:slots server))))))
+                (.countDown hold-2-release)
+                (deref @hold-1 5000 nil)
+                (deref @hold-2 5000 nil))))
+          (apply-change! {:op         "select"
+                          :calendarId "cal_familyaaaaaaaaaaaaaaaaaaaa"
+                          :name       "Family"
+                          :accessRole "owner"
+                          :access     "edit"})
+          (let [added (subvec (auth-audits) before)]
+            (is (= 1 (count added)) "no competing timeout audit row")
+            (is (= {:decision "deny" :reason "stale" :delivery "not_started"}
+                   (select-keys (first added) [:decision :reason :delivery])))))
+        (finally
+          (authorize-socket/stop! server))))))
+
+(deftest expiry-after-commit-during-encoding-for-allow-and-deny
+  (let [deny-line (auth-line {"calendarId" "cal_missingaaaaaaaaaaaaaaaaaaa"})]
+    (doseq [[label req-line expected-policy]
+            [["committed allow during encoding" (auth-line) {:decision "allow" :reason nil :delivery "not_started"}]
+             ["committed attributed deny during encoding" deny-line {:decision "deny" :reason "not_found" :delivery "not_started"}]
+             ["committed early malformed refusal during encoding" "{bad" {:decision "deny" :reason "malformed" :delivery "not_started"}]]]
+      (testing (str label " with active watchdog")
+        (let [server (start! (str "encode-active-" (hash label) ".sock") {:deadline-ms 180 :max-connections 1})
+              real-encode listener/encode-line
+              before (count (auth-audits))]
+          (try
+            (with-redefs [listener/encode-line (fn [resp]
+                                                 (Thread/sleep 600)
+                                                 (real-encode resp))]
+              (let [started (System/nanoTime)
+                    raw (exchange-raw server req-line)
+                    elapsed (millis-since started)]
+                (is (= "" raw) "no frame or competing timeout written after observed expiry")
+                (is (not (str/includes? raw "ya29.")))
+                (is (<= 140 elapsed 500) (str "elapsed ms: " elapsed))))
+            (let [added (subvec (auth-audits) before)]
+              (is (= 1 (count added)) "exactly one immutable policy row")
+              (is (= expected-policy (select-keys (first added) [:decision :reason :delivery]))))
+            (is (eventually #(zero? (count @(:open server)))))
+            (is (= "allow" (:decision (exchange server (auth-line)))) "recovers cleanly after encode expiry")
+            (finally
+              (authorize-socket/stop! server)))))
+
+      (testing (str label " with delayed watchdog")
+        (let [server (start! (str "encode-delayed-" (hash label) ".sock") {:deadline-ms 120 :max-connections 1})
+              real-encode listener/encode-line
+              before (count (auth-audits))]
+          (try
+            (with-redefs [listener/encode-line (fn [resp]
+                                                 (.execute ^ScheduledExecutorService (:timer server) #(Thread/sleep 500))
+                                                 (Thread/sleep 200)
+                                                 (real-encode resp))]
+              (let [raw (exchange-raw server req-line)]
+                (is (= "" raw) "delayed watchdog still prevents writing after observed expiry")
+                (is (not (str/includes? raw "ya29.")))))
+            (let [added (subvec (auth-audits) before)]
+              (is (= 1 (count added)))
+              (is (= expected-policy (select-keys (first added) [:decision :reason :delivery]))))
+            (finally
+              (authorize-socket/stop! server))))))))
+
+(deftest delayed-write-callbacks-over-real-socket-and-sqlite
+  (let [deny-line (auth-line {"calendarId" "cal_missingaaaaaaaaaaaaaaaaaaa"})
+        real-outcome listener/write-encoded-outcome!]
+    (doseq [[label req-line expected-base]
+            [["allow" (auth-line) {:decision "allow" :reason nil}]
+             ["deny" deny-line {:decision "deny" :reason "not_found"}]]]
+      (testing (str "pre-write callback expiry with delayed watchdog for " label " writes 0 bytes and records not_started")
+        (let [server (start! (str "cb-pre-" label ".sock") {:deadline-ms 120 :max-connections 1})
+              before (count (auth-audits))
+              calls (atom 0)]
+          (try
+            (with-redefs [listener/write-encoded-outcome!
+                          (fn [conn data allow? on-outcome]
+                            (.execute ^ScheduledExecutorService (:timer conn) #(Thread/sleep 500))
+                            (real-outcome conn data
+                                          (fn []
+                                            (when (= 2 (swap! calls inc))
+                                              (await-uninterruptibly! (latch) 200))
+                                            (allow?))
+                                          on-outcome))]
+              (let [raw (exchange-raw server req-line)]
+                (is (= "" raw) "pre-write callback expiry writes no bytes")
+                (is (not (str/includes? raw "ya29.")))))
+            (let [added (subvec (auth-audits) before)]
+              (is (= 1 (count added)))
+              (is (= (assoc expected-base :delivery "not_started")
+                     (select-keys (first added) [:decision :reason :delivery]))))
+            (finally
+              (authorize-socket/stop! server)))))
+
+      (testing (str "completion callback expiry with delayed watchdog for " label " leaves delivery unknown with no second frame")
+        (let [server (start! (str "cb-done-" label ".sock") {:deadline-ms 120 :max-connections 1})
+              before (count (auth-audits))
+              calls (atom 0)]
+          (try
+            (with-redefs [listener/write-encoded-outcome!
+                          (fn [conn data allow? on-outcome]
+                            (.execute ^ScheduledExecutorService (:timer conn) #(Thread/sleep 500))
+                            (real-outcome conn data
+                                          (fn []
+                                            (when (= 3 (swap! calls inc))
+                                              (await-uninterruptibly! (latch) 200))
+                                            (allow?))
+                                          on-outcome))]
+              (let [raw (exchange-raw server req-line)
+                    lines (remove str/blank? (str/split-lines raw))]
+                (is (<= (count lines) 1) "never writes a second frame after completion callback expiry")))
+            (let [added (subvec (auth-audits) before)]
+              (is (= 1 (count added)) "no competing timeout audit row")
+              (is (= (assoc expected-base :delivery "unknown")
+                     (select-keys (first added) [:decision :reason :delivery]))
+                  "completion callback expiry never records frame_written or not_started"))
+            (finally
+              (authorize-socket/stop! server))))))))
+
+(deftest rejected-insert-and-rejected-outer-commit-never-release-bearer
+  (testing "SQLite before-insert trigger fails closed with unavailable, no bearer, zero audit rows, and sanitized log"
+    (let [server (start! "reject-insert.sock")]
+      (try
+        (is (= "allow" (:decision (exchange server (auth-line)))) "warm cache")
+        (let [before (count (auth-audits))]
+          (with-trigger
+            "create trigger reject_sock_ins before insert on audit begin select raise(abort, 'sock-ins-secret'); end"
+            "drop trigger if exists reject_sock_ins"
+            (fn []
+              (let [ans (exchange server (auth-line))]
+                (is (= {:decision "deny" :reason "unavailable"} ans))
+                (is (nil? (:bearer ans))))))
+          (is (= before (count (auth-audits))) "rejected insert left zero new audit rows")
+          (is (str/includes? (str *log*) "authorize: store failed: ExceptionInfo"))
+          (assert-no-leaks! "rejected insert log" (str *log*) (concat world-sentinels ["sock-ins-secret"])))
+        (finally
+          (authorize-socket/stop! server)))))
+
+  (testing "outer SQLite commit failure releases no bearer, leaves zero rows, does not alias delivery, and recovers"
+    (let [server (start! "reject-commit.sock")]
+      (try
+        (is (= "allow" (:decision (exchange server (auth-line)))) "warm cache")
+        (let [before (count (auth-audits))
+              real-execute sq/execute!
+              failed? (atom false)]
+          (with-redefs [sq/execute!
+                        (fn [conn sql]
+                          (if (and (= "commit" sql) (compare-and-set! failed? false true))
+                            (throw (ex-info "sock-outer-commit-secret" {:kind :outer}))
+                            (real-execute conn sql)))]
+            (let [ans (exchange server (auth-line))]
+              (is (= {:decision "deny" :reason "unavailable"} ans))
+              (is (nil? (:bearer ans)))))
+          (is (= before (count (auth-audits))) "rolled-back outer commit left zero new audit rows")
+          (is (str/includes? (str *log*) "authorize: store failed: ExceptionInfo"))
+          (assert-no-leaks! "rejected commit log" (str *log*) (concat world-sentinels ["sock-outer-commit-secret"]))
+          (let [ok (exchange server (auth-line))]
+            (is (= "allow" (:decision ok)))
+            (is (= {:decision "allow" :reason nil :delivery "frame_written"}
+                   (select-keys (latest-auth-audit) [:decision :reason :delivery])))))
+        (finally
+          (authorize-socket/stop! server))))))
+
+(deftest delivery-update-rejection-preserves-immutable-policy-and-unknown-delivery
+  (let [server (start! "reject-delivery.sock" {:deadline-ms 180})
+        deny-line (auth-line {"calendarId" "cal_missingaaaaaaaaaaaaaaaaaaa"})]
+    (try
+      (with-trigger
+        "create trigger reject_sock_upd before update on audit begin select raise(abort, 'sock-upd-secret'); end"
+        "drop trigger if exists reject_sock_upd"
+        (fn []
+          (testing "on-time allow delivers frame and keeps immutable allow with delivery unknown"
+            (let [before (count (auth-audits))
+                  ans (exchange server (auth-line))]
+              (is (= "allow" (:decision ans)))
+              (is (string? (:bearer ans)))
+              (let [added (subvec (auth-audits) before)]
+                (is (= [{:decision "allow" :reason nil :delivery "unknown"}]
+                       (mapv #(select-keys % [:decision :reason :delivery]) added))))))
+
+          (testing "on-time deny delivers frame and keeps immutable deny with delivery unknown"
+            (let [before (count (auth-audits))
+                  ans (exchange server deny-line)]
+              (is (= {:decision "deny" :reason "not_found"} ans))
+              (let [added (subvec (auth-audits) before)]
+                (is (= [{:decision "deny" :reason "not_found" :delivery "unknown"}]
+                       (mapv #(select-keys % [:decision :reason :delivery]) added))))))
+
+          (testing "expired allow during encoding writes 0 bytes and keeps immutable allow with delivery unknown"
+            (let [before (count (auth-audits))
+                  real-encode listener/encode-line]
+              (with-redefs [listener/encode-line (fn [resp]
+                                                   (Thread/sleep 400)
+                                                   (real-encode resp))]
+                (is (= "" (exchange-raw server (auth-line)))))
+              (let [added (subvec (auth-audits) before)]
+                (is (= [{:decision "allow" :reason nil :delivery "unknown"}]
+                       (mapv #(select-keys % [:decision :reason :delivery]) added))))))))
+      (is (pos? (count (re-seq #"authorize: delivery update failed: ExceptionInfo" (str *log*)))))
+      (assert-no-leaks! "rejected delivery log" (str *log*) (concat world-sentinels ["sock-upd-secret"]))
+      (finally
+        (authorize-socket/stop! server)))))
+
+(deftest peer-disconnect-and-partial-output-leave-delivery-unknown-with-no-second-frame
+  (testing "peer closing socket before allow write leaves committed allow with delivery unknown"
+    (let [server (start! "peer-disconnect.sock" {:deadline-ms 2000 :max-connections 2})
+          before (count (auth-audits))
+          refresh-entered (latch)
+          refresh-release (latch)]
+      (try
+        (fake-google/script! *google* :refresh
+                             (fn [_]
+                               (.countDown refresh-entered)
+                               (await! refresh-release)
+                               :ok))
+        (let [ch (connect server)]
+          (.write ch (ByteBuffer/wrap (.getBytes (str (auth-line) "\n") "UTF-8")))
+          (is (await! refresh-entered))
+          (.close ch)
+          (Thread/sleep 30)
+          (.countDown refresh-release))
+        (is (eventually #(zero? (count @(:open server)))))
+        (let [added (subvec (auth-audits) before)]
+          (is (= 1 (count added)))
+          (is (= {:decision "allow" :reason nil :delivery "unknown"}
+                 (select-keys (first added) [:decision :reason :delivery]))
+              "failed socket write after peer disconnect leaves delivery unknown"))
+        (finally
+          (.countDown refresh-release)
+          (authorize-socket/stop! server)))))
+
+  (testing "peer closing socket before busy write leaves busy audit with delivery unknown"
+    (let [server (start! "busy-disconnect.sock" {:deadline-ms 2000 :max-connections 1})
+          held (connect server)
+          real-nonblocking listener/write-nonblocking!
+          before (count (auth-audits))]
+      (try
+        (await-slots server 1)
+        (with-redefs [listener/write-nonblocking!
+                      (fn [ch data]
+                        (Thread/sleep 50)
+                        (real-nonblocking ch data))]
+          (let [ch (connect server)]
+            (.close ch)
+            (Thread/sleep 120)))
+        (let [added (subvec (auth-audits) before)]
+          (is (= 1 (count added)))
+          (is (= {:decision "deny" :reason "busy" :delivery "unknown"}
+                 (select-keys (first added) [:decision :reason :delivery]))))
+        (finally
+          (.close held)
+          (authorize-socket/stop! server)))))
+
+  (let [deny-line (auth-line {"calendarId" "cal_missingaaaaaaaaaaaaaaaaaaa"})
+        real-encode listener/encode-line
+        pad-2m (fn [resp]
+                 (let [s (String. ^bytes (real-encode resp) "UTF-8")
+                       body (subs s 0 (dec (count s)))]
+                   (.getBytes (str body (apply str (repeat (* 2 1024 1024) " ")) "\n") "UTF-8")))]
+    (doseq [[label req-line expected-policy delay-wd?]
+            [["partial allow with active watchdog" (auth-line) {:decision "allow" :reason nil :delivery "unknown"} false]
+             ["partial deny with active watchdog" deny-line {:decision "deny" :reason "not_found" :delivery "unknown"} false]
+             ["partial allow with delayed watchdog" (auth-line) {:decision "allow" :reason nil :delivery "unknown"} true]]]
+      (testing label
+        (let [server (start! (str "partial-" (hash label) ".sock") {:deadline-ms 150 :max-connections 1})
+              before (count (auth-audits))
+              encode-entered (latch)
+              real-write @#'listener/write-channel!]
+          (try
+            (with-redefs [listener/encode-line (fn [resp]
+                                                 (.countDown encode-entered)
+                                                 (pad-2m resp))
+                          listener/write-channel! (fn [conn data allow?]
+                                                    (when delay-wd?
+                                                      (.execute ^ScheduledExecutorService (:timer conn) #(Thread/sleep 600)))
+                                                    (real-write conn data allow?))]
+              (with-open [ch (connect server)]
+                (.write ch (ByteBuffer/wrap (.getBytes (str req-line "\n") "UTF-8")))
+                (is (await! encode-entered))
+                (Thread/sleep 320)
+                (let [raw (read-all ch)]
+                  (is (pos? (count raw)) "positive control: partial bytes were written to local socket buffer")
+                  (is (< (count raw) (* 2 1024 1024)) "write stopped partially at monotonic deadline")
+                  (is (not (str/includes? raw "\"timeout\"")) "no second timeout frame follows partial output")
+                  (is (not (str/ends-with? raw "\n")) "partial frame was never completed"))))
+            (let [added (subvec (auth-audits) before)]
+              (is (= 1 (count added)) "no competing timeout audit after partial output")
+              (is (= expected-policy (select-keys (first added) [:decision :reason :delivery]))
+                  "partial output leaves delivery unknown and policy untouched"))
+            (is (eventually #(zero? (count @(:open server)))))
+            (let [ok (exchange server (auth-line))]
+              (is (= "allow" (:decision ok)))
+              (is (= {:decision "allow" :reason nil :delivery "frame_written"}
+                     (select-keys (latest-auth-audit) [:decision :reason :delivery]))))
+            (finally
+              (authorize-socket/stop! server))))))))
