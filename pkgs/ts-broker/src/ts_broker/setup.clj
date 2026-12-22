@@ -94,14 +94,23 @@
       (= "failed" state) (assoc :failure failure))))
 
 (defn- notify!
-  "Calls each watcher of `setup` once with the session's view, when the
-  session has left `open`."
-  [{:keys [sessions watchers] :as reg} setup]
-  (let [session (get @sessions setup)]
-    (when (and session (ended? reg session))
-      (let [[old] (swap-vals! watchers dissoc setup)]
-        (doseq [f (vals (get old setup))]
-          (f (view reg session)))))))
+  "Calls each watcher of `setup` once with the view of `session`, its
+  value when it ended, and drops them. A watcher that throws is logged by
+  the exception's class and skipped."
+  [{:keys [watchers] :as reg} setup session]
+  (when (and session (ended? reg session))
+    (let [[old] (swap-vals! watchers dissoc setup)
+          v (view reg session)]
+      (doseq [f (vals (get old setup))]
+        (try
+          (f v)
+          (catch Exception e
+            (binding [*out* *err*]
+              (println "setup: subscriber failed:" (.getSimpleName (class e))))))))))
+
+(defn- drop-watcher [watchers setup k]
+  (let [left (dissoc (get watchers setup) k)]
+    (if (empty? left) (dissoc watchers setup) (assoc watchers setup left))))
 
 (defn- prune
   "Drops sessions that ended and whose expiry is more than `retain` ago,
@@ -126,9 +135,10 @@
   [{:keys [^ScheduledExecutorService timer clock sessions] :as reg} setup ^Instant expires-at]
   (let [delay (max 100 (- (.toEpochMilli expires-at) (.toEpochMilli ^Instant (clock))))]
     (.schedule timer
-               ^Runnable #(if (= "open" (some->> (get @sessions setup) (state-of reg)))
-                            (schedule-expiry! reg setup expires-at)
-                            (notify! reg setup))
+               ^Runnable #(let [s (get @sessions setup)]
+                            (if (= "open" (some->> s (state-of reg)))
+                              (schedule-expiry! reg setup expires-at)
+                              (notify! reg setup s)))
                (long delay) TimeUnit/MILLISECONDS)))
 
 (defn- member-definition [{:keys [definitions]} member]
@@ -140,8 +150,10 @@
   e}`: `not_found` when the link is not the member's, `definition` when
   the member has no definition, `busy` when the registry is full of open
   sessions. Ends the link's open session as `failed` with reason
-  `superseded`. Reads the store, so call it off the store writer; throws
-  when no store reader frees up within 2 seconds."
+  `superseded`. The subscribers of a session it ends or drops hear the
+  end once, even when it drops the session it ends. Reads the store, so
+  call it off the store writer; throws when no store reader frees up
+  within 2 seconds."
   [{:keys [store clock ^Duration ttl sessions max-sessions] :as reg} member account-id]
   (let [[id definition-name] (member-definition reg member)]
     (cond
@@ -154,25 +166,27 @@
       :else
       (let [setup (google/mint-id "stp_")
             expires-at (.plus (.truncatedTo ^Instant (clock) ChronoUnit/SECONDS) ttl)
-            superseded (volatile! nil)
+            ended (volatile! nil)
             opened (fn [all]
                      (let [prior (some (fn [[ref s]]
                                          (when (and (= account-id (:account-id s)) (open? reg s))
                                            ref))
                                        all)
-                           all (cond-> all
-                                 prior (update prior assoc :state "failed" :failure "superseded"))
-                           all (prune reg all)]
-                       (vreset! superseded prior)
-                       (if (< (count all) max-sessions)
-                         (assoc all setup {:member     member
-                                           :account-id account-id
-                                           :definition id
-                                           :state      "open"
-                                           :expires-at expires-at})
-                         all)))
+                           marked (cond-> all
+                                    prior (update prior assoc :state "failed" :failure "superseded"))
+                           kept (prune reg marked)]
+                       (vreset! ended (cond-> (apply dissoc marked (keys kept))
+                                        prior (assoc prior (marked prior))))
+                       (if (< (count kept) max-sessions)
+                         (assoc kept setup {:member     member
+                                            :account-id account-id
+                                            :definition id
+                                            :state      "open"
+                                            :expires-at expires-at})
+                         kept)))
             all (swap! sessions opened)]
-        (some->> @superseded (notify! reg))
+        (doseq [[ref s] @ended]
+          (notify! reg ref s))
         (if (contains? all setup)
           (do (schedule-expiry! reg setup expires-at)
               {:setup setup :definition {:id id :name definition-name} :expires-at expires-at})
@@ -183,13 +197,13 @@
   `swamp_unavailable` or `start_refused` when discovery did not start.
   Returns true when it ended the session."
   [{:keys [sessions] :as reg} setup reason]
-  (let [[old] (swap-vals! sessions (fn [all]
-                                     (if (open? reg (get all setup))
-                                       (update all setup assoc :state "failed" :failure reason)
-                                       all)))
+  (let [[old new] (swap-vals! sessions (fn [all]
+                                         (if (open? reg (get all setup))
+                                           (update all setup assoc :state "failed" :failure reason)
+                                           all)))
         was-open? (open? reg (get old setup))]
     (when was-open?
-      (notify! reg setup))
+      (notify! reg setup (get new setup)))
     was-open?))
 
 (defn session
@@ -219,14 +233,19 @@
 (defn subscribe!
   "Calls `f` once with the view of `member`'s session `setup` when it
   leaves `open`, at once when it already has. Returns a function that
-  cancels the subscription, or nil when the session is not the member's.
-  `f` runs on the thread that ends the session and must return quickly."
+  cancels the subscription and may be called any number of times, or nil
+  when the session is not the member's or is no longer held. `f` runs on
+  the thread that ends the session and must return quickly; an exception
+  it throws reaches no other subscriber."
   [{:keys [sessions watchers] :as reg} member setup f]
   (when (= member (:member (get @sessions setup)))
-    (let [k (Object.)]
+    (let [k (Object.)
+          cancel #(do (swap! watchers drop-watcher setup k) nil)]
       (swap! watchers assoc-in [setup k] f)
-      (notify! reg setup)
-      #(swap! watchers update setup dissoc k))))
+      (if-let [s (get @sessions setup)]
+        (do (notify! reg setup s)
+            cancel)
+        (cancel)))))
 
 (defn- refusal
   "Returns why session `s` is not open for the binding, or nil."
@@ -359,8 +378,7 @@
   "Ends claimed session `setup` with `outcome`, a map of `:state` and
   `:candidates` or `:failure`, and notifies its watchers."
   [{:keys [sessions] :as reg} setup outcome]
-  (swap! sessions update setup merge outcome)
-  (notify! reg setup))
+  (notify! reg setup (get (swap! sessions update setup merge outcome) setup)))
 
 (defn- publish!
   "Mints the candidates of `calendars` for the claimed session and ends

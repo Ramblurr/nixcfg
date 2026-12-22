@@ -415,3 +415,66 @@
         (.countDown release)
         (deref writer 5000 nil)
         (setup/stop! reg)))))
+
+(deftest a-session-dropped-as-it-ends-tells-its-subscribers-once
+  (let [now (atom (Instant/parse "2026-12-22T10:00:00Z"))
+        reg (registry {:clock #(deref now) :max-sessions 1})
+        heard (atom [])
+        listen! #(setup/subscribe! reg "casey" % (fn [v] (swap! heard conj [% v])))]
+    (try
+      (let [{a :setup} (setup/open! reg "casey" "acct_caseypersonalaaaaaaaaaaaaa")
+            _ (listen! a)
+            {b :setup} (setup/open! reg "casey" "acct_caseypersonalaaaaaaaaaaaaa")]
+        (is (some? b) "the new session takes the only place")
+        (is (nil? (setup/session reg "casey" a)) "the superseded session is dropped")
+        (is (= [[a {:state "failed" :failure "superseded"}]] @heard))
+        (listen! b)
+        (reset! now (Instant/parse "2026-12-22T10:05:00Z"))
+        (is (some? (:setup (setup/open! reg "casey" "acct_caseysharedaaaaaaaaaaaaaaa")))
+            "an expired session the timer has not reached makes room")
+        (is (= [[a {:state "failed" :failure "superseded"}] [b {:state "expired"}]] @heard))
+        (is (empty? @(:watchers reg))))
+      (finally
+        (setup/stop! reg)))))
+
+(deftest cancelled-and-ended-subscriptions-leave-no-watchers
+  (let [reg (registry)]
+    (try
+      (dotimes [_ 5]
+        (let [{stp :setup} (setup/open! reg "casey" "acct_caseypersonalaaaaaaaaaaaaa")
+              cancel (setup/subscribe! reg "casey" stp (fn [_]))]
+          (setup/fail! reg stp "start_refused")
+          (cancel)
+          (cancel)))
+      (let [called (atom 0)
+            {stp :setup} (setup/open! reg "casey" "acct_caseypersonalaaaaaaaaaaaaa")
+            cancel (setup/subscribe! reg "casey" stp (fn [_] (swap! called inc)))]
+        (cancel)
+        (cancel)
+        (is (true? (setup/fail! reg stp "start_refused")))
+        (is (zero? @called) "a cancelled subscriber is not called when the session ends"))
+      (is (= {} @(:watchers reg)))
+      (finally
+        (setup/stop! reg)))))
+
+(deftest a-throwing-subscriber-reaches-no-other-and-the-report-is-answered
+  (let [reg (registry)
+        server (start! reg "setup.sock" {})
+        {stp :setup} (setup/open! reg "casey" "acct_caseypersonalaaaaaaaaaaaaa")
+        _ (setup/subscribe! reg "casey" stp (fn [_] (throw (java.io.IOException. "picker-stream-sentinel"))))
+        other (subscription reg "casey" stp)
+        line (.getBytes (str (report-line "acct_caseypersonalaaaaaaaaaaaaa" stp [choir]) "\n") "UTF-8")]
+    (try
+      (is (= [{:v 1 :ok true :state "reported" :count 1}] (exchange server line false)))
+      (is (= "reported" (:state (deref other 1000 ::waiting))))
+      (let [{failed :setup} (setup/open! reg "casey" "acct_caseypersonalaaaaaaaaaaaaa")
+            _ (setup/subscribe! reg "casey" failed (fn [_] (throw (java.io.IOException. "picker-stream-sentinel"))))
+            after (subscription reg "casey" failed)]
+        (is (true? (setup/fail! reg failed "swamp_unavailable")))
+        (is (= {:state "failed" :failure "swamp_unavailable"} (deref after 1000 ::waiting))))
+      (let [log (str *log*)]
+        (is (str/includes? log "subscriber failed: IOException"))
+        (is (not (str/includes? log "sentinel"))))
+      (finally
+        (setup/stop-server! server)
+        (setup/stop! reg)))))
