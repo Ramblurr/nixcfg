@@ -167,8 +167,9 @@ enables it.
   member's link may share.
 - Access tokens live in memory only. One refresh runs per stored
   credential; each caller waits until its own deadline, which also bounds
-  the wait for a store reader and the reads. A token is handed out only
-  while the link still uses the credential that got it.
+  the wait for a store reader and the reads. The refresh calls Google only
+  while a caller still waits for it. A token is handed out only while the
+  link still uses the credential that got it.
 - Refresh, consent and revocation of one Google account take turns. A
   refresh keeps its turn until the store has recorded a rotated refresh
   token, however long the writer takes. A token that Google rotates after

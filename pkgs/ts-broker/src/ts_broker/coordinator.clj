@@ -58,6 +58,7 @@
    :flows        (atom {})
    :tokens       (atom {})
    :inflight     (atom {})
+   :refreshes    (atom {})
    :subjects     (atom {})})
 
 (defn- with-subject
@@ -365,39 +366,72 @@
 
 (defn- refresh!
   "Gets an access token for stored credential `cred` from Google under its
-  subject's lock and records a rotation or an invalid grant. Returns the
-  cache entry or `{:error e}`.
+  subject's lock, once `go?` confirms a caller still waits, and records a
+  rotation or an invalid grant. Returns the cache entry or `{:error e}`.
 
   The lock stays held until the store answers a rotation: while it is
   queued, a revocation of the subject would present the predecessor."
-  [{:keys [store oauth clock] :as coord} {:keys [connection generation refresh-token issuer client-id subject]}]
+  [{:keys [store oauth clock] :as coord} {:keys [connection generation refresh-token issuer client-id subject]} go?]
   (with-subject coord [issuer client-id subject] {:error "unavailable"}
     (fn [_]
-      (let [{:keys [outcome access-token expires-at] rotated :refresh-token}
-            (oauth/refresh oauth (oauth/secret refresh-token) (clock))]
-        (case outcome
-          "ok"
-          (let [rotation {:command       :google/credential-rotated
-                          :connection    connection
-                          :generation    generation
-                          :predecessor   refresh-token
-                          :refresh-token (some-> rotated oauth/reveal)}
-                generation (if rotated
-                             (let [{:keys [result]} (store/outcome store (store/submit! store rotation))]
-                               (when (= "rotated" (:outcome result)) (:generation result)))
-                             generation)]
-            (if generation
-              (let [entry {:token access-token :expires-at expires-at :connection connection :generation generation}]
-                (cache-token! coord entry)
-                entry)
-              {:error "stale"}))
+      (if-not (go?)
+        {:error "timeout"}
+        (let [{:keys [outcome access-token expires-at] rotated :refresh-token}
+              (oauth/refresh oauth (oauth/secret refresh-token) (clock))]
+          (case outcome
+            "ok"
+            (let [rotation {:command       :google/credential-rotated
+                            :connection    connection
+                            :generation    generation
+                            :predecessor   refresh-token
+                            :refresh-token (some-> rotated oauth/reveal)}
+                  generation (if rotated
+                               (let [{:keys [result]} (store/outcome store (store/submit! store rotation))]
+                                 (when (= "rotated" (:outcome result)) (:generation result)))
+                               generation)]
+              (if generation
+                (let [entry {:token access-token :expires-at expires-at :connection connection :generation generation}]
+                  (cache-token! coord entry)
+                  entry)
+                {:error "stale"}))
 
-          "invalid_grant"
-          (let [{:keys [result]} (write! coord {:command :google/credential-invalid :connection connection :generation generation})]
-            (forget-token! coord connection)
-            {:error (case (:outcome result) "invalidated" "reconnect_required" "stale" "stale" "unavailable")})
+            "invalid_grant"
+            (let [{:keys [result]} (write! coord {:command :google/credential-invalid :connection connection :generation generation})]
+              (forget-token! coord connection)
+              {:error (case (:outcome result) "invalidated" "reconnect_required" "stale" "stale" "unavailable")})
 
-          {:error "unavailable"})))))
+            {:error "unavailable"}))))))
+
+(defn- claim-refresh!
+  "Returns true when a caller still waits for refresh `p` under `k`.
+  Otherwise drops it, so the next caller starts a new one."
+  [{:keys [refreshes]} k p]
+  (let [[before] (swap-vals! refreshes (fn [rs]
+                                         (let [{:keys [promise waiting]} (get rs k)]
+                                           (cond-> rs (and (identical? p promise) (zero? waiting)) (dissoc k)))))
+        {:keys [promise waiting]} (get before k)]
+    (and (identical? p promise) (pos? waiting))))
+
+(defn- join-refresh!
+  "Joins the refresh of stored credential `cred` as a waiting caller,
+  starting it when none runs. Returns `[k p]`, the refresh's key and
+  promise; leave it with [[leave-refresh!]]."
+  [{:keys [refreshes] :as coord} {:keys [connection generation] :as cred}]
+  (let [k [connection generation]
+        p (promise)
+        running (get-in (swap! refreshes update k #(update (or % {:promise p :waiting 0}) :waiting inc))
+                        [k :promise])]
+    (when (identical? p running)
+      (future
+        (try
+          (deliver p (try (refresh! coord cred #(claim-refresh! coord k p))
+                          (catch Throwable _ {:error "unavailable"})))
+          (finally
+            (swap! refreshes #(cond-> % (identical? p (get-in % [k :promise])) (dissoc k)))))))
+    [k running]))
+
+(defn- leave-refresh! [{:keys [refreshes]} k p]
+  (swap! refreshes #(cond-> % (identical? p (get-in % [k :promise])) (update-in [k :waiting] dec))))
 
 (defn- remaining-ms [{:keys [clock]} deadline]
   (.toMillis (Duration/between ^Instant (clock) deadline)))
@@ -413,11 +447,13 @@
     (cond
       (nil? cred) {:error "reconnect_required"}
       (usable? cached cred (clock)) (answer cached)
+      (not (pos? (remaining-ms coord deadline))) {:error "timeout"}
       :else
-      (let [result (deref (single-flight coord [:refresh (:connection cred) (:generation cred)] {:error "unavailable"}
-                                         #(refresh! coord cred))
-                          (remaining-ms coord deadline)
-                          {:error "timeout"})]
+      (let [[k p] (join-refresh! coord cred)
+            result (try
+                     (deref p (remaining-ms coord deadline) {:error "timeout"})
+                     (finally
+                       (leave-refresh! coord k p)))]
         (cond
           (:error result) result
           (not= (select-keys (credential) [:connection :generation])
@@ -438,8 +474,9 @@
 
   A cached token serves while it has a minute left. Otherwise one refresh
   runs per stored credential, shared by every caller, and each caller
-  waits only until its own deadline. A refresh that outlives a deadline
-  still fills the cache. A token is handed out only when the link still
+  waits only until its own deadline. The refresh calls Google only while
+  a caller still waits for it; once called, it still fills the cache
+  after the last deadline. A token is handed out only when the link still
   uses the credential generation that got it."
   [coord {:keys [member account-id deadline]}]
   (if-not (pos? (remaining-ms coord deadline))

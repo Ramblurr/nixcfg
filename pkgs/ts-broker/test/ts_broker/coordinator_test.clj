@@ -362,7 +362,7 @@
     (let [consent (future (connect! "viki" "sub-1"))
           _ (is (eventually #(pos? (.size ^LinkedBlockingQueue (:queue *store*)))) "the consent holds the subject")
           pending (future (access! "casey" casey :within (Duration/ofSeconds 5)))]
-      (is (eventually #(seq @(:inflight *coord*))) "the refresh read the old credential and waits")
+      (is (eventually #(seq @(:refreshes *coord*))) "the refresh read the old credential and waits")
       (release)
       (is (= "linked" (:outcome @consent)) "a broader grant replaces the credential")
       (is (= {:error "stale"} @pending)))
@@ -371,18 +371,67 @@
     (is (= (inc (:generation old)) (:generation (read connections/link-credential "casey" casey))))
     (is (some? (:bearer (access! "casey" casey))) "the new credential serves")))
 
-(deftest an-authorization-waits-for-its-subject-only-until-its-deadline
-  (let [casey (:account-id (connect! "casey" "sub-1"))
-        _ (advance! (Duration/ofHours 1))
-        release (hold-writer!)
+(defn- settle!
+  "Gives background work that should do nothing time to do something."
+  []
+  (Thread/sleep 500))
+
+(defn- consent-holding-the-subject!
+  "Starts viki's consent of `sub-1` behind a held store writer, so it holds
+  the subject's lock. Returns `[consent release]`."
+  []
+  (let [release (hold-writer!)
         consent (future (connect! "viki" "sub-1"))]
     (is (eventually #(pos? (.size ^LinkedBlockingQueue (:queue *store*)))) "the consent holds the subject")
-    (let [started (System/nanoTime)]
-      (is (= {:error "timeout"} (access! "casey" casey :within (Duration/ofMillis 300))))
-      (is (< (millis-since started) 1000)))
-    (release)
-    (is (= "linked" (:outcome @consent)))
-    (is (some? (:bearer (access! "casey" casey))))))
+    [consent release]))
+
+(deftest an-authorization-waits-for-its-subject-only-until-its-deadline
+  (let [casey (:account-id (connect! "casey" "sub-1"))
+        _ (advance! (Duration/ofHours 1))]
+    (testing "a refresh every caller gave up on never reaches Google"
+      (let [[consent release] (consent-holding-the-subject!)
+            started (System/nanoTime)]
+        (is (= {:error "timeout"} (access! "casey" casey :within (Duration/ofMillis 300))))
+        (is (< (millis-since started) 1000))
+        (release)
+        (is (= "linked" (:outcome @consent)))
+        (settle!)
+        (is (= [] (fake-google/calls *google* :refresh)))))
+    (testing "a caller still waiting keeps the shared refresh"
+      (let [[consent release] (consent-holding-the-subject!)
+            quick (future (access! "casey" casey :within (Duration/ofMillis 300)))
+            patient (future (access! "casey" casey :within (Duration/ofSeconds 5)))]
+        (is (= {:error "timeout"} (deref quick 2000 ::hung)))
+        (release)
+        (is (= "already_linked" (:outcome @consent)))
+        (is (some? (:bearer (deref patient 5000 ::hung))))
+        (is (= 1 (count (fake-google/calls *google* :refresh))))))
+    (is (some? (:bearer (access! "casey" casey))))
+    (is (= 1 (count (fake-google/calls *google* :refresh))) "the shared refresh filled the cache")))
+
+(deftest a-read-that-ends-after-the-deadline-starts-no-refresh
+  (let [account (:account-id (connect! "casey" "sub-1"))
+        _ (advance! (Duration/ofHours 1))
+        entered (latch)
+        release (latch)
+        returned (latch)
+        real store/read
+        late-read (fn [& args]
+                    (.countDown entered)
+                    (await! release)
+                    (try (apply real args) (finally (.countDown returned))))]
+    (with-redefs [store/read late-read]
+      (let [started (System/nanoTime)]
+        (is (= {:error "timeout"} (access! "casey" account :within (Duration/ofMillis 300))))
+        (is (< (millis-since started) 1000)))
+      (is (await! entered) "the read began before the deadline")
+      (.countDown release)
+      (is (await! returned) "the read completes after the deadline")
+      (settle!))
+    (is (= [] (fake-google/calls *google* :refresh)) "no refresh starts after the deadline")
+    (is (= (:readers *store*) (.size ^LinkedBlockingQueue (:pool *store*))) "no reader leaks")
+    (is (some? (:bearer (access! "casey" account))) "the next call refreshes")
+    (is (= 1 (count (fake-google/calls *google* :refresh))))))
 
 (deftest a-disconnect-during-a-refresh-hands-out-no-token
   (let [casey (:account-id (connect! "casey" "sub-1"))
@@ -493,21 +542,25 @@
 (deftest an-authorization-never-waits-past-its-deadline-for-a-reader
   (let [account (:account-id (connect! "casey" "sub-1"))
         _ (advance! (Duration/ofHours 1))
-        release (hold-readers!)]
-    (try
-      (let [started (System/nanoTime)
-            callers (doall (repeatedly 16 #(future (access! "casey" account :within (Duration/ofMillis 300)))))]
-        (is (= (repeat 16 {:error "timeout"}) (mapv #(deref % 3000 ::hung) callers)))
-        (is (< (millis-since started) 1000) "every caller answers at its deadline"))
-      (is (= {:error "timeout"} (deref (future (access! "casey" account :within Duration/ZERO)) 200 ::hung))
-          "a passed deadline does no work")
-      (is (map? (deref (future (store/write! *store* {:command :decide :request (domain/parse-request decide-request)}))
-                       1000 ::hung))
-          "ordinary decisions do not wait for readers")
-      (finally
-        (release)))
-    (Thread/sleep 300)
-    (is (= [] (fake-google/calls *google* :refresh)) "an expired call does no work once readers free up")
+        queries (atom 0)
+        real connections/link-credential]
+    (with-redefs [connections/link-credential (fn [& args] (swap! queries inc) (apply real args))]
+      (let [release (hold-readers!)]
+        (try
+          (let [started (System/nanoTime)
+                callers (doall (repeatedly 16 #(future (access! "casey" account :within (Duration/ofMillis 300)))))]
+            (is (= (repeat 16 {:error "timeout"}) (mapv #(deref % 3000 ::hung) callers)))
+            (is (< (millis-since started) 1000) "every caller answers at its deadline"))
+          (is (= {:error "timeout"} (deref (future (access! "casey" account :within Duration/ZERO)) 200 ::hung))
+              "a passed deadline does no work")
+          (is (map? (deref (future (store/write! *store* {:command :decide :request (domain/parse-request decide-request)}))
+                           1000 ::hung))
+              "ordinary decisions do not wait for readers")
+          (finally
+            (release))))
+      (settle!)
+      (is (= 0 @queries) "an expired call never queries once readers free up"))
+    (is (= [] (fake-google/calls *google* :refresh)) "an expired call never refreshes")
     (is (some? (:bearer (access! "casey" account))) "the pool recovers")
     (is (= (:readers *store*) (.size ^LinkedBlockingQueue (:pool *store*))) "no reader leaks")))
 
