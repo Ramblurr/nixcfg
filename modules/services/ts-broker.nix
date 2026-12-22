@@ -37,10 +37,6 @@ let
   listenerDirs =
     lib.optional (connectorDir != null) connectorDir
     ++ lib.optional (authorizeDir != null) authorizeDir;
-  optionalSockets =
-    lib.optional connectorSocketEnabled cfg.connectors.connector.socket
-    ++ lib.optional setupSocketEnabled cfg.connectors.setup.socket
-    ++ lib.optional authorizeSocketEnabled cfg.connectors.authorize.socket;
 
   uiDir = "/run/ts-broker/ui";
   uiSocket = "${uiDir}/ui.sock";
@@ -66,53 +62,26 @@ let
     let
       unitName = "ts-broker-${unitSuffix}";
       socketPath = "/run/${unitName}.sock";
-      reader = pkgs.writers.writePython3 "${unitName}-reader" { } ''
-        import os
-        import re
-        import stat
-        import sys
-
-        MAX_BYTES = ${toString maxBytes}
-        EXPECTED_UNIT = "ts-broker.service"
-        EXPECTED_ID = ${builtins.toJSON credentialId}
-
-
-        def warn(msg):
-            print(f"${unitName}: {msg}", file=sys.stderr, flush=True)
-
-
-        remote = os.environ.get("REMOTE_ADDR", "")
-        match = re.fullmatch(r"@[^/]+/unit/([^/]+)/([^/]+)", remote)
-        if match is None or match.groups() != (EXPECTED_UNIT, EXPECTED_ID):
-            warn("unauthorized credential request")
-            raise SystemExit(1)
-
-        cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
-        if not cred_dir:
-            raise SystemExit(0)
-
-        path = os.path.join(cred_dir, "source")
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            raise SystemExit(0)
-        except OSError:
-            warn("unreadable credential source")
-            raise SystemExit(0)
-
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                warn("non-regular credential source")
-                raise SystemExit(0)
-            with os.fdopen(fd, "rb", closefd=False) as fh:
-                data = fh.read(MAX_BYTES + 1)
-        finally:
-            os.close(fd)
-
-        if data:
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
+      reader = pkgs.writeShellScript "${unitName}-reader" ''
+        set -eu
+        remote="''${REMOTE_ADDR:-}"
+        case "$remote" in
+          @*/unit/ts-broker.service/${credentialId})
+            prefix="''${remote%/unit/ts-broker.service/${credentialId}}"
+            case "$prefix" in
+              @*/*|@)
+                echo "${unitName}: unauthorized credential request" >&2
+                exit 1
+                ;;
+            esac
+            ;;
+          *)
+            echo "${unitName}: unauthorized credential request" >&2
+            exit 1
+            ;;
+        esac
+        [ -f "''${CREDENTIALS_DIRECTORY:-}/source" ] || exit 0
+        exec ${pkgs.coreutils}/bin/head -c ${toString (maxBytes + 1)} "$CREDENTIALS_DIRECTORY/source"
       '';
     in
     {
@@ -255,15 +224,6 @@ let
     "-http-proxy"
     "unix:${proxySocket}"
   ];
-  prepareRuntime =
-    if optionalSockets == [ ] then
-      "${pkgs.coreutils}/bin/install -d -m 0700 ${uiDir}"
-    else
-      pkgs.writeShellScript "ts-broker-prepare" ''
-        set -eu
-        ${pkgs.coreutils}/bin/install -d -m 0700 ${uiDir}
-        ${pkgs.coreutils}/bin/rm -f ${lib.escapeShellArgs optionalSockets}
-      '';
   # tsnet reads the auth key from TS_AUTHKEY for its first login.
   start = pkgs.writeShellScript "ts-broker-start" (
     ''
@@ -737,7 +697,7 @@ in
         after = [ "network-online.target" ] ++ readerSockets;
         startLimitIntervalSec = 0;
         serviceConfig = {
-          ExecStartPre = prepareRuntime;
+          ExecStartPre = "${pkgs.coreutils}/bin/install -d -m 0700 ${uiDir}";
           ExecStart = start;
           LoadCredential = [
             "${authKeyCredential}:${cfg.authKeyFile}"

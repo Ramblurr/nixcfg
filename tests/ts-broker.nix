@@ -389,6 +389,10 @@ assert lib.elem "d /run/ts-broker-authorize 2750 ts-broker ts-broker-authorize -
 assert connUnit.serviceConfig.User == "ts-broker";
 assert connUnit.serviceConfig.Group == "ts-broker-clients";
 assert !(connUnit.serviceConfig ? SupplementaryGroups);
+assert builtins.isString connUnit.serviceConfig.ExecStartPre;
+assert connUnit.serviceConfig.ExecStartPre == minimalUnit.serviceConfig.ExecStartPre;
+assert !(lib.hasInfix "rm" connUnit.serviceConfig.ExecStartPre);
+assert socketsUnit.serviceConfig.ExecStartPre == minimalUnit.serviceConfig.ExecStartPre;
 assert
   connUnit.serviceConfig.ReadWritePaths == [
     "/run/ts-broker-connector"
@@ -461,6 +465,23 @@ pkgs.runCommand "ts-broker-evaluation"
     conn_start=${connUnit.serviceConfig.ExecStart}
     consent_start=${consentUnit.serviceConfig.ExecStart}
     sockets_start=${socketsUnit.serviceConfig.ExecStart}
+    google_reader=${
+      withConnectors.config.systemd.services."ts-broker-google-client@".serviceConfig.ExecStart
+    }
+    discovery_reader=${
+      withConnectors.config.systemd.services."ts-broker-discovery-token@".serviceConfig.ExecStart
+    }
+
+    for reader in "$google_reader" "$discovery_reader"; do
+      if grep -qiF "python" "$reader"; then
+        echo "credential reader must not depend on python: $reader" >&2
+        exit 1
+      fi
+      grep -qF "REMOTE_ADDR" "$reader"
+      grep -qF "head -c" "$reader"
+    done
+    grep -qF "head -c 65537" "$google_reader"
+    grep -qF "head -c 8193" "$discovery_reader"
 
     for flag in --connector-socket --setup-socket --authorize-socket --google-origin --google-client-file --google-consent --swamp-url --discovery-token-file; do
       if grep -qF -- "$flag" "$minimal_start"; then

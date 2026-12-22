@@ -70,7 +70,7 @@ let
     ts-egress = import ../tests/ts-egress.nix { inherit inputs pkgs; };
     ts-egress-connector-vm = import ../tests/ts-egress-connector-vm.nix { inherit pkgs; };
     ts-broker = import ../tests/ts-broker.nix { inherit inputs pkgs; };
-    ts-broker-connectors-vm = import ../tests/ts-broker-connectors-vm.nix { inherit pkgs; };
+    ts-broker-connectors-vm = import ../tests/ts-broker-connectors-vm.nix { inherit inputs pkgs; };
     site-net-source-routing = import ../tests/site-net-source-routing.nix { inherit inputs pkgs; };
     ntp-by-address = import ../tests/ntp-by-address.nix { inherit inputs pkgs; };
     ts-broker-contract = import ../tests/ts-broker-contract.nix { inherit pkgs; };
