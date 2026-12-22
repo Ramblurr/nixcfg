@@ -358,6 +358,7 @@
              viki
              (read connections/link-credential "casey" casey)
              (read connections/link-generation "casey" casey)]))
+        before-refreshes (into #{} (filter #(str/starts-with? % "fake-refresh")) (fake-google/tokens *google*))
         k [(:connection before-cred) (:generation before-cred)]
         at-google (latch)
         both-joined (latch)
@@ -405,6 +406,13 @@
           expected-gen (update before-gen :generation inc)
           after-casey-cred (read connections/link-credential "casey" casey)
           after-viki-cred (read connections/link-credential "viki" viki)
+          minted-refreshes (vec (remove before-refreshes
+                                        (filter #(str/starts-with? % "fake-refresh")
+                                                (fake-google/tokens *google*))))
+          replacement (first minted-refreshes)
+          refresh-calls (fake-google/calls *google* :refresh)
+          db-audits (read store/audit {} 200)
+          rotation-rows (filterv #(= "credential-rotated" (get-in % [:detail :action])) db-audits)
           answers [casey-ans viki-ans casey-cached viki-cached casey-public viki-public]
           revealed-bearers (mapv #(some-> (:bearer %) oauth/reveal) answers)
           expected-bearer (first revealed-bearers)]
@@ -414,9 +422,17 @@
       (is (= expected-gen
              (read connections/link-generation "casey" casey)
              (read connections/link-generation "viki" viki)))
-      (is (= (:refresh-token after-casey-cred) (:refresh-token after-viki-cred)))
-      (is (not= (:refresh-token before-cred) (:refresh-token after-casey-cred)))
-      (is (true? (fake-google/revoked? *google* (:refresh-token before-cred))))
+      (is (= 1 (count minted-refreshes)) "fake Google minted one replacement refresh token")
+      (is (true? (and (string? replacement) (not (str/blank? replacement))))
+          "replacement refresh token is non-blank")
+      (is (true? (not= (:refresh-token before-cred) replacement))
+          "replacement refresh token differs from predecessor")
+      (is (true? (= replacement (:refresh-token after-casey-cred) (:refresh-token after-viki-cred)))
+          "both links store the exact replacement credential minted during :replace")
+      (is (true? (fake-google/revoked? *google* (:refresh-token before-cred)))
+          "predecessor refresh token is retired")
+      (is (true? (and (string? replacement) (not (fake-google/revoked? *google* replacement))))
+          "replacement refresh token remains active")
       (is (instance? Instant (:expires-at casey-ans)))
       (is (= (assoc expected-gen :expires-at (:expires-at casey-ans))
              (dissoc casey-ans :bearer)
@@ -426,34 +442,57 @@
       (is (= {:expires-at (:expires-at casey-ans)}
              (dissoc casey-public :bearer)
              (dissoc viki-public :bearer)))
-      (is (every? oauth/secret? (map :bearer answers)))
-      (is (and (string? expected-bearer) (not (str/blank? expected-bearer))))
-      (is (= (repeat (count answers) expected-bearer) revealed-bearers))
-      (is (= [(:refresh-token before-cred)]
-             (mapv :token (fake-google/calls *google* :refresh)))
+      (is (true? (every? oauth/secret? (map :bearer answers))))
+      (is (true? (and (string? expected-bearer) (not (str/blank? expected-bearer)))))
+      (is (true? (every? #(= expected-bearer %) revealed-bearers))
+          "all joined callers and cache hits received the same bearer")
+      (is (= 1 (count refresh-calls))
           "both joined callers and subsequent cache hits used one upstream refresh")
-      (is (= [{:action "credential-rotated" :accountIds (vec (sort [casey viki]))}]
-             (mapv :detail (filter #(= "credential-rotated" (get-in % [:detail :action])) @*audits*))))
+      (is (true? (= [(:refresh-token before-cred)] (mapv :token refresh-calls)))
+          "the single upstream refresh presented the predecessor credential")
+      (is (= [{:kind       "account"
+               :identity   nil
+               :actor      nil
+               :credential nil
+               :detail     {:action "credential-rotated" :accountIds (vec (sort [casey viki]))}}]
+             (mapv #(select-keys % [:kind :identity :actor :credential :detail]) rotation-rows))
+          "committed store audit records one credential-rotated row for both links")
       (let [secrets (into [fake-google/client-secret] (fake-google/tokens *google*))
-            stored-forbidden (conj (filterv #(str/starts-with? % "fake-access") secrets)
-                                   (:refresh-token before-cred))]
-        (is (seq (leaks secrets revealed-bearers))
+            db-forbidden (vec (remove #{replacement} secrets))
+            ckpt (let [db (sq/open (:path *store*))]
+                   (try
+                     (sq/query db "pragma wal_checkpoint(truncate)")
+                     (finally
+                       (sq/close! db))))
+            wal-path (str (:path *store*) "-wal")
+            db-text (str (String. ^bytes (fs/read-all-bytes (:path *store*)) "ISO-8859-1")
+                         (when (fs/exists? wal-path)
+                           (String. ^bytes (fs/read-all-bytes wal-path) "ISO-8859-1")))]
+        (is (pos? (count (leaks secrets revealed-bearers)))
             "positive control: revealed bearers match the secret scan")
-        (is (= {:err [] :out [] :answers [] :audits [] :db-audits [] :coord []}
-               {:err       (leaks secrets (str err-log))
-                :out       (leaks secrets (str out-log))
-                :answers   (leaks secrets answers)
-                :audits    (leaks secrets @*audits*)
-                :db-audits (leaks secrets (read store/audit {} 200))
-                :coord     (leaks secrets *coord*)}))
-        (let [db (sq/open (:path *store*))]
-          (try
-            (sq/query db "pragma wal_checkpoint(truncate)")
-            (finally
-              (sq/close! db))))
-        (let [text (String. ^bytes (fs/read-all-bytes (:path *store*)) "ISO-8859-1")]
-          (is (= [] (filterv #(str/includes? text %) stored-forbidden))
-              "database file holds no access token or retired refresh token"))))))
+        (is (= {:err 0 :out 0 :answers 0 :audits 0 :db-audits 0 :coord 0}
+               {:err       (count (leaks secrets (str err-log)))
+                :out       (count (leaks secrets (str out-log)))
+                :answers   (count (leaks secrets answers))
+                :audits    (count (leaks secrets @*audits*))
+                :db-audits (count (leaks secrets db-audits))
+                :coord     (count (leaks secrets *coord*))}))
+        (is (= 0 (:busy (first ckpt))) "WAL checkpoint completed without busy readers")
+        (is (= {:client-secret           true
+                :auth-code               true
+                :access-token            true
+                :retired-refresh         true
+                :non-persisted-refreshes true}
+               {:client-secret           (boolean (some #{fake-google/client-secret} db-forbidden))
+                :auth-code               (boolean (some #(str/starts-with? % "fake-code") db-forbidden))
+                :access-token            (boolean (some #(str/starts-with? % "fake-access") db-forbidden))
+                :retired-refresh         (boolean (some #{(:refresh-token before-cred)} db-forbidden))
+                :non-persisted-refreshes (<= 2 (count (filter #(str/starts-with? % "fake-refresh") db-forbidden)))})
+            "database scan covers client secret, authorization codes, access tokens and non-persisted refresh tokens")
+        (is (true? (and (string? replacement) (str/includes? db-text replacement)))
+            "positive control: database file scan detects the persisted replacement credential")
+        (is (zero? (count (filter #(str/includes? db-text %) db-forbidden)))
+            "database file holds no client secret, authorization code, access token or non-persisted refresh token")))))
 
 (deftest a-caller-waits-only-until-its-deadline
   (let [account (:account-id (connect! "casey" "sub-1"))
