@@ -1,0 +1,78 @@
+{
+  "_comment": "Synthetic household for every fixture suite. Logins, subs and IDs are invented; no real account data.",
+  "swampUser": "household-swamp",
+  "googleConfigured": true,
+  "logins": {
+    "casey@example.test": "casey",
+    "viki@example.test": "viki"
+  },
+  "admins": ["casey"],
+  "definitions": [
+    {"id": "11111111-2222-4333-8444-555555555555", "name": "google-calendar-casey", "member": "casey"},
+    {"id": "66666666-7777-4888-8999-aaaaaaaaaaaa", "name": "google-calendar-viki", "member": "viki"}
+  ],
+  "assets": [
+    {"name": "css", "contentType": "text/css; charset=utf-8", "body": "synthetic stylesheet"},
+    {"name": "datastar", "contentType": "text/javascript; charset=utf-8", "body": "synthetic datastar bundle"}
+  ],
+  "connections": {
+    "100000000000000000001": {"credentialHandle": "fixture-grant-1", "scopes": ["openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events"], "working": true},
+    "100000000000000000002": {"credentialHandle": "fixture-grant-2", "scopes": ["openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events"], "working": true},
+    "100000000000000000003": {"credentialHandle": "fixture-grant-3", "scopes": ["openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events"], "working": false},
+    "100000000000000000004": {"credentialHandle": "fixture-grant-4", "scopes": ["openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events"], "working": true},
+    "100000000000000000005": {"credentialHandle": "fixture-grant-5", "scopes": ["openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events.readonly"], "working": true}
+  },
+  "pendingRevocations": {
+    "rvk_caseyoldaaaaaaaaaaaaaaaaaaaa": {"member": "casey", "sub": "100000000000000000006", "credentialHandle": "fixture-grant-6"}
+  },
+  "links": {
+    "acct_caseypersonalaaaaaaaaaaaaa": {
+      "member": "casey", "sub": "100000000000000000001", "label": "Personal",
+      "state": "ok", "ceiling": "edit",
+      "selections": [
+        {"calendarId": "cal_familyaaaaaaaaaaaaaaaaaaaa", "name": "Family", "access": "edit", "accessRole": "owner"},
+        {"calendarId": "cal_birthdaysaaaaaaaaaaaaaaaaa", "name": "Birthdays", "access": "edit", "accessRole": "reader"}
+      ]
+    },
+    "acct_caseysharedaaaaaaaaaaaaaaa": {
+      "member": "casey", "sub": "100000000000000000002", "label": "Family",
+      "state": "ok", "ceiling": "edit",
+      "selections": [
+        {"calendarId": "cal_familyaaaaaaaaaaaaaaaaaaab", "name": "Family", "access": "edit", "accessRole": "writer"}
+      ]
+    },
+    "acct_caseyclubaaaaaaaaaaaaaaaaa": {
+      "member": "casey", "sub": "100000000000000000005", "label": "Club",
+      "state": "ok", "ceiling": "edit",
+      "selections": [
+        {"calendarId": "cal_clubaaaaaaaaaaaaaaaaaaaaaa", "name": "Club", "access": "edit", "accessRole": "owner"}
+      ]
+    },
+    "acct_vikisharedaaaaaaaaaaaaaaaa": {
+      "member": "viki", "sub": "100000000000000000002", "label": "Family",
+      "state": "ok", "ceiling": "read",
+      "selections": [
+        {"calendarId": "cal_familyaaaaaaaaaaaaaaaaaaac", "name": "Family", "access": "read", "accessRole": "writer"}
+      ]
+    },
+    "acct_vikiclubaaaaaaaaaaaaaaaaaa": {
+      "member": "viki", "sub": "100000000000000000005", "label": "Club",
+      "state": "ok", "ceiling": "edit",
+      "selections": [
+        {"calendarId": "cal_clubaaaaaaaaaaaaaaaaaaaaab", "name": "Club", "access": "edit", "accessRole": "owner"}
+      ]
+    },
+    "acct_vikiworkaaaaaaaaaaaaaaaaaa": {
+      "member": "viki", "sub": "100000000000000000003", "label": null,
+      "state": "reconnect_required", "ceiling": "edit",
+      "selections": [
+        {"calendarId": "cal_workaaaaaaaaaaaaaaaaaaaaaa", "name": "Work", "access": "edit", "accessRole": "owner"}
+      ]
+    },
+    "acct_vikinewaaaaaaaaaaaaaaaaaaa": {
+      "member": "viki", "sub": "100000000000000000004", "label": "School",
+      "state": "ok", "ceiling": "edit",
+      "selections": []
+    }
+  }
+}
