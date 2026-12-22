@@ -27,8 +27,9 @@
 (defn seed!
   "Writes `w`'s connections, links, selections and pending revocations into
   the database at `path`, with each credential handle as the stored
-  refresh token."
-  [path {:keys [connections links pendingRevocations]}]
+  refresh token. A calendar's Google ID comes from `w`'s `:calendars`,
+  else it is `google-` and the calendar ID."
+  [path {:keys [connections links pendingRevocations calendars]}]
   (let [db (sq/open path)
         ids (into {}
                   (for [[sub {:keys [credentialHandle scopes working]}] connections]
@@ -45,7 +46,7 @@
                        (name id) member (ids sub) label ceiling state (or revision "r0")])
       (doseq [{:keys [calendarId access accessRole] calendar-name :name} selections]
         (sq/execute! db ["insert into google_calendar (calendar_id, account_id, google_id) values (?, ?, ?)"
-                         calendarId (name id) (str "google-" calendarId)])
+                         calendarId (name id) (get calendars (keyword calendarId) (str "google-" calendarId))])
         (sq/execute! db ["insert into google_selection (calendar_id, name, access_role, access) values (?, ?, ?, ?)"
                          calendarId calendar-name accessRole access])))
     (doseq [[ref {:keys [member sub credentialHandle]}] pendingRevocations]

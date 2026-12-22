@@ -1,0 +1,29 @@
+{
+  "_comment": "Overlay on ../../fixtures/world.json for connector-transport/1 and setup-report/1. Google calendar IDs, bearers and setup sessions are invented sentinels; no real account data. foreignCalendars are Google calendar IDs the broker never resolves for ts-egress, such as another group calendar an event names; they are leak-scan sentinels only.",
+  "base": "../../fixtures/world.json",
+  "now": "2026-12-22T10:00:00Z",
+  "egressUser": "ts-egress",
+  "calendars": {
+    "cal_familyaaaaaaaaaaaaaaaaaaaa": "c_casey-family@group.calendar.example.test",
+    "cal_birthdaysaaaaaaaaaaaaaaaaa": "addressbook#contacts@group.v.calendar.example.test",
+    "cal_familyaaaaaaaaaaaaaaaaaaab": "c_shared-family@group.calendar.example.test",
+    "cal_familyaaaaaaaaaaaaaaaaaaac": "c_shared-family@group.calendar.example.test",
+    "cal_clubaaaaaaaaaaaaaaaaaaaaaa": "c_club@group.calendar.example.test",
+    "cal_clubaaaaaaaaaaaaaaaaaaaaab": "c_club@group.calendar.example.test",
+    "cal_workaaaaaaaaaaaaaaaaaaaaaa": "c_work@group.calendar.example.test"
+  },
+  "foreignCalendars": ["c_other-team@group.calendar.example.test"],
+  "tokens": {
+    "100000000000000000001": {"bearer": "ya29.FIXTURE-sub1-SENTINEL"},
+    "100000000000000000002": {"bearer": "ya29.FIXTURE-sub2-SENTINEL"},
+    "100000000000000000004": {"bearer": "ya29.FIXTURE-sub4-SENTINEL"},
+    "100000000000000000005": {"bearer": "ya29.FIXTURE-sub5-SENTINEL"}
+  },
+  "setupSessions": {
+    "stp_caseypersonalopenaaaaaaaa": {"member": "casey", "accountId": "acct_caseypersonalaaaaaaaaaaaaa", "definition": "11111111-2222-4333-8444-555555555555", "state": "open", "expiresAt": "2026-12-22T10:02:00Z"},
+    "stp_caseysharedexpiredaaaaaaa": {"member": "casey", "accountId": "acct_caseysharedaaaaaaaaaaaaaaa", "definition": "11111111-2222-4333-8444-555555555555", "state": "open", "expiresAt": "2026-12-22T09:59:00Z"},
+    "stp_caseyclubreportedaaaaaaaa": {"member": "casey", "accountId": "acct_caseyclubaaaaaaaaaaaaaaaaa", "definition": "11111111-2222-4333-8444-555555555555", "state": "reported", "expiresAt": "2026-12-22T10:01:00Z", "candidates": []},
+    "stp_vikinewopenaaaaaaaaaaaaaa": {"member": "viki", "accountId": "acct_vikinewaaaaaaaaaaaaaaaaaaa", "definition": "66666666-7777-4888-8999-aaaaaaaaaaaa", "state": "open", "expiresAt": "2026-12-22T10:02:00Z"},
+    "stp_vikiworkopenaaaaaaaaaaaaa": {"member": "viki", "accountId": "acct_vikiworkaaaaaaaaaaaaaaaaaa", "definition": "66666666-7777-4888-8999-aaaaaaaaaaaa", "state": "open", "expiresAt": "2026-12-22T10:02:00Z"}
+  }
+}

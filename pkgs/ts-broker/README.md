@@ -211,6 +211,31 @@ item defines. Nothing starts it yet.
 The socket goes in its own setgid directory, `/run/ts-broker-connector`,
 so it takes the connector group; the broker sets mode 0660.
 
+## Setup socket
+
+`ts-broker.setup` holds the picker's setup sessions and serves the setup
+socket of `setup-report/1` in the ward connectors work item. Nothing starts
+it yet.
+
+- A session binds an opaque `stp_` ref to one member, link and the
+  member's definition, and expires 2 minutes after it opens. Opening a
+  session for a link ends that link's open session as `failed` with
+  reason `superseded`. Sessions live in memory; an ended one stays
+  readable for 10 minutes after its expiry, and at most 256 are held.
+- The household swamp server sends one report frame per connection: one
+  JSON object ending in LF, at most 1 MiB with the LF, within 10 seconds
+  of accept. The broker answers one line and closes. At most 2
+  connections are open; a third gets `unavailable` before its peer is
+  read. Only `household-swamp`, read with `SO_PEERCRED`, is served.
+- A report that names an open session for its member, link and
+  definition consumes it: it publishes every calendar at once, or fails
+  the session with none. Any other report changes nothing.
+- Each calendar gets the link's `cal_` ID for its Google calendar ID,
+  minted once and kept. A summary that is blank or names any calendar of
+  the report is not kept. Sessions, answers and log lines hold no Google
+  calendar ID.
+- Subscribers hear once when a session leaves `open`, with no polling.
+
 ## Upgrade and rollback
 
 A release that adds a schema version upgrades the database when it starts.
@@ -237,9 +262,10 @@ version 4:
 | `ts-broker.connections` | Store commands and queries for Google connections, links, selections and pending revocations |
 | `ts-broker.oauth` | Google OAuth client: the authorization URL, code exchange with ID token verification, refresh and revocation |
 | `ts-broker.coordinator` | Consent flows, the access token cache, disconnect and revocation retries, between `oauth` and the store |
-| `ts-broker.listener` | Bounded unix socket listener for line protocols: connection slots, line limits and deadlines, peer user, stop and restart |
+| `ts-broker.listener` | Bounded unix socket listener for line protocols: connection slots, line limits and deadlines, peer user, an answer to a refused connection, stop and restart |
 | `ts-broker.socket` | NDJSON decide server on the unix socket |
 | `ts-broker.connector` | Read-only connector server for the household swamp server |
+| `ts-broker.setup` | Setup sessions and the setup socket for calendar discovery reports |
 | `ts-broker.connect` | Read-only Connect catalog. Field values are dropped. |
 | `ts-broker.http` | Datastar server. Each page opens one SSE stream, which re-renders from the database after each committed write. |
 | `ts-broker.lib` | `defview` and `defaction`: pages and actions as vars that carry their paths |
