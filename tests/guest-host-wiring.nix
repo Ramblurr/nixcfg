@@ -34,6 +34,52 @@ let
     !(configurations.${guestName}.config.modules.microvm-guest.mootVm.enable or false)
     || (configurations.${guestHosts.${guestName}}.config.modules.microvm-host.mootNodes or { })
       ? ${guestName};
+  viewerWiringFailures = lib.concatMap (
+    guestName:
+    let
+      hostName = guestHosts.${guestName};
+      guest = configurations.${guestName}.config.modules.microvm-guest or { };
+      host = configurations.${hostName}.config.modules.microvm-host or { };
+      wrightMembers = guest.mootWright.members or [ ];
+      guestGate = guest.mootViewerGate or { };
+      guestViewerMembers = lib.listToAttrs (
+        map (member: lib.nameValuePair member.id member) (
+          lib.filter (member: member.browserViewer or false) wrightMembers
+        )
+      );
+      hostViewers = host.mootViewers.${guestName} or { };
+      guestIds = builtins.attrNames guestViewerMembers;
+      hostIds = builtins.attrNames hostViewers;
+    in
+    map (id: "${guestName}: guest enables browserViewer for ${id}, missing host mootViewers entry") (
+      lib.filter (id: !(hostViewers ? ${id})) guestIds
+    )
+    ++ map (id: "${guestName}: host enables mootViewers for ${id}, disabled in guest") (
+      lib.filter (id: !(guestViewerMembers ? ${id})) hostIds
+    )
+    ++ lib.concatMap (
+      id:
+      let
+        gm = guestViewerMembers.${id};
+        hv = hostViewers.${id};
+        gateMember = guestGate.members.${id} or null;
+      in
+      lib.optional (hv.port != gm.viewerPort)
+        "${guestName}.${id}: host viewer port (${toString hv.port}) disagrees with guest viewerPort (${toString gm.viewerPort})"
+      ++ lib.optional (
+        hv.authKey == null
+      ) "${guestName}.${id}: enabled host viewer requires an explicit dedicated authKey"
+      ++ lib.optional (
+        !(guestGate.enable or false) || gateMember == null || !(gateMember.enable or false)
+      ) "${guestName}.${id}: enabled host viewer requires guest mootViewerGate"
+      ++ lib.optional (
+        gateMember != null
+        && (gateMember.enable or false)
+        && (guestGate.tailnet or "") != ""
+        && gateMember.viewerHost != "${hv.hostname}.${guestGate.tailnet}"
+      ) "${guestName}.${id}: host viewer hostname disagrees with guest mootViewerGate viewerHost"
+    ) (lib.filter (id: hostViewers ? ${id}) guestIds)
+  ) placements;
   interfaceNameFailures =
     guestName:
     let
@@ -187,6 +233,8 @@ assert lib.assertMsg (lib.all placementHasMacvtapParents placements)
   "Every guest MACVTAP parent must be generated on its host";
 assert lib.assertMsg (lib.all placementHasMootNode placements)
   "Every Moot VM guest must have a tailnet node record on its host";
+assert lib.assertMsg (viewerWiringFailures == [ ])
+  "Host mootViewers and guest browserViewer gates must agree: ${lib.concatStringsSep "; " viewerWiringFailures}";
 assert lib.assertMsg (interfaceFailures == [ ])
   "Every guest interface must be renamed by a link that matches its MAC before 99-default.link, to the site network of its host VLAN parent, and addressed on that network, which its firewall and NAT use: ${lib.concatStringsSep "; " interfaceFailures}";
 assert lib.assertMsg (hostStoreGuestsWithGc == [ ])

@@ -1,6 +1,201 @@
 { inputs, pkgs }:
 let
   inherit (pkgs) lib;
+  gateHelper = import ../lib/moot-viewer-gate.nix { inherit lib; };
+  homesteadMembers = (import ../config/moot-members.nix).homestead;
+  brokerMembers = (import ../config/moot-broker-members.nix).members;
+  ownerLoginFor =
+    id: lib.head (lib.attrNames (lib.filterAttrs (_: memberId: memberId == id) brokerMembers));
+  caseyOwnerLogin = ownerLoginFor "casey";
+  vikiOwnerLogin = ownerLoginFor "viki";
+  caseyMember = lib.findFirst (m: m.id == "casey") (throw "missing casey") homesteadMembers;
+  vikiMember = lib.findFirst (m: m.id == "viki") (throw "missing viki") homesteadMembers;
+
+  tsPlugViewerTest = pkgs.ts-plug.overrideAttrs (_: {
+    buildPhase = ''
+      runHook preBuild
+      go test -c ./cmd/ts-multi-plug -o ts-plug-viewer-test
+      runHook postBuild
+    '';
+    doCheck = false;
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 ts-plug-viewer-test "$out/bin/ts-plug-viewer-test"
+      runHook postInstall
+    '';
+    postInstall = "";
+  });
+
+  realGuestGateCaddyfile = gateHelper.mkCaddyfile {
+    inherit pkgs;
+    tapHostAddress = "10.77.0.1";
+    guestAddress = "10.77.0.2";
+    bindDirective = "bind 10.77.0.2";
+    member = {
+      inherit (caseyMember) id;
+      inherit (caseyMember) name;
+      inherit (caseyMember) uid;
+      inherit (caseyMember) viewerPort;
+      ownerLogin = caseyOwnerLogin;
+      viewerHost = gateHelper.viewerHostFor {
+        inherit (caseyMember) name;
+        tailnet = "example.ts.net";
+      };
+      socketPath = gateHelper.socketPathFor caseyMember.uid;
+    };
+  };
+
+  realGuestGateEcho =
+    pkgs.writers.writePython3Bin "real-gate-unix-echo" { flakeIgnore = [ "E501" ]; }
+      ''
+        import base64
+        import hashlib
+        import json
+        import os
+        import socket
+        import struct
+        import sys
+        import threading
+
+        sock_path = sys.argv[1]
+        GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+        def parse_http(conn):
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return None
+                buf += chunk
+            head, rest = buf.split(b"\r\n\r\n", 1)
+            lines = head.decode("iso-8859-1").split("\r\n")
+            method, target, _ = lines[0].split(" ", 2)
+            headers = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers.setdefault(k.strip().lower(), []).append(v.strip())
+            return method, target, headers, rest
+
+
+        def read_exact(conn, buf, n):
+            while len(buf) < n:
+                chunk = conn.recv(n - len(buf))
+                if not chunk:
+                    raise EOFError("unexpected EOF")
+                buf += chunk
+            return buf[:n], buf[n:]
+
+
+        def recv_ws_frame(conn, buf):
+            hdr, buf = read_exact(conn, buf, 2)
+            opcode = hdr[0] & 0x0F
+            masked = bool(hdr[1] & 0x80)
+            length = hdr[1] & 0x7F
+            if length == 126:
+                ext, buf = read_exact(conn, buf, 2)
+                length = struct.unpack("!H", ext)[0]
+            elif length == 127:
+                ext, buf = read_exact(conn, buf, 8)
+                length = struct.unpack("!Q", ext)[0]
+            mask = b""
+            if masked:
+                mask, buf = read_exact(conn, buf, 4)
+            payload, buf = read_exact(conn, buf, length)
+            if masked:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            return opcode, payload, buf
+
+
+        def send_ws_text(conn, text):
+            data = text.encode("utf-8")
+            if len(data) < 126:
+                header = bytes([0x81, len(data)])
+            else:
+                header = bytes([0x81, 126]) + struct.pack("!H", len(data))
+            conn.sendall(header + data)
+
+
+        def handle(conn):
+            try:
+                parsed = parse_http(conn)
+                if not parsed:
+                    return
+                method, target, headers, rest = parsed
+                upgrade = any("websocket" in v.lower() for v in headers.get("upgrade", []))
+                if upgrade and "sec-websocket-key" in headers:
+                    key = headers["sec-websocket-key"][0]
+                    accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+                    resp = (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n"
+                        "Set-Cookie: upstream-ws-leak=1; Path=/\r\n"
+                        "WWW-Authenticate: Basic realm=\"bad\"\r\n"
+                        "\r\n"
+                    )
+                    conn.sendall(resp.encode("iso-8859-1"))
+                    send_ws_text(conn, json.dumps({"path": target, "headers": headers}))
+                    opcode, payload, _ = recv_ws_frame(conn, rest)
+                    if opcode == 1:
+                        send_ws_text(conn, "echo:" + payload.decode("utf-8"))
+                    return
+
+                body = json.dumps({"method": method, "path": target, "headers": headers}).encode("utf-8")
+                resp = (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    "Set-Cookie: upstream-http-leak=1; Path=/\r\n"
+                    "WWW-Authenticate: Basic realm=\"bad\"\r\n"
+                    "Connection: close\r\n"
+                    "\r\n"
+                ).encode("iso-8859-1")
+                conn.sendall(resp if method == "HEAD" else resp + body)
+            finally:
+                conn.close()
+
+
+        os.makedirs(os.path.dirname(sock_path), mode=0o700, exist_ok=True)
+        if os.path.exists(sock_path):
+            os.unlink(sock_path)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        os.chmod(sock_path, 0o600)
+        srv.listen(32)
+        while True:
+            c, _ = srv.accept()
+            threading.Thread(target=handle, args=(c,), daemon=True).start()
+      '';
+
+  nonTapProbe = pkgs.writers.writePython3Bin "non-tap-gate-probe" { flakeIgnore = [ "E501" ]; } ''
+    import socket
+    import sys
+
+    ip, port, host, owner = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+    s = socket.create_connection((ip, port), timeout=3.0)
+    req = (
+        "GET / HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        f"Tailscale-User-Login: {owner}\r\n"
+        "Tailscale-Node-Tags: \r\n"
+        "X-Forwarded-For: 10.77.0.1\r\n"
+        "Sec-Fetch-Site: none\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("iso-8859-1")
+    s.sendall(req)
+    raw = b""
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        raw += chunk
+    s.close()
+    status = int(raw.split(b"\r\n", 1)[0].decode("iso-8859-1").split(" ", 2)[1])
+    print(status)
+  '';
 
   homesteadNode = {
     tap = {
@@ -402,6 +597,372 @@ let
           authKey = "op://thingstead/thingstead-bootstrap/homestead-casey-browser-authkey";
         };
       });
+    assert lib.any (lib.hasInfix "explicitly configured with a dedicated per-viewer bootstrap")
+      (failuresOf {
+        viewers.homestead.casey = {
+          port = 3981;
+        };
+      });
+    true;
+
+  mkOfflineHomestead =
+    extraModules:
+    inputs.self.lib.nixcfg.mkGuest "homestead" {
+      extraModules = [
+        {
+          repo.secretFiles = {
+            global = lib.mkForce ./fixtures/moot-wright/global.nix;
+            site = lib.mkForce ./fixtures/immich/site.nix;
+            local = lib.mkForce ./fixtures/immich/local.nix;
+          };
+        }
+      ]
+      ++ extraModules;
+    };
+
+  mkOfflineWorkstead = inputs.self.lib.nixcfg.mkGuest "workstead" {
+    extraModules = [
+      {
+        repo.secretFiles = {
+          global = lib.mkForce ./fixtures/moot-wright/global.nix;
+          site = lib.mkForce ./fixtures/immich/site.nix;
+          local = lib.mkForce ./fixtures/immich/local.nix;
+        };
+        modules.microvm-guest.mootWright.identity.gitEmail = lib.mkForce "work@example.test";
+      }
+    ];
+  };
+
+  evalThingsteadPair =
+    {
+      homesteadExtra ? [ ],
+      hostExtra ? [ ],
+    }:
+    let
+      homestead = mkOfflineHomestead homesteadExtra;
+      workstead = mkOfflineWorkstead;
+      thingstead = inputs.nixpkgs.lib.nixosSystem {
+        inherit (pkgs.stdenv.hostPlatform) system;
+        specialArgs = {
+          inherit inputs;
+          nodes = {
+            inherit homestead workstead;
+          };
+        };
+        modules = [
+          { nixpkgs.pkgs = pkgs; }
+          inputs.microvm.nixosModules.host
+          inputs.impermanence.nixosModules.impermanence
+          ../modules/motd.nix
+          ../modules/microvm-host
+          ../modules/services/onepassword-systemd-credentials.nix
+          {
+            options.site.net = lib.mkOption {
+              type = lib.types.attrsOf lib.types.anything;
+              default = { };
+            };
+          }
+          {
+            networking.hostName = "thingstead";
+            system.stateVersion = "26.05";
+            fileSystems."/" = {
+              device = "/dev/null";
+              fsType = "ext4";
+            };
+            boot.loader.grub.enable = false;
+            site.net = {
+              svc.hosts4.ward = [ "10.9.12.5" ];
+              data.hosts4 = {
+                mootforge = [ "10.9.10.19" ];
+                mali = [ "10.9.10.3" ];
+              };
+              mgmt.hosts4 = {
+                thingstead = [ "10.9.8.18" ];
+                mootforge = [ "10.9.8.19" ];
+              };
+            };
+            modules.services.onepassword-systemd-credentials = {
+              connectHosts = [ "https://127.0.0.1:8443" ];
+              bootstrapTokenFile = "/run/op-bootstrap-token";
+            };
+            modules.microvm-host = {
+              enable = true;
+              baseZfsDataset = "rpool/test";
+            };
+          }
+          ../hosts/thingstead/moot.nix
+        ]
+        ++ hostExtra;
+      };
+    in
+    {
+      inherit homestead workstead thingstead;
+      hostFailures = map (a: a.message) (lib.filter (a: !a.assertion) thingstead.config.assertions);
+      guestFailures = map (a: a.message) (lib.filter (a: !a.assertion) homestead.config.assertions);
+    };
+
+  caseyEnabledMembers = [
+    (
+      caseyMember
+      // {
+        browser = true;
+        browserViewer = true;
+      }
+    )
+    vikiMember
+  ];
+
+  bothEnabledMembers = [
+    (
+      caseyMember
+      // {
+        browser = true;
+        browserViewer = true;
+      }
+    )
+    (
+      vikiMember
+      // {
+        browser = true;
+        browserViewer = true;
+      }
+    )
+  ];
+
+  defaultPair = evalThingsteadPair { };
+  caseyEnabledPair = evalThingsteadPair {
+    homesteadExtra = [
+      { modules.microvm-guest.mootWright.members = lib.mkForce caseyEnabledMembers; }
+    ];
+    hostExtra = [
+      {
+        modules.microvm-host.mootViewers.homestead.casey = {
+          hostname = "${caseyMember.name}-browser";
+          port = caseyMember.viewerPort;
+          authKey = "op://thingstead/thingstead-bootstrap/synthetic-homestead-casey-browser-authkey";
+        };
+      }
+    ];
+  };
+  bothEnabledPair = evalThingsteadPair {
+    homesteadExtra = [
+      { modules.microvm-guest.mootWright.members = lib.mkForce bothEnabledMembers; }
+    ];
+    hostExtra = [
+      {
+        modules.microvm-host.mootViewers.homestead = {
+          casey = {
+            hostname = "${caseyMember.name}-browser";
+            port = caseyMember.viewerPort;
+            authKey = "op://thingstead/thingstead-bootstrap/synthetic-homestead-casey-browser-authkey";
+          };
+          viki = {
+            hostname = "${vikiMember.name}-browser";
+            port = vikiMember.viewerPort;
+            authKey = "op://thingstead/thingstead-bootstrap/synthetic-homestead-viki-browser-authkey";
+          };
+        };
+      }
+    ];
+  };
+
+  fleetIntegrationAssertions =
+    let
+      dHost = defaultPair.thingstead.config;
+      dGuest = defaultPair.homestead.config;
+      cHost = caseyEnabledPair.thingstead.config;
+      cGuest = caseyEnabledPair.homestead.config;
+      bHost = bothEnabledPair.thingstead.config;
+      bGuest = bothEnabledPair.homestead.config;
+    in
+    assert defaultPair.hostFailures == [ ];
+    assert defaultPair.guestFailures == [ ];
+    assert dHost.modules.microvm-host.mootViewers == { };
+    assert !(dHost.systemd.services ? "moot-viewer@");
+    assert !(dHost.systemd.services ? "moot-viewer-firewall@");
+    assert !(dHost.users.users ? "moot-viewer-homestead-casey");
+    assert !(dHost.users.users ? "moot-viewer-homestead-viki");
+    assert
+      lib.sort lib.lessThan (
+        builtins.attrNames dHost.modules.services.onepassword-systemd-credentials.consumers
+      ) == [
+        "moot-node@homestead"
+        "moot-node@homestead-casey"
+        "moot-node@homestead-viki"
+        "moot-node@workstead"
+      ];
+    assert !dGuest.modules.microvm-guest.mootViewerGate.enable;
+    assert dGuest.modules.microvm-guest.mootViewerGate.enabledMembers == [ ];
+    assert
+      dGuest.modules.microvm-guest.mootVm.network.ingressPorts == [
+        caseyMember.splitterPort
+        vikiMember.splitterPort
+      ];
+    assert dHost.modules.microvm-host.mootNodes.homestead.members.casey.ingressPort == 3881;
+    assert dHost.modules.microvm-host.mootNodes.homestead.members.viki.ingressPort == 3882;
+
+    assert caseyEnabledPair.hostFailures == [ ];
+    assert caseyEnabledPair.guestFailures == [ ];
+    assert cHost.modules.microvm-host.mootViewers.homestead.casey.port == caseyMember.viewerPort;
+    assert
+      cHost.modules.microvm-host.mootViewers.homestead.casey.hostname == "${caseyMember.name}-browser";
+    assert
+      cHost.modules.services.onepassword-systemd-credentials.consumers."moot-viewer@homestead-casey".ts-authkey
+      == "op://thingstead/thingstead-bootstrap/synthetic-homestead-casey-browser-authkey";
+    assert
+      cHost.modules.services.onepassword-systemd-credentials.consumers."moot-node@homestead-casey".ts-authkey
+      == dHost.modules.services.onepassword-systemd-credentials.consumers."moot-node@homestead-casey".ts-authkey;
+    assert
+      cHost.modules.services.onepassword-systemd-credentials.consumers."moot-node@workstead".ts-authkey
+      == dHost.modules.services.onepassword-systemd-credentials.consumers."moot-node@workstead".ts-authkey;
+    assert cGuest.modules.microvm-guest.mootViewerGate.enable;
+    assert cGuest.modules.microvm-guest.mootViewerGate.ingressPorts == [ caseyMember.viewerPort ];
+    assert
+      cGuest.modules.microvm-guest.mootViewerGate.members.casey.viewerHost
+      == "wright-casey-browser.example.ts.net";
+    assert cGuest.modules.microvm-guest.mootViewerGate.members.casey.ownerLogin == caseyOwnerLogin;
+    assert
+      cGuest.modules.microvm-guest.mootVm.network.ingressPorts == [
+        caseyMember.splitterPort
+        vikiMember.splitterPort
+        caseyMember.viewerPort
+      ];
+    assert
+      cHost.systemd.services."moot-node@".serviceConfig.ExecStart
+      == dHost.systemd.services."moot-node@".serviceConfig.ExecStart;
+    assert
+      cGuest.systemd.services."phone-splitter-casey".serviceConfig.ExecStart
+      == dGuest.systemd.services."phone-splitter-casey".serviceConfig.ExecStart;
+    assert !(cHost.systemd.services ? "moot-viewer@homestead-viki");
+    assert !(cGuest.systemd.services ? "viewer-gate-viki");
+
+    assert bothEnabledPair.hostFailures == [ ];
+    assert bothEnabledPair.guestFailures == [ ];
+    assert
+      bGuest.modules.microvm-guest.mootViewerGate.ingressPorts == [
+        caseyMember.viewerPort
+        vikiMember.viewerPort
+      ];
+    assert
+      bHost.modules.services.onepassword-systemd-credentials.consumers."moot-viewer@homestead-viki".ts-authkey
+      == "op://thingstead/thingstead-bootstrap/synthetic-homestead-viki-browser-authkey";
+
+    assert lib.any
+      (lib.hasInfix "enables browser viewer for member casey, which has no modules.microvm-host.mootViewers.homestead.casey record")
+      (evalThingsteadPair {
+        homesteadExtra = [
+          { modules.microvm-guest.mootWright.members = lib.mkForce caseyEnabledMembers; }
+        ];
+      }).hostFailures;
+    assert lib.any (lib.hasInfix "guest member casey does not have browserViewer enabled")
+      (evalThingsteadPair {
+        hostExtra = [
+          {
+            modules.microvm-host.mootViewers.homestead.casey = {
+              hostname = "${caseyMember.name}-browser";
+              port = caseyMember.viewerPort;
+              authKey = "op://thingstead/thingstead-bootstrap/synthetic-homestead-casey-browser-authkey";
+            };
+          }
+        ];
+      }).hostFailures;
+    assert lib.any (lib.hasInfix "explicitly configured with a dedicated per-viewer bootstrap")
+      (evalThingsteadPair {
+        homesteadExtra = [
+          { modules.microvm-guest.mootWright.members = lib.mkForce caseyEnabledMembers; }
+        ];
+        hostExtra = [
+          {
+            modules.microvm-host.mootViewers.homestead.casey = {
+              hostname = "${caseyMember.name}-browser";
+              port = caseyMember.viewerPort;
+            };
+          }
+        ];
+      }).hostFailures;
+    assert lib.any (lib.hasInfix "not a moot-node@ 1Password reference")
+      (evalThingsteadPair {
+        homesteadExtra = [
+          { modules.microvm-guest.mootWright.members = lib.mkForce caseyEnabledMembers; }
+        ];
+        hostExtra = [
+          {
+            modules.microvm-host.mootViewers.homestead.casey = {
+              hostname = "${caseyMember.name}-browser";
+              port = caseyMember.viewerPort;
+              authKey = "op://thingstead/thingstead-bootstrap/homestead-casey-authkey";
+            };
+          }
+        ];
+      }).hostFailures;
+    assert lib.any (lib.hasInfix "disagrees with guest viewerPort")
+      (evalThingsteadPair {
+        homesteadExtra = [
+          { modules.microvm-guest.mootWright.members = lib.mkForce caseyEnabledMembers; }
+        ];
+        hostExtra = [
+          {
+            modules.microvm-host.mootViewers.homestead.casey = {
+              hostname = "${caseyMember.name}-browser";
+              port = 3999;
+              authKey = "op://thingstead/thingstead-bootstrap/synthetic-homestead-casey-browser-authkey";
+            };
+          }
+        ];
+      }).hostFailures;
+    assert lib.any (lib.hasInfix "disagrees with guest mootViewerGate viewerHost")
+      (evalThingsteadPair {
+        homesteadExtra = [
+          {
+            modules.microvm-guest.mootWright.members = lib.mkForce caseyEnabledMembers;
+            modules.microvm-guest.mootViewerGate.members.casey.viewerHost =
+              lib.mkForce "other-browser.example.ts.net";
+          }
+        ];
+        hostExtra = [
+          {
+            modules.microvm-host.mootViewers.homestead.casey = {
+              hostname = "${caseyMember.name}-browser";
+              port = caseyMember.viewerPort;
+              authKey = "op://thingstead/thingstead-bootstrap/synthetic-homestead-casey-browser-authkey";
+            };
+          }
+        ];
+      }).hostFailures;
+    assert lib.any (lib.hasInfix "disagrees with guest mootViewerGate tap addresses")
+      (evalThingsteadPair {
+        homesteadExtra = [
+          {
+            modules.microvm-guest.mootWright.members = lib.mkForce caseyEnabledMembers;
+            modules.microvm-guest.mootViewerGate.tapHostAddress = lib.mkForce "10.77.0.5";
+          }
+        ];
+        hostExtra = [
+          {
+            modules.microvm-host.mootViewers.homestead.casey = {
+              hostname = "${caseyMember.name}-browser";
+              port = caseyMember.viewerPort;
+              authKey = "op://thingstead/thingstead-bootstrap/synthetic-homestead-casey-browser-authkey";
+            };
+          }
+        ];
+      }).hostFailures;
+    assert lib.any
+      (lib.hasInfix "enables browser viewer for member viki, which has no modules.microvm-host.mootViewers.homestead.viki record")
+      (evalThingsteadPair {
+        homesteadExtra = [
+          { modules.microvm-guest.mootWright.members = lib.mkForce bothEnabledMembers; }
+        ];
+        hostExtra = [
+          {
+            modules.microvm-host.mootViewers.homestead.casey = {
+              hostname = "${caseyMember.name}-browser";
+              port = caseyMember.viewerPort;
+              authKey = "op://thingstead/thingstead-bootstrap/synthetic-homestead-casey-browser-authkey";
+            };
+          }
+        ];
+      }).hostFailures;
     true;
 
   fakeOp = pkgs.writeShellScriptBin "op" ''
@@ -722,6 +1283,7 @@ let
   '';
 in
 assert evalAssertions;
+assert fleetIntegrationAssertions;
 pkgs.testers.runNixOSTest {
   name = "moot-viewer-host";
 
@@ -823,13 +1385,17 @@ pkgs.testers.runNixOSTest {
     };
 
     environment.systemPackages = [
+      pkgs.caddy
       pkgs.socat
       pkgs.nftables
       pkgs.iproute2
       pkgs.util-linux
       dnsProbe
       guestEchoServer
+      nonTapProbe
+      realGuestGateEcho
       tcpHold
+      tsPlugViewerTest
       unixCmd
       tcpOnce
     ];
@@ -1249,5 +1815,56 @@ pkgs.testers.runNixOSTest {
 
     for unit in (unauth_3981_unit, unmarked_casey_unit, admitted_casey_unit):
         host.succeed(f"systemctl stop {unit} 2>/dev/null || true")
+
+    # 5. Combined host proxy -> host firewall -> tap -> real guest Caddy gate -> Unix socket proof.
+    # Return to booted generation (casey -> 3981, viki -> 3982) and replace the plain echo listener
+    # with the real lib/moot-viewer-gate.nix Caddyfile fronting /run/user/2101/mycroft-browser/selkies.sock.
+    host.succeed("/run/booted-system/bin/switch-to-configuration switch")
+    host.succeed("systemctl stop sim-guest-echo.service")
+    host.succeed("install -d -m 0700 /run/user/2101/mycroft-browser /run/real-gate-xdg")
+    host.succeed(
+        "systemd-run --unit=sim-guest-selkies-echo -p NetworkNamespacePath=/run/netns/sim-guest "
+        "${realGuestGateEcho}/bin/real-gate-unix-echo /run/user/2101/mycroft-browser/selkies.sock"
+    )
+    host.wait_until_succeeds("test -S /run/user/2101/mycroft-browser/selkies.sock", timeout=15)
+    host.succeed(
+        "systemd-run --unit=sim-guest-real-gate -p NetworkNamespacePath=/run/netns/sim-guest "
+        "-E XDG_CONFIG_HOME=/run/real-gate-xdg -E XDG_DATA_HOME=/run/real-gate-xdg "
+        "${lib.getExe pkgs.caddy} run --adapter caddyfile --config ${realGuestGateCaddyfile}"
+    )
+    host.wait_until_succeeds("ip netns exec sim-guest ss -Htlpn | grep -q '10.77.0.2:3981'", timeout=15)
+
+    # Real ts-plug reverse proxy (with synthetic WhoIs) as casey's viewer UID traverses
+    # table inet moot-viewer and mw-homestead (10.77.0.1 -> 10.77.0.2:3981) into real Caddy gate.
+    host.succeed(
+        f"ip netns exec moot-homestead setpriv --reuid={casey_uid} --regid={casey_uid} --clear-groups "
+        "env TS_PLUG_TEST_UPSTREAM=10.77.0.2:3981 "
+        "TS_PLUG_TEST_VIEWER_HOST=wright-casey-browser.example.ts.net "
+        "TS_PLUG_TEST_OWNER_LOGIN=${caseyOwnerLogin} "
+        "TS_PLUG_TEST_WRONG_LOGIN=${vikiOwnerLogin} "
+        "${tsPlugViewerTest}/bin/ts-plug-viewer-test -test.v -test.run '^TestViewerProxyAgainstRealGuestGate$'"
+    )
+
+    # Sibling viewer UID running the same real ts-plug proxy toward casey's 10.77.0.2:3981
+    # is rejected by host table inet moot-viewer nftables before reaching the guest gate.
+    host.succeed(
+        f"ip netns exec moot-homestead setpriv --reuid={viki_uid} --regid={viki_uid} --clear-groups "
+        "env TS_PLUG_TEST_UPSTREAM=10.77.0.2:3981 "
+        "TS_PLUG_TEST_VIEWER_HOST=wright-casey-browser.example.ts.net "
+        "TS_PLUG_TEST_OWNER_LOGIN=${caseyOwnerLogin} "
+        "TS_PLUG_TEST_WRONG_LOGIN=${vikiOwnerLogin} "
+        "TS_PLUG_TEST_EXPECT_BLOCKED=1 "
+        "${tsPlugViewerTest}/bin/ts-plug-viewer-test -test.v -test.run '^TestViewerProxyAgainstRealGuestGate$'"
+    )
+
+    # Non-tap source IP (guest local 10.77.0.2 -> 10.77.0.2:3981) spoofing owner login and X-Forwarded-For
+    # is rejected with 403 by real Caddy remote_ip 10.77.0.1.
+    non_tap_status = host.succeed(
+        "ip netns exec sim-guest ${nonTapProbe}/bin/non-tap-gate-probe "
+        "10.77.0.2 3981 wright-casey-browser.example.ts.net ${caseyOwnerLogin}"
+    ).strip()
+    assert non_tap_status == "403", f"non-tap probe expected 403, got {non_tap_status!r}"
+
+    host.succeed("systemctl stop sim-guest-real-gate.service sim-guest-selkies-echo.service")
   '';
 }

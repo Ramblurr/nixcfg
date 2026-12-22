@@ -53,7 +53,7 @@ let
           ;
         member = if node != null then node.members.${id} or null else null;
         user = viewerUser vm id;
-        isOpRef = lib.hasPrefix "op://" viewer.authKey;
+        isOpRef = viewer.authKey != null && lib.hasPrefix "op://" viewer.authKey;
       }
     ) members
   ) activeVms;
@@ -68,7 +68,9 @@ let
   );
   allViewerHostnames = map (v: v.hostname) (builtins.attrValues viewers);
   duplicateHostnames = duplicates allViewerHostnames;
-  duplicateAuthKeys = duplicates (map (v: v.authKey) (builtins.attrValues viewers));
+  duplicateAuthKeys = duplicates (
+    lib.filter (k: k != null) (map (v: v.authKey) (builtins.attrValues viewers))
+  );
 
   nonViewerGuestPorts =
     node:
@@ -107,11 +109,41 @@ let
     in
     lib.findFirst (m: (m.id or null) == id) null members;
 
+  guestViewerIds =
+    vm:
+    let
+      guest = cfg.guests.${vm} or null;
+      wrightMembers =
+        if guest != null then guest.modules.microvm-guest.mootWright.members or [ ] else [ ];
+      gate = if guest != null then guest.modules.microvm-guest.mootViewerGate or null else null;
+      gateMembers =
+        if gate != null && (gate.enable or false) then
+          lib.attrNames (lib.filterAttrs (_: m: m.enable or false) (gate.members or { }))
+        else
+          [ ];
+      wrightViewerIds = map (m: m.id) (lib.filter (m: m.browserViewer or false) wrightMembers);
+    in
+    lib.unique (wrightViewerIds ++ gateMembers);
+
+  nodeOpAuthKeys = lib.optionals hasOnePasswordCreds (
+    lib.concatLists (
+      lib.mapAttrsToList (
+        unit: creds: lib.optionals (lib.hasPrefix "moot-node@" unit) (builtins.attrValues creds)
+      ) config.modules.services.onepassword-systemd-credentials.consumers
+    )
+  );
+
   viewerFailures =
     _: v:
     let
       scope = "modules.microvm-host.mootViewers.${v.vm}.${v.id}";
       guest = cfg.guests.${v.vm} or null;
+      guestWright = if guest != null then guest.modules.microvm-guest.mootWright or { } else { };
+      guestGate = if guest != null then guest.modules.microvm-guest.mootViewerGate or null else null;
+      guestGateMember = if guestGate != null then guestGate.members.${v.id} or null else null;
+      guestIngressPorts =
+        if guest != null then guest.modules.microvm-guest.mootVm.network.ingressPorts or [ ] else [ ];
+      guestTailnet = if guestGate != null then guestGate.tailnet or "" else "";
       guestMember = guestMemberOf v.vm v.id;
       badTags = lib.filter (tag: builtins.match "tag:[a-z0-9-]+-browser" tag == null) v.advertiseTags;
       nodeAuthKeys =
@@ -146,8 +178,14 @@ let
       v.node != null && builtins.elem v.port (nodePortSet v.node)
     ) "${scope}.port (${toString v.port}) clashes with an existing Moot port on ${v.vm}."
     ++ lib.optional (
-      guest != null && !(guest.modules.microvm-guest.mootWright.enable or false)
+      guest != null && !(guestWright.enable or false)
     ) "${scope} names a MicroVM that is not a Moot wright."
+    ++ lib.optional (
+      guest != null && (guestWright.enable or false) && guestMember == null
+    ) "${scope} names a member not configured in guest modules.microvm-guest.mootWright.members."
+    ++
+      lib.optional (guestMember != null && !(guestMember.browserViewer or false))
+        "${scope} enables a host browser viewer, but guest member ${v.id} does not have browserViewer enabled."
     ++
       lib.optional
         (
@@ -159,19 +197,79 @@ let
       && (guestMember.splitterPort or null) != null
       && guestMember.splitterPort == v.port
     ) "${scope}.port (${toString v.port}) clashes with guest splitterPort."
-    ++ lib.optional (lib.hasPrefix builtins.storeDir v.authKey) "${scope}.authKey must not come from the Nix store."
+    ++ lib.optional (
+      guest != null
+      && (guestWright.enable or false)
+      && guestGate != null
+      && (!(guestGate.enable or false) || guestGateMember == null || !(guestGateMember.enable or false))
+    ) "${scope} requires guest modules.microvm-guest.mootViewerGate.members.${v.id}.enable."
     ++
-      lib.optional (v.authKey == onePasswordSocket)
+      lib.optional
+        (
+          guestGateMember != null && (guestGateMember.enable or false) && guestGateMember.viewerPort != v.port
+        )
+        "${scope}.port (${toString v.port}) disagrees with guest mootViewerGate viewerPort (${toString guestGateMember.viewerPort})."
+    ++
+      lib.optional
+        (
+          guestGateMember != null
+          && (guestGateMember.enable or false)
+          && guestTailnet != ""
+          && guestGateMember.viewerHost != "${v.hostname}.${guestTailnet}"
+        )
+        "${scope}.hostname (${v.hostname}) disagrees with guest mootViewerGate viewerHost (${guestGateMember.viewerHost})."
+    ++
+      lib.optional
+        (
+          guestGate != null
+          && (guestGate.enable or false)
+          && v.node != null
+          && (
+            guestGate.tapHostAddress != v.node.tap.hostAddress
+            || guestGate.guestAddress != v.node.tap.guestAddress
+          )
+        )
+        "${scope} disagrees with guest mootViewerGate tap addresses (${v.node.tap.hostAddress}/${v.node.tap.guestAddress} vs ${guestGate.tapHostAddress}/${guestGate.guestAddress})."
+    ++ lib.optional (
+      guestGateMember != null
+      && (guestGateMember.enable or false)
+      && guestIngressPorts != [ ]
+      && !(builtins.elem v.port guestIngressPorts)
+    ) "${scope}.port (${toString v.port}) is missing from guest mootVm.network.ingressPorts."
+    ++ lib.optional (
+      v.authKey == null
+    ) "${scope}.authKey must be explicitly configured with a dedicated per-viewer bootstrap credential."
+    ++ lib.optional (
+      v.authKey != null && lib.hasPrefix builtins.storeDir v.authKey
+    ) "${scope}.authKey must not come from the Nix store."
+    ++
+      lib.optional (v.authKey != null && v.authKey == onePasswordSocket)
         "${scope}.authKey must be an op:// reference rather than the credential provider socket path, so exact-unit authorization is wired automatically."
     ++ lib.optional (
-      !v.isOpRef && builtins.elem v.authKey nodeAuthKeys
+      v.authKey != null && !v.isOpRef && builtins.elem v.authKey nodeAuthKeys
     ) "${scope}.authKey must be a dedicated viewer credential, not a moot-node@ authKeyFile."
+    ++ lib.optional (
+      v.authKey != null && v.isOpRef && builtins.elem v.authKey nodeOpAuthKeys
+    ) "${scope}.authKey must be a dedicated viewer credential, not a moot-node@ 1Password reference."
     ++
       lib.optional (v.isOpRef && !onePasswordEnabled)
         "${scope}.authKey uses an op:// reference, which requires modules.services.onepassword-systemd-credentials.enable."
     ++
       lib.optional (badTags != [ ])
         "${scope}.advertiseTags may contain only viewer-only tags matching tag:*-browser (got: ${lib.concatStringsSep ", " badTags}).";
+
+  missingHostViewerFailures = lib.concatLists (
+    lib.mapAttrsToList (
+      vm: _:
+      let
+        hostViewers = cfg.mootViewers.${vm} or { };
+      in
+      map (
+        id:
+        "Moot MicroVM ${vm} enables browser viewer for member ${id}, which has no modules.microvm-host.mootViewers.${vm}.${id} record."
+      ) (lib.filter (id: !(hostViewers ? ${id})) (guestViewerIds vm))
+    ) cfg.guests
+  );
 
   vmFailures =
     vm: _:
@@ -191,7 +289,8 @@ let
       lib.optional (duplicateAuthKeys != [ ])
         "modules.microvm-host.mootViewers must give each viewer its own dedicated authKey: ${lib.concatStringsSep ", " duplicateAuthKeys}"
     ++ lib.concatLists (lib.mapAttrsToList vmFailures activeVms)
-    ++ lib.concatLists (lib.mapAttrsToList viewerFailures viewers);
+    ++ lib.concatLists (lib.mapAttrsToList viewerFailures viewers)
+    ++ missingHostViewerFailures;
 
   reconcileViewerFirewall = pkgs.writeShellScript "moot-viewer-firewall" ''
     set -euo pipefail
@@ -376,12 +475,14 @@ in
                 description = "Guest backend TCP port for this member's browser viewer (3981 + slot).";
               };
               authKey = lib.mkOption {
-                type = lib.types.strMatching "^(op://|/).+";
+                type = lib.types.nullOr (lib.types.strMatching "^(op://|/).+");
+                default = null;
                 description = ''
                   Dedicated viewer-only Tailscale auth key: a 1Password
                   op:// reference (automatically authorized only for the exact
                   moot-viewer@<vm>-<id> unit) or an absolute host file path
-                  outside the Nix store (for offline fixtures).
+                  outside the Nix store (for offline fixtures). Required for
+                  every enabled viewer; must be explicitly provisioned per viewer.
                 '';
               };
               advertiseTags = lib.mkOption {
@@ -604,7 +705,7 @@ in
                 serviceConfig = {
                   NetworkNamespacePath = "/run/netns/moot-${v.vm}";
                 }
-                // lib.optionalAttrs (!v.isOpRef) {
+                // lib.optionalAttrs (v.authKey != null && !v.isOpRef) {
                   LoadCredential = [ "ts-authkey:${v.authKey}" ];
                   ExecStartPre = [ "${pkgs.coreutils}/bin/test -s %d/ts-authkey" ];
                 };

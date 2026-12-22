@@ -71,6 +71,23 @@ in
         }
       ) steads
     );
+    mootViewers = lib.concatMapAttrs (
+      vm: _:
+      let
+        enabled = lib.filter (member: member.browserViewer) (membersOf vm);
+      in
+      lib.optionalAttrs (enabled != [ ]) {
+        ${vm} = lib.listToAttrs (
+          map (
+            member:
+            lib.nameValuePair member.id {
+              hostname = "${member.name}-browser";
+              port = member.viewerPort;
+            }
+          ) enabled
+        );
+      }
+    ) (lib.genAttrs steads (_: null));
   };
 
   modules.microvm-host.selfDeployedGuests = steads;
