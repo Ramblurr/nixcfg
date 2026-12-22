@@ -204,6 +204,15 @@
                          (catch InterruptedException _ false))
             (recur)))))))
 
+(defn- await-until! [pred ms]
+  (let [end (+ (System/nanoTime) (* (long ms) 1000000))]
+    (loop []
+      (cond
+        (pred) true
+        (>= (System/nanoTime) end) false
+        :else (do (Thread/sleep 10)
+                  (recur))))))
+
 (deftest stop-signals-drain-timeout-when-worker-remains-and-drains-on-retry
   (let [path (str (fs/path *dir* "drain-fail.sock"))
         entered (CountDownLatch. 1)
@@ -1050,11 +1059,16 @@
         (with-open [ch (connect s)]
           (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
           (is (= "" (read-all ch))))
-        (loop [n 100]
-          (when (and (pos? n) (< (.availablePermits permits) 2))
-            (Thread/sleep 10)
-            (recur (dec n))))
+        (await-until! #(and (= 2 (.availablePermits permits))
+                            (= 2 (.availablePermits ^Semaphore (:slots s)))
+                            (= 4 (.availablePermits ^Semaphore (:worker-slots s)))
+                            (= 3 (.availablePermits ^Semaphore (:completion-slots s)))
+                            (= [:served :expired] @settled))
+                      1000)
         (is (= 2 (.availablePermits permits)))
+        (is (= 2 (.availablePermits ^Semaphore (:slots s))))
+        (is (= 4 (.availablePermits ^Semaphore (:worker-slots s))))
+        (is (= 3 (.availablePermits ^Semaphore (:completion-slots s))))
         (is (= [:served :expired] @settled)))
 
       (testing "held owner reservation stays held across on-expire exit and saturates admission before accept"
@@ -1064,10 +1078,11 @@
             (with-open [ch (connect s)]
               (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
               (is (= "" (read-all ch)))))
-          (loop [n 100]
-            (when (and (pos? n) (< (count @held-owners) 2))
-              (Thread/sleep 10)
-              (recur (dec n))))
+          (await-until! #(and (= 2 (count @held-owners))
+                              (= 2 (.availablePermits ^Semaphore (:slots s)))
+                              (= 4 (.availablePermits ^Semaphore (:worker-slots s)))
+                              (= 3 (.availablePermits ^Semaphore (:completion-slots s))))
+                        1000)
           (is (= 2 (count @held-owners)))
           (is (= 0 (.availablePermits permits))
               "listener completion cleanup never steals an owner-held reservation")
@@ -1133,12 +1148,14 @@
       (try
         (with-open [ch (connect s)]
           (is (= "" (read-all ch))))
-        (loop [n 100]
-          (when (and (pos? n) (zero? (.availablePermits permits)))
-            (Thread/sleep 10)
-            (recur (dec n))))
+        (await-until! #(and (= 1 (.availablePermits permits))
+                            (= 1 (.availablePermits ^Semaphore (:slots s)))
+                            (= (:max-workers s) (.availablePermits ^Semaphore (:worker-slots s)))
+                            (= (:completion-capacity s) (.availablePermits ^Semaphore (:completion-slots s))))
+                      1000)
         (is (= 1 (.availablePermits permits)))
         (is (= 1 (.availablePermits ^Semaphore (:slots s))))
+        (is (= (:max-workers s) (.availablePermits ^Semaphore (:worker-slots s))))
         (is (= (:completion-capacity s) (.availablePermits ^Semaphore (:completion-slots s))))
         (is (zero? @on-close-calls))
         (with-open [ch (connect s)]
