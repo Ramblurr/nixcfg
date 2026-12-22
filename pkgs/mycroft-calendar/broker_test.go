@@ -1181,11 +1181,22 @@ func TestReconnectRequired(t *testing.T) {
 	if s := h.status(); s != "connected" {
 		t.Errorf("status after reconnect %s", s)
 	}
-	if got := h.calendars(); len(got) != 2 || got[0].ID != id {
-		t.Errorf("reconnect changed the calendar ID: %+v, want %s first", got, id)
+	if got := h.calendars(); len(got) != 2 || got[0].ID == id {
+		t.Errorf("fresh consent reused the previous account's ID: %+v", got)
 	}
+	wantReply(t, h.method("get", `{"calendarId":"`+id+`","id":"evt1"}`), `{"error":"forbidden"}`)
 	if r := h.revoked(); len(r) != 0 {
 		t.Errorf("revoked %d tokens while a grant was stored", len(r))
+	}
+}
+
+func TestCalendarSummaryMatchingRawID(t *testing.T) {
+	calendarList = append(calendarList, map[string]any{"id": "private@example.org", "summary": "private@example.org", "accessRole": "reader"})
+	t.Cleanup(func() { calendarList = calendarList[:len(calendarList)-1] })
+	h := newHarness(t)
+	h.connect(map[string]access{"Untitled calendar": accessRead})
+	if got := h.calendars(); len(got) != 1 || got[0].Name == "private@example.org" {
+		t.Errorf("expected a selected calendar without the raw ID, got %+v", got)
 	}
 }
 

@@ -163,6 +163,9 @@ func (b *broker) calendarList(ctx context.Context, token string) ([]option, bool
 				return sortOptions(opts), true, nil
 			}
 			name := cmp.Or(it.SummaryOverride, it.Summary)
+			if name == it.ID {
+				name = ""
+			}
 			if r := []rune(name); len(r) > maxName {
 				name = string(r[:maxName])
 			}

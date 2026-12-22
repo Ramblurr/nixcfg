@@ -446,9 +446,6 @@ func (b *broker) choose(w http.ResponseWriter, r *http.Request) {
 		g.Calendars = sel
 	} else {
 		g = grant{Version: grantVersion, Refresh: b.flow.refresh, Events: b.flow.events, Key: randomToken(), Calendars: sel}
-		if b.grant != nil {
-			g.Key = b.grant.Key // keep calendar IDs across reconnects
-		}
 	}
 	if b.publish(&g) != nil {
 		log.Print("saving the grant failed")
