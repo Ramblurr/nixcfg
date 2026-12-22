@@ -210,6 +210,7 @@ pkgs.testers.runNixOSTest {
         ../modules/services/ingress-home-assistant.nix
         ../hosts/debord/moot-hindsight.nix
         ../hosts/debord/moot-ha.nix
+        ../modules/services/household-swamp.nix
         ../hosts/debord/household-swamp.nix
         ../hosts/mootforge/moot-ci.nix
         {

@@ -16,6 +16,7 @@ in
     ./label-printer.nix
     ./microvm-host.nix
     ./moot-ha.nix
+    ../../modules/services/household-swamp.nix
     ./household-swamp.nix
     ./moot-hindsight.nix
     ./prometheus.nix

@@ -17,6 +17,7 @@ in
     ../../modules/services/ts-broker.nix
     ../../modules/services/cliproxy-api.nix
     ./cliproxy-api.nix
+    ./household-swamp.nix
   ];
 
   system.stateVersion = "26.05";

@@ -4,6 +4,7 @@ let
   tailnet = "tailnet.test";
   peer = "moot-hindsight.${tailnet}";
   socket = "/run/moot-lan-swamp-peer/http.sock";
+  memorySocket = "/run/household-hindsight/http.sock";
   group = "household-swamp-memory";
   stub = lib.mkOption {
     type = lib.types.attrs;
@@ -121,7 +122,7 @@ let
     export DENO_DIR=$state/deno
     id > $state/identity
     ${lib.getExe pkgs.deno} run --no-config --no-remote --no-npm --no-prompt \
-      --allow-read --allow-write=${socket} --allow-net ${client} ${socket} \
+      --allow-read --allow-write=${memorySocket} --allow-net ${client} ${memorySocket} \
       > $state/client.json 2> $state/client.err
     echo $? > $state/client.exit
     exec sleep infinity
@@ -205,9 +206,7 @@ testPkgs.testers.runNixOSTest {
     {
       imports = [
         trustCerts
-        ../modules/services/onepassword-systemd-credentials.nix
-        ../modules/services/moot-lan-fronts.nix
-        ../hosts/debord/household-swamp.nix
+        ../guests/ward/household-swamp.nix
         {
           _module.args.inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.swamp =
             pkgs.writeShellScriptBin "swamp" "exit 64";
@@ -218,6 +217,7 @@ testPkgs.testers.runNixOSTest {
         repo.secrets = stub;
         site.net = stub;
         modules.impermanence.enable = lib.mkEnableOption "";
+        modules.microvm-guest.hostSecrets.mountPoint = lib.mkOption { default = "/run/host-secrets"; };
         environment.persistence = lib.mkOption {
           type = lib.types.attrsOf (lib.types.attrsOf (lib.types.listOf lib.types.anything));
           default = { };
@@ -225,6 +225,7 @@ testPkgs.testers.runNixOSTest {
       };
       config = {
         virtualisation.memorySize = 1536;
+        modules.services.household-swamp.host = "ward";
         repo.secrets.global.domain = {
           home = "example.test";
           inherit tailnet;
@@ -245,8 +246,6 @@ testPkgs.testers.runNixOSTest {
           pkgs.util-linux
         ];
 
-        modules.services.mootLanFronts.swamp.peerHTTPS = { inherit peer group; };
-        users.groups.${group} = { };
         users.users.ts-egress = {
           isSystemUser = true;
           group = "ts-egress";
@@ -257,20 +256,13 @@ testPkgs.testers.runNixOSTest {
           moot-lan-swamp = {
             wantedBy = lib.mkForce [ ];
             environment.TS_CONTROL_URL = "https://control";
-            serviceConfig.LoadCredential = lib.mkForce [ "ts-authkey:/run/test-keys/moot-lan-swamp" ];
           };
           moot-swamp-proxy.wantedBy = lib.mkForce [ ];
           household-swamp = {
             wantedBy = lib.mkForce [ ];
-            unitConfig.ConditionPathExists = lib.mkForce [ ];
             serviceConfig = {
-              SupplementaryGroups = [ group ];
               ExecStart = lib.mkForce driver;
-              ExecStartPre = lib.mkForce [ ];
               ExecStartPost = lib.mkForce [ ];
-              LoadCredential = lib.mkForce [ ];
-              BindPaths = lib.mkForce [ ];
-              BindReadOnlyPaths = lib.mkForce [ ];
             };
           };
         };
@@ -340,7 +332,13 @@ testPkgs.testers.runNixOSTest {
           peer_ip = debord.succeed("tailscale ip -4").strip()
 
       with subtest("ward: the front opens the peer socket for the memory group only"):
-          ward.succeed(f"install -d -m 0700 /run/test-keys && printf %s {authkey('tag:moot-swamp')} > /run/test-keys/moot-lan-swamp")
+          # The share debord fills: one file per unit and credential.
+          ward.succeed(
+              "install -d -m 0700 /run/host-secrets",
+              f"printf %s {authkey('tag:moot-swamp')} > /run/host-secrets/moot-lan-swamp-ts-authkey",
+              "printf x > /run/host-secrets/household-swamp-swamp-api-key",
+              "printf x > /run/host-secrets/household-swamp-op-connect-token",
+          )
           ward.succeed("systemctl start moot-lan-swamp")
           ward.wait_for_file(socket, timeout=180)
           modes = ward.succeed(f"stat -c '%U:%G %a' $(dirname {socket}) {socket}").split("\n")
@@ -351,6 +349,12 @@ testPkgs.testers.runNixOSTest {
 
       with subtest("ward: household-swamp's Hindsight client reaches the peer as the moot-swamp node"):
           before = len(events())
+          release = "/var/lib/household-swamp-releases/test"
+          ward.succeed(
+              f"install -d -m 0750 -g household-swamp {release}/household/.swamp {release}/pulled-extensions",
+              f"printf 'household test\\n' > {release}/revisions",
+              f"ln -s test {release}/../current",
+          )
           ward.succeed("systemctl start household-swamp")
           ward.wait_for_file("/var/lib/household-swamp/client.exit", timeout=180)
           err = ward.succeed("cat /var/lib/household-swamp/client.err")

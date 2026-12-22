@@ -1,3 +1,7 @@
+{ config, lib, ... }:
+let
+  swamp = config.modules.services.household-swamp;
+in
 {
   modules.microvm-host = {
     enable = true;
@@ -17,5 +21,6 @@
     "cliproxy-openrouter-key" = "op://mootward/OpenRouter/credential";
     "cliproxy-subq-key" = "op://mootward/Subq/credential";
     "cliproxy-mistral-key" = "op://mootward/Mistral/credential";
-  };
+  }
+  // lib.optionalAttrs (swamp.host == "ward") swamp.shareFiles;
 }

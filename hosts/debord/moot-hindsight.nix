@@ -6,11 +6,14 @@
 }:
 let
   inherit (import ../../config/moot-lan.nix) nodes;
+  inherit (config.repo.secrets.global.domain) tailnet;
+  swampHere = config.modules.services.household-swamp.host == config.networking.hostName;
   members = (import ../../config/moot-members.nix).homestead;
   proxyUnit = config.modules.services.mootLanFronts.hindsight.proxy.unit;
   api = "127.0.0.1:${toString config.modules.services.hindsight.ports.api}";
   householdUnit = "household-hindsight";
   banks = lib.concatMapStringsSep "|" (member: member.bank) members;
+  memoryCalls = "^/v1/default/banks/(${banks})/(memories(/recall)?|reflect)$";
   socketGroup = "${householdUnit}-socket";
   inherit (import ../../modules/services/moot-proxy.nix { inherit lib pkgs; }) proxyService;
   credential = "api-key:${config.sops.secrets."hindsight/api-key".path}";
@@ -28,7 +31,9 @@ let
 in
 {
   users.groups.${socketGroup} = { };
-  systemd.services.household-swamp.serviceConfig.SupplementaryGroups = [ socketGroup ];
+  systemd.services.household-swamp = lib.mkIf swampHere {
+    serviceConfig.SupplementaryGroups = [ socketGroup ];
+  };
 
   systemd.services.${householdUnit} = lib.mkMerge [
     (proxyService {
@@ -38,7 +43,7 @@ in
       site = ''
         @memory {
           method POST
-          expression `{http.request.uri}.matches('^/v1/default/banks/(${banks})/(memories(/recall)?|reflect)$')`
+          expression `{http.request.uri}.matches('${memoryCalls}')`
         }
         handle @memory {
           ${proxy householdUnit}
@@ -72,24 +77,38 @@ in
       handle @origin {
         respond 403
       }
-      ${lib.concatMapStrings (member: ''
-        @${member.id}-read {
-          header Tailscale-Node-User ${member.name}
-          method GET
-          path_regexp ^/(health|version|v1/version|v1/default/banks/${member.bank}/(config|pages/tree|operations/[^/]+))$
-        }
-        handle @${member.id}-read {
-          ${proxy proxyUnit}
-        }
-        @${member.id}-write {
-          header Tailscale-Node-User ${member.name}
-          method POST
-          path_regexp ^/v1/default/banks/${member.bank}/memories(/recall)?$
-        }
-        handle @${member.id}-write {
-          ${proxy proxyUnit}
-        }
-      '') members}
+      ${
+        lib.optionalString (!swampHere) ''
+          @swamp-memory {
+            header Tailscale-Node-Tags tag:moot-swamp
+            header Tailscale-Node-Name ${nodes.swamp}.${tailnet}
+            method POST
+            expression `{http.request.uri}.matches('${memoryCalls}')`
+          }
+          handle @swamp-memory {
+            ${proxy proxyUnit}
+          }
+        ''
+      }${
+        lib.concatMapStrings (member: ''
+          @${member.id}-read {
+            header Tailscale-Node-User ${member.name}
+            method GET
+            path_regexp ^/(health|version|v1/version|v1/default/banks/${member.bank}/(config|pages/tree|operations/[^/]+))$
+          }
+          handle @${member.id}-read {
+            ${proxy proxyUnit}
+          }
+          @${member.id}-write {
+            header Tailscale-Node-User ${member.name}
+            method POST
+            path_regexp ^/v1/default/banks/${member.bank}/memories(/recall)?$
+          }
+          handle @${member.id}-write {
+            ${proxy proxyUnit}
+          }
+        '') members
+      }
       handle {
         respond 403
       }
