@@ -68,6 +68,7 @@ let
     home-dl-slskd = import ../tests/home-dl-slskd.nix { inherit inputs pkgs; };
     recyclarr-policy = import ../tests/recyclarr-policy.nix { inherit pkgs; };
     ts-egress = import ../tests/ts-egress.nix { inherit inputs pkgs; };
+    ts-egress-connector-vm = import ../tests/ts-egress-connector-vm.nix { inherit pkgs; };
     site-net-source-routing = import ../tests/site-net-source-routing.nix { inherit inputs pkgs; };
     ntp-by-address = import ../tests/ntp-by-address.nix { inherit inputs pkgs; };
     ts-broker-contract = import ../tests/ts-broker-contract.nix { inherit pkgs; };
