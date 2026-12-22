@@ -60,6 +60,9 @@ var (
 	flagSOCKS5Addr = flag.String("socks5", "", "Local SOCKS5 proxy listen address (host:port or unix:/path/to/socket) that dials through this node")
 	flagHTTPProxy  = flag.String("http-proxy", "", "Local HTTP proxy listen address (host:port or unix:/path/to/socket) that dials through this node")
 
+	flagPeerHTTPS       = flag.String("peer-https", "", "MagicDNS name of the one tailnet peer that -peer-https-listen reaches, over TLS on port 443")
+	flagPeerHTTPSListen = flag.String("peer-https-listen", "", "unix:/path/to/socket where local clients send origin-form HTTP requests that this node sends to -peer-https")
+
 	flagExitNode       = flag.String("exit-node", "", "Exit node (Tailscale IP or peer name) for internet traffic; the local proxies then dial only over the tailnet, never the host network")
 	flagDNSResolver    = flag.String("dns-resolver", "", "Numeric DNS server ip:port that the local proxies query over the tailnet for names outside it; required with -exit-node, so lookups leave through the exit node as port 53 traffic")
 	flagTransparentTCP = flag.String("transparent-tcp", "", "Listen address for TCP that nftables steers here (TPROXY or REDIRECT); each connection goes to its original destination over the tailnet")
@@ -144,6 +147,11 @@ func main() {
 
 	if (*flagSSHStdio == "") != (len(flagSSHAllowTags) == 0) {
 		slog.Error("invalid flags", "error", "-ssh-stdio and -ssh-allow-tags go together")
+		os.Exit(1)
+	}
+
+	if err := parsePeerHTTPS(*flagPeerHTTPS, *flagPeerHTTPSListen); err != nil {
+		slog.Error("invalid flags", "error", err)
 		os.Exit(1)
 	}
 
@@ -373,6 +381,12 @@ func run(cmdArgs []string, dnsResolver netip.AddrPort) error {
 	}
 	if err := startLocalProxies(proxyDialer.Dial, *flagSOCKS5Addr, *flagHTTPProxy, fail); err != nil {
 		return fmt.Errorf("start local proxies: %w", err)
+	}
+	if *flagPeerHTTPSListen != "" {
+		peer := &peerHTTPS{name: *flagPeerHTTPS, status: lc.Status, dial: viaNetstack}
+		if err := startPeerHTTPS(peer, *flagPeerHTTPSListen, fail); err != nil {
+			return err
+		}
 	}
 	if *flagTransparentTCP != "" {
 		if err := startTransparentTCP(*flagTransparentTCP, viaNetstack, fail); err != nil {

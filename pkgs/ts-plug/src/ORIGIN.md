@@ -30,6 +30,8 @@ Later changes in this tree:
   callers with that tag in Tailscale-Node-User
 - cmd/ts-multi-plug: offer HTTP/2 (ALPN h2, http/1.1) and 3 MiB HTTP/2 receive
   windows on HTTPS listeners using LocalClient.GetCertificate
+- cmd/ts-multi-plug: add -peer-https and -peer-https-listen, a local socket
+  whose origin-form requests go to one netmap peer over verified HTTPS
 
 Upstream's docker/, cmd/examples/ and images/ were left out. Edit this tree
 directly from now on.

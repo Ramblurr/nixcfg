@@ -276,6 +276,27 @@ in a directory only ts-plug's user can traverse limits it to that user and
 the command ts-plug starts. The path must be absolute, as for a unix socket
 upstream.
 
+### One Tailnet Peer Over HTTPS
+
+`-peer-https <name>` with `-peer-https-listen unix:<path>` gives local
+clients one destination: the peer whose MagicDNS name is `<name>`, such as
+`app.example.ts.net`, at `https://<name>:443`. A client sends a plain HTTP
+request in origin form (`POST /path HTTP/1.1`), and ts-plug sends it as this
+node over TLS, with the server name and `Host` set to `<name>` and the
+certificate verified against the system roots for that name.
+
+```sh
+ts-plug -hostname app -https-port 443:unix:/run/app/ui/ui.sock \
+  -peer-https memory.example.ts.net -peer-https-listen unix:/run/app/peer.sock
+```
+
+The client chooses only the method, path, query, headers and body. ts-plug
+answers 400, before dialing, to an absolute-form request and to `CONNECT`.
+It looks the name up in the current netmap and dials that peer's Tailscale
+address over the tailnet only: never host DNS, the host network or an exit
+node. A name missing from the netmap answers 502, as does a certificate that
+does not verify. Redirects pass back to the client unfollowed.
+
 ### Egress Through an Exit Node
 
 ts-plug can carry all outbound traffic of a network namespace over the
