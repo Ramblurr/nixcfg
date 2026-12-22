@@ -59,6 +59,7 @@ type Connector struct {
 
 	once      sync.Once
 	transport *http.Transport
+	now       func() time.Time
 }
 
 // Serve answers connections accepted from ln until ln is closed or ctx ends,
@@ -137,7 +138,7 @@ func (c *Connector) handle(ctx context.Context, conn net.Conn) (reply, *call) {
 	if reason != "" {
 		return refused(403, 0, reason), nil
 	}
-	g, deny, err := authorize(ctx, c.AuthorizeSocket, cmp.Or(c.AuthorizeTimeout, 2*time.Second), cl)
+	g, deny, err := authorize(ctx, c.AuthorizeSocket, cmp.Or(c.AuthorizeTimeout, 2*time.Second), cl, c.now)
 	switch {
 	case err != nil:
 		return refused(503, 0, "broker-unavailable"), cl

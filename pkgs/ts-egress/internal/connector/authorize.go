@@ -56,10 +56,25 @@ func (c *call) authorizeRequest() authorizeRequest {
 }
 
 // authorize asks the broker about c on a fresh connection to socket. It
-// returns a grant, or the broker's deny reason. An error means no usable
-// answer arrived within the deadline; it never quotes the answer.
-func authorize(ctx context.Context, socket string, timeout time.Duration, c *call) (grant, string, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+// returns a grant, or the broker's deny reason. An error means no complete
+// validated answer arrived within the monotonic dial-to-answer budget; it
+// never quotes the answer.
+func authorize(ctx context.Context, socket string, timeout time.Duration, c *call, now func() time.Time) (grant, string, error) {
+	if now == nil {
+		now = time.Now
+	}
+	if timeout <= 0 || ctx.Err() != nil {
+		return grant{}, "", errUnusable
+	}
+	start := now()
+	deadline := start.Add(timeout)
+	if pd, ok := ctx.Deadline(); ok && pd.Before(deadline) {
+		deadline = pd
+	}
+	if !start.Before(deadline) {
+		return grant{}, "", errUnusable
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	if err != nil {
@@ -68,8 +83,9 @@ func authorize(ctx context.Context, socket string, timeout time.Duration, c *cal
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	deadline, _ := ctx.Deadline()
-	_ = conn.SetDeadline(deadline)
+	if err := conn.SetDeadline(deadline); err != nil {
+		return grant{}, "", err
+	}
 	line, err := json.Marshal(c.authorizeRequest())
 	if err != nil {
 		return grant{}, "", err
@@ -79,6 +95,20 @@ func authorize(ctx context.Context, socket string, timeout time.Duration, c *cal
 	}
 	raw, err := bufio.NewReaderSize(conn, maxAnswer).ReadSlice('\n')
 	if err != nil {
+		return grant{}, "", errUnusable
+	}
+	g, deny, err := parseAnswer(raw, c)
+	if err != nil {
+		return grant{}, "", err
+	}
+	if !now().Before(deadline) || ctx.Err() != nil {
+		return grant{}, "", errUnusable
+	}
+	return g, deny, nil
+}
+
+func parseAnswer(raw []byte, c *call) (grant, string, error) {
+	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
 		return grant{}, "", errUnusable
 	}
 	var a answer
