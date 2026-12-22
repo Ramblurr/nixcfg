@@ -124,7 +124,7 @@ let
         uid = 2101;
         viewerPort = 3981;
         ownerLogin = "casey@example.test";
-        socketPath = "/run/user/2102/mycroft-browser/viewer.sock";
+        socketPath = "/run/user/2102/mycroft-browser/selkies.sock";
       };
     };
   };
@@ -199,10 +199,27 @@ let
             3982
           ]
         &&
+          enabledPair.config.modules.microvm-guest.mootViewerGate.memberViewerOrigins == {
+            casey = "https://wright-casey-browser.example.ts.net";
+            viki = "https://wright-viki-browser.example.ts.net";
+          }
+        &&
           enabledPair.config.modules.microvm-guest.mootViewerGate.memberViewerUrls == {
             casey = "https://wright-casey-browser.example.ts.net/";
             viki = "https://wright-viki-browser.example.ts.net/";
           }
+        &&
+          enabledPair.config.modules.microvm-guest.mootViewerGate.members.casey.socketPath
+          == "/run/user/2101/mycroft-browser/selkies.sock"
+        &&
+          enabledPair.config.modules.microvm-guest.mootViewerGate.members.viki.socketPath
+          == "/run/user/2102/mycroft-browser/selkies.sock"
+        && helper.socketPathFor 2101 == "/run/user/2101/mycroft-browser/selkies.sock"
+        &&
+          helper.viewerOriginFor {
+            name = "wright-casey";
+            tailnet = "example.ts.net";
+          } == "https://wright-casey-browser.example.ts.net"
         && enabledPair.config.systemd.services ? viewer-gate-casey
         && enabledPair.config.systemd.services ? viewer-gate-viki
         && enabledPair.config.systemd.sockets ? viewer-gate-casey
@@ -916,9 +933,9 @@ let
               ExecStartPre = "${pkgs.coreutils}/bin/install -d -m 0700 /run/user/2101/mycroft-browser";
               ExecStart = lib.concatStringsSep " " [
                 (lib.getExe pkgs.selkies)
-                "--unix-socket=/run/user/2101/mycroft-browser/viewer.sock"
+                "--unix-socket=/run/user/2101/mycroft-browser/selkies.sock"
                 "--enable-basic-auth=false"
-                "--allowed-origins=https://wright-casey-browser.example.ts.net"
+                "--allowed-origins=${config.modules.microvm-guest.mootViewerGate.memberViewerOrigins.casey}"
                 "--frame-ancestors=none"
                 "--mode=websockets"
                 "--enable-dual-mode=false"
@@ -964,7 +981,7 @@ let
               User = "wright-viki";
               Group = "wright-viki";
               UMask = "0077";
-              ExecStart = "${lib.getExe pkgs.python3} -I ${echoFixture} /run/user/2102/mycroft-browser/viewer.sock";
+              ExecStart = "${lib.getExe pkgs.python3} -I ${echoFixture} /run/user/2102/mycroft-browser/selkies.sock";
               Restart = "on-failure";
               RestartSec = 2;
             };
@@ -990,17 +1007,17 @@ let
           "ip netns exec host-sim ip link set veth-host up",
       )
 
-      guest.wait_until_succeeds("test -S /run/user/2101/mycroft-browser/viewer.sock")
-      guest.wait_until_succeeds("test -S /run/user/2102/mycroft-browser/viewer.sock")
+      guest.wait_until_succeeds("test -S /run/user/2101/mycroft-browser/selkies.sock")
+      guest.wait_until_succeeds("test -S /run/user/2102/mycroft-browser/selkies.sock")
 
       guest.succeed(
           "test \"$(stat -c '%U:%G %a' /run/user/2101/mycroft-browser)\" = 'wright-casey:wright-casey 700'",
           "test \"$(stat -c '%U:%G %a' /run/user/2102/mycroft-browser)\" = 'wright-viki:wright-viki 700'",
-          "python3 -c 'import os, stat; m = stat.S_IMODE(os.stat(\"/run/user/2101/mycroft-browser/viewer.sock\").st_mode); assert (m & 0o077) == 0, oct(m)'",
-          "python3 -c 'import os, stat; m = stat.S_IMODE(os.stat(\"/run/user/2102/mycroft-browser/viewer.sock\").st_mode); assert (m & 0o077) == 0, oct(m)'",
+          "python3 -c 'import os, stat; m = stat.S_IMODE(os.stat(\"/run/user/2101/mycroft-browser/selkies.sock\").st_mode); assert (m & 0o077) == 0, oct(m)'",
+          "python3 -c 'import os, stat; m = stat.S_IMODE(os.stat(\"/run/user/2102/mycroft-browser/selkies.sock\").st_mode); assert (m & 0o077) == 0, oct(m)'",
       )
-      guest.fail("su -s /bin/sh wright-viki -c 'test -S /run/user/2101/mycroft-browser/viewer.sock'")
-      guest.fail("su -s /bin/sh wright-casey -c 'test -S /run/user/2102/mycroft-browser/viewer.sock'")
+      guest.fail("su -s /bin/sh wright-viki -c 'test -S /run/user/2101/mycroft-browser/selkies.sock'")
+      guest.fail("su -s /bin/sh wright-casey -c 'test -S /run/user/2102/mycroft-browser/selkies.sock'")
 
       selkies_tcp = guest.succeed("ss -tlnp | grep selkies || true").strip()
       assert selkies_tcp == "", f"selkies must not bind any TCP port: {selkies_tcp}"

@@ -100,7 +100,7 @@ let
         socketPath = lib.mkOption {
           type = lib.types.str;
           default = helper.socketPathFor config.uid;
-          defaultText = lib.literalExpression ''"/run/user/''${toString uid}/mycroft-browser/viewer.sock"'';
+          defaultText = lib.literalExpression ''"/run/user/''${toString uid}/mycroft-browser/selkies.sock"'';
           description = "Owner-only Selkies UNIX socket path under the member's 0700 runtime directory.";
         };
       };
@@ -164,6 +164,16 @@ in
       description = "Guest TCP ingress ports required by enabled viewer gates.";
     };
 
+    memberViewerOrigins = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      readOnly = true;
+      internal = true;
+      default = lib.listToAttrs (
+        map (member: lib.nameValuePair member.id "https://${member.viewerHost}") enabledMembers
+      );
+      description = "Canonical viewer origins (https://<viewerHost>, lowercase, no port, no trailing slash) keyed by enabled member id, for wiring Selkies --allowed-origins or SELKIES_ALLOWED_ORIGINS.";
+    };
+
     memberViewerUrls = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       readOnly = true;
@@ -171,7 +181,7 @@ in
       default = lib.listToAttrs (
         map (member: lib.nameValuePair member.id "https://${member.viewerHost}/") enabledMembers
       );
-      description = "Canonical viewer URLs keyed by enabled member id, for wiring MYCROFT_BROWSER_VIEWER_URL.";
+      description = "Canonical viewer URLs (with trailing slash) keyed by enabled member id, for wiring MYCROFT_BROWSER_VIEWER_URL. Do not pass these to Selkies --allowed-origins; use memberViewerOrigins instead.";
     };
   };
 

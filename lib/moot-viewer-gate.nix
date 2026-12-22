@@ -12,11 +12,13 @@ let
 
   viewerHostFor = { name, tailnet }: "${name}-browser.${tailnet}";
 
-  viewerUrlFor = args: "https://${viewerHostFor args}/";
+  viewerOriginFor = args: "https://${viewerHostFor args}";
+
+  viewerUrlFor = args: "${viewerOriginFor args}/";
 
   runtimeDirFor = uid: "/run/user/${toString uid}/mycroft-browser";
 
-  socketPathFor = uid: "${runtimeDirFor uid}/viewer.sock";
+  socketPathFor = uid: "${runtimeDirFor uid}/selkies.sock";
 
   isCanonicalHost =
     host:
@@ -100,112 +102,112 @@ let
     in
     ''
       {
-      	admin off
-      	persist_config off
-      	auto_https off
+        admin off
+        persist_config off
+        auto_https off
       }
 
       (viewer_upstream) {
-      	reverse_proxy unix/${m.socketPath} {
-      		header_up -Cookie
-      		header_up -Authorization
-      		header_up -Selkies-Authorization
-      		header_up -Proxy-Authorization
-      		header_up -Tailscale-User-Login
-      		header_up -Tailscale-User-Name
-      		header_up -Tailscale-User-Profile-Pic
-      		header_up -Tailscale-Node-Name
-      		header_up -Tailscale-Node-Tags
-      		header_up -Tailscale-Node-User
-      		header_up -X-Forwarded-For
-      		header_up -X-Forwarded-Proto
-      		header_up -X-Forwarded-Host
-      		header_up -Forwarded
-      		header_down -Set-Cookie
-      		header_down -WWW-Authenticate
-      		flush_interval -1
-      	}
+        reverse_proxy unix/${m.socketPath} {
+          header_up -Cookie
+          header_up -Authorization
+          header_up -Selkies-Authorization
+          header_up -Proxy-Authorization
+          header_up -Tailscale-User-Login
+          header_up -Tailscale-User-Name
+          header_up -Tailscale-User-Profile-Pic
+          header_up -Tailscale-Node-Name
+          header_up -Tailscale-Node-Tags
+          header_up -Tailscale-Node-User
+          header_up -X-Forwarded-For
+          header_up -X-Forwarded-Proto
+          header_up -X-Forwarded-Host
+          header_up -Forwarded
+          header_down -Set-Cookie
+          header_down -WWW-Authenticate
+          flush_interval -1
+        }
       }
 
       http://:${toString m.viewerPort} {
-      	${bindDirective}
+        ${bindDirective}
 
-      	header {
-      		Content-Security-Policy "frame-ancestors 'none'"
-      		X-Frame-Options "DENY"
-      		Referrer-Policy "no-referrer"
-      		X-Content-Type-Options "nosniff"
-      		Cross-Origin-Resource-Policy "same-origin"
-      		Cross-Origin-Opener-Policy "same-origin"
-      		-Set-Cookie
-      		-WWW-Authenticate
-      	}
+        header {
+          Content-Security-Policy "frame-ancestors 'none'"
+          X-Frame-Options "DENY"
+          Referrer-Policy "no-referrer"
+          X-Content-Type-Options "nosniff"
+          Cross-Origin-Resource-Policy "same-origin"
+          Cross-Origin-Opener-Policy "same-origin"
+          -Set-Cookie
+          -WWW-Authenticate
+        }
 
-      	@not_tap_host not remote_ip ${tapHostAddress}
-      	@not_owner not expression `{http.request.header.Tailscale-User-Login} == '${m.ownerLogin}' && {http.request.header.Tailscale-Node-Tags} == '''`
-      	@bad_host not expression `{http.request.hostport} == '${m.viewerHost}'`
-      	@bad_origin {
-      		header Origin *
-      		not expression `{http.request.header.Origin} == '${viewerOrigin}'`
-      	}
-      	@encoded expression `{http.request.uri}.matches('(?i)%2e|%2f|%5c|%00|\\.\\.|\\\\') || {http.request.uri.path}.contains('//')`
-      	@framing expression `{http.request.header.Sec-Fetch-Dest}.matches('(?i)(^|,)(iframe|frame|embed|object|fencedframe)(,|$)')`
-      	@bad_site expression `{http.request.header.Sec-Fetch-Site} != ''' && {http.request.header.Sec-Fetch-Site} != 'same-origin' && {http.request.header.Sec-Fetch-Site} != 'none'`
+        @not_tap_host not remote_ip ${tapHostAddress}
+        @not_owner not expression `{http.request.header.Tailscale-User-Login} == '${m.ownerLogin}' && {http.request.header.Tailscale-Node-Tags} == '''`
+        @bad_host not expression `{http.request.hostport} == '${m.viewerHost}'`
+        @bad_origin {
+          header Origin *
+          not expression `{http.request.header.Origin} == '${viewerOrigin}'`
+        }
+        @encoded expression `{http.request.uri}.matches('(?i)%2e|%2f|%5c|%00|\\.\\.|\\\\') || {http.request.uri.path}.contains('//')`
+        @framing expression `{http.request.header.Sec-Fetch-Dest}.matches('(?i)(^|,)(iframe|frame|embed|object|fencedframe)(,|$)')`
+        @bad_site expression `{http.request.header.Sec-Fetch-Site} != ''' && {http.request.header.Sec-Fetch-Site} != 'same-origin' && {http.request.header.Sec-Fetch-Site} != 'none'`
 
-      	handle @not_tap_host {
-      		respond 403
-      	}
-      	handle @not_owner {
-      		respond 403
-      	}
-      	handle @bad_host {
-      		respond 403
-      	}
-      	handle @bad_origin {
-      		respond 403
-      	}
-      	handle @encoded {
-      		respond 403
-      	}
-      	handle @framing {
-      		respond 403
-      	}
-      	handle @bad_site {
-      		respond 403
-      	}
+        handle @not_tap_host {
+          respond 403
+        }
+        handle @not_owner {
+          respond 403
+        }
+        handle @bad_host {
+          respond 403
+        }
+        handle @bad_origin {
+          respond 403
+        }
+        handle @encoded {
+          respond 403
+        }
+        handle @framing {
+          respond 403
+        }
+        handle @bad_site {
+          respond 403
+        }
 
-      	@ws_attempt expression `{http.request.header.Connection}.matches('(?i)(^|[,\\s])upgrade($|[,\\s])') || {http.request.header.Upgrade} != ''' || {http.request.header.Sec-WebSocket-Key} != ''' || {http.request.header.Sec-WebSocket-Version} != '''`
-      	@ws_allowed {
-      		method GET
-      		path /api/websockets
-      		expression `{http.request.header.Connection}.matches('(?i)(^|[,\\s])upgrade($|[,\\s])') && {http.request.header.Upgrade}.matches('(?i)^websocket$') && {http.request.header.Origin} == '${viewerOrigin}' && ({http.request.header.Sec-Fetch-Site} == ''' || {http.request.header.Sec-Fetch-Site} == 'same-origin')`
-      	}
-      	handle @ws_allowed {
-      		import viewer_upstream
-      	}
-      	handle @ws_attempt {
-      		respond 403
-      	}
+        @ws_attempt expression `{http.request.header.Connection}.matches('(?i)(^|[,\\s])upgrade($|[,\\s])') || {http.request.header.Upgrade} != ''' || {http.request.header.Sec-WebSocket-Key} != ''' || {http.request.header.Sec-WebSocket-Version} != '''`
+        @ws_allowed {
+          method GET
+          path /api/websockets
+          expression `{http.request.header.Connection}.matches('(?i)(^|[,\\s])upgrade($|[,\\s])') && {http.request.header.Upgrade}.matches('(?i)^websocket$') && {http.request.header.Origin} == '${viewerOrigin}' && ({http.request.header.Sec-Fetch-Site} == ''' || {http.request.header.Sec-Fetch-Site} == 'same-origin')`
+        }
+        handle @ws_allowed {
+          import viewer_upstream
+        }
+        handle @ws_attempt {
+          respond 403
+        }
 
-      	@static_allowed {
-      		method GET HEAD
-      		path / /index.html /selkies-core.js /manifest.json /favicon.ico /icon.png /icon-512.png /selkies.svg /unfocused.svg /assets/* /codecs/*
-      	}
-      	@api_allowed {
-      		method GET
-      		path /api/status /api/websockets
-      		expression `{http.request.header.Sec-Fetch-Site} == ''' || {http.request.header.Sec-Fetch-Site} == 'same-origin'`
-      	}
-      	handle @static_allowed {
-      		import viewer_upstream
-      	}
-      	handle @api_allowed {
-      		import viewer_upstream
-      	}
+        @static_allowed {
+          method GET HEAD
+          path / /index.html /selkies-core.js /manifest.json /favicon.ico /icon.png /icon-512.png /selkies.svg /unfocused.svg /assets/* /codecs/*
+        }
+        @api_allowed {
+          method GET
+          path /api/status /api/websockets
+          expression `{http.request.header.Sec-Fetch-Site} == ''' || {http.request.header.Sec-Fetch-Site} == 'same-origin'`
+        }
+        handle @static_allowed {
+          import viewer_upstream
+        }
+        handle @api_allowed {
+          import viewer_upstream
+        }
 
-      	handle {
-      		respond 403
-      	}
+        handle {
+          respond 403
+        }
       }
     '';
 
@@ -307,6 +309,7 @@ in
     viewerPortForSplitter
     unitNameFor
     viewerHostFor
+    viewerOriginFor
     viewerUrlFor
     runtimeDirFor
     socketPathFor
