@@ -44,6 +44,16 @@ const (
 		"tls": [{"hosts": ["*"], "ports": [443]}],
 		"deny": {
 			"cidrs": [
+				"0.0.0.0/8",
+				"10.0.0.0/8",
+				"100.64.0.0/10",
+				"127.0.0.0/8",
+				"169.254.0.0/16",
+				"172.16.0.0/12",
+				"192.168.0.0/16",
+				"198.18.0.0/15",
+				"224.0.0.0/4",
+				"240.0.0.0/4",
 				"203.0.113.206/32",
 				"2001:db8:e3ac::/48",
 				"64:ff9b::/96",
@@ -214,10 +224,14 @@ func TestPublicHTTPSRuntimeDNSRebindBlockedByDialControl(t *testing.T) {
 		target netip.Addr
 		reason policy.Reason
 	}{
-		{"lan ipv4", "rebind-lan.example", netip.MustParseAddr("10.9.4.10"), policy.ReasonPrivate},
+		{"this-network 0/8", "rebind-zero.example", netip.MustParseAddr("0.1.2.3"), policy.ReasonFloor},
+		{"lan ipv4", "rebind-lan.example", netip.MustParseAddr("10.9.4.10"), policy.ReasonDenyCIDR},
 		{"loopback ipv4", "rebind-lo.example", netip.MustParseAddr("127.0.0.1"), policy.ReasonFloor},
 		{"metadata ipv4", "rebind-meta.example", netip.MustParseAddr("169.254.169.254"), policy.ReasonFloor},
 		{"tailnet ipv4", "rebind-ts.example", netip.MustParseAddr("100.73.219.1"), policy.ReasonFloor},
+		{"benchmarking 198.18/15", "rebind-bench.example", netip.MustParseAddr("198.18.0.1"), policy.ReasonDenyCIDR},
+		{"multicast 224/4", "rebind-mcast.example", netip.MustParseAddr("224.0.0.1"), policy.ReasonFloor},
+		{"reserved 240/4", "rebind-rsvd.example", netip.MustParseAddr("240.0.0.1"), policy.ReasonDenyCIDR},
 		{"household wan ipv4", "rebind-wan.example", netip.MustParseAddr("203.0.113.206"), policy.ReasonDenyCIDR},
 		{"household ipv6", "rebind-v6.example", netip.MustParseAddr("2001:db8:e3ac:4::1"), policy.ReasonDenyCIDR},
 		{"nat64 ipv6", "rebind-nat64.example", netip.MustParseAddr("64:ff9b::10.9.4.10"), policy.ReasonDenyCIDR},
