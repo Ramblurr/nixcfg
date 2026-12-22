@@ -4,6 +4,6 @@
   "version": "0.5.12",
   "dependencies": {
     "camoucat": "0.5.12",
-    "playwright-core": "1.62.0"
+    "playwright-core": "1.66.0"
   }
 }
