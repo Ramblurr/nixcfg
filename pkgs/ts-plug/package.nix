@@ -8,7 +8,7 @@ buildGoModule {
 
   src = ./src;
 
-  vendorHash = "sha256-jTyfV3BYjgmBNvw+yhIWjP7p3FG3uJo74gNmS5JbM4A=";
+  vendorHash = "sha256-9ClhDhJkpwQ63Yh/357CiaAcKjsB4VEARJBzYAMNrNE=";
   subPackages = [ "cmd/ts-multi-plug" ];
 
   postInstall = ''
