@@ -1,13 +1,22 @@
 package connector
 
 import (
+	"bufio"
+	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -190,5 +199,403 @@ func TestUntrustedByDefault(t *testing.T) {
 	reply, cl := (&Connector{}).handle(t.Context(), nil)
 	if reply.reason != refusePeer || cl != nil {
 		t.Errorf("zero Connector answered %+v", reply)
+	}
+}
+
+func TestNoUpstreamReuseOrRetry(t *testing.T) {
+	type callSpec struct {
+		name     string
+		method   string
+		target   string
+		headers  [][2]string
+		body     []byte
+		respBody string
+	}
+	listCall := callSpec{
+		name:     "GET",
+		method:   "GET",
+		target:   "/calendar/v3/calendars/" + testCalendar + "/events?timeMin=2026-12-22T00:00:00Z&timeMax=2026-12-29T00:00:00Z",
+		headers:  binding("calendar.events.list"),
+		respBody: `{"items":[]}`,
+	}
+	cases := []callSpec{
+		listCall,
+		{
+			name:   "POST",
+			method: "POST",
+			target: "/calendar/v3/calendars/" + testCalendar + "/events?sendUpdates=none",
+			headers: append(binding("calendar.events.insert"),
+				[2]string{"Content-Type", "application/json"}),
+			body:     []byte(`{"summary":"Lunch"}`),
+			respBody: `{"id":"evt0001abc","etag":"\"1\"","summary":"Lunch"}`,
+		},
+		{
+			name:   "PATCH",
+			method: "PATCH",
+			target: "/calendar/v3/calendars/" + testCalendar + "/events/evt0001abc?sendUpdates=none",
+			headers: append(binding("calendar.events.patch"),
+				[2]string{"Content-Type", "application/json"},
+				[2]string{"If-Match", `"1"`}),
+			body:     []byte(`{"summary":"Dinner"}`),
+			respBody: `{"id":"evt0001abc","etag":"\"2\"","summary":"Dinner"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				brokerAuths     atomic.Int64
+				dialAttempts    atomic.Int64
+				serverAccepts   atomic.Int64
+				upstreamReqs    atomic.Int64
+				maxReqsPerConn  atomic.Int64
+				closeBeforeResp atomic.Bool
+				respBody        atomic.Value
+			)
+			respBody.Store(listCall.respBody)
+
+			brokerSock := filepath.Join(t.TempDir(), "authorize.sock")
+			brokerLn, err := net.Listen("unix", brokerSock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { brokerLn.Close() })
+			go func() {
+				for {
+					conn, err := brokerLn.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer conn.Close()
+						if _, err := bufio.NewReader(conn).ReadBytes('\n'); err != nil {
+							return
+						}
+						brokerAuths.Add(1)
+						conn.Write(allow("c_casey-family@group.calendar.example.test")(nil))
+					}()
+				}
+			}()
+
+			tlsLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+				Certificates: []tls.Certificate{googleCert().leaf},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var (
+				serverWG  sync.WaitGroup
+				connsMu   sync.Mutex
+				openConns = map[net.Conn]struct{}{}
+			)
+			t.Cleanup(func() {
+				tlsLn.Close()
+				connsMu.Lock()
+				for conn := range openConns {
+					conn.Close()
+				}
+				connsMu.Unlock()
+				serverWG.Wait()
+			})
+			serverWG.Add(1)
+			go func() {
+				defer serverWG.Done()
+				for {
+					conn, err := tlsLn.Accept()
+					if err != nil {
+						return
+					}
+					serverAccepts.Add(1)
+					connsMu.Lock()
+					openConns[conn] = struct{}{}
+					connsMu.Unlock()
+					serverWG.Add(1)
+					go func(c net.Conn) {
+						defer serverWG.Done()
+						defer func() {
+							connsMu.Lock()
+							delete(openConns, c)
+							connsMu.Unlock()
+							c.Close()
+						}()
+						br := bufio.NewReader(c)
+						var onThisConn int64
+						for {
+							req, err := http.ReadRequest(br)
+							if err != nil {
+								return
+							}
+							_, _ = io.Copy(io.Discard, req.Body)
+							req.Body.Close()
+							upstreamReqs.Add(1)
+							onThisConn++
+							for {
+								cur := maxReqsPerConn.Load()
+								if onThisConn <= cur || maxReqsPerConn.CompareAndSwap(cur, onThisConn) {
+									break
+								}
+							}
+							if closeBeforeResp.Load() {
+								return
+							}
+							body := respBody.Load().(string)
+							fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+							if req.Close {
+								return
+							}
+						}
+					}(conn)
+				}
+			}()
+
+			connectorSock := filepath.Join(t.TempDir(), "connector.sock")
+			connectorLn, err := net.Listen("unix", connectorSock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := &Connector{
+				Peer:             func(net.Conn) bool { return true },
+				AuthorizeSocket:  brokerSock,
+				AuthorizeTimeout: 300 * time.Millisecond,
+				RootCAs:          googleCert().pool,
+				Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+					dialAttempts.Add(1)
+					return (&net.Dialer{}).DialContext(ctx, network, tlsLn.Addr().String())
+				},
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			serveDone := make(chan struct{})
+			go func() {
+				defer close(serveDone)
+				_ = c.Serve(ctx, connectorLn)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				connectorLn.Close()
+				<-serveDone
+			})
+
+			send := func(spec callSpec) (int, []byte) {
+				t.Helper()
+				conn, err := net.Dial("unix", connectorSock)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				raw := append(requestHead(spec.method, spec.target, spec.headers, spec.body), spec.body...)
+				if _, err := conn.Write(raw); err != nil {
+					t.Fatal(err)
+				}
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				return resp.StatusCode, body
+			}
+
+			checkCounts := func(step string, want int64) {
+				t.Helper()
+				if got := brokerAuths.Load(); got != want {
+					t.Errorf("%s: broker authorizations = %d, want %d", step, got, want)
+				}
+				if got := upstreamReqs.Load(); got != want {
+					t.Errorf("%s: upstream requests = %d, want %d", step, got, want)
+				}
+				if got := dialAttempts.Load(); got != want {
+					t.Errorf("%s: dial attempts = %d, want %d", step, got, want)
+				}
+				if got := serverAccepts.Load(); got != want {
+					t.Errorf("%s: server accepts = %d, want %d", step, got, want)
+				}
+				if got := maxReqsPerConn.Load(); got != 1 {
+					t.Errorf("%s: max requests on one upstream connection = %d, want 1", step, got)
+				}
+			}
+
+			closeBeforeResp.Store(false)
+			respBody.Store(listCall.respBody)
+			if status, body := send(listCall); status != 200 {
+				t.Fatalf("call 1: got %d %s, want 200", status, body)
+			}
+			checkCounts("after call 1", 1)
+
+			closeBeforeResp.Store(true)
+			if status, body := send(tc); status != 502 || string(body) != `{"error":"upstream"}` {
+				t.Fatalf("call 2: got %d %s, want 502 upstream", status, body)
+			}
+			checkCounts("after call 2", 2)
+
+			closeBeforeResp.Store(false)
+			respBody.Store(tc.respBody)
+			if status, body := send(tc); status != 200 {
+				t.Fatalf("call 3: got %d %s, want 200", status, body)
+			}
+			checkCounts("after call 3", 3)
+		})
+	}
+}
+
+func TestRejectLiteralPlaceholders(t *testing.T) {
+	cases := []struct {
+		name    string
+		method  string
+		target  string
+		headers [][2]string
+		body    []byte
+	}{
+		{
+			name:    "list literal cal",
+			method:  "GET",
+			target:  "/calendar/v3/calendars/{cal}/events",
+			headers: binding("calendar.events.list"),
+		},
+		{
+			name:   "insert literal cal",
+			method: "POST",
+			target: "/calendar/v3/calendars/{cal}/events?sendUpdates=none",
+			headers: append(binding("calendar.events.insert"),
+				[2]string{"Content-Type", "application/json"}),
+			body: []byte(`{"summary":"Lunch"}`),
+		},
+		{
+			name:    "get literal cal",
+			method:  "GET",
+			target:  "/calendar/v3/calendars/{cal}/events/evt0001abc",
+			headers: binding("calendar.events.get"),
+		},
+		{
+			name:    "get literal event",
+			method:  "GET",
+			target:  "/calendar/v3/calendars/" + testCalendar + "/events/{event}",
+			headers: binding("calendar.events.get"),
+		},
+		{
+			name:    "get literal cal and event",
+			method:  "GET",
+			target:  "/calendar/v3/calendars/{cal}/events/{event}",
+			headers: binding("calendar.events.get"),
+		},
+		{
+			name:   "patch literal cal",
+			method: "PATCH",
+			target: "/calendar/v3/calendars/{cal}/events/evt0001abc?sendUpdates=none",
+			headers: append(binding("calendar.events.patch"),
+				[2]string{"Content-Type", "application/json"},
+				[2]string{"If-Match", `"1"`}),
+			body: []byte(`{"summary":"Dinner"}`),
+		},
+		{
+			name:   "patch literal event",
+			method: "PATCH",
+			target: "/calendar/v3/calendars/" + testCalendar + "/events/{event}?sendUpdates=none",
+			headers: append(binding("calendar.events.patch"),
+				[2]string{"Content-Type", "application/json"},
+				[2]string{"If-Match", `"1"`}),
+			body: []byte(`{"summary":"Dinner"}`),
+		},
+	}
+	wantAudit := map[string]any{"status": float64(403), "reason": "path"}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := harness{
+				peer:     swampUser,
+				head:     requestHead(tc.method, tc.target, tc.headers, tc.body),
+				body:     tc.body,
+				answer:   allow("c_casey-family@group.calendar.example.test"),
+				upstream: googleOK(),
+				upBody:   []byte(`{"items":[]}`),
+			}.run(t)
+			if r.status != 403 || string(r.body) != `{"error":"path"}` {
+				t.Errorf("got %d %s, want 403 path", r.status, r.body)
+			}
+			if r.authorize != nil {
+				t.Errorf("broker was called with %s", r.authorize)
+			}
+			if r.outbound != nil {
+				t.Errorf("upstream was called with %v", r.outbound)
+			}
+			if !reflect.DeepEqual(r.audit, wantAudit) {
+				t.Errorf("audit = %v, want %v", r.audit, wantAudit)
+			}
+		})
+	}
+}
+
+func TestRFC3339Validation(t *testing.T) {
+	invalid := []string{
+		"2026-02-30T00:00:00Z",
+		"2026-02-29T00:00:00Z",
+		"1900-02-29T00:00:00Z",
+		"2026-04-31T00:00:00Z",
+		"2026-13-01T00:00:00Z",
+		"2026-00-01T00:00:00Z",
+		"2026-01-00T00:00:00Z",
+		"2026-12-22T24:00:00Z",
+		"2026-12-22T25:00:00Z",
+		"2026-12-22T00:60:00Z",
+		"2026-12-22T00:00:60Z",
+		"2026-12-22T00:00:00%2B24:00",
+		"2026-12-22T00:00:00%2B25:00",
+		"2026-12-22T00:00:00-24:00",
+		"2026-12-22T00:00:00%2B01:60",
+		"2026-12-22T00:00:00-01:60",
+		"2026-12-22t00:00:00Z",
+		"2026-12-22T00:00:00z",
+		"2026-12-22T00:00:00.Z",
+		"2026-12-22T00:00:00.1234567890Z",
+	}
+	wantAudit := map[string]any{"status": float64(403), "reason": "query"}
+	for _, param := range []string{"timeMin", "timeMax"} {
+		for _, val := range invalid {
+			t.Run("reject_"+param+"_"+val, func(t *testing.T) {
+				r := harness{
+					peer: swampUser,
+					head: requestHead("GET",
+						"/calendar/v3/calendars/"+testCalendar+"/events?"+param+"="+val,
+						binding("calendar.events.list"), nil),
+					answer:   allow("c_casey-family@group.calendar.example.test"),
+					upstream: googleOK(),
+					upBody:   []byte(`{"items":[]}`),
+				}.run(t)
+				if r.status != 403 || string(r.body) != `{"error":"query"}` {
+					t.Errorf("got %d %s, want 403 query", r.status, r.body)
+				}
+				if r.authorize != nil {
+					t.Errorf("broker was called with %s", r.authorize)
+				}
+				if r.outbound != nil {
+					t.Errorf("upstream was called with %v", r.outbound)
+				}
+				if !reflect.DeepEqual(r.audit, wantAudit) {
+					t.Errorf("audit = %v, want %v", r.audit, wantAudit)
+				}
+			})
+		}
+	}
+
+	valid := []string{
+		"2024-02-29T00:00:00Z",
+		"2000-02-29T23:59:59.999999999Z",
+		"2026-12-22T00:00:00%2B01:00",
+		"2026-12-22T00:00:00-00:00",
+		"2026-12-22T00:00:00%2B23:59",
+	}
+	for _, val := range valid {
+		t.Run("accept_"+val, func(t *testing.T) {
+			r := harness{
+				peer: swampUser,
+				head: requestHead("GET",
+					"/calendar/v3/calendars/"+testCalendar+"/events?timeMin="+val+"&timeMax="+val,
+					binding("calendar.events.list"), nil),
+				answer:   allow("c_casey-family@group.calendar.example.test"),
+				upstream: googleOK(),
+				upBody:   []byte(`{"items":[]}`),
+			}.run(t)
+			if r.status != 200 {
+				t.Errorf("got %d %s, want 200", r.status, r.body)
+			}
+		})
 	}
 }

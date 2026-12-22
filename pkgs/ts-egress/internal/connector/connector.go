@@ -118,6 +118,7 @@ func (c *Connector) roundTripper() http.RoundTripper {
 			},
 			TLSClientConfig:        &tls.Config{ServerName: googleHost, RootCAs: c.RootCAs, MinVersion: tls.VersionTLS12},
 			TLSHandshakeTimeout:    10 * time.Second,
+			DisableKeepAlives:      true,
 			DisableCompression:     true,
 			MaxResponseHeaderBytes: 64 << 10,
 		}

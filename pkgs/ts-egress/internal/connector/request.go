@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -65,8 +66,8 @@ var operations = map[string]*operation{
 		method: "GET",
 		path:   []string{"calendar", "v3", "calendars", segCalendar, "events"},
 		query: map[string]func(string) bool{
-			"timeMin":      rfc3339.MatchString,
-			"timeMax":      rfc3339.MatchString,
+			"timeMin":      validRFC3339,
+			"timeMax":      validRFC3339,
 			"singleEvents": equals("true"),
 			"orderBy":      equals("startTime"),
 			"maxResults":   maxResults(2500),
@@ -120,12 +121,20 @@ var (
 	eventIDRE        = regexp.MustCompile(`^[A-Za-z0-9_]{1,1000}$`)
 	strongETagRE     = regexp.MustCompile(`^"[\x21\x23-\x7e]{1,254}"$`)
 	etagHeaderRE     = regexp.MustCompile(`^(W/)?"[\x21\x23-\x7e]{1,254}"$`)
-	rfc3339          = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$`)
+	rfc3339          = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
 	maxResultsRE     = regexp.MustCompile(`^[1-9][0-9]{0,3}$`)
 )
 
 func equals(want string) func(string) bool {
 	return func(s string) bool { return s == want }
+}
+
+func validRFC3339(s string) bool {
+	if !rfc3339.MatchString(s) {
+		return false
+	}
+	_, err := time.Parse(time.RFC3339Nano, s)
+	return err == nil
 }
 
 func maxResults(limit int) func(string) bool {
@@ -298,13 +307,21 @@ func (c *call) bindPath(p string) bool {
 	}
 	for i, want := range c.op.path {
 		got := segs[i]
-		switch {
-		case want == segCalendar && calendarRE.MatchString(got):
+		switch want {
+		case segCalendar:
+			if !calendarRE.MatchString(got) {
+				return false
+			}
 			c.calendar = got
-		case want == segEvent && eventIDRE.MatchString(got):
+		case segEvent:
+			if !eventIDRE.MatchString(got) {
+				return false
+			}
 			c.event = got
-		case want != got:
-			return false
+		default:
+			if want != got {
+				return false
+			}
 		}
 	}
 	return true

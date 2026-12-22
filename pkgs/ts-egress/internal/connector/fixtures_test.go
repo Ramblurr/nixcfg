@@ -258,7 +258,7 @@ func fakeGoogle(t *testing.T, s *seen, up *upstreamSpec, body []byte) *httptest.
 		}
 		headers := map[string]any{}
 		for k, vs := range r.Header {
-			if k == "Content-Length" {
+			if k == "Content-Length" || (k == "Connection" && len(vs) == 1 && vs[0] == "close") {
 				continue
 			}
 			headers[strings.ToLower(k)] = strings.Join(vs, ",")
