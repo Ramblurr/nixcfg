@@ -11,7 +11,7 @@
   (:import
    [java.io BufferedInputStream ByteArrayOutputStream InputStream OutputStream]
    [java.net StandardProtocolFamily UnixDomainSocketAddress]
-   [java.nio.channels Channels ServerSocketChannel SocketChannel]
+   [java.nio.channels Channels ClosedChannelException ServerSocketChannel SocketChannel]
    [java.nio.charset StandardCharsets]
    [java.nio.file Files Path]
    [java.nio.file.attribute PosixFilePermissions]
@@ -51,15 +51,27 @@
           (>= (.size buf) limit) ::too-long
           :else (do (.write buf b) (recur)))))))
 
+(defn- close-channel!
+  [^SocketChannel ch]
+  (try (.shutdownOutput ch) (catch Exception _ nil))
+  (try (.shutdownInput ch) (catch Exception _ nil))
+  (try (.close ch) (catch Exception _ nil)))
+
 (defn next-line!
   "Returns the next request line of `conn` without its newline, nil at the
   end of the stream, `::unterminated` when the stream ends inside a line,
   or `::too-long` once the line passes the limit. Closes the connection
   when the line does not arrive within the read timeout."
-  [{:keys [^SocketChannel channel in ^ScheduledExecutorService timer read-timeout-ms max-line]}]
-  (let [deadline (.schedule timer ^Runnable #(.close channel) (long read-timeout-ms) TimeUnit/MILLISECONDS)]
+  [{:keys [^SocketChannel channel in ^ScheduledExecutorService timer read-timeout-ms max-line stopped]}]
+  (let [timed-out (volatile! false)
+        deadline (.schedule timer
+                            ^Runnable #(do (vreset! timed-out true)
+                                           (close-channel! channel))
+                            (long read-timeout-ms) TimeUnit/MILLISECONDS)]
     (try
       (let [line (read-line! in max-line)]
+        (when (or @timed-out (and stopped @stopped))
+          (throw (ClosedChannelException.)))
         (if (bytes? line) (String. ^bytes line StandardCharsets/UTF_8) line))
       (finally
         (.cancel deadline false)))))
@@ -71,7 +83,7 @@
   the peer, comes out of it. When the line does not arrive in time,
   stops reading and returns `::timeout`; the connection stays open for an
   answer."
-  [{:keys [^SocketChannel channel in ^ScheduledExecutorService timer read-timeout-ms max-line accepted-at]}]
+  [{:keys [^SocketChannel channel in ^ScheduledExecutorService timer read-timeout-ms max-line accepted-at stopped]}]
   (let [left-ns (- (* (long read-timeout-ms) 1000000) (- (System/nanoTime) accepted-at))
         late (volatile! false)]
     (if-not (pos? left-ns)
@@ -82,6 +94,8 @@
                                 (long left-ns) TimeUnit/NANOSECONDS)]
         (try
           (let [frame (read-line! in max-line)]
+            (when (and stopped @stopped)
+              (throw (ClosedChannelException.)))
             (if @late ::timeout frame))
           (finally
             (.cancel deadline false)))))))
@@ -101,10 +115,14 @@
     (catch Exception e
       (log! listener "connection closed:" (.getSimpleName (class e))))))
 
-(defn- accept-loop [{:keys [^Semaphore slots open] :as listener} ^ServerSocketChannel channel]
+(defn- accept-loop [{:keys [^Semaphore slots open stopped] :as listener} ^ServerSocketChannel channel]
   (loop []
     (when-let [ch (try (.accept channel) (catch Exception _ nil))]
-      (if (.tryAcquire slots)
+      (cond
+        @stopped
+        (close-channel! ch)
+
+        (.tryAcquire slots)
         (let [accepted-at (System/nanoTime)]
           (swap! open conj ch)
           (try
@@ -119,6 +137,8 @@
               (.release slots)
               (.close ch)
               (throw t))))
+
+        :else
         (with-open [ch ch]
           (log! listener "refused a connection: too many open")
           (when-let [response (:busy-answer listener)]
@@ -152,7 +172,8 @@
         listener (assoc opts
                         :timer (Executors/newSingleThreadScheduledExecutor)
                         :slots (Semaphore. max-connections)
-                        :open (atom #{}))]
+                        :open (atom #{})
+                        :stopped (atom false))]
     (Files/setPosixFilePermissions p (PosixFilePermissions/fromString "rw-rw----"))
     (assoc listener
            :channel channel
@@ -164,11 +185,12 @@
 (defn stop!
   "Stops accepting, closes the open connections and removes the socket
   file."
-  [{:keys [^ServerSocketChannel channel ^Path path ^ScheduledExecutorService timer open ^Thread thread]}]
+  [{:keys [^ServerSocketChannel channel ^Path path ^ScheduledExecutorService timer open stopped ^Thread thread]}]
+  (reset! stopped true)
   (.close channel)
   (.join thread 1000)
   (doseq [^SocketChannel ch @open]
-    (.close ch))
+    (close-channel! ch))
   (.shutdownNow timer)
   (Files/deleteIfExists path)
   nil)

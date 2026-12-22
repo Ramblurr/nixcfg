@@ -94,17 +94,16 @@
   (is (= {:line "{\"op\":\"report\"}"} (served-after-lookup listener/next-line! 200 350 nil))
       "decide and the connector socket time each line from its read"))
 
-(defn- closed-within?
-  "Returns true when `ch` reads a clean EOF (`-1`) within `ms`."
+(defn- client-outcome
+  "Reads once from `ch` within `ms` and returns `:eof`, `:reset`,
+  `[:bytes n]`, or `:timeout`."
   [^SocketChannel ch ms]
-  (let [read (future (.read ch (ByteBuffer/allocate 1)))]
-    (= -1 (deref read ms ::open))))
-
-(defn- ended-within?
-  "Returns true when `ch` reads EOF or a reset within `ms`."
-  [^SocketChannel ch ms]
-  (let [read (future (try (.read ch (ByteBuffer/allocate 1)) (catch java.io.IOException _ -1)))]
-    (= -1 (deref read ms ::open))))
+  (let [read (future
+               (try
+                 (let [n (.read ch (ByteBuffer/allocate 1))]
+                   (if (= -1 n) :eof [:bytes n]))
+                 (catch java.net.SocketException _ :reset)))]
+    (deref read ms :timeout)))
 
 (deftest stop-closes-an-accepted-connection-with-eof
   (let [accepted (CountDownLatch. 1)
@@ -122,10 +121,46 @@
       (is (.await accepted 2000 TimeUnit/MILLISECONDS))
       (listener/stop! server)
       (is (not (fs/exists? path)))
-      (is (closed-within? ch 2000) "an accepted connection sees a clean EOF on stop")
+      (is (= :eof (client-outcome ch 2000)) "an accepted connection sees a clean EOF on stop")
       (finally
         (.close ch)
         (listener/stop! server)))))
+
+(deftest stop-closes-accepted-readers-without-echoing-or-hanging
+  (let [path (str (fs/path *dir* "race.sock"))
+        answered (atom 0)
+        outcomes
+        (vec
+         (for [i (range 200)
+               :let [entered (CountDownLatch. 2)
+                     go (CountDownLatch. 1)
+                     server (listener/start! path
+                                             {:name            "test"
+                                              :read-timeout-ms 5000
+                                              :max-line        1024
+                                              :max-connections 2
+                                              :serve           (fn [conn]
+                                                                 (.countDown entered)
+                                                                 (.await go)
+                                                                 (let [line (listener/next-line! conn)]
+                                                                   (swap! answered inc)
+                                                                   (listener/answer! conn line)))})
+                     clients (vec (repeatedly 2 #(connect server)))]]
+           (try
+             (.await entered 2000 TimeUnit/MILLISECONDS)
+             (let [stopper (future
+                             (loop [k 0] (when (< k i) (recur (unchecked-inc k))))
+                             (listener/stop! server))]
+               (.countDown go)
+               @stopper)
+             (mapv #(client-outcome % 2000) clients)
+             (finally
+               (.countDown go)
+               (run! #(.close ^SocketChannel %) clients)
+               (listener/stop! server)))))]
+    (is (zero? @answered) "next-line! throws instead of returning nil on stop")
+    (is (every? #(= [:eof :eof] %) outcomes)
+        (str "unexpected outcomes: " (pr-str (remove #(= [:eof :eof] %) outcomes))))))
 
 (deftest stop-ends-clients-in-the-backlog-and-a-restart-serves
   (let [path (str (fs/path *dir* "l.sock"))
@@ -136,8 +171,10 @@
     (listener/stop! server)
     (try
       (is (not (fs/exists? path)))
-      (is (every? #(ended-within? % 2000) clients)
-          "accepted, refused and never-accepted clients all end, by EOF or reset")
+      (let [outcomes (mapv #(client-outcome % 2000) clients)]
+        (is (every? #{:eof :reset} outcomes)
+            (str "accepted, refused and never-accepted clients all end by EOF or reset; got "
+                 (pr-str outcomes))))
       (let [restarted (listener/start! path opts)]
         (try
           (with-open [ch (connect restarted)]
