@@ -366,6 +366,28 @@
                                    :when (not= "off" access)]
                                {:calendar-id (:calendar-id s) :name (:name s) :access access}))})))
 
+(defn authorization
+  "Returns the facts an authorization of `member`'s link `account-id`
+  checks, or nil when the link is not the member's: `{:state :ceiling
+  :credential {:scopes :working} :selected n :calendar c}`. `:selected` is
+  the number of selected calendars. `:calendar` is the selection of
+  `calendar-id` on this link as `{:access :access-role :google-id}`, or
+  nil when it is not selected. `:google-id` is a Google calendar ID; it
+  never goes into a log or audit row."
+  [db member account-id calendar-id]
+  (when-let [link (member-link db member account-id)]
+    (let [selected (query db "select s.calendar_id, s.access, s.access_role, c.google_id
+                              from google_selection s join google_calendar c using (calendar_id)
+                              where c.account_id = ?"
+                          account-id)
+          calendar (first (filter #(= calendar-id (:calendar_id %)) selected))]
+      (assoc (select-keys link [:state :ceiling :credential])
+             :selected (count selected)
+             :calendar (when calendar
+                         {:access      (:access calendar)
+                          :access-role (:access_role calendar)
+                          :google-id   (:google_id calendar)})))))
+
 (defn pending-revocations
   "Returns `member`'s pending revocations as `{:retry-ref :label :attempts
   :created}`, oldest first."

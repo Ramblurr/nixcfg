@@ -110,7 +110,8 @@
   (and (= client-id (params "client_id")) (= client-secret (params "client_secret"))))
 
 (defn- token-response [state {:keys [subject scopes]} extra]
-  (let [access (mint! state "fake-access")]
+  (let [access (or ((get-in @state [:script :access] (constantly nil)) subject)
+                   (mint! state "fake-access"))]
     (swap! state assoc-in [:access access] subject)
     (merge {:access_token access :expires_in 3599 :token_type "Bearer" :scope (str/join " " scopes)} extra)))
 
@@ -242,11 +243,12 @@
 
 (defn grant!
   "Issues a refresh token for `subject` with `scopes` and returns it, as
-  a consent would."
-  [{:keys [state]} subject scopes]
-  (let [token (mint! state "fake-refresh")]
-    (swap! state assoc-in [:grants token] {:subject subject :scopes scopes})
-    token))
+  a consent would. With `token`, issues that refresh token."
+  ([fake subject scopes]
+   (grant! fake subject scopes (mint! (:state fake) "fake-refresh")))
+  ([{:keys [state]} subject scopes token]
+   (swap! state assoc-in [:grants token] {:subject subject :scopes scopes})
+   token))
 
 (defn script!
   "Sets how the `kind` endpoint answers, `:refresh` or `:revoke`: `f` gets
@@ -254,7 +256,8 @@
   (refresh only; `:replace` also retires the presented token),
   `:invalid-grant`, `:error` (refresh) or `:transient` (revoke). It may
   block to delay the answer. For `:exchange`, `f` gets the code before the
-  exchange answers, to delay it."
+  exchange answers, to delay it. For `:access`, `f` gets the subject and
+  returns the access token to issue, or nil for a new one."
   [{:keys [state]} kind f]
   (swap! state assoc-in [:script kind] f))
 

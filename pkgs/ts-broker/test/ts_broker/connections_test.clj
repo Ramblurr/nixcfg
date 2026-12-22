@@ -274,6 +274,33 @@
                (write! {:command    :google/select :actor "casey@example.test" :member "casey" :account-id casey
                         :revision   revision :discovered [] :selections []})))))))
 
+(deftest authorization-facts-stay-scoped-to-the-members-link
+  (let [casey (:account-id (consent! "casey" "sub-1" :refresh-token "rt-1"))
+        viki (:account-id (consent! "viki" "sub-1"))
+        _ (select! "casey" casey [{:google-id "g-family" :name "Family" :access-role "owner" :access "edit"}])
+        cal (:calendar-id (first (:selections (read connections/account "casey" casey))))]
+    (is (= {:state      "ok"
+            :ceiling    "edit"
+            :credential {:scopes full :working true}
+            :selected   1
+            :calendar   {:access "edit" :access-role "owner" :google-id "g-family"}}
+           (read connections/authorization "casey" casey cal)))
+    (is (= {:state      "ok"
+            :ceiling    "edit"
+            :credential {:scopes full :working true}
+            :selected   1
+            :calendar   nil}
+           (read connections/authorization "casey" casey nil))
+        "setup passes no calendar ID")
+    (is (nil? (read connections/authorization "viki" casey cal)) "another member's link returns nil")
+    (is (= {:state      "ok"
+            :ceiling    "edit"
+            :credential {:scopes full :working true}
+            :selected   0
+            :calendar   nil}
+           (read connections/authorization "viki" viki cal))
+        "another link's calendar ID is not selected here")))
+
 ;; Refresh outcomes
 
 (deftest refresh-outcomes-apply-only-to-the-credential-they-used

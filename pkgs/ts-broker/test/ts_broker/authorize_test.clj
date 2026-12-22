@@ -1,0 +1,714 @@
+(ns ts-broker.authorize-test
+  (:refer-clojure :exclude [read])
+  (:require
+   [babashka.fs :as fs]
+   [babashka.sqlite :as sq]
+   [cheshire.core :as json]
+   [clojure.string :as str]
+   [clojure.test :refer [deftest is testing use-fixtures]]
+   [ts-broker.authorize :as authorize]
+   [ts-broker.connections :as connections]
+   [ts-broker.contract-world :as world]
+   [ts-broker.coordinator :as coordinator]
+   [ts-broker.fake-google :as fake-google]
+   [ts-broker.google :as google]
+   [ts-broker.setup :as setup]
+   [ts-broker.store :as store])
+  (:import
+   [java.io StringWriter]
+   [java.time Duration Instant]
+   [java.util.concurrent CountDownLatch LinkedBlockingQueue TimeUnit]))
+
+(def overlay (world/fixture "transport-world"))
+
+(def transport-world (assoc world/world :calendars (:calendars overlay)))
+
+(def definitions
+  (set (map (juxt :id :name :member) (:definitions world/world))))
+
+(def ^:private base-sim (Instant/parse (:now overlay)))
+
+(def ^:dynamic *dir* nil)
+(def ^:dynamic *store* nil)
+(def ^:dynamic *google* nil)
+(def ^:dynamic *coord* nil)
+(def ^:dynamic *reg* nil)
+(def ^:dynamic *audits* nil)
+(def ^:dynamic *log* nil)
+(def ^:dynamic *offset* nil)
+(def ^:dynamic *base-wall* nil)
+
+(defn- now []
+  ((:clock *coord*)))
+
+(defn- advance! [^Duration d]
+  (swap! *offset* #(.plus ^Duration % d)))
+
+(defn- set-clock! [^Instant target]
+  (let [elapsed (Duration/between ^Instant *base-wall* (Instant/now))]
+    (reset! *offset* (Duration/between (.plus ^Instant base-sim elapsed) target))))
+
+(defn- read [f & args]
+  (store/read *store* #(apply f % args)))
+
+(defn- seed-sessions! [reg]
+  (reset! (:sessions reg)
+          (update-vals (update-keys (:setupSessions overlay) name)
+                       (fn [{:keys [member accountId definition state expiresAt]}]
+                         {:member     member
+                          :account-id accountId
+                          :definition definition
+                          :state      state
+                          :expires-at (Instant/parse expiresAt)
+                          :candidates []}))))
+
+(defn- seed-google! [google]
+  (doseq [[sub {:keys [credentialHandle scopes working]}] (:connections transport-world)
+          :when working]
+    (fake-google/grant! google (name sub) scopes credentialHandle))
+  (fake-google/script! google :access #(get-in overlay [:tokens (keyword %) :bearer])))
+
+(defn- with-system [f]
+  (let [dir (fs/create-temp-dir {:prefix "ts-broker-authorize"})
+        path (str (fs/path dir "broker.db"))
+        base-wall (Instant/now)
+        offset (atom Duration/ZERO)
+        clock #(-> base-sim
+                   (.plus (Duration/between base-wall (Instant/now)))
+                   (.plus ^Duration @offset))
+        audits (atom [])
+        log (StringWriter.)
+        err *err*
+        google (fake-google/start! :clock clock)
+        st (store/start! path {:audit-out #(swap! audits conj %) :clock clock})
+        coord (coordinator/coordinator st (fake-google/client google) {:consent? true :clock clock})
+        reg (setup/registry st definitions {:clock clock})]
+    (world/seed! path transport-world)
+    (seed-google! google)
+    (seed-sessions! reg)
+    (alter-var-root #'*err* (constantly log))
+    (try
+      (binding [*err*       log
+                *dir*       dir
+                *store*     st
+                *google*    google
+                *coord*     coord
+                *reg*       reg
+                *audits*    audits
+                *log*       log
+                *offset*    offset
+                *base-wall* base-wall]
+        (f))
+      (finally
+        (alter-var-root #'*err* (constantly err))
+        (setup/stop! reg)
+        (store/stop! st)
+        (fake-google/stop! google)
+        (fs/delete-tree dir)))))
+
+(use-fixtures :each with-system)
+
+(defn- env []
+  {:store       *store*
+   :coordinator *coord*
+   :registry    *reg*
+   :definitions definitions})
+
+(defn- latch []
+  (CountDownLatch. 1))
+
+(defn- await! [^CountDownLatch l]
+  (.await l 10 TimeUnit/SECONDS))
+
+(defn- millis-since [start]
+  (/ (- (System/nanoTime) start) 1e6))
+
+(defmethod store/command ::barrier [_ _] nil)
+
+(defn- flush-writer!
+  "Waits until every store command submitted before this call has
+  committed and delivered its audit callbacks."
+  []
+  (store/write! *store* {:command ::barrier})
+  (store/write! *store* {:command ::barrier}))
+
+(defmethod store/command ::hold [_ {:keys [^CountDownLatch entered ^CountDownLatch release]}]
+  (.countDown entered)
+  (await! release)
+  nil)
+
+(defn- hold-writer!
+  "Occupies the store writer and returns a function that frees it and
+  waits for every command queued meanwhile."
+  []
+  (let [entered (latch)
+        release (latch)
+        held (store/submit! *store* {:command ::hold :entered entered :release release})]
+    (await! entered)
+    #(do (.countDown release)
+         (deref held 5000 nil)
+         (flush-writer!))))
+
+(defn- hold-readers!
+  "Takes every reader connection of the store and returns a function that
+  gives them back."
+  []
+  (let [n (:readers *store*)
+        taken (CountDownLatch. n)
+        release (latch)
+        holders (doall (repeatedly n #(future (store/read *store* (fn [_] (.countDown taken) (await! release))))))]
+    (await! taken)
+    #(do (.countDown release) (run! deref holders))))
+
+(defn- eventually
+  "Returns the first truthy value of `f` within two seconds, or nil."
+  [f]
+  (loop [n 100]
+    (or (f) (when (pos? n) (Thread/sleep 20) (recur (dec n))))))
+
+(defn- latest-auth-audit []
+  (flush-writer!)
+  (let [from-cb (last (filter #(= "authorization" (:kind %)) @*audits*))
+        from-db (first (read store/audit {:kind "authorization"} 1))]
+    (is (= (:detail from-cb) (:detail from-db)) "committed audit row matches callback")
+    (:detail from-db)))
+
+(defn- parse-answer [m]
+  (json/parse-string (json/generate-string m) true))
+
+;; World mutation helpers for fixture `change` and `between` steps
+
+(defn- link-owner [account-id]
+  (read #(some-> (first (sq/query % ["select member from google_link where account_id = ?" account-id])) :member)))
+
+(defn- save-selections! [member account-id selections]
+  (let [{:keys [revision]} (read connections/account member account-id)
+        result (store/write! *store* {:command    :google/select
+                                      :actor      (str member "@example.test")
+                                      :member     member
+                                      :account-id account-id
+                                      :revision   revision
+                                      :discovered (mapv #(select-keys % [:calendar-id :name :access-role]) selections)
+                                      :selections (mapv #(select-keys % [:calendar-id :access]) selections)})]
+    (is (= "saved" (:outcome result)) (str "selection save failed: " (pr-str result)))))
+
+(defn- apply-change!
+  "Applies one fixture `change` or `between` step against the real store
+  and session registry."
+  [{:keys [op accountId calendarId access accessRole ceiling sub working scopes] cal-name :name stp :setup :as c}]
+  (case op
+    "deselect"
+    (let [db (sq/open (:path *store*))]
+      (try
+        (sq/execute! db ["delete from google_selection where calendar_id = ?" calendarId])
+        (finally (sq/close! db))))
+
+    "select"
+    (let [db (sq/open (:path *store*))]
+      (try
+        (sq/execute! db ["insert or replace into google_selection (calendar_id, name, access_role, access)
+                          values (?, ?, ?, ?)"
+                         calendarId cal-name accessRole access])
+        (finally (sq/close! db))))
+
+    "clear"
+    (save-selections! (link-owner accountId) accountId [])
+
+    "setAccess"
+    (let [db (sq/open (:path *store*))]
+      (try
+        (sq/execute! db ["update google_selection set access = ? where calendar_id = ?" access calendarId])
+        (finally (sq/close! db))))
+
+    "setRole"
+    (let [db (sq/open (:path *store*))]
+      (try
+        (sq/execute! db ["update google_selection set access_role = ? where calendar_id = ?" accessRole calendarId])
+        (finally (sq/close! db))))
+
+    "setCeiling"
+    (let [member (link-owner accountId)
+          row (read #(first (sq/query % ["select c.issuer, c.client_id, c.subject
+                                          from google_link l join google_connection c on c.id = l.connection
+                                          where l.account_id = ?" accountId])))]
+      (store/write! *store* {:command    :google/consent
+                             :actor      (str member "@example.test")
+                             :member     member
+                             :intent     "reconnect"
+                             :account-id accountId
+                             :issuer     (:issuer row)
+                             :client-id  (:client_id row)
+                             :subject    (:subject row)
+                             :scopes     ["openid" "email" google/scope-list
+                                          (if (= "edit" ceiling) google/scope-events google/scope-events-read)]}))
+
+    "disconnect"
+    (let [member (link-owner accountId)]
+      (store/write! *store* {:command    :google/disconnect
+                             :actor      (str member "@example.test")
+                             :member     member
+                             :account-id accountId
+                             :confirm    accountId}))
+
+    "credential"
+    (if (false? working)
+      (let [{:keys [id generation]}
+            (read #(first (sq/query % ["select id, generation from google_connection where subject = ?" sub])))]
+        (store/write! *store* {:command :google/credential-invalid :connection id :generation generation}))
+      (let [db (sq/open (:path *store*))]
+        (try
+          (when scopes
+            (sq/execute! db ["update google_connection set scopes = ? where subject = ?"
+                             (json/generate-string scopes) sub]))
+          (when (some? working)
+            (sq/execute! db ["update google_connection set working = ? where subject = ?" (if working 1 0) sub]))
+          (finally (sq/close! db)))))
+
+    "consumeSetup"
+    (let [{:keys [member account-id definition]} (get @(:sessions *reg*) stp)
+          def-name (some (fn [[id nm m]] (when (and (= id definition) (= m member)) nm)) definitions)
+          frame (json/generate-string {"v"          1
+                                       "op"         "report"
+                                       "definition" {"id" definition "name" def-name}
+                                       "member"     member
+                                       "accountId"  account-id
+                                       "setup"      stp
+                                       "complete"   true
+                                       "calendars"  []})]
+      (is (= {"v" 1 "ok" true "state" "reported" "count" 0}
+             (setup/report! *reg* (.getBytes frame "UTF-8")))))
+
+    "clock"
+    (set-clock! (Instant/parse (:now c)))))
+
+;; Non-leakage sentinels
+
+(def ^:private world-sentinels
+  (mapv str/lower-case
+        (concat (vals (:calendars overlay))
+                (:foreignCalendars overlay)
+                (map :bearer (vals (:tokens overlay)))
+                (map :credentialHandle (vals (:connections transport-world))))))
+
+(defn- assert-no-leaks! [label text sentinels]
+  (let [lower (str/lower-case text)]
+    (doseq [s sentinels]
+      (is (not (str/includes? lower s)) (str label " leaked " s)))))
+
+;; Port of `authorize` fixture suite (53 cases)
+
+(defn- script-refresh! [{:keys [token between clock]}]
+  (let [{:keys [queueMs refreshMs] :or {queueMs 0 refreshMs 0}} clock
+        outcome (get token :outcome "ok")
+        st *store*
+        reg *reg*
+        offset *offset*
+        base-wall *base-wall*
+        coord *coord*
+        google *google*
+        audits *audits*
+        log *log*]
+    (fake-google/script! google :refresh
+                         (fn [_]
+                           (binding [*store*     st
+                                     *reg*       reg
+                                     *offset*    offset
+                                     *base-wall* base-wall
+                                     *coord*     coord
+                                     *google*    google
+                                     *audits*    audits
+                                     *log*       log
+                                     *err*       log]
+                             (when (pos? (+ queueMs refreshMs))
+                               (advance! (Duration/ofMillis (+ queueMs refreshMs))))
+                             (doseq [c between]
+                               (apply-change! c))
+                             (case outcome
+                               "ok" :ok
+                               "invalid_grant" :invalid-grant
+                               :error))))))
+
+(defn- run-authorize-input
+  "Runs one `authorize` fixture input against [[authorize/refuse!]] or
+  [[authorize/authorize!]] and returns `{:answer :tokenRequests :audit}`."
+  [{:keys [peer line raw slotsInUse clock between] :as input}]
+  (when-let [clock-change (first (filter #(= "clock" (:op %)) between))]
+    (set-clock! (.minusMillis (Instant/parse (:now clock-change)) 500)))
+  (let [before-refreshes (count (fake-google/calls *google* :refresh))
+        line-ms (get clock :lineMs 0)
+        accept (now)
+        deadline (.plusMillis ^Instant accept 2000)]
+    (script-refresh! input)
+    (when (pos? line-ms)
+      (advance! (Duration/ofMillis line-ms)))
+    (let [answer (cond
+                   (not= (:egressUser overlay) peer) (authorize/refuse! (env) "peer")
+                   (<= 8 (or slotsInUse 0)) (authorize/refuse! (env) "busy")
+                   :else (authorize/authorize! (env) (or raw (json/generate-string line)) deadline))
+          parsed (parse-answer answer)
+          after-refreshes (count (fake-google/calls *google* :refresh))
+          audit (latest-auth-audit)]
+      {:answer        parsed
+       :tokenRequests (- after-refreshes before-refreshes)
+       :audit         audit})))
+
+(defn- reconnect-required-accounts []
+  (vec (sort (read #(mapv :account_id (sq/query % "select account_id from google_link where state = 'reconnect_required'"))))))
+
+(deftest frozen-authorize-cases
+  (doseq [{:keys [case input expect]} (world/fixture "authorize")]
+    (testing case
+      (with-system
+        (fn []
+          (let [before-marked (set (reconnect-required-accounts))
+                {:keys [answer] :as got} (run-authorize-input input)]
+            (is (= (select-keys expect [:answer :tokenRequests :audit]) got))
+            (when-let [marked (:marked expect)]
+              (let [newly-marked (vec (sort (remove before-marked (reconnect-required-accounts))))]
+                (is (= marked newly-marked))))
+            (assert-no-leaks! (str case " audit") (json/generate-string (:audit got)) world-sentinels)
+            (assert-no-leaks! (str case " log") (str *log*) world-sentinels)
+            (when (= "deny" (:decision answer))
+              (assert-no-leaks! (str case " deny") (json/generate-string answer) world-sentinels))))))))
+
+;; Port of `grant-changes` (11 cases) and `event-chain` (2 cases)
+
+(defn- expected-broker-from-egress
+  "Extracts the broker decision implied by an `egress` step's expectation:
+  nil when ts-egress refused before asking the broker, else `{:answer
+  :audit}`."
+  [{:keys [authorize outbound response]}]
+  (when authorize
+    (if outbound
+      (let [auth-header (get-in outbound [:headers :authorization])
+            bearer (subs auth-header (count "Bearer "))
+            resource (when (:calendarId authorize) (nth (:path outbound) 3))]
+        {:answer {:decision "allow" :bearer bearer :resource resource}
+         :audit  {:operation  (:operation authorize)
+                  :definition (get-in authorize [:definition :name])
+                  :member     (:member authorize)
+                  :accountId  (:accountId authorize)
+                  :calendarId (:calendarId authorize)
+                  :decision   "allow"
+                  :reason     nil}})
+      (let [err (get-in response [:json :error])
+            reason (subs err (count "broker-"))]
+        {:answer {:decision "deny" :reason reason}
+         :audit  {:operation  (:operation authorize)
+                  :definition (get-in authorize [:definition :name])
+                  :member     (:member authorize)
+                  :accountId  (:accountId authorize)
+                  :calendarId (:calendarId authorize)
+                  :decision   "deny"
+                  :reason     reason}}))))
+
+(defn- run-sequence-suite [suite]
+  (doseq [{:keys [input expect] case-name :case} (world/fixture suite)]
+    (testing case-name
+      (with-system
+        (fn []
+          (doseq [[step expected] (map vector (:steps input) expect)]
+            (case (:step step)
+              "change"
+              (do (apply-change! step)
+                  (is (= expected {:changed (:op step)})))
+
+              "authorize"
+              (let [before-marked (set (reconnect-required-accounts))
+                    cached-before? (boolean (some-> (read connections/link-credential
+                                                          (get-in step [:line :member])
+                                                          (get-in step [:line :accountId]))
+                                                    :connection
+                                                    (#(contains? @(:tokens *coord*) %))))
+                    got (run-authorize-input step)
+                    expected-requests (if (zero? (:tokenRequests expected)) 0 (if cached-before? 0 1))]
+                (is (= (assoc (select-keys expected [:answer :audit]) :tokenRequests expected-requests) got))
+                (when-let [marked (:marked expected)]
+                  (is (= marked (vec (sort (remove before-marked (reconnect-required-accounts))))))))
+
+              "egress"
+              (let [before-audits (count (filter #(= "authorization" (:kind %)) @*audits*))
+                    before-refreshes (count (fake-google/calls *google* :refresh))]
+                (if-let [broker-expected (expected-broker-from-egress expected)]
+                  (let [auth-input {:peer    (:egressUser overlay)
+                                    :line    (:authorize expected)
+                                    :between (get-in step [:authorization :between])}
+                        got (run-authorize-input auth-input)]
+                    (is (= broker-expected (select-keys got [:answer :audit]))))
+                  (do (flush-writer!)
+                      (is (= [before-audits before-refreshes]
+                             [(count (filter #(= "authorization" (:kind %)) @*audits*))
+                              (count (fake-google/calls *google* :refresh))])))))))
+          (flush-writer!)
+          (assert-no-leaks! (str case-name " audits") (json/generate-string @*audits*) world-sentinels)
+          (assert-no-leaks! (str case-name " log") (str *log*) world-sentinels))))))
+
+(deftest frozen-grant-changes-cases
+  (run-sequence-suite "grant-changes"))
+
+(deftest frozen-event-chain-cases
+  (run-sequence-suite "event-chain"))
+
+;; Focused behavior tests
+
+(def ^:private casey-list
+  {"op"         "connector-authorize"
+   "operation"  "calendar.events.list"
+   "access"     "read"
+   "definition" {"id" "11111111-2222-4333-8444-555555555555" "name" "google-calendar-casey"}
+   "member"     "casey"
+   "accountId"  "acct_caseypersonalaaaaaaaaaaaaa"
+   "calendarId" "cal_familyaaaaaaaaaaaaaaaaaaaa"
+   "setup"      nil})
+
+(defn- auth-line
+  ([] (json/generate-string casey-list))
+  ([overrides] (json/generate-string (merge casey-list overrides))))
+
+(defn- call!
+  ([line] (call! line (Duration/ofSeconds 2)))
+  ([line ^Duration within]
+   (authorize/authorize! (env) line (.plus ^Instant (now) within))))
+
+(deftest malformed-lines-refuse-before-store-with-no-unchecked-audit-fields
+  (let [secret-def (assoc-in casey-list ["definition" "name"] "ya29.FIXTURE-sub1-SENTINEL")
+        dup-key (str/replace (auth-line) "\"member\":\"casey\"" "\"member\":\"casey\",\"member\":\"viki\"")
+        bad-uuid (assoc-in casey-list ["definition" "id"] "not-a-uuid")
+        bad-member (assoc casey-list "member" "Casey")
+        bad-account (assoc casey-list "accountId" "acct_short")
+        bad-calendar (assoc casey-list "calendarId" "cal_short")
+        setup-on-read (assoc casey-list "setup" "stp_caseypersonalopenaaaaaaaa")
+        missing-setup {"op" "connector-authorize" "operation" "calendar.calendarList.list" "access" "setup"
+                       "definition" (casey-list "definition") "member" "casey"
+                       "accountId" "acct_caseypersonalaaaaaaaaaaaaa" "calendarId" nil "setup" nil}
+        missing-key (dissoc casey-list "setup")
+        base-line (auth-line)
+        exact-4k (str base-line (apply str (repeat (- 4096 (alength (.getBytes base-line "UTF-8"))) " ")))
+        over-4k (str exact-4k " ")
+        utf8-over-4k (str "{\"pa\":\"" (apply str (repeat 2044 "é")) "\"}")]
+    (is (= [4096 4097 4097]
+           (mapv #(alength (.getBytes ^String % "UTF-8")) [exact-4k over-4k utf8-over-4k])))
+    (doseq [bad [nil "" "[]" "null" dup-key over-4k utf8-over-4k
+                 (json/generate-string secret-def)
+                 (json/generate-string bad-uuid)
+                 (json/generate-string bad-member)
+                 (json/generate-string bad-account)
+                 (json/generate-string bad-calendar)
+                 (json/generate-string setup-on-read)
+                 (json/generate-string missing-setup)
+                 (json/generate-string missing-key)]]
+      (is (= {"decision" "deny" "reason" "malformed"} (call! bad)) (pr-str bad))
+      (is (= {:decision "deny" :reason "malformed"} (latest-auth-audit))))
+    (is (= [] (fake-google/calls *google* :refresh)))
+    (is (= "allow" (get (call! exact-4k) "decision")) "a 4096-byte line is accepted")
+    (assert-no-leaks! "malformed audits" (json/generate-string @*audits*) world-sentinels)))
+
+(deftest setup-expiry-enforces-exact-second-and-state-precedence
+  (let [setup-req (fn [account-id stp]
+                    (auth-line {"operation" "calendar.calendarList.list" "access" "setup"
+                                "accountId" account-id "calendarId" nil "setup" stp}))]
+    (testing "just before expiresAt is allowed; at exact expiresAt is setup_expired"
+      (set-clock! (Instant/parse "2026-12-22T10:01:59.500Z"))
+      (is (= "allow" (get (call! (setup-req "acct_caseypersonalaaaaaaaaaaaaa" "stp_caseypersonalopenaaaaaaaa")) "decision")))
+      (set-clock! (Instant/parse "2026-12-22T10:02:00Z"))
+      (is (= {"decision" "deny" "reason" "setup_expired"}
+             (call! (setup-req "acct_caseypersonalaaaaaaaaaaaaa" "stp_caseypersonalopenaaaaaaaa")))))
+    (testing "already reported session past its expiry answers setup, not setup_expired"
+      (set-clock! (Instant/parse "2026-12-22T10:05:00Z"))
+      (is (= {"decision" "deny" "reason" "setup"}
+             (call! (setup-req "acct_caseyclubaaaaaaaaaaaaaaaaa" "stp_caseyclubreportedaaaaaaaa")))))
+    (testing "foreign member or link on an expired session answers setup, not setup_expired"
+      (set-clock! (Instant/parse "2026-12-22T10:05:00Z"))
+      (is (= {"decision" "deny" "reason" "setup"}
+             (call! (setup-req "acct_caseypersonalaaaaaaaaaaaaa" "stp_caseysharedexpiredaaaaaaa")))))))
+
+(deftest cached-token-still-enforces-grant-changes-before-and-during-recheck
+  (testing "warm the cache with an allow"
+    (is (= "allow" (get (call! (auth-line)) "decision")))
+    (is (= 1 (count (fake-google/calls *google* :refresh)))))
+  (testing "a grant change while the token is cached stops the next call before refresh"
+    (apply-change! {:op "setRole" :calendarId "cal_familyaaaaaaaaaaaaaaaaaaaa" :accessRole "reader"})
+    (is (= {"decision" "deny" "reason" "access"}
+           (call! (auth-line {"operation" "calendar.events.insert" "access" "edit"}))))
+    (is (= "allow" (get (call! (auth-line)) "decision")))
+    (is (= 1 (count (fake-google/calls *google* :refresh)))))
+  (testing "a grant change landing between check and recheck with a cached token answers stale"
+    (let [real connections/link-credential
+          deselected? (atom false)]
+      (with-redefs [connections/link-credential
+                    (fn [& args]
+                      (when (compare-and-set! deselected? false true)
+                        (apply-change! {:op         "deselect"
+                                        :accountId  "acct_caseypersonalaaaaaaaaaaaaa"
+                                        :calendarId "cal_familyaaaaaaaaaaaaaaaaaaaa"}))
+                      (apply real args))]
+        (is (= {"decision" "deny" "reason" "stale"} (call! (auth-line))))
+        (is (= "stale" (:reason (latest-auth-audit))))
+        (is (= 1 (count (fake-google/calls *google* :refresh))) "cached token needed no new refresh"))))
+  (testing "real picker selection changes via :google/select take effect immediately"
+    (let [shared-line (auth-line {"accountId" "acct_caseysharedaaaaaaaaaaaaaaa"
+                                  "calendarId" "cal_familyaaaaaaaaaaaaaaaaaaab"
+                                  "operation" "calendar.events.insert"
+                                  "access" "edit"})]
+      (is (= "allow" (get (call! shared-line) "decision")))
+      (save-selections! "casey" "acct_caseysharedaaaaaaaaaaaaaaa"
+                        [{:calendar-id "cal_familyaaaaaaaaaaaaaaaaaaab"
+                          :name "Family" :access-role "writer" :access "read"}])
+      (is (= {"decision" "deny" "reason" "access"} (call! shared-line)))
+      (is (= "allow" (get (call! (auth-line {"accountId" "acct_caseysharedaaaaaaaaaaaaaaa"
+                                             "calendarId" "cal_familyaaaaaaaaaaaaaaaaaaab"})) "decision")))
+      (save-selections! "casey" "acct_caseysharedaaaaaaaaaaaaaaa" [])
+      (is (= {"decision" "deny" "reason" "forbidden"}
+             (call! (auth-line {"accountId" "acct_caseysharedaaaaaaaaaaaaaaa"
+                                "calendarId" "cal_familyaaaaaaaaaaaaaaaaaaab"}))))))
+  (testing "an expired cached token refreshes again on the next authorization"
+    (advance! (Duration/ofMinutes 59))
+    (is (= "allow" (get (call! (auth-line {"accountId" "acct_caseysharedaaaaaaaaaaaaaaa"
+                                           "calendarId" nil
+                                           "operation" "calendar.calendarList.list"
+                                           "access" "setup"
+                                           "setup" (:setup (setup/open! *reg* "casey" "acct_caseysharedaaaaaaaaaaaaaaa"))}))
+                        "decision")))
+    (is (= 3 (count (fake-google/calls *google* :refresh))))))
+
+(deftest a-2s-supplied-deadline-bounds-reader-waits-slow-reads-refresh-and-writer-waits
+  (testing "passed deadline does no work and audits pre-attribution timeout"
+    (let [release (hold-readers!)]
+      (try
+        (let [started (System/nanoTime)]
+          (is (= {"decision" "deny" "reason" "timeout"} (call! (auth-line) Duration/ZERO)))
+          (is (< (millis-since started) 200)))
+        (finally (release))))
+    (is (= {:decision "deny" :reason "timeout"} (latest-auth-audit)))
+    (is (= [] (fake-google/calls *google* :refresh))))
+
+  (testing "all store readers held past a 2 s deadline answers timeout at 2 s"
+    (let [release (hold-readers!)]
+      (try
+        (let [started (System/nanoTime)
+              ans (call! (auth-line) (Duration/ofSeconds 2))
+              elapsed (millis-since started)]
+          (is (= {"decision" "deny" "reason" "timeout"} ans))
+          (is (<= 1800 elapsed 2600) (str "elapsed ms: " elapsed)))
+        (finally (release))))
+    (is (= "timeout" (:reason (latest-auth-audit))))
+    (is (= [] (fake-google/calls *google* :refresh)))
+    (is (= (:readers *store*) (.size ^LinkedBlockingQueue (:pool *store*))) "no reader leaked"))
+
+  (testing "a slow read during check never outlives the supplied deadline"
+    (let [real store/read
+          slow-read (fn [& args] (Thread/sleep 800) (apply real args))
+          started (System/nanoTime)
+          ans (with-redefs [store/read slow-read]
+                (call! (auth-line) (Duration/ofMillis 250)))
+          elapsed (millis-since started)]
+      (is (= {"decision" "deny" "reason" "timeout"} ans))
+      (is (< elapsed 550) (str "elapsed ms: " elapsed))))
+
+  (testing "a slow refresh past a 2 s deadline answers timeout at 2 s and fills the cache for the next call"
+    (let [release (latch)]
+      (fake-google/script! *google* :refresh (fn [_] (await! release) :ok))
+      (let [started (System/nanoTime)
+            ans (call! (auth-line) (Duration/ofSeconds 2))
+            elapsed (millis-since started)]
+        (is (= {"decision" "deny" "reason" "timeout"} ans))
+        (is (<= 1800 elapsed 2600) (str "elapsed ms: " elapsed))
+        (is (= "timeout" (:reason (latest-auth-audit)))))
+      (.countDown release)
+      (is (eventually #(contains? @(:tokens *coord*) 1)) "late refresh fills cache")
+      (is (= "allow" (get (call! (auth-line) (Duration/ofSeconds 2)) "decision")))
+      (is (= 1 (count (fake-google/calls *google* :refresh))))))
+
+  (testing "store writer held past the deadline during recheck answers timeout and never audits allow"
+    (let [release (hold-writer!)
+          started (System/nanoTime)
+          ans (call! (auth-line) (Duration/ofMillis 300))
+          elapsed (millis-since started)]
+      (is (= {"decision" "deny" "reason" "timeout"} ans))
+      (is (< elapsed 700) (str "elapsed ms: " elapsed))
+      (release)
+      (is (= {:decision "deny" :reason "timeout"}
+             (select-keys (latest-auth-audit) [:decision :reason])))))
+
+  (testing "a refresh queued behind a held subject lock past its deadline never calls Google"
+    (let [shared-line (auth-line {"accountId" "acct_caseysharedaaaaaaaaaaaaaaa"
+                                  "calendarId" "cal_familyaaaaaaaaaaaaaaaaaaab"})
+          before (count (fake-google/calls *google* :refresh))
+          release (hold-writer!)
+          {:keys [location cookie]} (coordinator/start-consent! *coord* {:member "viki" :intent "add"})
+          consent (future (coordinator/finish-consent! *coord*
+                                                       {:member "viki"
+                                                        :actor  "viki@example.test"
+                                                        :cookie cookie
+                                                        :params (fake-google/consent! *google* location "100000000000000000002")}))]
+      (is (eventually #(pos? (.size ^LinkedBlockingQueue (:queue *store*)))) "consent holds the subject lock")
+      (let [started (System/nanoTime)
+            ans (call! shared-line (Duration/ofMillis 300))
+            elapsed (millis-since started)]
+        (is (= {"decision" "deny" "reason" "timeout"} ans))
+        (is (< elapsed 700) (str "elapsed ms: " elapsed)))
+      (release)
+      (is (= "already_linked" (:outcome (deref consent 5000 ::hung))))
+      (Thread/sleep 200)
+      (is (= before (count (fake-google/calls *google* :refresh))) "abandoned queued refresh never reached Google"))))
+
+(deftest store-failures-answer-unavailable-and-log-only-the-exception-class
+  (testing "failure during check"
+    (let [db (sq/open (:path *store*))]
+      (sq/execute! db "alter table google_link rename to google_link_away")
+      (try
+        (is (= {"decision" "deny" "reason" "unavailable"} (call! (auth-line))))
+        (finally
+          (sq/execute! db "alter table google_link_away rename to google_link")
+          (sq/close! db)))))
+  (testing "failure during recheck"
+    (let [db-path (:path *store*)]
+      (fake-google/script! *google* :refresh
+                           (fn [_]
+                             (let [db (sq/open db-path)]
+                               (try
+                                 (sq/execute! db "alter table google_selection rename to google_selection_away")
+                                 (finally (sq/close! db))))
+                             :ok))
+      (try
+        (is (= {"decision" "deny" "reason" "unavailable"} (call! (auth-line))))
+        (finally
+          (let [db (sq/open db-path)]
+            (sq/execute! db "alter table google_selection_away rename to google_selection")
+            (sq/close! db))))))
+  (let [log (str *log*)]
+    (is (= 2 (count (re-seq #"authorize: store failed: ExceptionInfo" log))))
+    (assert-no-leaks! "error log" log (concat world-sentinels ["acct_" "cal_" "google_link" "google_selection" "casey"]))))
+
+(deftest no-sensitive-values-enter-audit-logs-or-the-database-file
+  (let [all-sentinels (concat world-sentinels ["stp_caseypersonalopenaaaaaaaa" "fixture-grant-"])]
+    (is (= "allow" (get (call! (auth-line)) "decision")))
+    (is (= "allow" (get (call! (auth-line {"operation" "calendar.calendarList.list" "access" "setup"
+                                           "calendarId" nil "setup" "stp_caseypersonalopenaaaaaaaa"}))
+                        "decision")))
+    (fake-google/script! *google* :refresh (constantly :rotate))
+    (advance! (Duration/ofHours 1))
+    (is (= "allow" (get (call! (auth-line)) "decision")))
+    (fake-google/script! *google* :refresh (constantly :invalid-grant))
+    (is (= {"decision" "deny" "reason" "reconnect_required"}
+           (call! (auth-line {"accountId" "acct_caseysharedaaaaaaaaaaaaaaa"
+                              "calendarId" "cal_familyaaaaaaaaaaaaaaaaaaab"}))))
+    (flush-writer!)
+    (let [all-tokens (map str/lower-case (concat (fake-google/tokens *google*)
+                                                 (map :bearer (vals (:tokens overlay)))))
+          access-tokens (map str/lower-case (concat (filter #(str/starts-with? % "fake-access")
+                                                            (fake-google/tokens *google*))
+                                                    (map :bearer (vals (:tokens overlay)))))
+          audits-text (json/generate-string (read store/audit {} 100))]
+      (is (pos? (count access-tokens)) "positive control: access tokens were issued")
+      (is (some #(str/includes? (str/lower-case (json/generate-string (call! (auth-line)))) %) access-tokens)
+          "positive control: allow answer carries the bearer")
+      (assert-no-leaks! "all audit rows" audits-text (concat all-sentinels all-tokens))
+      (assert-no-leaks! "stderr log" (str *log*) (concat all-sentinels all-tokens))
+      (let [db (sq/open (:path *store*))]
+        (sq/query db "pragma wal_checkpoint(truncate)")
+        (sq/close! db))
+      (let [db-text (str/join (for [f [(:path *store*) (str (:path *store*) "-wal")]
+                                    :when (fs/exists? f)]
+                                (String. ^bytes (fs/read-all-bytes f) "ISO-8859-1")))]
+        (assert-no-leaks! "database file and WAL" db-text access-tokens)))))
