@@ -1,9 +1,11 @@
 (ns ts-broker.connector-test
   (:require
    [babashka.fs :as fs]
+   [babashka.sqlite :as sq]
    [cheshire.core :as json]
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing use-fixtures]]
+   [ts-broker.connections :as connections]
    [ts-broker.connector :as connector]
    [ts-broker.contract-world :as world]
    [ts-broker.store :as store])
@@ -152,6 +154,27 @@
       (is (= {:response {:v 1 :ok false :error "malformed"} :close false}
              (exchange server (json/generate-string {:v 1 :op "calendars" :member "casey" :accountId 7
                                                      :definition (select-keys (first (:definitions world/world)) [:id :name])}))))
+      (finally
+        (connector/stop! server)))))
+
+(deftest a-calendar-without-a-stored-name-is-shown-unnamed
+  (let [account "acct_caseypersonalaaaaaaaaaaaaa"
+        calendar "cal_birthdaysaaaaaaaaaaaaaaaaa"
+        db (sq/open (:path *store*))
+        _ (sq/execute! db ["update google_selection set name = null where calendar_id = ?" calendar])
+        _ (sq/close! db)
+        server (start! "connector.sock")]
+    (try
+      (let [got (exchange server (json/generate-string {:v 1 :op "calendars" :member "casey" :accountId account
+                                                        :definition (select-keys (first (:definitions world/world)) [:id :name])}))]
+        (is (= {:response {:v 1 :ok true :accountId account
+                           :calendars [{:calendarId "cal_familyaaaaaaaaaaaaaaaaaaaa" :name "Family" :access "edit"}
+                                       {:calendarId calendar :name "Unnamed calendar" :access "read"}]}
+                :close false}
+               got))
+        (is (not-any? #(str/includes? (json/generate-string got) %) secrets)))
+      (is (nil? (:name (second (:calendars (store/read *store* #(connections/calendars % "casey" account))))))
+          "the store keeps no name")
       (finally
         (connector/stop! server)))))
 

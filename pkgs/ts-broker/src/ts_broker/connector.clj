@@ -86,7 +86,7 @@
      "ok"        true
      "accountId" account-id
      "calendars" (mapv (fn [{:keys [calendar-id name access]}]
-                         {"calendarId" calendar-id "name" name "access" access})
+                         {"calendarId" calendar-id "name" (or name "Unnamed calendar") "access" access})
                        rows)}))
 
 (defn answer
