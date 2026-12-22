@@ -1172,6 +1172,50 @@
       (is (= [{:decision "deny" :reason "timeout" :delivery "not_started"}]
              (mapv #(select-keys % [:decision :reason :delivery]) (subvec (auth-audits) before))))))
 
+  (testing "watchdog expire-request! winning during reader check preserves caller interrupt without duplicate audit"
+    (let [before (count (auth-audits))
+          entered (latch)
+          release (latch)
+          real-auth connections/authorization
+          owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2)))
+          {:keys [^Thread thread result]}
+          (run-on-thread #(authorize/authorize-request! owner (auth-line)))]
+      (with-redefs [connections/authorization
+                    (fn [& args]
+                      (.countDown entered)
+                      (await-uninterruptibly! release)
+                      (apply real-auth args))]
+        (.start thread)
+        (is (await! entered))
+        (let [exp (authorize/expire-request! owner)]
+          (is (= {:won? true :status :decided :decision "deny" :reason "timeout" :answer nil :persisted? :pending :delivery "unknown"}
+                 (select-keys exp [:won? :status :decision :reason :answer :persisted? :delivery]))))
+        (.interrupt thread)
+        (let [out (deref result 5000 ::hung)]
+          (.countDown release)
+          (.join thread 5000)
+          (is (= {:interrupted? true
+                  :value        {:status     :already-decided
+                                 :decision   nil
+                                 :reason     nil
+                                 :answer     nil
+                                 :audit-id   nil
+                                 :persisted? nil
+                                 :delivery   "unknown"}}
+                 out))))
+      (is (eventually #(= (:limit (check-pool-stats)) (:available (check-pool-stats)))))
+      (is (:updated? (authorize/record-delivery! owner :not_started)))
+      (is (= [] (fake-google/calls *google* :refresh)))
+      (is (= [{:operation  "calendar.events.list"
+               :definition "google-calendar-casey"
+               :member     "casey"
+               :accountId  "acct_caseypersonalaaaaaaaaaaaaa"
+               :calendarId "cal_familyaaaaaaaaaaaaaaaaaaaa"
+               :decision   "deny"
+               :reason     "timeout"
+               :delivery   "not_started"}]
+             (subvec (auth-audits) before)))))
+
   (testing "interrupted caller waiting in acquire-slot returns timeout, audits once, and restores interrupt"
     (let [{:keys [limit]} (check-pool-stats)
           before (count (auth-audits))

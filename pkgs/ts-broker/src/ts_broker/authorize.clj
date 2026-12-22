@@ -788,8 +788,8 @@
             already-decided
             (let [refused (check env owner request budget)]
               (cond
-                (not (owner-open? owner)) already-decided
                 (= ::interrupted refused) (deny! "timeout" true)
+                (not (owner-open? owner)) already-decided
                 refused (deny! refused false)
                 :else
                 (let [{:keys [bearer connection generation error interrupted?]}
