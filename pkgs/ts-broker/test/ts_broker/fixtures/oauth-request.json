@@ -1,0 +1,71 @@
+[
+  {"case": "add another account forces the chooser", "kind": "accept",
+   "input": {"intent": "add", "clientId": "client-1.apps.googleusercontent.com", "origin": "https://moot-broker.example.ts.net",
+             "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=client-1.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fmoot-broker.example.ts.net%2Foauth%2Fgoogle%2Fcallback&response_type=code&scope=openid%20email%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.calendarlist.readonly%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events&access_type=offline&prompt=select_account%20consent&state=st4te-st4te-st4te-st4te-st4te-st4te-st4te-s&nonce=n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"},
+   "expect": {"valid": true}},
+
+  {"case": "reconnect asks for consent again", "kind": "accept",
+   "input": {"intent": "reconnect", "clientId": "client-1.apps.googleusercontent.com", "origin": "https://moot-broker.example.ts.net",
+             "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=client-1.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fmoot-broker.example.ts.net%2Foauth%2Fgoogle%2Fcallback&response_type=code&scope=openid+email+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.calendarlist.readonly+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events&access_type=offline&prompt=consent&state=st4te-st4te-st4te-st4te-st4te-st4te-st4te-s&nonce=n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"},
+   "expect": {"valid": true}},
+
+  {"case": "other endpoint", "kind": "reject",
+   "input": {"intent": "add", "clientId": "client-1.apps.googleusercontent.com", "origin": "https://moot-broker.example.ts.net",
+             "url": "https://accounts.google.com/o/oauth2/auth?client_id=client-1.apps.googleusercontent.com"},
+   "expect": {"valid": false, "error": "endpoint"}},
+
+  {"case": "caller-chosen redirect", "kind": "reject",
+   "input": {"intent": "add", "clientId": "client-1.apps.googleusercontent.com", "origin": "https://moot-broker.example.ts.net",
+             "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=client-1.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fdebord.example.ts.net%3A8447%2Fcallback&response_type=code&scope=openid%20email%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.calendarlist.readonly%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events&access_type=offline&prompt=select_account%20consent&state=st4te-st4te-st4te-st4te-st4te-st4te-st4te-s&nonce=n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"},
+   "expect": {"valid": false, "error": "redirect_uri"}},
+
+  {"case": "incremental grants would blur the ceiling", "kind": "reject",
+   "input": {"intent": "add", "clientId": "client-1.apps.googleusercontent.com", "origin": "https://moot-broker.example.ts.net",
+             "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=client-1.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fmoot-broker.example.ts.net%2Foauth%2Fgoogle%2Fcallback&response_type=code&scope=openid%20email%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.calendarlist.readonly%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events&access_type=offline&prompt=select_account%20consent&state=st4te-st4te-st4te-st4te-st4te-st4te-st4te-s&nonce=n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&include_granted_scopes=true"},
+   "expect": {"valid": false, "error": "unexpected_param"}},
+
+  {"case": "login hint leaks the address", "kind": "reject",
+   "input": {"intent": "reconnect", "clientId": "client-1.apps.googleusercontent.com", "origin": "https://moot-broker.example.ts.net",
+             "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=client-1.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fmoot-broker.example.ts.net%2Foauth%2Fgoogle%2Fcallback&response_type=code&scope=openid%20email%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.calendarlist.readonly%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events&access_type=offline&prompt=consent&state=st4te-st4te-st4te-st4te-st4te-st4te-st4te-s&nonce=n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&login_hint=casey%40example.test"},
+   "expect": {"valid": false, "error": "unexpected_param"}},
+
+  {"case": "no PKCE", "kind": "reject",
+   "input": {"intent": "add", "clientId": "client-1.apps.googleusercontent.com", "origin": "https://moot-broker.example.ts.net",
+             "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=client-1.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fmoot-broker.example.ts.net%2Foauth%2Fgoogle%2Fcallback&response_type=code&scope=openid%20email%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.calendarlist.readonly%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events&access_type=offline&prompt=select_account%20consent&state=st4te-st4te-st4te-st4te-st4te-st4te-st4te-s&nonce=n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n"},
+   "expect": {"valid": false, "error": "missing_param"}},
+
+  {"case": "plain PKCE", "kind": "reject",
+   "input": {"intent": "add", "clientId": "client-1.apps.googleusercontent.com", "origin": "https://moot-broker.example.ts.net",
+             "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=client-1.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fmoot-broker.example.ts.net%2Foauth%2Fgoogle%2Fcallback&response_type=code&scope=openid%20email%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.calendarlist.readonly%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events&access_type=offline&prompt=select_account%20consent&state=st4te-st4te-st4te-st4te-st4te-st4te-st4te-s&nonce=n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=plain"},
+   "expect": {"valid": false, "error": "code_challenge_method"}},
+
+  {"case": "full Calendar scope is broader than needed", "kind": "reject",
+   "input": {"intent": "add", "clientId": "client-1.apps.googleusercontent.com", "origin": "https://moot-broker.example.ts.net",
+             "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=client-1.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fmoot-broker.example.ts.net%2Foauth%2Fgoogle%2Fcallback&response_type=code&scope=openid%20email%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar&access_type=offline&prompt=select_account%20consent&state=st4te-st4te-st4te-st4te-st4te-st4te-st4te-s&nonce=n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"},
+   "expect": {"valid": false, "error": "scope"}},
+
+  {"case": "add without the account chooser", "kind": "reject",
+   "input": {"intent": "add", "clientId": "client-1.apps.googleusercontent.com", "origin": "https://moot-broker.example.ts.net",
+             "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=client-1.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fmoot-broker.example.ts.net%2Foauth%2Fgoogle%2Fcallback&response_type=code&scope=openid%20email%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.calendarlist.readonly%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events&access_type=offline&prompt=consent&state=st4te-st4te-st4te-st4te-st4te-st4te-st4te-s&nonce=n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"},
+   "expect": {"valid": false, "error": "prompt"}},
+
+  {"case": "no refresh token requested", "kind": "reject",
+   "input": {"intent": "add", "clientId": "client-1.apps.googleusercontent.com", "origin": "https://moot-broker.example.ts.net",
+             "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=client-1.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fmoot-broker.example.ts.net%2Foauth%2Fgoogle%2Fcallback&response_type=code&scope=openid%20email%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.calendarlist.readonly%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events&access_type=online&prompt=select_account%20consent&state=st4te-st4te-st4te-st4te-st4te-st4te-st4te-s&nonce=n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"},
+   "expect": {"valid": false, "error": "access_type"}},
+
+  {"case": "short state", "kind": "reject",
+   "input": {"intent": "add", "clientId": "client-1.apps.googleusercontent.com", "origin": "https://moot-broker.example.ts.net",
+             "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=client-1.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fmoot-broker.example.ts.net%2Foauth%2Fgoogle%2Fcallback&response_type=code&scope=openid%20email%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.calendarlist.readonly%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events&access_type=offline&prompt=select_account%20consent&state=casey&nonce=n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"},
+   "expect": {"valid": false, "error": "state"}},
+
+  {"case": "state reused as nonce", "kind": "reject",
+   "input": {"intent": "add", "clientId": "client-1.apps.googleusercontent.com", "origin": "https://moot-broker.example.ts.net",
+             "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=client-1.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fmoot-broker.example.ts.net%2Foauth%2Fgoogle%2Fcallback&response_type=code&scope=openid%20email%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.calendarlist.readonly%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events&access_type=offline&prompt=select_account%20consent&state=st4te-st4te-st4te-st4te-st4te-st4te-st4te-s&nonce=st4te-st4te-st4te-st4te-st4te-st4te-st4te-s&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"},
+   "expect": {"valid": false, "error": "reused_random"}},
+
+  {"case": "repeated parameter", "kind": "reject",
+   "input": {"intent": "add", "clientId": "client-1.apps.googleusercontent.com", "origin": "https://moot-broker.example.ts.net",
+             "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=client-1.apps.googleusercontent.com&client_id=other&redirect_uri=https%3A%2F%2Fmoot-broker.example.ts.net%2Foauth%2Fgoogle%2Fcallback"},
+   "expect": {"valid": false, "error": "duplicate"}}
+]

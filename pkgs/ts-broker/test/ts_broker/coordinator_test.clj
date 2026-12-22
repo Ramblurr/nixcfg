@@ -1,0 +1,469 @@
+(ns ts-broker.coordinator-test
+  (:refer-clojure :exclude [read])
+  (:require
+   [babashka.fs :as fs]
+   [babashka.sqlite :as sq]
+   [clojure.string :as str]
+   [clojure.test :refer [deftest is testing use-fixtures]]
+   [ts-broker.connections :as connections]
+   [ts-broker.contract-world :as world]
+   [ts-broker.coordinator :as coordinator]
+   [ts-broker.fake-google :as fake-google]
+   [ts-broker.google :as google]
+   [ts-broker.oauth :as oauth]
+   [ts-broker.store :as store])
+  (:import
+   [java.net URI URLDecoder]
+   [java.time Duration Instant]
+   [java.util.concurrent CountDownLatch TimeUnit]))
+
+(def ^:dynamic *google* nil)
+(def ^:dynamic *store* nil)
+(def ^:dynamic *coord* nil)
+(def ^:dynamic *audits* nil)
+(def ^:dynamic *offset* nil)
+
+(defn- with-system
+  "Runs `f` with fake Google, a store seeded with `w` and an enabled
+  coordinator, on a clock that tests move with [[advance!]]."
+  ([f] (with-system {} f))
+  ([w f]
+   (let [offset (atom Duration/ZERO)
+         clock #(.plus (Instant/now) ^Duration @offset)
+         dir (fs/create-temp-dir {:prefix "ts-broker-coordinator"})
+         path (str (fs/path dir "broker.db"))
+         audits (atom [])
+         google (fake-google/start! :clock clock)
+         st (store/start! path {:audit-out #(swap! audits conj %) :clock clock})]
+     (try
+       (world/seed! path w)
+       (binding [*google* google
+                 *store*  st
+                 *audits* audits
+                 *offset* offset
+                 *coord*  (coordinator/coordinator st (fake-google/client google) {:consent? true :clock clock})]
+         (f))
+       (finally
+         (store/stop! st)
+         (fake-google/stop! google)
+         (fs/delete-tree dir))))))
+
+(use-fixtures :each with-system)
+
+(defn- advance! [^Duration d]
+  (swap! *offset* #(.plus ^Duration % d)))
+
+(defn- now []
+  ((:clock *coord*)))
+
+(defn- read [f & args]
+  (store/read *store* #(apply f % args)))
+
+(defn- actor [member]
+  (str member "@example.test"))
+
+(defn- start! [member & {:keys [intent account-id return] :or {intent "add"}}]
+  (coordinator/start-consent! *coord* {:member member :intent intent :account-id account-id :return return}))
+
+(defn- finish! [member cookie params]
+  (coordinator/finish-consent! *coord* {:member member :actor (actor member) :cookie cookie :params params}))
+
+(defn- connect!
+  "Runs consent for `member` as Google `subject` from start to callback
+  and returns the callback's answer. Options go to
+  [[fake-google/consent!]], with `:intent` and `:account-id` for the
+  start."
+  [member subject & {:keys [intent account-id] :as opts}]
+  (let [{:keys [location cookie]} (start! member :intent (or intent "add") :account-id account-id)]
+    (finish! member cookie (apply fake-google/consent! *google* location subject (mapcat identity opts)))))
+
+(defn- access! [member account-id & {:keys [within] :or {within (Duration/ofSeconds 2)}}]
+  (coordinator/access-token! *coord* {:member member :account-id account-id :deadline (.plus ^Instant (now) ^Duration within)}))
+
+(defn- disconnect! [member account-id]
+  (coordinator/disconnect! *coord* {:actor (actor member) :member member :account-id account-id :confirm account-id}))
+
+(defn- latch []
+  (CountDownLatch. 1))
+
+(defn- await! [^CountDownLatch l]
+  (.await l 10 TimeUnit/SECONDS))
+
+;; The authorization request
+
+(defn- query [url]
+  (let [uri (URI. url)]
+    {:endpoint (str (.getScheme uri) "://" (.getHost uri) (.getPath uri))
+     :params   (into {} (for [pair (str/split (.getRawQuery uri) #"&")
+                              :let [[k v] (str/split pair #"=" 2)]]
+                          [k (URLDecoder/decode v "UTF-8")]))}))
+
+(deftest authorization-urls-follow-the-request-fixtures
+  (let [own (:account-id (connect! "casey" "sub-1"))]
+    (doseq [{:keys [case kind input]} (world/fixture "oauth-request")
+            :when (= "accept" kind)
+            :let [{:keys [intent url]} input
+                  expected (query url)
+                  {:keys [location cookie]} (start! "casey" :intent intent :account-id (when (= "reconnect" intent) own))
+                  actual (query location)
+                  random ["state" "nonce" "code_challenge"]]]
+      (testing case
+        (is (= (:endpoint expected) (:endpoint actual)))
+        (is (= (apply dissoc (:params expected) random) (apply dissoc (:params actual) random)))
+        (is (every? oauth/random-token? (map (:params actual) random)))
+        (is (= 4 (count (distinct (conj (map (:params actual) random) cookie))))
+            "state, nonce, challenge and cookie differ")))))
+
+;; The callback, against the frozen cases
+
+(defn- subject-row [subject]
+  (read #(first (sq/query % ["select id, generation from google_connection where subject = ?" subject]))))
+
+(defn- member-links [member]
+  (read #(into {} (map (juxt :account_id :revision))
+               (sq/query % ["select account_id, revision from google_link where member = ?" member]))))
+
+(defn- credential-change [before after outcome]
+  (cond
+    (nil? before) (if after "created" "none")
+    (not= (:generation before) (:generation after)) "replaced"
+    (#{"linked" "reconnected"} outcome) "kept"
+    :else "none"))
+
+(defn- link-change [before after]
+  (cond
+    (seq (remove before (keys after))) "created"
+    (not= before after) "updated"
+    :else "none"))
+
+(defn- fixture-claims
+  "Returns ID token claims that break the flow's checks as the fixture
+  case's claims break the fixture's flow."
+  [{:keys [clientId flows exchange] fixture-now :now}]
+  (when-let [{:keys [iss aud exp nonce sub]} (:idToken exchange)]
+    (cond-> {:iss iss :sub sub}
+      (not= aud clientId) (assoc :aud "client-2.apps.googleusercontent.com")
+      (<= exp (.getEpochSecond (Instant/parse fixture-now))) (assoc :exp (- (.getEpochSecond ^Instant (now)) 60))
+      (not= nonce (:nonce (first flows))) (assoc :nonce "f0reign-f0reign-f0reign-f0reign-f0reign-f0r"))))
+
+(defn- run-callback-case
+  "Runs one `oauth-callback` case: starts the case's flow as its member,
+  lets fake Google answer as the case says, and finishes it as the case's
+  caller. Returns what the case's `expect` describes."
+  [{:keys [login cookie params flows exchange] fixture-now :now :as input}]
+  (let [flow (first flows)
+        owner (:member flow)
+        caller (world/member-of login)
+        started (start! owner :intent (:intent flow) :account-id (:accountId flow) :return (:returnVariant flow))]
+    (if (:error started)
+      {:outcome (:error started) :started false}
+      (let [code (when (:code params)
+                   (fake-google/consent! *google* (:location started) (get-in exchange [:idToken :sub])
+                                         :scopes (:scopes exchange)
+                                         :refresh-token? (:refreshToken exchange)
+                                         :claims (fixture-claims input)
+                                         :error (:error exchange)))
+            state (if (= (:state params) (:state flow)) (get (:params (query (:location started))) "state") (:state params))
+            callback (cond-> {"state" state}
+                       code (assoc "code" (code "code"))
+                       (:error params) (assoc "error" (:error params)))
+            presented (if (= cookie (:binding flow)) (:cookie started) (oauth/random-token))
+            subject (get-in exchange [:idToken :sub])]
+        (when (:used flow)
+          (finish! owner (:cookie started) callback))
+        (when (.isBefore (Instant/parse (:expiresAt flow)) (.plusSeconds (Instant/parse fixture-now) 1))
+          (advance! (Duration/ofMinutes 11)))
+        (let [conn-before (subject-row subject)
+              links-before (member-links caller)
+              answer (finish! caller presented callback)
+              result {:outcome    (:outcome answer)
+                      :credential (credential-change conn-before (subject-row subject) (:outcome answer))
+                      :link       (link-change links-before (member-links caller))
+                      :ceiling    (some->> (:account-id answer) (read connections/account caller) :ceiling)
+                      :redirect   (:redirect answer)
+                      :account-id (:account-id answer)}]
+          (assoc result :consumed (= "flow_used" (:outcome (finish! owner (:cookie started) callback)))))))))
+
+(deftest callbacks-follow-the-callback-fixtures
+  (doseq [{:keys [case input expect]} (world/fixture "oauth-callback")]
+    (testing case
+      (with-system (world/callback-world input)
+        (fn []
+          (let [{:keys [started account-id] :as result} (run-callback-case input)
+                expect (cond-> expect
+                         account-id (update :redirect str/replace "{new}" account-id))]
+            (if (false? started)
+              (is (= "not_found" (:outcome expect) (:outcome result))
+                  "a reconnect of another member's link stops at the start")
+              (is (= (cond-> expect (:used (first (:flows input))) (dissoc :consumed))
+                     (cond-> (select-keys result (keys expect))
+                       (:used (first (:flows input))) (dissoc :consumed)))))))))))
+
+;; Flows
+
+(deftest consent-is-off-unless-enabled
+  (let [off (coordinator/coordinator *store* (fake-google/client *google*) {})]
+    (is (= {:error "consent_disabled"}
+           (coordinator/start-consent! off {:member "casey" :intent "add"})))
+    (is (= "flow_unknown"
+           (:outcome (coordinator/finish-consent! off {:member "casey" :actor "casey@example.test" :cookie "c"
+                                                       :params {"state" (oauth/random-token) "code" "c"}}))))
+    (is (= [] (fake-google/calls *google* :exchange)))))
+
+(deftest a-flow-is-bound-to-its-pkce-verifier
+  (let [a (start! "casey")
+        b (start! "casey")
+        code (get (fake-google/consent! *google* (:location a) "sub-1") "code")
+        state-b (get (:params (query (:location b))) "state")]
+    (is (= "exchange_failed" (:outcome (finish! "casey" (:cookie b) {"state" state-b "code" code})))
+        "a code granted to one flow does not finish another")
+    (is (= {} (member-links "casey")))))
+
+(deftest an-id-token-needs-googles-signature
+  (let [{:keys [location cookie]} (start! "casey")
+        q (:params (query location))
+        code "code-forged"
+        forger (.generateKeyPair (doto (java.security.KeyPairGenerator/getInstance "RSA") (.initialize 2048)))
+        epoch (.getEpochSecond ^Instant (now))]
+    (fake-google/register-code! *google* code
+                                {:challenge (q "code_challenge") :subject "sub-1" :scopes oauth/scopes
+                                 :refresh-token? true :sign-with forger
+                                 :claims {:iss "https://accounts.google.com" :aud fake-google/client-id :sub "sub-1"
+                                          :iat epoch :exp (+ epoch 3600) :nonce (q "nonce")}})
+    (is (= "identity_invalid" (:outcome (finish! "casey" cookie {"state" (q "state") "code" code}))))
+    (is (= {} (member-links "casey")))))
+
+(deftest open-flows-are-bounded-and-expire
+  (dotimes [_ 8] (is (:location (start! "viki"))))
+  (is (= {:error "busy"} (start! "viki")))
+  (is (:location (start! "casey")) "another member is not affected")
+  (advance! (Duration/ofMinutes 11))
+  (is (:location (start! "viki")))
+  (testing "a reconnect names the member's own link"
+    (let [casey (:account-id (connect! "casey" "sub-1"))]
+      (is (= {:error "not_found"} (start! "viki" :intent "reconnect" :account-id casey)))
+      (is (= {:error "malformed"} (start! "viki" :intent "add" :account-id casey)))
+      (is (= {:error "malformed"} (start! "viki" :return "https://example.test"))))))
+
+(deftest a-link-removed-during-reconnect-is-not-found
+  (let [casey (:account-id (connect! "casey" "sub-1"))
+        viki (:account-id (connect! "viki" "sub-1"))
+        {:keys [location cookie]} (start! "casey" :intent "reconnect" :account-id casey)]
+    (is (= {:outcome "kept_for_others"} (disconnect! "casey" casey)))
+    (is (= "not_found" (:outcome (finish! "casey" cookie (fake-google/consent! *google* location "sub-1")))))
+    (is (some? (:bearer (access! "viki" viki))))))
+
+;; Access tokens
+
+(deftest one-refresh-serves-concurrent-callers
+  (let [account (:account-id (connect! "casey" "sub-1"))
+        release (latch)
+        _ (fake-google/script! *google* :refresh (fn [_] (await! release) :ok))
+        callers (doall (repeatedly 6 #(future (access! "casey" account))))]
+    (Thread/sleep 200)
+    (.countDown release)
+    (let [answers (mapv deref callers)]
+      (is (= 1 (count (fake-google/calls *google* :refresh))))
+      (is (= 1 (count (distinct (map (comp oauth/reveal :bearer) answers))))))
+    (testing "the cache serves until a minute before expiry"
+      (access! "casey" account)
+      (is (= 1 (count (fake-google/calls *google* :refresh))))
+      (advance! (Duration/ofMinutes 59))
+      (access! "casey" account)
+      (is (= 2 (count (fake-google/calls *google* :refresh)))))))
+
+(deftest a-caller-waits-only-until-its-deadline
+  (let [account (:account-id (connect! "casey" "sub-1"))
+        release (latch)
+        _ (fake-google/script! *google* :refresh (fn [_] (await! release) :ok))
+        started (System/nanoTime)
+        answer (access! "casey" account :within (Duration/ofMillis 300))
+        waited (/ (- (System/nanoTime) started) 1e6)]
+    (is (= {:error "timeout"} answer))
+    (is (< waited 1000) "the caller returns at its deadline")
+    (.countDown release)
+    (Thread/sleep 300)
+    (is (some? (:bearer (access! "casey" account))) "the late refresh still fills the cache")
+    (is (= 1 (count (fake-google/calls *google* :refresh))))
+    (is (= {:error "timeout"} (access! "casey" account :within Duration/ZERO)) "a passed deadline never waits")))
+
+(deftest refresh-outcomes-reach-the-store
+  (let [casey (:account-id (connect! "casey" "sub-1"))
+        viki (:account-id (connect! "viki" "sub-1"))
+        before (read connections/link-credential "casey" casey)]
+    (testing "a rotated refresh token replaces the stored one for both links"
+      (fake-google/script! *google* :refresh (constantly :rotate))
+      (is (some? (:bearer (access! "casey" casey))))
+      (let [after (read connections/link-credential "viki" viki)]
+        (is (= (inc (:generation before)) (:generation after)))
+        (is (not= (:refresh-token before) (:refresh-token after)))
+        (is (some? (:bearer (access! "viki" viki))) "the cached token serves the other link")))
+    (testing "a failure at Google changes nothing stored"
+      (advance! (Duration/ofHours 1))
+      (fake-google/script! *google* :refresh (constantly :error))
+      (is (= {:error "unavailable"} (access! "casey" casey)))
+      (is (some? (read connections/link-credential "casey" casey))))
+    (testing "invalid_grant needs every link of the subject reconnected"
+      (fake-google/script! *google* :refresh (constantly :invalid-grant))
+      (is (= {:error "reconnect_required"} (access! "casey" casey)))
+      (is (= ["reconnect_required"] (mapv :state (read connections/member-accounts "viki"))))
+      (is (= {:error "reconnect_required"} (access! "viki" viki))))))
+
+(deftest a-stale-refresh-neither-serves-nor-breaks-the-new-credential
+  (let [casey (:account-id (connect! "casey" "sub-1" :scopes ["openid" google/scope-list google/scope-events-read]))
+        old (read connections/link-credential "casey" casey)
+        entered (latch)
+        release (latch)]
+    (fake-google/script! *google* :refresh (fn [token]
+                                             (if (= token (:refresh-token old))
+                                               (do (.countDown entered) (await! release) :invalid-grant)
+                                               :ok)))
+    (let [pending (future (access! "casey" casey :within (Duration/ofSeconds 5)))]
+      (await! entered)
+      (is (= "linked" (:outcome (connect! "viki" "sub-1"))) "a broader grant replaces the credential")
+      (.countDown release)
+      (is (= {:error "stale"} @pending)))
+    (is (some? (read connections/link-credential "casey" casey)) "the old grant's failure is ignored")
+    (is (= (inc (:generation old)) (:generation (read connections/link-credential "casey" casey))))
+    (is (some? (:bearer (access! "casey" casey))) "the new credential serves")))
+
+(deftest a-disconnect-during-a-refresh-hands-out-no-token
+  (let [casey (:account-id (connect! "casey" "sub-1"))
+        entered (latch)
+        release (latch)]
+    (fake-google/script! *google* :refresh (fn [_] (.countDown entered) (await! release) :ok))
+    (let [pending (future (access! "casey" casey :within (Duration/ofSeconds 5)))]
+      (await! entered)
+      (is (= {:outcome "revoked"} (disconnect! "casey" casey)))
+      (.countDown release)
+      (is (= {:error "stale"} @pending)))
+    (is (= {:error "reconnect_required"} (access! "casey" casey)))))
+
+;; Disconnect and revocation
+
+(defn- revoke-expecting!
+  "Scripts revocation to answer `upstream` only for `expected`, and records
+  any other credential it is shown in `wrong`."
+  [expected upstream wrong]
+  (fake-google/script! *google* :revoke (fn [token]
+                                          (if (= expected token)
+                                            ({"ok" :ok "invalid_grant" :invalid-grant "transient" :transient} upstream)
+                                            (do (swap! wrong conj token) :transient)))))
+
+(defn- lifecycle-step
+  "Runs one step of a `disconnect` case through the coordinator against
+  fake Google. `refs` maps the case's retry references to minted ones."
+  [refs wrong {:keys [step login accountId confirm revoke mint retryRef expectedHandle sub] :as s}]
+  (let [member (world/member-of login)
+        ref (@refs retryRef retryRef)
+        calls #(count (fake-google/calls *google* :revoke))
+        before (calls)]
+    (when revoke (revoke-expecting! expectedHandle revoke wrong))
+    (case step
+      "disconnect"
+      (let [{:keys [outcome retry-ref]} (coordinator/disconnect! *coord* {:actor login :member member
+                                                                         :account-id accountId :confirm confirm})
+            called (< before (calls))]
+        (case outcome
+          "revoked" {:result outcome :revokeCalled called :credential "deleted"}
+          "revocation_pending" (do (swap! refs assoc mint retry-ref)
+                                   {:result outcome :revokeCalled called :credential "pending" :retryRef mint})
+          {:result outcome :revokeCalled called :credential "retained"}))
+
+      "retry"
+      {:result       (:outcome (coordinator/retry-revocation! *coord* {:actor login :member member :retry-ref ref}))
+       :revokeCalled (< before (calls))}
+
+      "consent"
+      {:outcome (:outcome (connect! member sub))}
+
+      (world/read-step read ref s))))
+
+(deftest disconnects-follow-the-disconnect-fixtures
+  (doseq [{:keys [case input expect]} (world/fixture "disconnect")]
+    (testing case
+      (with-system world/world
+        (fn []
+          (let [refs (atom {})
+                wrong (atom [])]
+            (is (= expect (mapv #(lifecycle-step refs wrong %) (:steps input))))
+            (is (= [] @wrong) "every revocation presents the record's own credential")))))))
+
+(deftest concurrent-retries-revoke-once
+  (let [casey (:account-id (connect! "casey" "sub-1"))
+        stored (:refresh-token (read connections/link-credential "casey" casey))
+        wrong (atom [])
+        _ (revoke-expecting! stored "transient" wrong)
+        {:keys [retry-ref outcome]} (disconnect! "casey" casey)
+        release (latch)]
+    (is (= "revocation_pending" outcome))
+    (fake-google/script! *google* :revoke (fn [token] (await! release) (if (= stored token) :ok :transient)))
+    (let [retries (doall (repeatedly 4 #(future (coordinator/retry-revocation! *coord* {:actor "casey@example.test"
+                                                                                        :member "casey"
+                                                                                        :retry-ref retry-ref}))))]
+      (Thread/sleep 200)
+      (.countDown release)
+      (is (= #{{:outcome "revoked"}} (set (map deref retries)))))
+    (is (= 2 (count (fake-google/calls *google* :revoke))) "one transient call, then one shared retry")
+    (is (= [stored stored] (mapv :token (fake-google/calls *google* :revoke))))
+    (is (= [] @wrong))))
+
+(deftest consent-overlapping-a-revocation-of-its-subject-is-refused
+  (let [casey (:account-id (connect! "casey" "sub-1"))
+        {:keys [location cookie]} (start! "viki")
+        params (fake-google/consent! *google* location "sub-1")
+        exchanging (latch)
+        release (latch)]
+    (fake-google/script! *google* :exchange (fn [_] (.countDown exchanging) (await! release)))
+    (let [viki (future (finish! "viki" cookie params))]
+      (await! exchanging)
+      (is (= {:outcome "revoked"} (disconnect! "casey" casey)) "Google revokes the subject's grant")
+      (.countDown release)
+      (is (= "revocation_pending" (:outcome @viki))
+          "the code was exchanged before the revocation answered, so its grant may be gone"))
+    (is (= {} (member-links "viki")))
+    (fake-google/script! *google* :exchange identity)
+    (is (= "linked" (:outcome (connect! "viki" "sub-1"))) "a fresh consent after the revocation links")))
+
+;; Secrets
+
+(defn- leaks [secrets x]
+  (let [s (pr-str x)]
+    (filterv #(str/includes? s %) secrets)))
+
+(deftest tokens-and-codes-stay-out-of-answers-audit-and-errors
+  (let [answers (atom [])
+        keep! #(do (swap! answers conj %) %)
+        casey (:account-id (keep! (connect! "casey" "sub-secret")))
+        viki (:account-id (keep! (connect! "viki" "sub-secret")))]
+    (keep! (access! "casey" casey))
+    (fake-google/script! *google* :refresh (constantly :rotate))
+    (advance! (Duration/ofHours 1))
+    (keep! (access! "viki" viki))
+    (keep! (start! "casey" :intent "reconnect" :account-id casey))
+    (keep! (disconnect! "casey" casey))
+    (fake-google/script! *google* :revoke (constantly :transient))
+    (let [{:keys [retry-ref] :as pending} (keep! (disconnect! "viki" viki))]
+      (keep! (connect! "casey" "sub-secret"))
+      (fake-google/script! *google* :revoke (constantly :ok))
+      (keep! (coordinator/retry-revocation! *coord* {:actor "viki@example.test" :member "viki" :retry-ref retry-ref}))
+      (is (= "revocation_pending" (:outcome pending))))
+    (let [secrets (into [fake-google/client-secret] (fake-google/tokens *google*))
+          stored-tokens (filter #(str/starts-with? % "fake-access") secrets)
+          refusal (try (oauth/client {:client-id "x" :client-secret (oauth/secret fake-google/client-secret)
+                                      :origin "http://plain"})
+                       (catch Exception e [(ex-message e) (ex-data e)]))]
+      (is (< 6 (count secrets)) "the positive control: fake Google minted tokens")
+      (is (seq (leaks secrets (map #(update-vals % (fn [v] (if (oauth/secret? v) (oauth/reveal v) v)))
+                                   (filter map? @answers))))
+          "the positive control: revealed bearers are visible to the scan")
+      (is (= [] (leaks secrets @answers)) "answers")
+      (is (= [] (leaks secrets @*audits*)) "audit rows")
+      (is (= [] (leaks secrets *coord*)) "the coordinator as printed")
+      (is (= [] (leaks secrets refusal)) "a refused client")
+      (testing "the database holds no access token"
+        (let [db (sq/open (:path *store*))]
+          (sq/query db "pragma wal_checkpoint(truncate)")
+          (sq/close! db))
+        (let [text (String. ^bytes (fs/read-all-bytes (:path *store*)) "ISO-8859-1")]
+          (is (= [] (filterv #(str/includes? text %) stored-tokens))))))))

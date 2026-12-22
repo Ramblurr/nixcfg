@@ -1,0 +1,389 @@
+(ns ts-broker.coordinator
+  "Runs Google consent, token refresh and revocation between the OAuth
+  client [[ts-broker.oauth]] and the store.
+
+  Calls to Google run on the caller's thread or on a thread of their own,
+  never inside a store command: each store command only records what
+  Google answered. Consent flows and access tokens live in memory only.
+  Answers carry fixed outcomes and opaque IDs; a token leaves this
+  namespace only as a [[ts-broker.oauth/Secret]].
+
+  The functions are the seam for the account pages and the authorization
+  socket: [[start-consent!]], [[finish-consent!]], [[disconnect!]],
+  [[retry-revocation!]] and [[access-token!]]. The contract is
+  `broker-accounts-ui/1` and `connector-transport/1`."
+  (:refer-clojure :exclude [read])
+  (:require
+   [ts-broker.connections :as connections]
+   [ts-broker.oauth :as oauth]
+   [ts-broker.store :as store])
+  (:import
+   [java.time Duration Instant]
+   [java.util.concurrent.locks ReentrantLock]))
+
+(def ^:private flow-ttl (Duration/ofMinutes 10))
+
+(def ^:private open-flows-per-member 8)
+
+(def ^:private token-margin
+  "Time an access token must still have left to be handed out."
+  (Duration/ofSeconds 60))
+
+(defn coordinator
+  "Returns a coordinator of `store` and OAuth client `oauth`.
+
+  | key         | description |
+  |-------------|-------------|
+  | `:consent?` | True to let members start consent (default false) |
+  | `:clock`    | Function that returns the current `Instant` (default `Instant/now`) |"
+  [store oauth {:keys [consent? clock] :or {consent? false clock #(Instant/now)}}]
+  {:store    store
+   :oauth    oauth
+   :consent? consent?
+   :clock    clock
+   :flows    (atom {})
+   :tokens   (atom {})
+   :inflight (atom {})
+   :subjects (atom {})})
+
+(defn- with-subject
+  "Calls `f` with the lock of Google subject `k` held, as
+  `[issuer client-id subject]`, and with the number of revocation calls
+  made for it so far."
+  [{:keys [subjects]} k f]
+  (let [^ReentrantLock lock (get-in (swap! subjects update k #(or % {:lock (ReentrantLock.) :revocations 0}))
+                                    [k :lock])]
+    (.lock lock)
+    (try
+      (f (get-in @subjects [k :revocations]))
+      (finally
+        (.unlock lock)))))
+
+(defn- revocations
+  "Returns the number of revocation calls made for each Google subject."
+  [{:keys [subjects]}]
+  (update-vals @subjects :revocations))
+
+(defn- count-revocation! [{:keys [subjects]} k]
+  (swap! subjects update-in [k :revocations] inc))
+
+(defn- read [{:keys [store]} f & args]
+  (store/read store #(apply f % args)))
+
+(defn- write!
+  "Runs store command `cmd` and returns its result, or nil when the store
+  fails."
+  [{:keys [store]} cmd]
+  (try
+    (store/write! store cmd)
+    (catch Exception _ nil)))
+
+(defn- single-flight
+  "Returns the promise of the call under `k`, starting `f` on a thread of
+  its own when none runs. The promise receives the result of `f`, or
+  `failed` when `f` throws."
+  [{:keys [inflight]} k failed f]
+  (let [p (promise)
+        [_ now-running] (swap-vals! inflight #(if (contains? % k) % (assoc % k p)))
+        running (get now-running k)]
+    (when (identical? p running)
+      (future
+        (try
+          (deliver p (try (f) (catch Throwable _ failed)))
+          (finally
+            (swap! inflight #(if (identical? p (get % k)) (dissoc % k) %))))))
+    running))
+
+;; Consent
+
+(def ^:private return-variants #{nil "live" "dev"})
+
+(defn- prune-flows
+  "Drops flows that expired more than one flow lifetime ago."
+  [flows ^Instant now]
+  (into {} (remove (fn [[_ {:keys [^Instant expires-at]}]]
+                     (.isBefore (.plus expires-at flow-ttl) now)))
+        flows))
+
+(defn- open-flow-count [flows member ^Instant now]
+  (count (filter (fn [{m :member :keys [used ^Instant expires-at]}]
+                   (and (= member m) (not used) (.isBefore now expires-at)))
+                 (vals flows))))
+
+(defn start-consent!
+  "Starts consent for `member`: `intent` `add`, or `reconnect` of the
+  member's link `account-id`, with the page's `return` variant (`live`,
+  `dev` or nil).
+
+  Returns `{:location url :cookie value :max-age seconds}`: send the
+  browser to `url` and set `value` as the `__Host-ward-oauth` cookie for
+  `max-age` seconds. Or returns `{:error e}` with `consent_disabled`,
+  `malformed`, `not_found` (not the member's link) or `busy` (too many open
+  flows)."
+  [{:keys [consent? clock flows oauth] :as coord} {:keys [member intent account-id return]}]
+  (let [now (clock)]
+    (cond
+      (not consent?) {:error "consent_disabled"}
+
+      (not (and (string? member)
+                (or (and (= "add" intent) (nil? account-id))
+                    (and (= "reconnect" intent) (string? account-id)))
+                (contains? return-variants return)))
+      {:error "malformed"}
+
+      (and (= "reconnect" intent) (nil? (read coord connections/account member account-id)))
+      {:error "not_found"}
+
+      :else
+      (let [cookie (oauth/random-token)
+            flow {:state      (oauth/random-token)
+                  :nonce      (oauth/random-token)
+                  :verifier   (oauth/random-token)
+                  :member     member
+                  :binding    (oauth/digest cookie)
+                  :intent     intent
+                  :account-id account-id
+                  :return     return
+                  :expires-at (.plus now flow-ttl)
+                  :used       false}
+            [_ after] (swap-vals! flows (fn [fs]
+                                          (let [fs (prune-flows fs now)]
+                                            (if (< (open-flow-count fs member now) open-flows-per-member)
+                                              (assoc fs (:state flow) flow)
+                                              fs))))]
+        (if (contains? after (:state flow))
+          {:location (oauth/authorization-url oauth flow)
+           :cookie   cookie
+           :max-age  (.getSeconds flow-ttl)}
+          {:error "busy"})))))
+
+(defn- take-flow!
+  "Consumes the flow named by `state` when `member` with `cookie` may
+  finish it. Returns `[check flow]` with check `unknown`, `foreign`,
+  `used`, `expired` or `ok`. Only `expired` and `ok` consume the flow, at
+  most once."
+  [{:keys [flows]} state member cookie ^Instant now]
+  (let [mine? (fn [f] (and f (= member (:member f)) (oauth/same-digest? cookie (:binding f))))
+        [before] (swap-vals! flows (fn [fs]
+                                     (let [f (get fs state)]
+                                       (if (and (mine? f) (not (:used f)))
+                                         (assoc-in fs [state :used] true)
+                                         fs))))
+        f (when (oauth/random-token? state) (get before state))]
+    [(cond
+       (nil? f) "unknown"
+       (not (mine? f)) "foreign"
+       (:used f) "used"
+       (not (.isBefore now ^Instant (:expires-at f))) "expired"
+       :else "ok")
+     f]))
+
+(defn- with-return [path variant]
+  (cond-> path variant (str (if (re-find #"\?" path) "&" "?") "return=" variant)))
+
+(defn- notice [outcome variant]
+  {:outcome  outcome
+   :redirect (with-return (str "/accounts/google?notice=" outcome) variant)})
+
+(defn- consent-answer [{:keys [outcome account-id]} variant]
+  (case outcome
+    "linked" {:outcome    outcome
+              :account-id account-id
+              :redirect   (with-return (str "/accounts/google/" account-id "/calendar") variant)}
+    "reconnected" {:outcome    outcome
+                   :account-id account-id
+                   :redirect   (with-return (str "/accounts/google/" account-id) variant)}
+    "already_linked" {:outcome    outcome
+                      :account-id account-id
+                      :redirect   (with-return (str "/accounts/google/" account-id "?notice=" outcome) variant)}
+    (notice outcome variant)))
+
+(defn finish-consent!
+  "Finishes consent at Google's callback for `member`, signed in as
+  `actor`, with the flow `cookie` and the callback's query `params` (a map
+  of `state`, `code` and `error`).
+
+  Returns `{:outcome o :redirect path}`, plus `:account-id` for `linked`,
+  `reconnected` and `already_linked`. `path` is relative to the broker.
+  The outcomes and their order are the callback table of
+  `broker-accounts-ui/1`. The flow is consumed before the code exchange,
+  so a replayed callback never exchanges twice. A revocation of the same
+  Google subject that Google answered after the exchange began may have
+  revoked the new grant too, so the consent then ends
+  `revocation_pending`."
+  [{:keys [clock oauth] :as coord} {:keys [member actor cookie params]}]
+  (let [now (clock)
+        {:strs [state code error]} params
+        [check {:keys [nonce verifier intent account-id return]}] (take-flow! coord state member cookie now)]
+    (case check
+      ("unknown" "foreign") (notice (str "flow_" check) nil)
+      ("used" "expired") (notice (str "flow_" check) return)
+      "ok"
+      (cond
+        (= "access_denied" error) (notice "consent_denied" return)
+        (or error (not (string? code))) (notice "consent_failed" return)
+        :else
+        (let [before (revocations coord)
+              {:keys [outcome issuer subject scopes refresh-token]}
+              (oauth/exchange oauth {:code code :verifier verifier :nonce nonce :now now})
+              k [issuer (:client-id oauth) subject]]
+          (if (not= "exchanged" outcome)
+            (notice outcome return)
+            (consent-answer
+             (with-subject coord k
+               (fn [revoked]
+                 (if (not= revoked (get before k 0))
+                   {:outcome "revocation_pending"}
+                   (or (write! coord {:command       :google/consent
+                                      :actor         actor
+                                      :member        member
+                                      :intent        intent
+                                      :account-id    account-id
+                                      :issuer        issuer
+                                      :client-id     (:client-id oauth)
+                                      :subject       subject
+                                      :scopes        scopes
+                                      :refresh-token (some-> refresh-token oauth/reveal)})
+                       {:outcome "unavailable"}))))
+             return)))))))
+
+;; Revocation
+
+(defn- revoke!
+  "Revokes `member`'s pending record `retry-ref` with the record's own
+  credential and records Google's answer. Concurrent calls for one record
+  share one call to Google. Returns `revoked`, `revocation_pending` or
+  `not_found`."
+  [{:keys [oauth] :as coord} actor member retry-ref]
+  (deref
+   (single-flight coord [:revoke retry-ref] "revocation_pending"
+                  #(if-let [{:keys [refresh-token issuer client-id subject]}
+                            (read coord connections/revocation-credential member retry-ref)]
+                     (let [k [issuer client-id subject]]
+                       (with-subject coord k
+                         (fn [_]
+                           (let [upstream (try
+                                            (oauth/revoke oauth (oauth/secret refresh-token))
+                                            (finally
+                                              (count-revocation! coord k)))]
+                             (:outcome (write! coord {:command   :google/revocation-finished
+                                                      :actor     actor
+                                                      :member    member
+                                                      :retry-ref retry-ref
+                                                      :upstream  upstream})
+                                       "revocation_pending")))))
+                     "not_found"))))
+
+(defn- forget-token! [{:keys [tokens]} connection]
+  (swap! tokens dissoc connection))
+
+(defn disconnect!
+  "Removes `member`'s link `account-id` when `confirm` repeats it. The last
+  link of a Google account revokes the grant at Google.
+
+  Returns `{:outcome o}`: `kept_for_others` (other links keep Google
+  access), `revoked`, `revocation_pending` with `:retry-ref` for the
+  member's retry, `not_found` or `confirmation_required`."
+  [coord {:keys [actor member account-id confirm]}]
+  (let [connection (:connection (read coord connections/link-credential member account-id))
+        {:keys [outcome retry-ref]} (or (write! coord {:command    :google/disconnect
+                                                       :actor      actor
+                                                       :member     member
+                                                       :account-id account-id
+                                                       :confirm    confirm})
+                                        {:outcome "unavailable"})]
+    (if (not= "revoking" outcome)
+      {:outcome outcome}
+      (do (some->> connection (forget-token! coord))
+          (let [revoked (revoke! coord actor member retry-ref)]
+            (cond-> {:outcome revoked}
+              (= "revocation_pending" revoked) (assoc :retry-ref retry-ref)))))))
+
+(defn retry-revocation!
+  "Retries `member`'s pending revocation `retry-ref`. Google is called only
+  for the member's own record. Returns `{:outcome o}`: `revoked`,
+  `revocation_pending` or `not_found`."
+  [coord {:keys [actor member retry-ref]}]
+  {:outcome (revoke! coord actor member retry-ref)})
+
+;; Access tokens
+
+(defn- usable? [{:keys [^Instant expires-at generation]} cred ^Instant now]
+  (and expires-at
+       (= generation (:generation cred))
+       (.isBefore (.plus now token-margin) expires-at)))
+
+(defn- cache-token!
+  "Caches `entry` unless the cache holds a newer generation of its
+  connection."
+  [{:keys [tokens]} {:keys [connection generation] :as entry}]
+  (swap! tokens (fn [ts]
+                  (if (< generation (get-in ts [connection :generation] 0))
+                    ts
+                    (assoc ts connection entry)))))
+
+(defn- refresh!
+  "Gets an access token for stored credential `cred` from Google and
+  records a rotation or an invalid grant. Returns the cache entry or
+  `{:error e}`."
+  [{:keys [oauth clock] :as coord} {:keys [connection generation refresh-token]}]
+  (let [{:keys [outcome access-token expires-at] rotated :refresh-token}
+        (oauth/refresh oauth (oauth/secret refresh-token) (clock))]
+    (case outcome
+      "ok"
+      (let [generation (if rotated
+                         (let [w (write! coord {:command       :google/credential-rotated
+                                                :connection    connection
+                                                :generation    generation
+                                                :refresh-token (oauth/reveal rotated)})]
+                           (when (= "rotated" (:outcome w)) (:generation w)))
+                         generation)]
+        (if generation
+          (let [entry {:token access-token :expires-at expires-at :connection connection :generation generation}]
+            (cache-token! coord entry)
+            entry)
+          {:error "stale"}))
+
+      "invalid_grant"
+      (let [w (write! coord {:command :google/credential-invalid :connection connection :generation generation})]
+        (forget-token! coord connection)
+        {:error (case (:outcome w) "invalidated" "reconnect_required" "stale" "stale" "unavailable")})
+
+      {:error "unavailable"})))
+
+(defn access-token!
+  "Returns an access token for `member`'s link `account-id` before
+  `deadline`, an `Instant`: `{:bearer secret :expires-at instant}`, or
+  `{:error e}` with `reconnect_required`, `unavailable`, `timeout` or
+  `stale`. The caller checks the link and the operation first.
+
+  A cached token serves while it has a minute left. Otherwise one refresh
+  runs per stored credential, shared by every caller, and each caller
+  waits only until its own deadline. A refresh that outlives a deadline
+  still fills the cache. A token is handed out only when the link still
+  uses the credential generation that got it."
+  [{:keys [tokens clock] :as coord} {:keys [member account-id deadline]}]
+  (let [cred (read coord connections/link-credential member account-id)
+        now (clock)
+        cached (when cred (get @tokens (:connection cred)))
+        answer (fn [{:keys [token expires-at]}] {:bearer token :expires-at expires-at})]
+    (cond
+      (not (.isBefore now deadline)) {:error "timeout"}
+      (nil? cred) {:error "reconnect_required"}
+      (usable? cached cred now) (answer cached)
+      :else
+      (let [wait-ms (.toMillis (Duration/between now deadline))
+            result (if (pos? wait-ms)
+                     (deref (single-flight coord [:refresh (:connection cred) (:generation cred)] {:error "unavailable"}
+                                           #(refresh! coord cred))
+                            wait-ms
+                            {:error "timeout"})
+                     {:error "timeout"})
+            current (read coord connections/link-credential member account-id)]
+        (cond
+          (:error result) result
+          (not (.isBefore ^Instant (clock) deadline)) {:error "timeout"}
+          (not (and current (= (select-keys current [:connection :generation])
+                               (select-keys result [:connection :generation]))))
+          {:error "stale"}
+          :else (answer result))))))

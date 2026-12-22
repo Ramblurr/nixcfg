@@ -376,9 +376,14 @@
 
 (defn revocation-credential
   "Returns the refresh credential of `member`'s pending revocation
-  `retry-ref` as `{:refresh-token}`, or nil when the record does not exist
-  or is another member's. Revoke with exactly this credential."
+  `retry-ref` as `{:refresh-token :issuer :client-id :subject}`, or nil
+  when the record does not exist or is another member's. Revoke with
+  exactly this credential."
   [db member retry-ref]
-  (when-let [row (first (query db "select refresh_token from google_revocation where retry_ref = ? and member = ?"
+  (when-let [row (first (query db "select refresh_token, issuer, client_id, subject from google_revocation
+                                   where retry_ref = ? and member = ?"
                                retry-ref member))]
-    {:refresh-token (:refresh_token row)}))
+    {:refresh-token (:refresh_token row)
+     :issuer        (:issuer row)
+     :client-id     (:client_id row)
+     :subject       (:subject row)}))

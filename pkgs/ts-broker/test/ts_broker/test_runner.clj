@@ -4,6 +4,7 @@
    [clojure.test :as t]
    [ts-broker.connect-test]
    [ts-broker.connections-test]
+   [ts-broker.coordinator-test]
    [ts-broker.domain-test]
    [ts-broker.lib-test]
    [ts-broker.store-test]
@@ -12,5 +13,5 @@
 (defn run
   "Runs the tests and returns the number of failures and errors."
   []
-  (let [{:keys [fail error]} (t/run-tests 'ts-broker.connect-test 'ts-broker.connections-test 'ts-broker.domain-test 'ts-broker.lib-test 'ts-broker.store-test 'ts-broker.ui-test)]
+  (let [{:keys [fail error]} (t/run-tests 'ts-broker.connect-test 'ts-broker.connections-test 'ts-broker.coordinator-test 'ts-broker.domain-test 'ts-broker.lib-test 'ts-broker.store-test 'ts-broker.ui-test)]
     (+ fail error)))

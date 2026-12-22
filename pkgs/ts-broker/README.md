@@ -137,8 +137,10 @@ line on stdout.
 ## Google accounts
 
 Schema version 4 stores members' Google accounts for the household Calendar
-connector. Nothing serves them yet: consent, token refresh, the account
-pages and the connector socket come later.
+connector. `ts-broker.coordinator` runs consent, token refresh and
+revocation against Google, but nothing serves it yet: the account pages and
+the authorization socket come later, and consent is off unless the caller
+enables it.
 
 - A connection holds one refresh credential per issuer, OAuth client and
   verified Google subject. Access tokens are never stored.
@@ -152,6 +154,17 @@ pages and the connector socket come later.
   record under an opaque `rvk_` ID, owned by the member who disconnected.
   The record blocks new consent for that Google account until its owner's
   retry revokes the grant.
+
+- Consent uses Google's fixed endpoints, a flow that expires after 10
+  minutes and finishes once, bound to the member and a browser cookie, with
+  PKCE and a nonce. The broker verifies the ID token's RS256 signature
+  against Google's certificates, its issuer, audience and expiry. A code
+  exchanged while Google revoked the same subject does not link.
+- Access tokens live in memory only. One refresh runs per stored
+  credential; each caller waits until its own deadline. A token is handed
+  out only while the link still uses the credential that got it.
+- Revocation presents the pending record's own refresh token. Concurrent
+  retries of one record call Google once.
 
 The database, its WAL and every copy of it hold refresh tokens, so protect
 them as secrets. Audit rows of kind `account` record the actor, member,
@@ -181,6 +194,8 @@ version 4:
 | `ts-broker.store` | SQLite in WAL mode. One writer thread runs queued commands in batches, one transaction per batch and one savepoint per command. A pool of reader connections serves reads. Schema migrations and the downgrade |
 | `ts-broker.google` | Pure Google account rules: scope ceilings, what a consent does to the stored credential, effective Calendar access, calendar selection, opaque IDs |
 | `ts-broker.connections` | Store commands and queries for Google connections, links, selections and pending revocations |
+| `ts-broker.oauth` | Google OAuth client: the authorization URL, code exchange with ID token verification, refresh and revocation |
+| `ts-broker.coordinator` | Consent flows, the access token cache, disconnect and revocation retries, between `oauth` and the store |
 | `ts-broker.socket` | NDJSON decide server on the unix socket |
 | `ts-broker.connect` | Read-only Connect catalog. Field values are dropped. |
 | `ts-broker.http` | Datastar server. Each page opens one SSE stream, which re-renders from the database after each committed write. |
