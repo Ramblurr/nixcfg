@@ -142,9 +142,9 @@ line on stdout.
 
 Schema version 4 stores members' Google accounts for the household Calendar
 connector. `ts-broker.coordinator` runs consent, token refresh and
-revocation against Google, but nothing serves it yet: the account pages and
-the authorization socket come later, and consent is off unless the caller
-enables it.
+revocation against Google. `ts-broker.runtime` wires it when `--google-origin`
+and `--google-client-file` are passed to `ts-broker serve`, with consent off
+unless `--google-consent` is enabled; the browser account pages come later.
 
 - A connection holds one refresh credential per issuer, OAuth client and
   verified Google subject. Access tokens are never stored.
@@ -191,7 +191,8 @@ action, outcome and opaque IDs only.
 
 `ts-broker.connector` serves the household swamp server read-only Google
 account facts, as `broker-connector-socket/1` in the ward connectors work
-item defines. Nothing starts it yet.
+item defines. `ts-broker serve` starts it only when `--connector-socket` is
+given.
 
 - It serves one peer user, `household-swamp` by default, read with
   `SO_PEERCRED` on accept. Another user gets `{"v": 1, "ok": false,
@@ -214,8 +215,8 @@ so it takes the connector group; the broker sets mode 0660.
 ## Setup socket
 
 `ts-broker.setup` holds the picker's setup sessions and serves the setup
-socket of `setup-report/1` in the ward connectors work item. Nothing starts
-it yet.
+socket of `setup-report/1` in the ward connectors work item. `ts-broker
+serve` starts it only when `--setup-socket` is given.
 
 - A session binds an opaque `stp_` ref to one member, link and the
   member's definition, and expires 2 minutes after it opens. Opening a
@@ -238,8 +239,9 @@ it yet.
 
 `ts-broker.discovery` starts discovery on the loopback household Swamp MCP
 endpoint (`POST /mcp`, HTTP/1.1 only, no redirects, retries or subprocess)
-and orchestrates sessions in `ts-broker.setup`. Nothing wires it to the UI
-yet.
+and orchestrates sessions in `ts-broker.setup`. `ts-broker serve` wires it
+when `--setup-socket`, `--swamp-url` and `--discovery-token-file` are given,
+and exposes it to future UI handlers through the runtime handoff.
 
 - Each start opens a session for the member's unique reviewed definition
   and sends one stateless `tools/call` of `behavior_run` for `discover` off
@@ -249,6 +251,60 @@ yet.
   `start_refused`.
 - At most one start is in flight per link; opening a new session supersedes
   the open one and coalesces onto a single pending slot.
+
+## Connector runtime
+
+`ts-broker.runtime` wires the opt-in ward connector subsystems inside
+`ts-broker serve`. Everything stays off unless explicitly configured.
+
+- `--connector-socket` (peer `--connector-peer-user`, default
+  `household-swamp`): read-only connector socket (`broker-connector-socket/1`),
+  using reviewed definitions from `--members`.
+- `--setup-socket` (peer `--setup-peer-user`, default `household-swamp`):
+  setup discovery report socket (`setup-report/1`) backed by a shared
+  `ts-broker.setup` registry.
+- `--authorize-socket` (peer `--authorize-peer-user`, default `ts-egress`):
+  operation-bound authorization socket (`connector-transport/1`). Requires a
+  loaded Google OAuth client and fails closed without binding when Google
+  OAuth is unconfigured or invalid.
+- `--google-origin` and `--google-client-file`: loads Google's canonical
+  Web OAuth client JSON (`{"web": {"client_id", "client_secret",
+  "redirect_uris"}}`), requiring `<google-origin>/oauth/google/callback` in
+  `redirect_uris`, ignoring endpoint URLs in the file, and always binding to
+  Google's fixed production endpoints. `--google-consent` enables starting
+  consent flows (default false). No provider endpoint overrides or raw
+  secrets exist on the command line.
+- `--swamp-url` and `--discovery-token-file`: loopback Swamp MCP discovery
+  starter (`http://127.0.0.1:<port>`). Requires a running setup socket and a
+  separate credential file distinct from `--google-client-file` and
+  `--connect-token-file`.
+
+Failures in optional credentials, peer validation, socket collisions, or
+optional socket binding fail closed for the affected subsystem with a
+sanitized stderr diagnostic and leave ordinary decisions, the UI, and static
+credentials running. Partial startup failures in required components roll
+back every socket and close the store before failing.
+
+### UI and drain handoff
+
+- Authenticated UI handoff: `ts-broker.main/start!` places
+  `(ts-broker.runtime/handoff connectors)` under `:connectors` in the HTTP
+  `ctx` map (`:enabled?`, `:google-configured?`, `:consent-enabled?`,
+  `:definitions`, `:coordinator`, `:setup-registry`, `:discovery`,
+  `:status`). No raw listener handles, tokens, or secrets appear in the
+  handoff, and no new browser routes are added here.
+- Shutdown and drain boundary: `ts-broker.main/stop!` drains title
+  refreshes, HTTP, `ts-broker.runtime/stop!` (discovery workers,
+  authorization socket, coordinator drain hook, setup socket, connector
+  socket, then setup registry), and the decide socket before closing the
+  store. If any step does not drain in time, `stop!` throws
+  `:ts-broker.listener/drain-timeout`, leaves the store open, and may be
+  retried once active work finishes.
+- Single site for the coordinator drain fix:
+  `ts-broker.runtime/drain-coordinator!` runs immediately after HTTP and
+  `authorize.sock` stop accepting and before the setup registry and store
+  close. Plugging coordinator refresh draining there preserves the exact
+  fail-visible, store-stays-open contract.
 
 ## Upgrade and rollback
 
@@ -281,6 +337,9 @@ version 4:
 | `ts-broker.connector` | Read-only connector server for the household swamp server |
 | `ts-broker.setup` | Setup sessions and the setup socket for calendar discovery reports |
 | `ts-broker.discovery` | Loopback HTTP/1.1 Swamp MCP discovery-start client and per-link session orchestration |
+| `ts-broker.authorize` | Operation-bound authorization decision core, immutable audit, and local delivery state |
+| `ts-broker.authorize-socket` | Bounded authorization socket for ts-egress (`connector-transport/1`) |
+| `ts-broker.runtime` | Opt-in connector runtime wiring, canonical Google client loading, fail-closed startup, UI handoff, and ordered drain shutdown |
 | `ts-broker.connect` | Read-only Connect catalog. Field values are dropped. |
 | `ts-broker.http` | Datastar server. Each page opens one SSE stream, which re-renders from the database after each committed write. |
 | `ts-broker.lib` | `defview` and `defaction`: pages and actions as vars that carry their paths |
