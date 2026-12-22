@@ -260,6 +260,15 @@ With `-inherit-output` the command writes to ts-plug's stdout and stderr
 directly, so a service manager keeps its lines as written, such as a JSON
 log on stdout. ts-plug's own log stays on stderr.
 
+### Command Shutdown
+
+By default (`-child-shutdown-timeout 0`), ts-plug terminates the wrapped
+command immediately when shutting down. With a positive
+`-child-shutdown-timeout <duration>`, ts-plug sends `SIGTERM` to the
+command on shutdown or startup/runtime failure, ignores repeated
+shutdown signals while waiting up to that duration, and escalates to
+`SIGKILL` if the command has not exited in time.
+
 ### Local Proxies
 
 `-socks5 <addr>` and `-http-proxy <addr>` start local proxies that dial

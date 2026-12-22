@@ -71,6 +71,7 @@ var (
 	flagDialTimeout           = flag.Duration("dial-timeout", 2*time.Second, "Reverse-proxy dial timeout to the upstream (0 = no limit)")
 	flagResponseHeaderTimeout = flag.Duration("response-header-timeout", time.Second, "Reverse-proxy response-header timeout (0 = no limit; useful for streaming / slow-first-byte upstreams)")
 	flagIdleConnTimeout       = flag.Duration("idle-conn-timeout", 0, "Reverse-proxy idle connection timeout (0 = no limit)")
+	flagChildShutdownTimeout  = flag.Duration("child-shutdown-timeout", 0, "Grace period to wait for the command to exit after SIGTERM before sending SIGKILL (0 = kill immediately on shutdown)")
 
 	flagPort           uint16
 	flagStaticEndpoint netip.AddrPort
@@ -131,6 +132,7 @@ func main() {
 		"dial-timeout":            *flagDialTimeout,
 		"response-header-timeout": *flagResponseHeaderTimeout,
 		"idle-conn-timeout":       *flagIdleConnTimeout,
+		"child-shutdown-timeout":  *flagChildShutdownTimeout,
 	} {
 		if d < 0 {
 			slog.Error("negative duration not allowed", "flag", name, "value", d)
@@ -251,7 +253,7 @@ func childEnv(environ []string) []string {
 // run serves until a shutdown signal, the command's exit, or the first
 // listener or proxy failure. It returns nil for a signal or a clean command
 // exit, so systemd restarts the process only after a failure.
-func run(cmdArgs []string, dnsResolver netip.AddrPort) error {
+func run(cmdArgs []string, dnsResolver netip.AddrPort) (retErr error) {
 	ts := newServer(flagHostname, flagDir, flagAdvertiseTags, flagPort)
 	defer ts.Close()
 
@@ -263,10 +265,77 @@ func run(cmdArgs []string, dnsResolver netip.AddrPort) error {
 		}
 	}
 
-	// ctx ends on a shutdown signal, and on return, which kills the command
-	// before ts.Close runs.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	defer stop()
+	grace := *flagChildShutdownTimeout
+	var (
+		ctx    context.Context
+		sigCtx context.Context
+		// cmdDone stays nil without a command or when childSupervisor is used.
+		cmdDone   chan error
+		child     *childSupervisor
+		childDone <-chan struct{}
+	)
+	if grace > 0 {
+		var cancelSig, cancelRun context.CancelFunc
+		sigCtx, cancelSig = context.WithCancel(context.Background())
+		stopSignals := watchShutdownSignals(cancelSig)
+		defer stopSignals()
+		defer cancelSig()
+		ctx, cancelRun = context.WithCancel(sigCtx)
+		if len(cmdArgs) > 0 {
+			cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
+			cmd.Env = childEnv(os.Environ())
+			if err := commandOutput(cmd, *flagInheritOutput, os.Stdout, os.Stderr); err != nil {
+				cancelRun()
+				return fmt.Errorf("attach logging to command: %w", err)
+			}
+
+			slog.Info("starting command", "cmd", strings.Join(cmdArgs, " "))
+			var err error
+			child, err = startChild(cmd, grace, cancelRun)
+			if err != nil {
+				cancelRun()
+				return fmt.Errorf("start command: %w", err)
+			}
+			slog.Info("command started")
+			childDone = child.Done()
+			defer func() {
+				if stopErr := child.Stop(); stopErr != nil && retErr == nil {
+					retErr = stopErr
+				}
+			}()
+		} else {
+			slog.Info("no command given, proxying to an externally managed upstream")
+		}
+		defer cancelRun()
+	} else {
+		// ctx ends on a shutdown signal, and on return, which kills the command
+		// before ts.Close runs.
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+		defer stop()
+		sigCtx = ctx
+
+		if len(cmdArgs) > 0 {
+			// start the child process that will handle requests
+			cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
+			cmd.Env = childEnv(os.Environ())
+			if err := commandOutput(cmd, *flagInheritOutput, os.Stdout, os.Stderr); err != nil {
+				return fmt.Errorf("attach logging to command: %w", err)
+			}
+
+			slog.Info("starting command", "cmd", strings.Join(cmdArgs, " "))
+			if err := cmd.Start(); err != nil {
+				return fmt.Errorf("start command: %w", err)
+			}
+			slog.Info("command started")
+			cmdDone = make(chan error, 1)
+			go func() { cmdDone <- cmd.Wait() }()
+		} else {
+			// Without a command, ts-plug only proxies to an externally managed
+			// upstream, such as a separate service running as another user.
+			slog.Info("no command given, proxying to an externally managed upstream")
+		}
+	}
 
 	// failed holds the first listener or proxy failure.
 	failed := make(chan error, 1)
@@ -275,30 +344,6 @@ func run(cmdArgs []string, dnsResolver netip.AddrPort) error {
 		case failed <- err:
 		default:
 		}
-	}
-
-	// cmdDone stays nil without a command, so its select case never fires.
-	var cmdDone chan error
-	if len(cmdArgs) > 0 {
-		// start the child process that will handle requests
-		cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
-		cmd.Env = childEnv(os.Environ())
-		if err := commandOutput(cmd, *flagInheritOutput, os.Stdout, os.Stderr); err != nil {
-			return fmt.Errorf("attach logging to command: %w", err)
-		}
-
-		slog.Info("starting command", "cmd", strings.Join(cmdArgs, " "))
-		if err := cmd.Start(); err != nil {
-			return fmt.Errorf("start command: %w", err)
-		}
-		slog.Info("command started")
-		cmdDone = make(chan error, 1)
-		go func() { cmdDone <- cmd.Wait() }()
-	} else {
-		// Without a command, ts-plug only proxies to an upstream that
-		// something else manages, such as a separate service running as
-		// another user.
-		slog.Info("no command given, proxying to an externally managed upstream")
 	}
 
 	if err := startServer(ts, flagStaticEndpoint); err != nil {
@@ -320,9 +365,12 @@ func run(cmdArgs []string, dnsResolver netip.AddrPort) error {
 	// makes it return early instead of hanging.
 	st, err := ts.Up(ctx)
 	if err != nil {
-		if ctx.Err() != nil {
+		if sigCtx.Err() != nil {
 			slog.Info("signal received during startup, shutting down")
 			return nil
+		}
+		if child != nil && child.Exited() {
+			return childExitResult(child.WaitErr())
 		}
 		return fmt.Errorf("start tsnet server: %w", err)
 	}
@@ -332,9 +380,12 @@ func run(cmdArgs []string, dnsResolver netip.AddrPort) error {
 	err = setExitNode(exitCtx, lc, *flagExitNode)
 	cancelExit()
 	if err != nil {
-		if ctx.Err() != nil {
+		if sigCtx.Err() != nil {
 			slog.Info("signal received during startup, shutting down")
 			return nil
+		}
+		if child != nil && child.Exited() {
+			return childExitResult(child.WaitErr())
 		}
 		return fmt.Errorf("set exit node: %w", err)
 	}
@@ -400,21 +451,24 @@ func run(cmdArgs []string, dnsResolver netip.AddrPort) error {
 	}
 
 	select {
-	case <-ctx.Done():
-		slog.Info("signal received, shutting down")
+	case <-sigCtx.Done():
+		if grace == 0 {
+			slog.Info("signal received, shutting down")
+		}
 		return nil
 	case err := <-failed:
 		return err
+	case <-childDone:
+		if sigCtx.Err() != nil {
+			return nil
+		}
+		return childExitResult(child.WaitErr())
 	case err := <-cmdDone:
-		if ctx.Err() != nil {
+		if sigCtx.Err() != nil {
 			slog.Info("signal received, shutting down")
 			return nil
 		}
-		if err != nil {
-			return fmt.Errorf("command exited: %w", err)
-		}
-		slog.Info("command exited")
-		return nil
+		return childExitResult(err)
 	}
 }
 
