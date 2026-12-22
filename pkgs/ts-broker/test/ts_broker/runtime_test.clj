@@ -1357,6 +1357,13 @@
         (>= (System/currentTimeMillis) deadline) false
         :else (do (Thread/sleep 25) (recur))))))
 
+(defn- sigterm!
+  "Sends SIGTERM through `ProcessHandle` so `Process.destroy` does not
+  close the parent stdout/stderr pipes while `babashka.process` is
+  still draining child output."
+  [proc]
+  (.destroy (.toHandle ^Process (:proc proc))))
+
 (deftest real-cli-subprocess-serve-and-sigterm-lifecycle
   (let [dir (fs/create-temp-dir {:prefix "ts-broker-rt-cli"})
         db (str (fs/path dir "broker.db"))
@@ -1417,11 +1424,12 @@
                                       {:out :string :err :string :extra-env env})]
             (try
               (is (wait-for-sockets [decide ui] 10000) (pr-str consent-args))
+              (sigterm! proc)
+              (let [res (deref proc 10000 ::timeout)]
+                (is (not= ::timeout res))
+                (is (str/includes? (:err res) "ts-broker: connectors google=running")))
               (finally
-                (.destroy ^Process (:proc proc))))
-            (let [res (deref proc 10000 ::timeout)]
-              (is (not= ::timeout res))
-              (is (str/includes? (:err res) "ts-broker: connectors google=running"))))))
+                (.destroyForcibly ^Process (:proc proc)))))))
 
       (testing "CLI serve starts all opted-in sockets, answers requests, and drains cleanly on SIGTERM"
         (let [proc (process/process (bb-cmd ["serve"
@@ -1467,16 +1475,73 @@
                                             :accountId  "acct_caseypersonalaaaaaaaaaaaaa"
                                             :calendarId "cal_caseyfamilyaaaaaaaaaaaaaa"
                                             :setup      nil})))
+            (sigterm! proc)
+            (let [res (deref proc 10000 ::timeout)]
+              (is (not= ::timeout res) "process exited cleanly on SIGTERM")
+              (is (every? #(not (fs/exists? %)) [decide ui conn-sock setup-sock auth-sock])
+                  "shutdown hook removed every socket file")
+              (let [combined (str (:out res) "\n" (:err res))]
+                (is (str/includes? combined "ts-broker: connectors google=running"))
+                (is (not (str/includes? combined google-client-secret-sentinel)))
+                (is (not (str/includes? combined discovery-token-sentinel)))))
             (finally
-              (.destroy ^Process (:proc proc))))
-          (let [res (deref proc 10000 ::timeout)]
-            (is (not= ::timeout res) "process exited cleanly on SIGTERM")
-            (is (every? #(not (fs/exists? %)) [decide ui conn-sock setup-sock auth-sock])
-                "shutdown hook removed every socket file")
-            (let [combined (str (:out res) "\n" (:err res))]
-              (is (str/includes? combined "ts-broker: connectors google=running"))
-              (is (not (str/includes? combined google-client-secret-sentinel)))
-              (is (not (str/includes? combined discovery-token-sentinel)))))))
+              (.destroyForcibly ^Process (:proc proc))))))
+
+      (testing "CLI serve SIGTERM drains stdout audit output flushed after response without closing streams"
+        (let [audit-dir (fs/create-temp-dir {:prefix "ts-broker-rt-audit-drain"})
+              audit-db (str (fs/path audit-dir "broker.db"))
+              audit-decide (str (fs/path audit-dir "decide.sock"))
+              audit-ui (str (fs/path audit-dir "ui.sock"))
+              audit-auth (str (fs/path audit-dir "authorize.sock"))
+              audit-members (write-members! audit-dir)
+              audit-client (write-google-client! audit-dir)
+              bootstrap (str "(require '[ts-broker.main :as main] '[ts-broker.store :as store]) "
+                             "(let [orig store/print-audit] "
+                             "  (alter-var-root #'store/print-audit "
+                             "    (constantly (fn [entry] (Thread/sleep 20) (orig entry))))) "
+                             "(apply main/-main *command-line-args*)")
+              cmd [bb-bin "--config" empty-bb-edn "--classpath" classpath "-e" bootstrap "--"
+                   "serve"
+                   "--db" audit-db
+                   "--socket" audit-decide
+                   "--ui-socket" audit-ui
+                   "--members" audit-members
+                   "--authorize-socket" audit-auth
+                   "--authorize-peer-user" me
+                   "--google-origin" fake-google/origin
+                   "--google-client-file" audit-client]]
+          (try
+            (let [proc (process/process cmd {:out :string :err :string :extra-env env})]
+              (try
+                (is (wait-for-sockets [audit-decide audit-ui audit-auth] 10000)
+                    "subprocess bound sockets")
+                (is (= {:decision "deny" :reason "unknown"}
+                       (uds-exchange audit-decide static-decide-request)))
+                (is (= {:decision "deny" :reason "not_found"}
+                       (uds-exchange audit-auth {:op         "connector-authorize"
+                                                 :operation  "calendar.events.list"
+                                                 :access     "read"
+                                                 :definition (select-keys casey-def [:id :name])
+                                                 :member     "casey"
+                                                 :accountId  "acct_caseypersonalaaaaaaaaaaaaa"
+                                                 :calendarId "cal_caseyfamilyaaaaaaaaaaaaaa"
+                                                 :setup      nil})))
+                (sigterm! proc)
+                (let [res (deref proc 10000 ::timeout)]
+                  (is (not= ::timeout res) "process exited cleanly on SIGTERM")
+                  (is (every? #(not (fs/exists? %)) [audit-decide audit-ui audit-auth])
+                      "shutdown hook removed every socket file")
+                  (let [out-lines (remove str/blank? (str/split-lines (str (:out res))))
+                        audit-kinds (mapv #(:kind (json/parse-string % true)) out-lines)
+                        combined (str (:out res) "\n" (:err res))]
+                    (is (= ["request" "decision" "authorization"] audit-kinds)
+                        "every committed stdout audit row drained before exit")
+                    (is (str/includes? combined "ts-broker: connectors google=running"))
+                    (is (not (str/includes? combined google-client-secret-sentinel)))))
+                (finally
+                  (.destroyForcibly ^Process (:proc proc)))))
+            (finally
+              (fs/delete-tree audit-dir)))))
 
       (testing "real SIGTERM subprocess waits for delayed rotating refresh and persists replacement"
         (let [sig-dir (fs/create-temp-dir {:prefix "ts-broker-rt-sigterm"})
@@ -1535,7 +1600,7 @@
                                  (catch Exception _ nil)))]
                   (is (.await refresh-entered 5 TimeUnit/SECONDS)
                       "subprocess entered rotating refresh on fake Google")
-                  @(process/process ["sh" "-c" (str "kill -TERM " (.pid ^Process (:proc proc)))])
+                  (sigterm! proc)
                   (Thread/sleep 250)
                   (is (.isAlive ^Process (:proc proc))
                       "subprocess stays alive during SIGTERM while rotating refresh is held")
@@ -1626,7 +1691,7 @@
                                  (catch Exception _ nil)))]
                   (is (wait-for-sockets [marker] 10000)
                       "subprocess reached delayed rotation before SQLite commit")
-                  @(process/process ["sh" "-c" (str "kill -TERM " (.pid ^Process (:proc proc)))])
+                  (sigterm! proc)
                   (Thread/sleep 30500)
                   (is (.isAlive ^Process (:proc proc))
                       "subprocess stays alive beyond the old 30s cutoff while rotation is pending")
