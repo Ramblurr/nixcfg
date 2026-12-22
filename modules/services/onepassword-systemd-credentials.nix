@@ -27,8 +27,10 @@ let
     "systemd-networkd-wait-online"
   ];
   tokenFile = cfg.bootstrapTokenFile;
+  isReference = lib.hasPrefix "op://";
   microvmConsumers = lib.mapAttrs' (
-    guest: credentials: lib.nameValuePair "microvm-secrets-${guest}" credentials
+    guest: sources:
+    lib.nameValuePair "microvm-secrets-${guest}" (lib.filterAttrs (_: isReference) sources)
   ) cfg.microvmSecrets;
   consumers = cfg.consumers // microvmConsumers;
   microvmSecretServices = lib.mapAttrs' (
@@ -36,6 +38,7 @@ let
     let
       directory = "/run/microvms/secrets/${guest}";
       credentialNames = builtins.attrNames credentials;
+      files = lib.filterAttrs (_: source: !isReference source) credentials;
     in
     lib.nameValuePair "microvm-secrets-${guest}" {
       description = "Materialize 1Password credentials for MicroVM '${guest}'";
@@ -51,6 +54,8 @@ let
         User = "root";
         Group = "root";
         UMask = "0077";
+        LoadCredential = lib.mapAttrsToList (name: path: "${name}:${path}") files;
+        ExecStartPre = lib.mapAttrsToList (name: _: "${pkgs.coreutils}/bin/test -s %d/${name}") files;
         ExecStopPost = "${pkgs.coreutils}/bin/rm -rf ${lib.escapeShellArg directory}";
       };
       script = ''
@@ -296,16 +301,18 @@ in
     };
 
     microvmSecrets = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.attrsOf (lib.types.strMatching "^op://.+"));
+      type = lib.types.attrsOf (lib.types.attrsOf (lib.types.strMatching "^(op://|/).+"));
       default = { };
       example = {
         example-guest.API_TOKEN = "op://home-ops-prod/Example/token";
       };
       description = ''
-        1Password references to materialize as volatile files for MicroVM guests.
-        Each guest gets a read-only virtiofs source directory at
-        /run/microvms/secrets/<guest>; each attribute name is the filename.
-        The corresponding guest must opt into modules.microvm-guest.hostSecrets.
+        Sources to materialize as volatile files for MicroVM guests: a
+        1Password reference, or the absolute path of a host file that systemd
+        reads at each materialization, never at evaluation. Each guest gets a
+        read-only virtiofs source directory at /run/microvms/secrets/<guest>;
+        each attribute name is the filename. The corresponding guest must opt
+        into modules.microvm-guest.hostSecrets.
       '';
     };
 
@@ -348,7 +355,7 @@ in
           lib.all (credentialId: builtins.match "[A-Za-z0-9_.-]+" credentialId != null) (
             builtins.attrNames credentials
           )
-        ) (builtins.attrValues consumers);
+        ) (builtins.attrValues cfg.consumers ++ builtins.attrValues cfg.microvmSecrets);
         message = "1Password credential IDs may contain only letters, digits, dot, underscore, and hyphen.";
       }
       {
@@ -361,6 +368,12 @@ in
           builtins.attrNames cfg.microvmSecrets
         );
         message = "MicroVM 1Password secret guest names contain invalid characters.";
+      }
+      {
+        assertion = lib.all (
+          sources: lib.all (source: !lib.hasPrefix builtins.storeDir source) (builtins.attrValues sources)
+        ) (builtins.attrValues cfg.microvmSecrets);
+        message = "A MicroVM secret file must not come from the Nix store.";
       }
       {
         assertion = lib.all (guest: cfg.microvmSecrets.${guest} != { }) (
