@@ -63,8 +63,25 @@ func interfaceAddrs() ([]netip.Addr, error) {
 	return out, nil
 }
 
+type runHooks struct {
+	audit          *slog.Logger
+	diag           *slog.Logger
+	configureTSNet func(*tsnet.Server)
+}
+
 func run(ctx context.Context, c config, credDir string) error {
-	audit := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	return runWith(ctx, c, credDir, runHooks{})
+}
+
+func runWith(ctx context.Context, c config, credDir string, hooks runHooks) error {
+	audit := hooks.audit
+	if audit == nil {
+		audit = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	}
+	diag := hooks.diag
+	if diag == nil {
+		diag = slog.Default()
+	}
 
 	own, err := interfaceAddrs()
 	if err != nil {
@@ -91,8 +108,11 @@ func run(ctx context.Context, c config, credDir string) error {
 		AuthKey:       strings.TrimSpace(string(authKey)),
 		AdvertiseTags: c.tags,
 		Port:          c.port,
-		UserLogf:      tsnetLog(slog.LevelInfo),
-		Logf:          tsnetLog(slog.LevelDebug),
+		UserLogf:      tsnetLog(diag, slog.LevelInfo),
+		Logf:          tsnetLog(diag, slog.LevelDebug),
+	}
+	if hooks.configureTSNet != nil {
+		hooks.configureTSNet(ts)
 	}
 	defer ts.Close()
 	if c.caCert != "" {
@@ -147,13 +167,19 @@ func run(ctx context.Context, c config, credDir string) error {
 	if c.connector != nil {
 		cr, err := startConnector(runCtx, *c.connector, srv.FloorDialer(), nil, audit)
 		if err != nil {
-			return fmt.Errorf("connector: %w", err)
+			diag.Error(
+				"connector listener failed to start; connector is unavailable while ordinary egress continues; fix setup and restart ts-egress",
+				"socket", c.connector.socket,
+				"peer_user", c.connector.peerUser,
+				"err", err,
+			)
+		} else {
+			closers = append(closers, cr.Close)
+			connectorSocket = c.connector.socket
 		}
-		closers = append(closers, cr.Close)
-		connectorSocket = c.connector.socket
 	}
 
-	slog.Info("ts-egress started", "hostname", c.hostname, "helper", c.helper, "dns_upstream", c.resolver, "decrypt", srv.Decrypter != nil, "broker", c.brokerSocket, "connector", connectorSocket)
+	diag.Info("ts-egress started", "hostname", c.hostname, "helper", c.helper, "dns_upstream", c.resolver, "decrypt", srv.Decrypter != nil, "broker", c.brokerSocket, "connector", connectorSocket)
 
 	select {
 	case <-ctx.Done():
@@ -163,9 +189,9 @@ func run(ctx context.Context, c config, credDir string) error {
 	}
 }
 
-func tsnetLog(level slog.Level) func(string, ...any) {
+func tsnetLog(log *slog.Logger, level slog.Level) func(string, ...any) {
 	return func(format string, args ...any) {
-		slog.Log(context.Background(), level, fmt.Sprintf(format, args...), "from", "tsnet")
+		log.Log(context.Background(), level, fmt.Sprintf(format, args...), "from", "tsnet")
 	}
 }
 

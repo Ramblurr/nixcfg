@@ -278,11 +278,17 @@ so it allows only the listed hosts and ports.
 
 ### Connector listener
 
-When `connector` is omitted or null, the listener is off. When configured,
-`ts-egress` resolves `peerUser` to its numeric UID at startup, binds `socket`
-with mode `0660`, removes a stale dead socket file at that path, and refuses to
-replace an active socket or a non-socket file. Shutdown unlinks the socket and
-waits for in-flight requests after cancelling them.
+When `connector` is omitted or null, the listener is off. Malformed `connector`
+configuration fails config validation and exits with code 2. With a valid
+`connector` block, `ts-egress` resolves `peerUser` to its numeric UID at
+startup, binds `socket` with mode `0660`, removes a stale dead socket at that
+path, and refuses to replace an active socket or a non-socket file. If
+`peerUser` lookup or socket bind fails, `ts-egress` leaves the connector
+unavailable without touching any existing socket or falling back. It logs one
+error diagnostic, does not retry, omits the connector socket from the startup
+log, and continues serving ordinary egress. Correct the host setup and restart
+`ts-egress` to start the connector listener. Shutdown unlinks a bound socket
+and waits for in-flight requests after cancelling them.
 
 ```json
 "connector": {

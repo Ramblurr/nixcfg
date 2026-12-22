@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -30,6 +31,15 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+	"tailscale.com/ipn"
+	"tailscale.com/ipn/store/mem"
+	"tailscale.com/net/netns"
+	"tailscale.com/net/tsaddr"
+	"tailscale.com/tailcfg"
+	"tailscale.com/tsnet"
+	"tailscale.com/tstest/integration"
+	"tailscale.com/tstest/integration/testcontrol"
+	"tailscale.com/types/logger"
 
 	"github.com/ramblurr/nixcfg/pkgs/ts-egress/internal/egress"
 	"github.com/ramblurr/nixcfg/pkgs/ts-egress/internal/policy"
@@ -481,24 +491,6 @@ func TestConnectorFloorDialControlAndNoFallback(t *testing.T) {
 		return []byte(`{"decision":"allow","bearer":"` + testBearerSentinel + `","resource":"` + testGoogleCalID + `"}` + "\n")
 	})
 
-	// Loopback listener to verify Floor.DialControl blocks before TCP connect.
-	loopLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer loopLn.Close()
-	var loopAccepts atomic.Int64
-	go func() {
-		for {
-			c, err := loopLn.Accept()
-			if err != nil {
-				return
-			}
-			loopAccepts.Add(1)
-			c.Close()
-		}
-	}()
-
 	selfAddr := netip.MustParseAddr("198.51.100.42")
 	floor := policy.NewFloor([]netip.Addr{selfAddr})
 
@@ -521,15 +513,36 @@ func TestConnectorFloorDialControlAndNoFallback(t *testing.T) {
 	}
 
 	// Wire real egress.Server.FloorDialer() with DNS pointing www.googleapis.com at forbidden IPs.
-	for name, ip := range map[string][4]byte{
-		"loopback": {127, 0, 0, 1},
-		"private":  {192, 168, 1, 25},
-		"tailnet":  {100, 64, 0, 9},
-		"self":     {198, 51, 100, 42},
+	for name, tc := range map[string]struct {
+		ip     [4]byte
+		reason policy.Reason
+	}{
+		"loopback": {ip: [4]byte{127, 0, 0, 1}, reason: policy.ReasonFloor},
+		"private":  {ip: [4]byte{192, 168, 1, 25}, reason: policy.ReasonPrivate},
+		"tailnet":  {ip: [4]byte{100, 64, 0, 9}, reason: policy.ReasonFloor},
+		"self":     {ip: [4]byte{198, 51, 100, 42}, reason: policy.ReasonFloor},
 	} {
 		t.Run("floor_blocks_"+name, func(t *testing.T) {
-			resolver := startLoopbackDNS(t, map[string][4]byte{"www.googleapis.com.": ip})
+			resolver := startLoopbackDNS(t, map[string][4]byte{"www.googleapis.com.": tc.ip})
 			srv := &egress.Server{Floor: floor, Resolver: resolver}
+			dial := srv.FloorDialer()
+
+			wantAddr := net.JoinHostPort(netip.AddrFrom4(tc.ip).String(), "443")
+			dialCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			conn, dialErr := dial(dialCtx, "tcp", "www.googleapis.com:443")
+			if dialErr == nil {
+				conn.Close()
+				t.Fatalf("FloorDialer allowed www.googleapis.com:443 -> %s", wantAddr)
+			}
+			var denyErr *policy.DenyError
+			if !errors.As(dialErr, &denyErr) {
+				t.Fatalf("FloorDialer error = %T (%v), want *policy.DenyError", dialErr, dialErr)
+			}
+			if denyErr.Addr != wantAddr || denyErr.Reason != tc.reason {
+				t.Fatalf("FloorDialer DenyError = {Addr:%q Reason:%q}, want {Addr:%q Reason:%q}", denyErr.Addr, denyErr.Reason, wantAddr, tc.reason)
+			}
+
 			sock := filepath.Join(shortTempDir(t), "connector.sock")
 			auditBuf := &syncBuffer{}
 			runner, err := startConnector(context.Background(), connectorSettings{
@@ -538,7 +551,7 @@ func TestConnectorFloorDialControlAndNoFallback(t *testing.T) {
 				peerUser:         me,
 				authorizeTimeout: 500 * time.Millisecond,
 				maxConnections:   4,
-			}, srv.FloorDialer(), nil, slog.New(slog.NewJSONHandler(auditBuf, nil)))
+			}, dial, nil, slog.New(slog.NewJSONHandler(auditBuf, nil)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -550,9 +563,6 @@ func TestConnectorFloorDialControlAndNoFallback(t *testing.T) {
 			}
 			assertNoSecretLeak(t, "floor refusal audit", auditBuf.bytes(), testBearerSentinel, testGoogleCalID)
 		})
-	}
-	if loopAccepts.Load() != 0 {
-		t.Fatalf("loopback listener saw %d accepts, want 0", loopAccepts.Load())
 	}
 
 	// Unreachable authorize socket returns 503 broker-unavailable, never falls back to decide.sock or upstream.
@@ -883,4 +893,370 @@ func TestConnectorIsolatedFromOrdinaryEgress(t *testing.T) {
 		t.Fatalf("expected both flow and connector audit lines, saw flow=%v connector=%v: %s", sawFlow, sawConnector, auditBuf.bytes())
 	}
 	assertNoSecretLeak(t, "shared audit", auditBuf.bytes(), testBearerSentinel, testGoogleCalID)
+}
+
+func freeLoopbackTCPAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	return addr
+}
+
+func dnsQueryBytes(t *testing.T, name string) []byte {
+	t.Helper()
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 7, RecursionDesired: true})
+	if err := b.StartQuestions(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Question(dnsmessage.Question{
+		Name:  dnsmessage.MustNewName(name),
+		Type:  dnsmessage.TypeA,
+		Class: dnsmessage.ClassINET,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msg
+}
+
+func TestRunConnectorStartupFailureKeepsOrdinaryEgress(t *testing.T) {
+	netns.SetEnabled(false)
+	t.Cleanup(func() { netns.SetEnabled(true) })
+
+	const authKeySentinel = "tskey-auth-STARTUP-TEST-SENTINEL"
+	me := currentUsername(t)
+
+	for _, tc := range []struct {
+		name         string
+		peerUser     string
+		activeSocket bool
+		wantErrSub   string
+	}{
+		{
+			name:         "failed_bind_active_socket",
+			peerUser:     me,
+			activeSocket: true,
+			wantErrSub:   "already in use",
+		},
+		{
+			name:         "missing_peer_user",
+			peerUser:     "ts-egress-no-such-user-999999",
+			activeSocket: false,
+			wantErrSub:   "ts-egress-no-such-user-999999",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+
+			control := &testcontrol.Server{
+				DERPMap:        integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1"),
+				DNSConfig:      &tailcfg.DNSConfig{Proxied: true},
+				MagicDNSDomain: "tail-scale.ts.net",
+				Logf:           logger.Discard,
+				TagOwners:      map[string][]string{"tag:egress": nil, "tag:t3-alice": nil},
+			}
+			control.HTTPTestServer = httptest.NewServer(control)
+			t.Cleanup(control.HTTPTestServer.Close)
+			control.SetGlobalAppCaps(tailcfg.PeerCapMap{
+				policy.CapName: {tailcfg.RawMessage(`{"tls":[{"hosts":["svc.test"],"ports":[443]}],"dns":{"allow":"rules"}}`)},
+			})
+
+			dir := shortTempDir(t)
+			sock := filepath.Join(dir, "connector.sock")
+			authSock := filepath.Join(dir, "authorize.sock")
+			authCalls := startFakeAuthorizeBroker(t, authSock, func([]byte) []byte {
+				return []byte(`{"decision":"allow","bearer":"` + testBearerSentinel + `","resource":"` + testGoogleCalID + `"}` + "\n")
+			})
+
+			var existingLn net.Listener
+			if tc.activeSocket {
+				var err error
+				existingLn, err = net.Listen("unix", sock)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { existingLn.Close() })
+				go func() {
+					for {
+						c, err := existingLn.Accept()
+						if err != nil {
+							return
+						}
+						_, _ = c.Write([]byte("existing-owner-ok"))
+						c.Close()
+					}
+				}()
+			}
+
+			resolver := startLoopbackDNS(t, map[string][4]byte{"svc.test.": {198, 51, 100, 5}})
+			helperAddr := freeLoopbackTCPAddr(t)
+			stateDir := filepath.Join(t.TempDir(), "state")
+			if err := os.MkdirAll(stateDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			credDir := t.TempDir()
+			write(t, credDir, "ts-authkey", authKeySentinel+"\n")
+
+			cfgJSON, err := json.Marshal(map[string]any{
+				"hostname":    "egress",
+				"stateDir":    stateDir,
+				"tags":        []string{"tag:egress"},
+				"dnsUpstream": resolver,
+				"helper": map[string]any{
+					"listen": helperAddr,
+					"hosts":  []string{"controlplane.tailscale.com"},
+					"ports":  []uint16{443},
+				},
+				"connector": map[string]any{
+					"socket":          sock,
+					"authorizeSocket": authSock,
+					"peerUser":        tc.peerUser,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := parseConfig(cfgJSON)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			auditBuf := &syncBuffer{}
+			diagBuf := &syncBuffer{}
+			var tsPtr atomic.Pointer[tsnet.Server]
+
+			runCtx, stopRun := context.WithCancel(ctx)
+			defer stopRun()
+			runErrCh := make(chan error, 1)
+			go func() {
+				runErrCh <- runWith(runCtx, c, credDir, runHooks{
+					audit: slog.New(slog.NewJSONHandler(auditBuf, nil)),
+					diag:  slog.New(slog.NewJSONHandler(diagBuf, nil)),
+					configureTSNet: func(ts *tsnet.Server) {
+						ts.ControlURL = control.HTTPTestServer.URL
+						ts.Store = new(mem.Store)
+						ts.Ephemeral = true
+						ts.AuthKey = ""
+						tsPtr.Store(ts)
+					},
+				})
+			}()
+
+			var startedLine map[string]any
+			deadline := time.Now().Add(20 * time.Second)
+			for startedLine == nil && time.Now().Before(deadline) {
+				select {
+				case err := <-runErrCh:
+					t.Fatalf("runWith aborted on connector startup failure: %v\ndiag:\n%s", err, diagBuf.bytes())
+				default:
+				}
+				for _, l := range diagBuf.lines(t) {
+					if l["msg"] == "ts-egress started" {
+						startedLine = l
+						break
+					}
+				}
+				if startedLine == nil {
+					time.Sleep(25 * time.Millisecond)
+				}
+			}
+			if startedLine == nil {
+				t.Fatalf("timed out waiting for ts-egress started; diag:\n%s", diagBuf.bytes())
+			}
+
+			if got, _ := startedLine["connector"].(string); got != "" {
+				t.Fatalf("ts-egress started advertised connector=%q, want empty", got)
+			}
+
+			time.Sleep(200 * time.Millisecond)
+			select {
+			case err := <-runErrCh:
+				t.Fatalf("runWith exited unexpectedly: %v", err)
+			default:
+			}
+
+			var connErrors []map[string]any
+			for _, l := range diagBuf.lines(t) {
+				if l["level"] == "ERROR" && strings.Contains(fmt.Sprint(l["msg"]), "connector") {
+					connErrors = append(connErrors, l)
+				}
+			}
+			if len(connErrors) != 1 {
+				t.Fatalf("connector startup ERROR diagnostics = %d, want 1:\n%s", len(connErrors), diagBuf.bytes())
+			}
+			errLine := connErrors[0]
+			if errLine["socket"] != sock || errLine["peer_user"] != tc.peerUser {
+				t.Errorf("diagnostic missing safe context: %v", errLine)
+			}
+			if !strings.Contains(strings.ToLower(fmt.Sprint(errLine["msg"])), "restart") {
+				t.Errorf("diagnostic should instruct operator to restart after fixing setup: %v", errLine)
+			}
+			if !strings.Contains(fmt.Sprint(errLine["err"]), tc.wantErrSub) {
+				t.Errorf("diagnostic err = %v, want substring %q", errLine["err"], tc.wantErrSub)
+			}
+			assertNoSecretLeak(t, "diagnostic log", diagBuf.bytes(), authKeySentinel, testBearerSentinel, testGoogleCalID)
+
+			if tc.activeSocket {
+				conn, err := net.DialTimeout("unix", sock, time.Second)
+				if err != nil {
+					t.Fatalf("existing active socket disturbed: %v", err)
+				}
+				got, _ := io.ReadAll(conn)
+				conn.Close()
+				if string(got) != "existing-owner-ok" {
+					t.Fatalf("existing active socket answered %q, want existing-owner-ok", got)
+				}
+			} else {
+				if _, err := os.Lstat(sock); !os.IsNotExist(err) {
+					t.Fatalf("socket created despite connector startup failure: %v", err)
+				}
+			}
+
+			var helperConn net.Conn
+			for wait := time.Now().Add(2 * time.Second); time.Now().Before(wait); time.Sleep(20 * time.Millisecond) {
+				var derr error
+				helperConn, derr = net.DialTimeout("tcp", helperAddr, 200*time.Millisecond)
+				if derr == nil {
+					break
+				}
+			}
+			if helperConn == nil {
+				t.Fatalf("ordinary egress helper at %s not listening", helperAddr)
+			}
+			_ = helperConn.SetDeadline(time.Now().Add(2 * time.Second))
+			_, _ = helperConn.Write([]byte("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"))
+			resp, err := http.ReadResponse(bufio.NewReader(helperConn), nil)
+			helperConn.Close()
+			if err != nil {
+				t.Fatalf("helper response: %v", err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("helper status = %d, want 403", resp.StatusCode)
+			}
+
+			egressTS := tsPtr.Load()
+			elc, err := egressTS.LocalClient()
+			if err != nil {
+				t.Fatal(err)
+			}
+			est, err := elc.Status(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			control.SetSubnetRoutes(est.Self.PublicKey, tsaddr.ExitRoutes())
+
+			aliceDir := filepath.Join(t.TempDir(), "alice")
+			if err := os.MkdirAll(aliceDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			alice := &tsnet.Server{
+				Dir:           aliceDir,
+				ControlURL:    control.HTTPTestServer.URL,
+				Hostname:      "alice",
+				Store:         new(mem.Store),
+				Ephemeral:     true,
+				AdvertiseTags: []string{"tag:t3-alice"},
+				UserLogf:      logger.Discard,
+			}
+			t.Cleanup(func() { alice.Close() })
+			if _, err := alice.Up(ctx); err != nil {
+				t.Fatal(err)
+			}
+			alc, err := alice.LocalClient()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := alc.EditPrefs(ctx, &ipn.MaskedPrefs{
+				Prefs:         ipn.Prefs{ExitNodeID: control.Node(est.Self.PublicKey).StableID},
+				ExitNodeIDSet: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for {
+				st, err := alc.Status(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if p := st.Peer[est.Self.PublicKey]; p != nil && p.ExitNode && p.PrimaryRoutes != nil && p.PrimaryRoutes.Len() > 0 {
+					break
+				}
+				if ctx.Err() != nil {
+					t.Fatal("alice never got egress as exit node")
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+
+			for name, want := range map[string]dnsmessage.RCode{
+				"svc.test.":   dnsmessage.RCodeSuccess,
+				"other.test.": dnsmessage.RCodeRefused,
+			} {
+				c, err := alice.Dial(ctx, "udp", "203.0.113.53:53")
+				if err != nil {
+					t.Fatalf("alice dial dns %s: %v", name, err)
+				}
+				_, _ = c.Write(dnsQueryBytes(t, name))
+				_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+				buf := make([]byte, 1500)
+				n, err := c.Read(buf)
+				c.Close()
+				if err != nil {
+					t.Fatalf("alice read dns %s: %v", name, err)
+				}
+				var m dnsmessage.Message
+				if err := m.Unpack(buf[:n]); err != nil {
+					t.Fatalf("unpack dns %s: %v", name, err)
+				}
+				if m.RCode != want {
+					t.Errorf("dns %s: rcode = %v, want %v", name, m.RCode, want)
+				}
+			}
+
+			if authCalls.Load() != 0 {
+				t.Fatalf("authorize socket received %d calls, want 0", authCalls.Load())
+			}
+			var sawFlow, sawConnector bool
+			for _, l := range auditBuf.lines(t) {
+				switch l["msg"] {
+				case "flow":
+					sawFlow = true
+				case "connector":
+					sawConnector = true
+				}
+			}
+			if !sawFlow || sawConnector {
+				t.Fatalf("audit saw flow=%v connector=%v, want true and false", sawFlow, sawConnector)
+			}
+			assertNoSecretLeak(t, "audit log", auditBuf.bytes(), authKeySentinel, testBearerSentinel, testGoogleCalID)
+
+			stopRun()
+			select {
+			case err := <-runErrCh:
+				if err != nil {
+					t.Fatalf("runWith shutdown returned %v, want nil", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("runWith did not shut down cleanly")
+			}
+			if tc.activeSocket {
+				conn, err := net.DialTimeout("unix", sock, time.Second)
+				if err != nil {
+					t.Fatalf("existing active socket disturbed on shutdown: %v", err)
+				}
+				got, _ := io.ReadAll(conn)
+				conn.Close()
+				if string(got) != "existing-owner-ok" {
+					t.Fatalf("existing active socket after shutdown answered %q", got)
+				}
+			}
+		})
+	}
 }
