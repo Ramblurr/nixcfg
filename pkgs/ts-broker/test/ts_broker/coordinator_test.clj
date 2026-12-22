@@ -14,6 +14,7 @@
    [ts-broker.oauth :as oauth]
    [ts-broker.store :as store])
   (:import
+   [java.io StringWriter]
    [java.net URI URLDecoder]
    [java.time Duration Instant]
    [java.util.concurrent CountDownLatch LinkedBlockingQueue TimeUnit]))
@@ -89,6 +90,10 @@
 
 (defn- await! [^CountDownLatch l]
   (.await l 10 TimeUnit/SECONDS))
+
+(defn- leaks [secrets x]
+  (let [s (pr-str x)]
+    (filterv #(str/includes? s %) secrets)))
 
 (defn- eventually
   "Returns the first truthy value of `f` within two seconds, or nil."
@@ -341,6 +346,114 @@
       (is (= gen-2 (select-keys rotated [:connection :generation])))
       (is (= gen-2 (select-keys cached-after-rotate [:connection :generation])))
       (is (= 2 (count (fake-google/calls *google* :refresh)))))))
+
+(deftest shared-subject-links-join-one-rotating-refresh
+  (let [err-log (StringWriter.)
+        out-log (StringWriter.)
+        [casey viki before-cred before-gen]
+        (binding [*err* err-log *out* out-log]
+          (let [casey (:account-id (connect! "casey" "sub-1"))
+                viki (:account-id (connect! "viki" "sub-1"))]
+            [casey
+             viki
+             (read connections/link-credential "casey" casey)
+             (read connections/link-generation "casey" casey)]))
+        k [(:connection before-cred) (:generation before-cred)]
+        at-google (latch)
+        both-joined (latch)
+        release (latch)
+        acquire! (fn [member account-id]
+                   (coordinator/acquire-access-token!
+                    *coord*
+                    {:member     member
+                     :account-id account-id
+                     :deadline   (.plus ^Instant (now) (Duration/ofSeconds 5))}))]
+    (is (not= casey viki))
+    (is (= before-gen (read connections/link-generation "viki" viki)))
+    (add-watch (:refreshes *coord*) ::both-joined
+               (fn [_ _ _ state]
+                 (when (= 2 (count (get-in state [k :deadlines])))
+                   (.countDown both-joined))))
+    (fake-google/script! *google* :refresh
+                         (fn [_]
+                           (.countDown at-google)
+                           (await! release)
+                           :replace))
+    (let [{:keys [reached-google? joined? held-state casey-ans viki-ans
+                  casey-cached viki-cached casey-public viki-public]}
+          (try
+            (binding [*err* err-log *out* out-log]
+              (let [casey-call (future (acquire! "casey" casey))
+                    reached-google? (await! at-google)
+                    viki-call (future (acquire! "viki" viki))
+                    joined? (await! both-joined)
+                    held-state {:upstream-calls  (count (fake-google/calls *google* :refresh))
+                                :waiting-callers (count (get-in @(:refreshes *coord*) [k :deadlines]))}]
+                (.countDown release)
+                {:reached-google? reached-google?
+                 :joined?         joined?
+                 :held-state      held-state
+                 :casey-ans       (deref casey-call 5000 ::hung)
+                 :viki-ans        (deref viki-call 5000 ::hung)
+                 :casey-cached    (acquire! "casey" casey)
+                 :viki-cached     (acquire! "viki" viki)
+                 :casey-public    (access! "casey" casey)
+                 :viki-public     (access! "viki" viki)}))
+            (finally
+              (.countDown release)
+              (remove-watch (:refreshes *coord*) ::both-joined)))
+          expected-gen (update before-gen :generation inc)
+          after-casey-cred (read connections/link-credential "casey" casey)
+          after-viki-cred (read connections/link-credential "viki" viki)
+          answers [casey-ans viki-ans casey-cached viki-cached casey-public viki-public]
+          revealed-bearers (mapv #(some-> (:bearer %) oauth/reveal) answers)
+          expected-bearer (first revealed-bearers)]
+      (is (true? reached-google?) "first caller reached fake Google")
+      (is (true? joined?) "second member link joined the in-flight refresh")
+      (is (= {:upstream-calls 1 :waiting-callers 2} held-state))
+      (is (= expected-gen
+             (read connections/link-generation "casey" casey)
+             (read connections/link-generation "viki" viki)))
+      (is (= (:refresh-token after-casey-cred) (:refresh-token after-viki-cred)))
+      (is (not= (:refresh-token before-cred) (:refresh-token after-casey-cred)))
+      (is (true? (fake-google/revoked? *google* (:refresh-token before-cred))))
+      (is (instance? Instant (:expires-at casey-ans)))
+      (is (= (assoc expected-gen :expires-at (:expires-at casey-ans))
+             (dissoc casey-ans :bearer)
+             (dissoc viki-ans :bearer)
+             (dissoc casey-cached :bearer)
+             (dissoc viki-cached :bearer)))
+      (is (= {:expires-at (:expires-at casey-ans)}
+             (dissoc casey-public :bearer)
+             (dissoc viki-public :bearer)))
+      (is (every? oauth/secret? (map :bearer answers)))
+      (is (and (string? expected-bearer) (not (str/blank? expected-bearer))))
+      (is (= (repeat (count answers) expected-bearer) revealed-bearers))
+      (is (= [(:refresh-token before-cred)]
+             (mapv :token (fake-google/calls *google* :refresh)))
+          "both joined callers and subsequent cache hits used one upstream refresh")
+      (is (= [{:action "credential-rotated" :accountIds (vec (sort [casey viki]))}]
+             (mapv :detail (filter #(= "credential-rotated" (get-in % [:detail :action])) @*audits*))))
+      (let [secrets (into [fake-google/client-secret] (fake-google/tokens *google*))
+            stored-forbidden (conj (filterv #(str/starts-with? % "fake-access") secrets)
+                                   (:refresh-token before-cred))]
+        (is (seq (leaks secrets revealed-bearers))
+            "positive control: revealed bearers match the secret scan")
+        (is (= {:err [] :out [] :answers [] :audits [] :db-audits [] :coord []}
+               {:err       (leaks secrets (str err-log))
+                :out       (leaks secrets (str out-log))
+                :answers   (leaks secrets answers)
+                :audits    (leaks secrets @*audits*)
+                :db-audits (leaks secrets (read store/audit {} 200))
+                :coord     (leaks secrets *coord*)}))
+        (let [db (sq/open (:path *store*))]
+          (try
+            (sq/query db "pragma wal_checkpoint(truncate)")
+            (finally
+              (sq/close! db))))
+        (let [text (String. ^bytes (fs/read-all-bytes (:path *store*)) "ISO-8859-1")]
+          (is (= [] (filterv #(str/includes? text %) stored-forbidden))
+              "database file holds no access token or retired refresh token"))))))
 
 (deftest a-caller-waits-only-until-its-deadline
   (let [account (:account-id (connect! "casey" "sub-1"))
@@ -826,10 +939,6 @@
     (is (= "linked" (:outcome (connect! "viki" "sub-1"))) "a fresh consent after the revocation links")))
 
 ;; Secrets
-
-(defn- leaks [secrets x]
-  (let [s (pr-str x)]
-    (filterv #(str/includes? s %) secrets)))
 
 (deftest tokens-and-codes-stay-out-of-answers-audit-and-errors
   (let [answers (atom [])
