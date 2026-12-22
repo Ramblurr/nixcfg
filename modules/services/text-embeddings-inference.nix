@@ -16,7 +16,7 @@ let
       image = lib.mkOption {
         type = lib.types.str;
         # renovate: docker-image
-        default = "ghcr.io/huggingface/text-embeddings-inference:89-1.9.4@sha256:1a284d9ca1adcc20b78c261d4d052c06057f0a3cb49a15c5d2c00930f710fce2";
+        default = "ghcr.io/huggingface/text-embeddings-inference:121-1.9.4@sha256:a8f7f1b33b18a8a8d87b9f16268803ce83c9b4dd33fc05424b3b5375bf18c85c";
         description = "Digest-pinned Text Embeddings Inference OCI image.";
       };
 
