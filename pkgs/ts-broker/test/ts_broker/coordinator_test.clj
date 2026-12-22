@@ -765,6 +765,24 @@
         "the disconnect and the first two retries each reach Google")
     (is (= [] @wrong))))
 
+(deftest another-members-retry-never-joins-the-owners-revocation
+  (let [casey (:account-id (connect! "casey" "sub-1"))
+        _ (fake-google/script! *google* :revoke (constantly :transient))
+        {:keys [retry-ref]} (disconnect! "casey" casey)
+        at-google (latch)
+        release (latch)
+        retry! (fn [member] (future (coordinator/retry-revocation! *coord* {:actor (actor member) :member member
+                                                                             :retry-ref retry-ref})))]
+    (fake-google/script! *google* :revoke (fn [_] (.countDown at-google) (await! release) :ok))
+    (let [owner (retry! "casey")]
+      (await! at-google)
+      (try
+        (is (= {:outcome "not_found"} (deref (retry! "viki") 2000 ::hung)))
+        (finally
+          (.countDown release)))
+      (is (= {:outcome "revoked"} (deref owner 5000 ::hung))))
+    (is (= 2 (count (fake-google/calls *google* :revoke))))))
+
 (deftest consent-overlapping-a-revocation-of-its-subject-is-refused
   (let [casey (:account-id (connect! "casey" "sub-1"))
         {:keys [location cookie]} (start! "viki")

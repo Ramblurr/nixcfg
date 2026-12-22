@@ -292,12 +292,13 @@
 (defn- revoke!
   "Revokes `member`'s pending record `retry-ref` with the record's own
   credential, read under the subject's lock, and records Google's answer
-  for the credential presented. Concurrent calls for one record share one
-  call to Google. Returns `revoked`, `revocation_pending` or `not_found`."
+  for the credential presented. Concurrent calls of the member for one
+  record share one call to Google. Returns `revoked`,
+  `revocation_pending` or `not_found`."
   [{:keys [oauth] :as coord} actor member retry-ref]
   (let [credential #(read coord connections/revocation-credential member retry-ref)]
     (deref
-     (single-flight coord [:revoke retry-ref] "revocation_pending"
+     (single-flight coord [:revoke member retry-ref] "revocation_pending"
                     #(if-let [{:keys [issuer client-id subject]} (credential)]
                        (let [k [issuer client-id subject]]
                          (with-subject coord k "revocation_pending"
