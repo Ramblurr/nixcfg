@@ -30,6 +30,22 @@ let
   proxyUnit = config.modules.services.mootLanFronts.swamp.proxy.unit;
   memoryGroup = "${unit}-memory";
   memoryDir = "/run/household-hindsight";
+  groupName = lib.types.strMatching "[a-z][a-z0-9_-]{0,31}";
+  connectorGroups =
+    lib.optional (cfg.connectors.brokerGroup != null) cfg.connectors.brokerGroup
+    ++ lib.optional (cfg.connectors.egressGroup != null) cfg.connectors.egressGroup;
+  serverSupplementaryGroups =
+    lib.optional (cfg.memoryPeer != null) memoryGroup
+    ++ lib.optionals cfg.connectors.enable connectorGroups;
+  reservedConnectorGroups = [
+    unit
+    syncUnit
+    memoryGroup
+    "ts-broker"
+    "ts-broker-clients"
+    "ts-broker-authorize"
+    "ts-egress"
+  ];
   stateDir = "/var/lib/${unit}";
   syncDir = "/var/lib/${syncUnit}";
   releasesDir = "/var/lib/${unit}-releases";
@@ -430,11 +446,48 @@ in
       readOnly = true;
       description = "Source of each file the units load from hostSecrets, by file name: a 1Password reference or a debord file.";
     };
+    connectors = {
+      enable = lib.mkEnableOption ''
+        unit-scoped supplementary groups on the household-swamp server unit for
+        local ts-broker and ts-egress connector sockets
+      '';
+      brokerGroup = lib.mkOption {
+        type = lib.types.nullOr groupName;
+        default = "ts-broker-connector";
+        description = ''
+          Group granting household-swamp.service traversal of ts-broker's
+          connector and setup socket directory. Null omits it.
+        '';
+      };
+      egressGroup = lib.mkOption {
+        type = lib.types.nullOr groupName;
+        default = "ts-egress-connector";
+        description = ''
+          Group granting household-swamp.service traversal of ts-egress's local
+          connector socket directory. Null omits it.
+        '';
+      };
+    };
   };
 
   config = lib.mkIf (cfg.host == config.networking.hostName) (
     lib.mkMerge [
       {
+        assertions = [
+          {
+            assertion = cfg.connectors.enable -> connectorGroups != [ ];
+            message = "modules.services.household-swamp.connectors.enable requires at least one of brokerGroup or egressGroup.";
+          }
+          {
+            assertion = cfg.connectors.enable -> lib.allUnique connectorGroups;
+            message = "modules.services.household-swamp.connectors brokerGroup and egressGroup must be distinct.";
+          }
+          {
+            assertion =
+              cfg.connectors.enable -> lib.all (g: !(lib.elem g reservedConnectorGroups)) connectorGroups;
+            message = "modules.services.household-swamp.connectors groups must be dedicated connector groups.";
+          }
+        ];
         users.users.${unit} = {
           isSystemUser = true;
           group = unit;
@@ -493,6 +546,9 @@ in
             BindReadOnlyPaths = [
               "${current}/pulled-extensions:${current}/household/.swamp/pulled-extensions"
             ];
+          }
+          // lib.optionalAttrs (serverSupplementaryGroups != [ ]) {
+            SupplementaryGroups = serverSupplementaryGroups;
           }
           // hardening;
         };
@@ -655,11 +711,13 @@ in
           group = memoryGroup;
         };
         systemd.services.${unit}.serviceConfig = {
-          SupplementaryGroups = [ memoryGroup ];
           BindReadOnlyPaths = [
             "${dirOf config.modules.services.mootLanFronts.swamp.peerHTTPS.socket}:${memoryDir}"
           ];
         };
+      })
+      (lib.mkIf cfg.connectors.enable {
+        users.groups = lib.genAttrs connectorGroups (_: { });
       })
       (lib.mkIf (cfg.limits != { }) {
         systemd.slices.${unit} = {

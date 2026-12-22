@@ -87,7 +87,50 @@ let
     debord = debord "ward";
   };
   w = atWard.ward;
+  wardConnectors =
+    (wardWith [
+      (place "ward")
+      {
+        modules.services.ts-broker.connectors.enable = true;
+        modules.services.ts-egress.connector.enable = true;
+        modules.services.household-swamp.connectors.enable = true;
+      }
+    ]).config;
+  failedAssertions =
+    modules: map (a: a.message) (lib.filter (a: !a.assertion) (wardWith modules).config.assertions);
+  swampBadNoGroups = failedAssertions [
+    (place "ward")
+    {
+      modules.services.household-swamp.connectors = {
+        enable = true;
+        brokerGroup = null;
+        egressGroup = null;
+      };
+    }
+  ];
+  swampBadDupGroups = failedAssertions [
+    (place "ward")
+    {
+      modules.services.household-swamp.connectors = {
+        enable = true;
+        brokerGroup = "ts-broker-connector";
+        egressGroup = "ts-broker-connector";
+      };
+    }
+  ];
+  swampBadReservedGroup = failedAssertions [
+    (place "ward")
+    {
+      modules.services.household-swamp.connectors = {
+        enable = true;
+        brokerGroup = "ts-broker-authorize";
+      };
+    }
+  ];
   server = w.systemd.services.household-swamp.serviceConfig;
+  connServer = wardConnectors.systemd.services.household-swamp.serviceConfig;
+  connEgress = wardConnectors.systemd.services.ts-egress.serviceConfig;
+  connBroker = wardConnectors.systemd.services.ts-broker.serviceConfig;
   inSlice = unit: (w.systemd.services.${unit}.serviceConfig.Slice or null) == "household-swamp.slice";
 
   failures =
@@ -194,6 +237,72 @@ let
     ++ lib.optional (
       server.SupplementaryGroups != [ "household-swamp-memory" ]
     ) "the server is not the only memory group member"
+    ++ lib.optional (
+      w.modules.services.household-swamp.connectors.enable
+      || w.modules.services.ts-broker.connectors.enable
+      || w.modules.services.ts-egress.connector.enable
+    ) "ward enables connector unit wiring by default without opt-in"
+    ++ lib.optional (
+      (w.systemd.services.ts-egress.serviceConfig.SupplementaryGroups or [ ]) != [ "ts-broker-clients" ]
+    ) "ts-egress joins extra groups without connector opt-in"
+    ++ lib.optional (
+      w.users.groups ? ts-broker-connector
+      || w.users.groups ? ts-broker-authorize
+      || w.users.groups ? ts-egress-connector
+    ) "connector groups exist on ward without opt-in"
+    ++ lib.optional (
+      connServer.SupplementaryGroups != [
+        "household-swamp-memory"
+        "ts-broker-connector"
+        "ts-egress-connector"
+      ]
+    ) "opted-in household-swamp.service lacks exact memory and connector SupplementaryGroups"
+    ++ lib.optional (lib.any
+      (unit: wardConnectors.systemd.services.${unit}.serviceConfig ? SupplementaryGroups)
+      [
+        "household-swamp-sync"
+        "household-swamp-install"
+        "household-swamp-activate@"
+        "moot-lan-swamp"
+        "moot-swamp-proxy"
+      ]
+    ) "a non-server Swamp unit joins a group when connectors are opted in"
+    ++ lib.optional (
+      connEgress.User != "ts-egress"
+      || connEgress.Group != "ts-egress"
+      || (connEgress.DynamicUser or false)
+      ||
+        connEgress.SupplementaryGroups != [
+          "ts-broker-clients"
+          "ts-broker-authorize"
+        ]
+    ) "opted-in ts-egress.service lacks static user or exact SupplementaryGroups"
+    ++ lib.optional (
+      connBroker.User != "ts-broker"
+      || connBroker.Group != "ts-broker-clients"
+      || (connBroker ? SupplementaryGroups)
+      || lib.hasInfix "rm" connBroker.ExecStartPre
+    ) "opted-in ts-broker.service has unexpected groups or rm in ExecStartPre"
+    ++ lib.optional (lib.any (g: (wardConnectors.users.groups.${g}.members or [ ]) != [ ]) [
+      "ts-broker-clients"
+      "ts-broker-connector"
+      "ts-broker-authorize"
+      "ts-egress-connector"
+    ]) "a connector group has static /etc/group members instead of unit-scoped SupplementaryGroups"
+    ++ lib.optional (
+      (wardConnectors.users.users.household-swamp.extraGroups or [ ]) != [ ]
+      || (wardConnectors.users.users.household-swamp-sync.extraGroups or [ ]) != [ "household-swamp" ]
+      || (wardConnectors.users.users.ts-egress.extraGroups or [ ]) != [ ]
+    ) "a connector client user has unexpected extraGroups"
+    ++ lib.optional (
+      !(lib.elem "modules.services.household-swamp.connectors.enable requires at least one of brokerGroup or egressGroup." swampBadNoGroups)
+    ) "household-swamp connectors accepted both groups null"
+    ++ lib.optional (
+      !(lib.elem "modules.services.household-swamp.connectors brokerGroup and egressGroup must be distinct." swampBadDupGroups)
+    ) "household-swamp connectors accepted duplicate groups"
+    ++ lib.optional (
+      !(lib.elem "modules.services.household-swamp.connectors groups must be dedicated connector groups." swampBadReservedGroup)
+    ) "household-swamp connectors accepted reserved group ts-broker-authorize"
     ++ lib.optional (lib.any (unit: w.systemd.services.${unit}.serviceConfig ? SupplementaryGroups) [
       "household-swamp-sync"
       "household-swamp-install"
