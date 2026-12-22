@@ -1999,6 +1999,17 @@
           (is (= "allow" (get-in ok [:answer "decision"]))))
         (assert-no-leaks! "second savepoint log" (str *log*) ["second-savepoint-secret"])))))
 
+(defn- join-pending-delivery! [owner delivery]
+  (let [joined (latch)
+        real-await @#'authorize/await-delivery-promise!]
+    (with-redefs [authorize/await-delivery-promise!
+                  (fn [p wait-ms]
+                    (.countDown joined)
+                    (real-await p wait-ms))]
+      (let [joiner (future (authorize/record-delivery! owner delivery))]
+        (is (await! joined) "joiner waited on pending delivery before writer release")
+        joiner))))
+
 (deftest async-record-delivery-distinguishes-pending-from-confirmed-and-recovers-from-failures
   (testing "in-flight async delivery stays unconfirmed until DB commit and never emits false already-recorded"
     (let [owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2)))
@@ -2007,7 +2018,7 @@
           r1 (authorize/record-delivery! owner :frame_written {:await? false})
           r2 (authorize/record-delivery! owner :frame_written {:await? false})
           r3 (authorize/record-delivery! owner :not_started {:await? false})
-          joiner (future (authorize/record-delivery! owner :frame_written))]
+          joiner (join-pending-delivery! owner :frame_written)]
       (is (= {:updated? false :delivery "unknown" :pending? true} r1))
       (is (= {:updated? false :delivery "unknown" :pending? true} r2)
           "duplicate async call before commit does not claim frame_written or already-recorded")
@@ -2057,7 +2068,7 @@
           commits (atom 0)]
       (is (await! entered))
       (let [r1 (authorize/record-delivery! owner :frame_written {:await? false})
-            joiner (future (authorize/record-delivery! owner :frame_written))]
+            joiner (join-pending-delivery! owner :frame_written)]
         (is (= {:updated? false :delivery "unknown" :pending? true} r1))
         (with-redefs [sq/execute!
                       (fn [conn sql]
