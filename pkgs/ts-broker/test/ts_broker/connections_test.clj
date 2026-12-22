@@ -3,11 +3,10 @@
   (:require
    [babashka.fs :as fs]
    [babashka.sqlite :as sq]
-   [cheshire.core :as json]
-   [clojure.java.io :as io]
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing use-fixtures]]
    [ts-broker.connections :as connections]
+   [ts-broker.contract-world :as world]
    [ts-broker.google :as google]
    [ts-broker.store :as store])
   (:import
@@ -29,8 +28,6 @@
 
 (use-fixtures :each with-store)
 
-(def issuer "https://accounts.google.com")
-(def client "client-1.apps.googleusercontent.com")
 (def full ["openid" "email" google/scope-list google/scope-events])
 (def read-only ["openid" "email" google/scope-list google/scope-events-read])
 
@@ -42,7 +39,7 @@
 
 (defn- consent-cmd [member subject token]
   {:command :google/consent :actor (str member "@example.test") :member member :intent "add"
-   :issuer issuer :client-id client :subject subject :scopes full :refresh-token token})
+   :issuer world/issuer :client-id world/client :subject subject :scopes full :refresh-token token})
 
 (defn- consent!
   [member subject & {:keys [intent account-id scopes refresh-token] :or {intent "add" scopes full}}]
@@ -73,52 +70,10 @@
 (defn- token-of [member account-id]
   (:refresh-token (read connections/link-credential member account-id)))
 
-;; The contract's world as stored rows
-
-(defn- seed!
-  "Writes `world`'s connections, links, selections and pending revocations
-  into the store's database, with each credential handle as the stored
-  refresh token."
-  [{:keys [connections links pendingRevocations]}]
-  (let [db (sq/open (:path *store*))
-        ids (into {}
-                  (for [[sub {:keys [credentialHandle scopes working]}] connections]
-                    [(name sub)
-                     (:last-insert-rowid
-                      (sq/execute! db ["insert into google_connection
-                                          (issuer, client_id, subject, refresh_token, scopes, working, generation, created, updated)
-                                        values (?, ?, ?, ?, ?, ?, 1, 'seed', 'seed')"
-                                       issuer client (name sub) (or credentialHandle (str "handle-" (name sub)))
-                                       (json/generate-string scopes) (if working 1 0)]))]))]
-    (doseq [[id {:keys [member sub label state ceiling revision selections]}] links]
-      (sq/execute! db ["insert into google_link (account_id, member, connection, label, ceiling, state, revision, created, updated)
-                        values (?, ?, ?, ?, ?, ?, ?, 'seed', 'seed')"
-                       (name id) member (ids sub) label ceiling state (or revision "r0")])
-      (doseq [{:keys [calendarId access accessRole] calendar-name :name} selections]
-        (sq/execute! db ["insert into google_calendar (calendar_id, account_id, google_id) values (?, ?, ?)"
-                         calendarId (name id) (str "google-" calendarId)])
-        (sq/execute! db ["insert into google_selection (calendar_id, name, access_role, access) values (?, ?, ?, ?)"
-                         calendarId calendar-name accessRole access])))
-    (doseq [[ref {:keys [member sub credentialHandle]}] pendingRevocations]
-      (sq/execute! db ["insert into google_revocation
-                          (retry_ref, member, issuer, client_id, subject, refresh_token, label, attempts, created, updated)
-                        values (?, ?, ?, ?, ?, ?, null, 0, 'seed', 'seed')"
-                       (name ref) member issuer client sub (or credentialHandle (str "handle-" sub))]))
-    (sq/close! db)))
-
-(def world
-  (json/parse-string (slurp (io/resource "ts_broker/fixtures/world.json")) true))
-
-(defn- fixture [suite]
-  (json/parse-string (slurp (io/resource (str "ts_broker/fixtures/" suite ".json"))) true))
-
-(defn- member-of [login]
-  (get (:logins world) (keyword login)))
-
 (defmacro ^:private in-fresh-store
   "Runs `body` against a new store seeded with `w`."
   [w & body]
-  `(with-store (fn [] (seed! ~w) ~@body)))
+  `(with-store (fn [] (world/seed! (:path *store*) ~w) ~@body)))
 
 ;; Contract fixtures
 
@@ -128,30 +83,14 @@
   #{"flow_unknown" "flow_foreign" "flow_used" "flow_expired" "consent_denied" "consent_failed"
     "exchange_failed" "identity_invalid"})
 
-(defn- callback-world
-  "Returns the world with a callback case's stored connections and pending
-  revocations laid over it."
-  [{:keys [connections pendingRevocations]}]
-  (reduce (fn [w {:keys [sub scopes working links]}]
-            (reduce (fn [w {:keys [accountId member]}]
-                      (update-in w [:links (keyword accountId)]
-                                 #(or % {:member member :sub sub :label nil
-                                         :state (if working "ok" "reconnect_required")
-                                         :ceiling (or (google/scope-ceiling scopes) "read")
-                                         :selections []})))
-                    (assoc-in w [:connections (keyword sub)] {:scopes scopes :working working})
-                    links))
-          (update world :pendingRevocations merge pendingRevocations)
-          connections))
-
 (deftest consent-follows-the-callback-fixtures
-  (doseq [{:keys [case input expect]} (fixture "oauth-callback")
+  (doseq [{:keys [case input expect]} (world/fixture "oauth-callback")
           :when (not (endpoint-outcomes (:outcome expect)))
           :let [{:keys [exchange login]} input
                 flow (first (:flows input))]]
     (testing case
-      (in-fresh-store (callback-world input)
-        (let [result (consent! (member-of login) (get-in exchange [:idToken :sub])
+      (in-fresh-store (world/callback-world input)
+        (let [result (consent! (world/member-of login) (get-in exchange [:idToken :sub])
                                :intent (:intent flow) :account-id (:accountId flow) :scopes (:scopes exchange)
                                :refresh-token (when (:refreshToken exchange) "fresh-refresh-token"))]
           (is (= (select-keys expect [:outcome :credential :link :ceiling])
@@ -181,7 +120,7 @@
     selections))
 
 (deftest selection-follows-the-picker-fixtures
-  (doseq [{:keys [case input expect]} (fixture "picker")
+  (doseq [{:keys [case input expect]} (world/fixture "picker")
           :let [{:keys [member link discovered submission]} input]]
     (testing case
       (in-fresh-store (picker-world link)
@@ -207,26 +146,13 @@
         {:outcome (:outcome (finish! member ref upstream)) :called true})
     {:outcome "not_found" :called false}))
 
-(defn- socket-answer [{:keys [op member accountId]}]
-  (case op
-    "accounts" {:v 1 :ok true
-                :accounts (mapv (fn [{:keys [account-id label state]}]
-                                  {:accountId account-id :label label :state state})
-                                (read connections/member-accounts member))}
-    "calendars" (let [{:keys [error calendars]} (read connections/calendars member accountId)]
-                  (if error
-                    {:v 1 :ok false :error error}
-                    {:v 1 :ok true :accountId accountId
-                     :calendars (mapv (fn [c] {:calendarId (:calendar-id c) :name (:name c) :access (:access c)})
-                                      calendars)}))))
-
 (defn- lifecycle-step
   "Runs one step of a disconnect fixture case against the store. `refs`
   maps the fixture's retry references to the minted ones."
-  [refs {:keys [step login accountId confirm revoke mint retryRef expectedHandle request method path sub]}]
-  (let [member (member-of login)
+  [refs {:keys [login accountId confirm revoke mint retryRef expectedHandle sub] :as step}]
+  (let [member (world/member-of login)
         ref (@refs retryRef retryRef)]
-    (case step
+    (case (:step step)
       "disconnect"
       (let [{:keys [outcome retry-ref]} (write! {:command :google/disconnect :actor login :member member
                                                  :account-id accountId :confirm confirm})]
@@ -244,22 +170,14 @@
       (let [{:keys [outcome called]} (fake-revoke! member ref revoke expectedHandle)]
         {:result outcome :revokeCalled called})
 
-      "discovery" {:accounts (mapv :account-id (read connections/member-accounts member))}
-      "socket" (socket-answer request)
-
-      "route"
-      (if (if (= "GET" method)
-            (read connections/account member (last (str/split path #"/")))
-            (read connections/revocation-credential member ref))
-        {:status 200}
-        {:status 404 :reason "not_found"})
+      ("discovery" "socket" "route") (world/read-step read ref step)
 
       "consent" {:outcome (:outcome (consent! member sub :refresh-token "fresh-refresh-token"))})))
 
 (deftest lifecycle-follows-the-disconnect-fixtures
-  (doseq [{:keys [case input expect]} (fixture "disconnect")]
+  (doseq [{:keys [case input expect]} (world/fixture "disconnect")]
     (testing case
-      (in-fresh-store world
+      (in-fresh-store world/world
         (let [refs (atom {})]
           (is (= expect (mapv #(lifecycle-step refs %) (:steps input)))))))))
 
@@ -406,7 +324,7 @@
       (is (= [] (read connections/member-accounts "viki")) "the link is gone at once")
       (dotimes [_ 3]
         (is (= {:outcome "revocation_pending"} (finish! "viki" retry-ref "transient")))
-        (is (= {:refresh-token "rt-casey"} (read connections/revocation-credential "viki" retry-ref))))
+        (is (= "rt-casey" (:refresh-token (read connections/revocation-credential "viki" retry-ref)))))
       (is (= [{:retry-ref retry-ref :label nil :attempts 3}]
              (mapv #(dissoc % :created) (read connections/pending-revocations "viki"))))
       (testing "only the owner sees or finishes the record"
