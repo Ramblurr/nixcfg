@@ -240,11 +240,15 @@
   (let [path (fs/path *dir* "connector.sock")
         server (start! "connector.sock")
         ch (connect server)]
-    (is (= "rw-rw----" (fs/posix->str (fs/posix-file-permissions path))))
-    (connector/stop! server)
-    (is (not (fs/exists? path)))
-    (is (closed-within? ch 2000) "stop closes an open connection")
-    (.close ch)
+    (try
+      (is (= "rw-rw----" (fs/posix->str (fs/posix-file-permissions path))))
+      (send! ch (str status-line "\n"))
+      (is (true? (:ok (next-answer (reader ch)))) "the connection is accepted before stop")
+      (connector/stop! server)
+      (is (not (fs/exists? path)))
+      (is (closed-within? ch 2000) "stop closes an open connection")
+      (finally
+        (.close ch)))
     (fs/create-file path)
     (let [restarted (start! "connector.sock")]
       (try
