@@ -4,22 +4,26 @@
   and the broker answers with a bearer and the Google calendar ID for that
   one request, or a deny reason.
 
-  [[authorize!]] checks the line, then the store at use time on a bounded
-  worker pool, gets the bearer from [[ts-broker.coordinator/access-token!]],
-  rechecks the store on the writer while committing a safe `deny`/`timeout`
-  audit reservation, and durably updates that same audit row to `allow`
-  before issuing the bearer. A change that lands during the refresh answers
-  `stale`, and an audit insert, update or commit failure fails closed with
-  `unavailable` without issuing a bearer. Every step waits only until the
-  caller's deadline, and a late or declined allow reverts the same audit
-  row back to `deny`/`timeout`. [[authorize-handoff!]] exposes a narrow
-  final decision handoff for socket listeners with their own monotonic
-  budget.
+  One request owner ([[open-request]]) chooses at most one immutable
+  policy decision across early refusal ([[refuse-request!]]), deadline
+  expiry before submission ([[expire-request!]]), and full authorization
+  ([[authorize-request!]]). Before decision submission, expiry chooses
+  `timeout`; after submission, expiry does not substitute a decision or
+  emit a competing denial.
 
-  Each authorization adds one audit row of kind `authorization` with the
-  opaque references, decision and reason, or only decision and reason
-  when the line was refused before it was read. Answers, audit rows and
-  log lines never hold a refresh token, and only an allow holds the
+  A candidate allow runs one serialized final recheck on the store writer
+  that checks expiry, full grants, and the exact acquired credential
+  connection and generation, then inserts one immutable sanitized audit
+  row with `:delivery` initially `\"unknown\"`. No bearer is released
+  until positive outer SQLite commit confirmation. Local delivery is
+  tracked separately on that same audit row through [[record-delivery!]]
+  (`:not_started` only when proven no bytes were attempted,
+  `:frame_written` only on a complete local write; ambiguity or update
+  failure leaves `\"unknown\"`). A policy decision is never rewritten.
+
+  [[authorize!]] and [[refuse!]] wrap the same owner API for callers
+  without a socket. Answers, audit rows and log lines never hold a refresh
+  token, credential connection or generation, and only an allow holds the
   bearer and the Google calendar ID. Log lines name no request content."
   (:require
    [babashka.sqlite :as sq]
@@ -42,6 +46,10 @@
   "Longest request line in bytes, without its newline."
   4096)
 
+(def ^:private default-max-pending-submissions
+  "Default bound on concurrent pending authorization store commands per store."
+  64)
+
 (def ^:private operation-access
   {"calendar.calendarList.list" "setup"
    "calendar.events.list"       "read"
@@ -51,6 +59,12 @@
 
 (def ^:private request-keys
   #{"op" "operation" "access" "definition" "member" "accountId" "calendarId" "setup"})
+
+(def ^:private delivery-states
+  {:not_started    "not_started"
+   "not_started"   "not_started"
+   :frame_written  "frame_written"
+   "frame_written" "frame_written"})
 
 (def ^:private strict-json
   (factory/make-json-factory (assoc factory/default-factory-options :strict-duplicate-detection true)))
@@ -136,8 +150,8 @@
        (= expected (connections/link-generation db member account-id))))
 
 (defn- detail
-  "Returns the audit detail of `request` with `decision` and `reason`:
-  opaque references only."
+  "Returns the sanitized audit detail of `request` with `decision`,
+  `reason`, and initial local delivery `\"unknown\"`: opaque references only."
   [{:keys [operation definition-name member account-id calendar-id]} decision reason]
   {:operation  operation
    :definition definition-name
@@ -145,7 +159,35 @@
    :accountId  account-id
    :calendarId calendar-id
    :decision   decision
-   :reason     reason})
+   :reason     reason
+   :delivery   "unknown"})
+
+(defn- refusal-detail
+  "Returns the sanitized pre-attribution audit detail for `reason` with
+  initial local delivery `\"unknown\"`."
+  [reason]
+  {:decision "deny"
+   :reason   reason
+   :delivery "unknown"})
+
+(defn- deny [reason]
+  {"decision" "deny" "reason" reason})
+
+(defn- log-failure! [^Throwable e]
+  (binding [*out* *err*]
+    (println "authorize: store failed:" (.getSimpleName (class e)))))
+
+(defn- log-delivery-failure! [^Throwable e]
+  (binding [*out* *err*]
+    (println "authorize: delivery update failed:" (.getSimpleName (class e)))))
+
+(defn- log-overload! [kind]
+  (binding [*out* *err*]
+    (println "authorize: pending submission limit reached:" kind)))
+
+(defn- log-once! [logged-atom log-fn ^Throwable e]
+  (when (compare-and-set! logged-atom false true)
+    (log-fn e)))
 
 (defn- clock-remaining-ns
   [{:keys [coordinator]} ^Instant deadline]
@@ -175,122 +217,91 @@
         capped (.plusNanos now (max 0 (long (budget))))]
     (if (.isBefore capped deadline) capped deadline)))
 
-(defn- insert-reservation!
-  [tx detail]
-  (let [at ((:clock tx))
-        {:keys [last-insert-rowid]}
-        (sq/execute! (:conn tx)
-                     ["insert into audit (at, kind, identity, actor, credential, detail)
-                       values (?, ?, ?, ?, ?, ?)"
-                      (str at) "authorization" nil nil nil (json/generate-string detail)])]
-    {:id last-insert-rowid :at at :kind "authorization" :detail detail}))
+(defn- insert-policy-audit! [tx d audit-id-atom]
+  (let [entry (peek (store/audit! tx {:kind "authorization" :detail d}))]
+    (reset! audit-id-atom (:id entry))
+    entry))
 
-(defn- update-audit-detail! [tx row-id detail]
-  (sq/execute! (:conn tx)
-               ["update audit set detail = ? where id = ?"
-                (json/generate-string detail) row-id]))
+(defmethod store/command :authorization/record-deny
+  [tx {:keys [detail audit-id-atom logged-atom release-slot!]}]
+  (try
+    (let [{:keys [id]} (insert-policy-audit! tx detail audit-id-atom)]
+      {:decision "deny"
+       :reason   (:reason detail)
+       :audit-id id})
+    (catch Throwable e
+      (log-once! logged-atom log-failure! e)
+      (throw e))
+    (finally
+      (when release-slot! (release-slot!)))))
 
-(defn- emit-audit! [tx entry]
-  (vswap! (:audits tx) conj entry)
-  nil)
+(defmethod store/command :authorization/decide
+  [tx {:keys [request credential registry budget audit-id-atom logged-atom release-slot!]}]
+  (try
+    (if (expired? budget)
+      (let [{:keys [id]} (insert-policy-audit! tx (detail request "deny" "timeout") audit-id-atom)]
+        {:decision "deny" :reason "timeout" :audit-id id})
+      (let [check (try
+                    (let [f (facts (:conn tx) request)]
+                      (if (or (reason f request (setup-refusal registry request))
+                              (not (credential-matches? (:conn tx) request credential)))
+                        {:decision "deny" :reason "stale"}
+                        {:decision "allow" :resource (get-in f [:calendar :google-id])}))
+                    (catch Exception e
+                      {:decision "deny" :reason "unavailable" :recheck-error e}))]
+        (cond
+          (= "deny" (:decision check))
+          (let [{:keys [id]} (insert-policy-audit! tx (detail request "deny" (:reason check)) audit-id-atom)]
+            (cond-> {:decision "deny" :reason (:reason check) :audit-id id}
+              (:recheck-error check) (assoc :recheck-error (:recheck-error check))))
 
-(defn- update-or-fallback!
-  [tx entry target-detail]
-  (sq/execute! (:conn tx) "savepoint authorize_finalize_deny")
-  (let [committed (try
-                    (update-audit-detail! tx (:id entry) target-detail)
-                    (sq/execute! (:conn tx) "release authorize_finalize_deny")
-                    (assoc entry :detail target-detail)
-                    (catch Throwable _
-                      (sq/execute! (:conn tx) "rollback to authorize_finalize_deny")
-                      (sq/execute! (:conn tx) "release authorize_finalize_deny")
-                      entry))]
-    (emit-audit! tx committed)))
+          (expired? budget)
+          (let [{:keys [id]} (insert-policy-audit! tx (detail request "deny" "timeout") audit-id-atom)]
+            {:decision "deny" :reason "timeout" :audit-id id})
 
-(defmethod store/command :authorization/audit
-  [tx {:keys [detail]}]
-  (store/audit! tx {:kind "authorization" :detail detail})
-  nil)
+          :else
+          (let [{:keys [id]} (insert-policy-audit! tx (detail request "allow" nil) audit-id-atom)]
+            {:decision "allow"
+             :reason   nil
+             :resource (:resource check)
+             :audit-id id}))))
+    (catch Throwable e
+      (log-once! logged-atom log-failure! e)
+      (throw e))
+    (finally
+      (when release-slot! (release-slot!)))))
 
-(defmethod store/command :authorization/reserve
-  [tx {:keys [request credential registry budget handoff]}]
-  (let [timeout-detail (detail request "deny" "timeout")
-        check-result (if (or (expired? budget) (not= :open (:state @handoff)))
-                       {:reason "timeout"}
-                       (try
-                         (let [f (facts (:conn tx) request)]
-                           (cond
-                             (or (reason f request (setup-refusal registry request))
-                                 (not (credential-matches? (:conn tx) request credential)))
-                             {:reason "stale"}
+(defn- resolve-audit-id [decision-promise audit-id-atom]
+  (if (realized? decision-promise)
+    (let [outcome @decision-promise]
+      (when-not (:error outcome)
+        (get-in outcome [:result :audit-id])))
+    @audit-id-atom))
 
-                             (or (expired? budget) (not= :open (:state @handoff)))
-                             {:reason "timeout"}
-
-                             :else {}))
-                         (catch Exception e
-                           {:recheck-error e :reason "unavailable"})))
-        entry (insert-reservation! tx timeout-detail)]
-    (swap! handoff assoc :reserved entry)
-    (assoc check-result :entry entry)))
-
-(defmethod store/command :authorization/finalize-allow
-  [tx {:keys [entry request credential registry allow-detail budget handoff]}]
-  (if (or (expired? budget) (not= :open (:state @handoff)))
-    {:skipped true}
-    (let [f (facts (:conn tx) request)]
-      (cond
-        (or (reason f request (setup-refusal registry request))
-            (not (credential-matches? (:conn tx) request credential)))
-        {:stale true}
-
-        (or (expired? budget) (not= :open (:state @handoff)))
-        {:skipped true}
-
-        :else
-        (do
-          (update-audit-detail! tx (:id entry) allow-detail)
-          (swap! handoff assoc :allow-updated? true)
-          {:updated  true
-           :resource (get-in f [:calendar :google-id])
-           :entry    (assoc entry :detail allow-detail)})))))
-
-(defmethod store/command :authorization/emit
-  [tx {:keys [entry]}]
-  (emit-audit! tx entry))
-
-(defmethod store/command :authorization/finish-timeout
-  [tx {:keys [pending handoff]}]
-  (let [entry (if (realized? pending)
-                (get-in @pending [:result :entry])
-                (:reserved @handoff))]
-    (when entry
-      (emit-audit! tx entry))))
-
-(defmethod store/command :authorization/finalize-deny
-  [tx {:keys [entry deny-detail]}]
-  (update-or-fallback! tx entry deny-detail))
-
-(defmethod store/command :authorization/revert-allow
-  [tx {:keys [pending entry revert-detail handoff]}]
-  (if (and (:allow-updated? @handoff)
-           (not (and (realized? pending) (:error @pending))))
-    (do (update-audit-detail! tx (:id entry) revert-detail)
-        (emit-audit! tx (assoc entry :detail revert-detail)))
-    (emit-audit! tx entry)))
-
-(defn- deny [reason]
-  {"decision" "deny" "reason" reason})
-
-(defn- audit!
-  "Queues the audit row `detail` and does not wait for it."
-  [store detail]
-  (store/submit! store {:command :authorization/audit :detail detail})
-  nil)
-
-(defn- log-failure! [^Throwable e]
-  (binding [*out* *err*]
-    (println "authorize: store failed:" (.getSimpleName (class e)))))
+(defmethod store/command :authorization/delivery
+  [tx {:keys [decision-promise audit-id-atom delivery logged-atom release-slot!]}]
+  (try
+    (if-let [row-id (resolve-audit-id decision-promise audit-id-atom)]
+      (let [{:keys [rows-changed]}
+            (sq/execute! (:conn tx)
+                         ["update audit
+                           set detail = json_set(detail, '$.delivery', ?)
+                           where id = ? and kind = 'authorization'
+                             and json_extract(detail, '$.delivery') = 'unknown'"
+                          delivery row-id])]
+        (if (= 1 rows-changed)
+          {:updated? true :delivery delivery :audit-id row-id}
+          (let [current (:delivery (first (sq/query (:conn tx)
+                                                    ["select json_extract(detail, '$.delivery') as delivery
+                                                      from audit where id = ? and kind = 'authorization'"
+                                                     row-id])))]
+            {:updated? false :delivery (or current "unknown") :audit-id row-id})))
+      {:updated? false :delivery "unknown" :error "unavailable"})
+    (catch Throwable e
+      (log-once! logged-atom log-delivery-failure! e)
+      (throw e))
+    (finally
+      (when release-slot! (release-slot!)))))
 
 (def ^:private check-pools (WeakHashMap.))
 
@@ -317,6 +328,38 @@
             (.put check-pools k pool)
             pool)))))
 
+(def ^:private submission-pools (WeakHashMap.))
+
+(defn- submission-pool [store limit]
+  (let [k (:pool store)
+        limit (max 1 (int (or limit default-max-pending-submissions)))]
+    (locking submission-pools
+      (let [by-limit (or (.get submission-pools k)
+                         (let [m (atom {})]
+                           (.put submission-pools k m)
+                           m))]
+        (or (get @by-limit limit)
+            (get (swap! by-limit #(if (contains? % limit) % (assoc % limit {:limit limit :slots (Semaphore. limit)})))
+                 limit))))))
+
+(defn- submit-bounded!
+  "Submits `cmd` to `store` when under the pending submission limit,
+  returning the store promise, or nil when overloaded."
+  [store max-pending cmd]
+  (let [{:keys [^Semaphore slots]} (submission-pool store max-pending)]
+    (when (.tryAcquire slots)
+      (let [released? (atom false)
+            release! #(when (compare-and-set! released? false true)
+                        (.release slots))]
+        (try
+          (store/submit! store (assoc cmd :release-slot! release!))
+          (catch Throwable t
+            (release!)
+            (throw t)))))))
+
+(defn- owner-open? [owner]
+  (= :open (:phase @(:state owner))))
+
 (defn- acquire-slot! [^Semaphore slots budget]
   (let [acquire-ns (long (budget))]
     (if-not (pos? acquire-ns)
@@ -327,14 +370,14 @@
           :interrupted)))))
 
 (defn- run-check
-  [{:keys [store registry]} request budget cancelled?]
+  [{:keys [store registry]} owner request budget cancelled?]
   (let [wait (remaining-duration budget)]
-    (if (or @cancelled? (.isInterrupted (Thread/currentThread)) (.isZero ^Duration wait))
+    (if (or @cancelled? (not (owner-open? owner)) (.isInterrupted (Thread/currentThread)) (.isZero ^Duration wait))
       {:reason "timeout"}
       (try
         (store/read store wait
                     (fn [db]
-                      (if (or @cancelled? (.isInterrupted (Thread/currentThread)) (expired? budget))
+                      (if (or @cancelled? (not (owner-open? owner)) (.isInterrupted (Thread/currentThread)) (expired? budget))
                         {:reason "timeout"}
                         {:reason (reason (facts db request) request (setup-refusal registry request))})))
         (catch InterruptedException _
@@ -342,22 +385,22 @@
         (catch Exception e
           (cond
             (= ::store/busy (:type (ex-data e))) {:reason "timeout"}
-            (or @cancelled? (.isInterrupted (Thread/currentThread))) {:reason "timeout"}
+            (or @cancelled? (not (owner-open? owner)) (.isInterrupted (Thread/currentThread))) {:reason "timeout"}
             :else (do (log-failure! e) {:reason "unavailable"})))))))
 
 (defn- await-check!
-  [{:keys [^Semaphore slots ^ThreadPoolExecutor executor]} env request budget]
+  [{:keys [^Semaphore slots ^ThreadPoolExecutor executor]} env owner request budget]
   (let [state (atom :queued)
         cancelled? (atom false)
         release-queued! #(when (compare-and-set! state :queued :cancelled)
                            (.release slots))]
-    (if (expired? budget)
+    (if (or (expired? budget) (not (owner-open? owner)))
       (do (release-queued!) "timeout")
       (let [task ^Callable (bound-fn []
                              (when (compare-and-set! state :queued :running)
                                (try
                                  (Thread/interrupted)
-                                 (run-check env request budget cancelled?)
+                                 (run-check env owner request budget cancelled?)
                                  (finally
                                    (Thread/interrupted)
                                    (reset! state :done)
@@ -376,7 +419,7 @@
           (do (cancel!) "timeout")
           (try
             (let [outcome (.get fut wait-ns TimeUnit/NANOSECONDS)]
-              (if (expired? budget)
+              (if (or (expired? budget) (not (owner-open? owner)))
                 "timeout"
                 (:reason outcome)))
             (catch TimeoutException _
@@ -399,221 +442,461 @@
   bounded worker pool per store so stalled reads cannot spawn unbounded
   workers or exhaust every reader. Re-evaluates the time left on the
   worker and on acquiring the reader, and cancels on timeout."
-  [{:keys [store definitions] :as env} {:keys [definition-id definition-name member] :as request} budget]
+  [{:keys [store definitions] :as env} owner {:keys [definition-id definition-name member] :as request} budget]
   (cond
+    (not (owner-open? owner)) "timeout"
     (not (contains? definitions [definition-id definition-name member])) "definition"
     (expired? budget) "timeout"
     :else
     (let [{:keys [slots] :as pool} (check-pool store)]
       (case (acquire-slot! slots budget)
-        :acquired (await-check! pool env request budget)
+        :acquired (await-check! pool env owner request budget)
         :interrupted ::interrupted
         :timeout "timeout"))))
 
 (defn- await-promise!
   [p budget]
-  (let [ms (quot (long (budget)) 1000000)]
-    (try
-      (if (pos? ms)
-        (deref p ms ::late)
-        (deref p 0 ::late))
-      (catch InterruptedException _
-        ::interrupted))))
+  (loop []
+    (let [ns (long (budget))]
+      (if-not (pos? ns)
+        (try
+          (deref p 0 ::late)
+          (catch InterruptedException _
+            ::interrupted))
+        (let [ms (max 1 (quot (+ ns 999999) 1000000))
+              v (try
+                  (deref p ms ::waiting)
+                  (catch InterruptedException _
+                    ::interrupted))]
+          (cond
+            (= ::interrupted v) ::interrupted
+            (not= ::waiting v) v
+            (expired? budget) ::late
+            :else (recur)))))))
 
-(defn- finalize-allow!
-  [{:keys [store registry]} request bearer credential entry budget handoff commit-allow?]
-  (let [allow-detail (detail request "allow" nil)
-        p2 (store/submit! store {:command      :authorization/finalize-allow
-                                 :entry        entry
-                                 :request      request
-                                 :credential   credential
-                                 :registry     registry
-                                 :allow-detail allow-detail
-                                 :budget       budget
-                                 :handoff      handoff})
-        o2 (await-promise! p2 budget)
-        revert! (fn [r]
-                  (swap! handoff assoc :state :aborted)
-                  (store/submit! store {:command       :authorization/revert-allow
-                                        :pending       p2
-                                        :entry         entry
-                                        :revert-detail (detail request "deny" r)
-                                        :handoff       handoff})
-                  (deny r))]
+(defn- request-result [m]
+  (merge {:decision   nil
+          :reason     nil
+          :answer     nil
+          :audit-id   nil
+          :persisted? nil
+          :delivery   "unknown"}
+         m))
+
+(def ^:private already-decided
+  (request-result {:status :already-decided}))
+
+(defn- claim-submission!
+  "Atomically claims the single decision submission slot on `owner`.
+  Returns the prior state map when this caller won, or nil when another
+  path already submitted a decision."
+  [owner]
+  (let [[before _] (swap-vals! (:state owner)
+                               (fn [s]
+                                 (if (= :open (:phase s))
+                                   (assoc s :phase :submitted)
+                                   s)))]
+    (when (= :open (:phase before))
+      before)))
+
+(defn- submit-claimed!
+  "Atomically claims `owner` and submits `(cmd-fn prior-state logged?)`
+  through the bounded store queue. Returns `:already-decided`,
+  `:overloaded`, or `{:promise p :logged? atom :prior prior}`."
+  [{:keys [env max-pending] :as owner} overload-kind cmd-fn]
+  (if-let [{:keys [submit-ready] :as prior} (claim-submission! owner)]
+    (let [logged? (atom false)
+          p (try
+              (submit-bounded! (:store env) max-pending (cmd-fn prior logged?))
+              (catch Throwable t
+                (deliver submit-ready {:error t})
+                (throw t)))]
+      (if-not p
+        (do (log-overload! overload-kind)
+            (deliver submit-ready {:overloaded true})
+            :overloaded)
+        (do (deliver submit-ready {:promise p})
+            {:promise p :logged? logged? :prior prior})))
+    :already-decided))
+
+(defn- submit-deny-owner!
+  "Claims `owner` and submits one immutable sanitized deny audit row `d`
+  for `reason`. Never submits a second decision if `owner` was already
+  claimed."
+  [{:keys [budget] :as owner} d reason {:keys [await? expired-or-interrupted]}]
+  (let [base {:decision "deny" :reason reason}
+        sub (submit-claimed! owner "deny"
+                             (fn [{:keys [audit-id]} logged?]
+                               {:command       :authorization/record-deny
+                                :detail        d
+                                :audit-id-atom audit-id
+                                :logged-atom   logged?}))]
     (cond
-      (= ::interrupted o2)
-      (let [ans (revert! "timeout")]
-        (.interrupt (Thread/currentThread))
-        ans)
+      (= :already-decided sub)
+      already-decided
 
-      (= ::late o2)
-      (revert! "timeout")
+      (= :overloaded sub)
+      (request-result (assoc base
+                             :status (or expired-or-interrupted :decided)
+                             :answer (when-not expired-or-interrupted (deny reason))
+                             :persisted? false
+                             :error "busy"))
 
-      (:error o2)
-      (do (log-failure! (:error o2))
-          (swap! handoff assoc :state :aborted)
-          (store/submit! store {:command     :authorization/finalize-deny
-                                :entry       entry
-                                :deny-detail (detail request "deny" "unavailable")})
-          (deny "unavailable"))
-
-      (get-in o2 [:result :stale])
-      (do (swap! handoff assoc :state :denied)
-          (store/submit! store {:command     :authorization/finalize-deny
-                                :entry       entry
-                                :deny-detail (detail request "deny" "stale")})
-          (deny "stale"))
-
-      (get-in o2 [:result :skipped])
-      (do (swap! handoff assoc :state :aborted)
-          (store/submit! store {:command :authorization/emit :entry entry})
-          (deny "timeout"))
-
-      (expired? budget)
-      (revert! "timeout")
-
-      (Thread/interrupted)
-      (let [ans (revert! "timeout")]
-        (.interrupt (Thread/currentThread))
-        ans)
+      (not await?)
+      (request-result (assoc base
+                             :status (or expired-or-interrupted :decided)
+                             :answer (when-not expired-or-interrupted (deny reason))
+                             :persisted? :pending))
 
       :else
-      (let [allow-entry (get-in o2 [:result :entry])
-            allow-answer {"decision" "allow" "bearer" (oauth/reveal bearer) "resource" (get-in o2 [:result :resource])}
-            accepted (if commit-allow?
-                       (try
-                         (if (commit-allow? allow-answer) :allow :timeout)
-                         (catch InterruptedException _ :interrupted)
-                         (catch Throwable e
-                           (log-failure! e)
-                           :unavailable))
-                       :allow)]
-        (case accepted
-          :allow
-          (do (swap! handoff assoc :state :allowed)
-              (store/submit! store {:command :authorization/emit :entry allow-entry})
-              allow-answer)
+      (let [{:keys [promise logged?]} sub
+            o (await-promise! promise budget)]
+        (cond
+          (= ::interrupted o)
+          (do (.interrupt (Thread/currentThread))
+              (request-result (assoc base :status :interrupted :persisted? :pending)))
 
-          :timeout
-          (revert! "timeout")
+          (= ::late o)
+          (request-result (assoc base :status :expired :persisted? :pending))
 
-          :interrupted
-          (let [ans (revert! "timeout")]
-            (.interrupt (Thread/currentThread))
-            ans)
+          (:error o)
+          (do (log-once! logged? log-failure! (:error o))
+              (request-result (assoc base
+                                     :status (if (expired? budget) :expired :decided)
+                                     :answer (when-not (expired? budget) (deny reason))
+                                     :persisted? false
+                                     :error "unavailable")))
 
-          :unavailable
-          (revert! "unavailable"))))))
+          (expired? budget)
+          (request-result (assoc base :status :expired :audit-id (get-in o [:result :audit-id]) :persisted? true))
 
-(defn- recheck!
-  "Checks `request` again on the store writer while committing a safe
-  `deny`/`timeout` audit reservation row, then finalizes that same row
-  with the actual outcome. An allow rechecks the grant and acquired
-  credential binding and commits its `allow` audit row before invoking
-  `commit-allow?` or returning the bearer; insert, update or commit
-  failures fail closed with `unavailable`."
-  [{:keys [store registry] :as env} request bearer credential budget commit-allow?]
+          :else
+          (request-result (assoc base
+                                 :status :decided
+                                 :answer (deny reason)
+                                 :audit-id (get-in o [:result :audit-id])
+                                 :persisted? true)))))))
+
+(defn- decide-and-await!
+  "Claims `owner`, submits one serialized `:authorization/decide` command,
+  and waits for positive outer SQLite commit before releasing any bearer."
+  [{:keys [env budget] :as owner} request bearer credential]
   (if (expired? budget)
-    (do (audit! store (detail request "deny" "timeout"))
-        (deny "timeout"))
-    (let [handoff (atom {:state :open :reserved nil :allow-updated? false})
-          p1 (store/submit! store {:command    :authorization/reserve
-                                   :request    request
-                                   :credential credential
-                                   :registry   registry
-                                   :budget     budget
-                                   :handoff    handoff})
-          o1 (await-promise! p1 budget)]
+    (submit-deny-owner! owner (detail request "deny" "timeout") "timeout"
+                        {:await? false :expired-or-interrupted :expired})
+    (let [sub (submit-claimed! owner "decide"
+                               (fn [{:keys [audit-id]} logged?]
+                                 {:command       :authorization/decide
+                                  :request       request
+                                  :credential    credential
+                                  :registry      (:registry env)
+                                  :budget        budget
+                                  :audit-id-atom audit-id
+                                  :logged-atom   logged?}))]
       (cond
-        (= ::interrupted o1)
-        (do (swap! handoff assoc :state :timed-out)
-            (store/submit! store {:command :authorization/finish-timeout :pending p1 :handoff handoff})
-            (.interrupt (Thread/currentThread))
-            (deny "timeout"))
+        (= :already-decided sub)
+        already-decided
 
-        (= ::late o1)
-        (do (swap! handoff assoc :state :timed-out)
-            (store/submit! store {:command :authorization/finish-timeout :pending p1 :handoff handoff})
-            (deny "timeout"))
-
-        (:error o1)
-        (do (log-failure! (:error o1))
-            (deny "unavailable"))
+        (= :overloaded sub)
+        (request-result {:status :overloaded :decision "deny" :reason "busy"
+                         :answer (deny "busy") :persisted? false :error "busy"})
 
         :else
-        (let [{:keys [entry reason recheck-error]} (:result o1)]
-          (when recheck-error
-            (log-failure! recheck-error))
+        (let [{:keys [promise logged?]} sub
+              o (await-promise! promise budget)]
           (cond
-            (or (= "timeout" reason) (expired? budget))
-            (do (swap! handoff assoc :state :timed-out)
-                (store/submit! store {:command :authorization/emit :entry entry})
-                (deny "timeout"))
+            (= ::interrupted o)
+            (do (.interrupt (Thread/currentThread))
+                (request-result {:status :interrupted :reason "timeout" :persisted? :pending}))
 
-            reason
-            (do (swap! handoff assoc :state :denied)
-                (store/submit! store {:command     :authorization/finalize-deny
-                                      :entry       entry
-                                      :deny-detail (detail request "deny" reason)})
-                (deny reason))
+            (= ::late o)
+            (request-result {:status :expired :reason "timeout" :persisted? :pending})
+
+            (:error o)
+            (do (log-once! logged? log-failure! (:error o))
+                (request-result {:status :persistence-failed :decision "deny" :reason "unavailable"
+                                 :answer (deny "unavailable") :persisted? false :error "unavailable"}))
 
             :else
-            (finalize-allow! env request bearer credential entry budget handoff commit-allow?)))))))
+            (let [{:keys [decision reason resource audit-id recheck-error]} (:result o)
+                  base {:decision decision :reason reason :audit-id audit-id :persisted? true}]
+              (when recheck-error
+                (log-failure! recheck-error))
+              (cond
+                (Thread/interrupted)
+                (do (.interrupt (Thread/currentThread))
+                    (request-result (assoc base :status :interrupted)))
 
-(defn refuse!
-  "Returns the deny answer for a connection refused before its line is
-  read, with `reason` `peer`, `busy`, `timeout` or `malformed`, and queues
-  its audit row of decision and reason only."
-  [{:keys [store]} reason]
-  (audit! store {:decision "deny" :reason reason})
-  (deny reason))
+                (expired? budget)
+                (request-result (assoc base :status :expired))
 
-(defn authorize-handoff!
-  "Like [[authorize!]], with a narrow final decision handoff for a socket
-  listener so one owner decides allow versus timeout and writes one
-  sanitized audit row.
+                (= "allow" decision)
+                (request-result (assoc base
+                                       :status :decided
+                                       :answer {"decision" "allow"
+                                                "bearer"   (oauth/reveal bearer)
+                                                "resource" resource}))
+
+                :else
+                (request-result (assoc base :status :decided :answer (deny reason)))))))))))
+
+(defn open-request
+  "Creates the single decision owner for one authorization connection or
+  request.
+
+  Pass the returned owner to [[refuse-request!]], [[expire-request!]],
+  [[authorize-request!]] and [[record-delivery!]]. At most one path wins
+  decision submission and inserts one immutable sanitized audit row with
+  `:delivery` initially `\"unknown\"`.
 
   `opts` may hold:
 
-  | key              | description |
-  |------------------|-------------|
-  | `:remaining-ns`  | 0-arg function returning remaining nanoseconds in the caller's budget, capped by `coordinator`'s clock until `deadline` |
-  | `:commit-allow?` | 1-arg function called with the candidate allow map once its `allow` audit row is durably committed and before the budget expires; return truthy to claim the allow or falsy to abort it to `timeout` and revert the audit row |"
-  [{:keys [store coordinator] :as env} line ^Instant deadline {:keys [remaining-ns commit-allow?]}]
-  (let [budget (make-budget env deadline remaining-ns)
-        pre-interrupted? (Thread/interrupted)
+  | key                        | description |
+  |----------------------------|-------------|
+  | `:remaining-ns`            | 0-arg monotonic budget function returning remaining nanoseconds, capped by `coordinator`'s clock until `deadline` |
+  | `:max-pending-submissions` | Positive bound on concurrent pending authorization store submissions for this store (default 64) |"
+  ([env deadline]
+   (open-request env deadline nil))
+  ([env ^Instant deadline {:keys [remaining-ns max-pending-submissions]}]
+   {:env         env
+    :deadline    deadline
+    :budget      (if deadline
+                   (make-budget env deadline remaining-ns)
+                   (or remaining-ns (constantly Long/MAX_VALUE)))
+    :max-pending (or max-pending-submissions
+                     (:max-pending-submissions env)
+                     default-max-pending-submissions)
+    :state       (atom {:phase        :open
+                        :request      nil
+                        :submit-ready (promise)
+                        :audit-id     (atom nil)
+                        :delivery     :unknown})}))
+
+(defn refuse-request!
+  "Records an early pre-attribution refusal (`peer`, `busy`, `timeout` or
+  `malformed`) through `owner`.
+
+  Submits one immutable sanitized audit row with decision, reason and
+  `:delivery` `\"unknown\"`. Does nothing when `owner` already submitted
+  a decision. When the budget is already expired, returns `:status :expired`
+  and `:answer nil` so no new write starts after observed expiry. By
+  default `busy` and already-expired refusals do not block waiting for the
+  store writer; pass `{:await? true}` or `{:await? false}` to override."
+  ([owner reason]
+   (refuse-request! owner reason nil))
+  ([{:keys [budget] :as owner} reason {:keys [await?] :as opts}]
+   (let [exp? (expired? budget)
+         await? (if (contains? opts :await?)
+                  (boolean await?)
+                  (and (not= "busy" reason) (not exp?)))]
+     (submit-deny-owner! owner (refusal-detail reason) reason
+                         {:await? await?
+                          :expired-or-interrupted (when exp? :expired)}))))
+
+(defn expire-request!
+  "Handles monotonic deadline expiry on `owner`.
+
+  Before decision submission, atomically claims `owner`, submits one
+  immutable `deny`/`timeout` audit row (attributed when the request line
+  was already parsed, else unattributed), and returns `{:won? true ...}`
+  with `:answer nil` so no new write starts after observed expiry.
+
+  After decision submission, does nothing and returns
+  `{:won? false :status :already-submitted}`: never rewrites policy and
+  never submits a competing denial."
+  [owner]
+  (let [sub (submit-claimed! owner "timeout"
+                             (fn [{:keys [request audit-id]} logged?]
+                               {:command       :authorization/record-deny
+                                :detail        (if request (detail request "deny" "timeout") (refusal-detail "timeout"))
+                                :audit-id-atom audit-id
+                                :logged-atom   logged?}))]
+    (cond
+      (= :already-decided sub)
+      {:won? false :status :already-submitted}
+
+      (= :overloaded sub)
+      (request-result {:won? true :status :overloaded :decision "deny" :reason "timeout"
+                       :persisted? false :error "busy"})
+
+      :else
+      (request-result {:won? true :status :decided :decision "deny" :reason "timeout"
+                       :persisted? :pending}))))
+
+(defn authorize-request!
+  "Authorizes request `line`, a string without its newline, through
+  `owner`.
+
+  Returns a map with `:status` (`:decided`, `:expired`, `:interrupted`,
+  `:persistence-failed`, `:overloaded`, or `:already-decided`),
+  `:decision`, `:reason`, `:answer` (JSON-ready answer map, or nil when no
+  frame may be written), `:audit-id`, `:persisted?`, and `:delivery`.
+
+  An allow answer carries `:bearer` and `:resource` only after positive
+  outer SQLite commit confirmation and while the budget remains open.
+  Expiry or interruption after submission never rewrites policy and never
+  submits a competing denial."
+  [{:keys [env deadline budget state] :as owner} line]
+  (let [pre-interrupted? (Thread/interrupted)
         restore! #(when % (.interrupt (Thread/currentThread)))]
-    (if (expired? budget)
-      (let [ans (refuse! env "timeout")]
+    (cond
+      (not (owner-open? owner))
+      (do (restore! pre-interrupted?)
+          already-decided)
+
+      (expired? budget)
+      (let [res (refuse-request! owner "timeout" {:await? false})]
         (restore! pre-interrupted?)
-        ans)
+        res)
+
+      :else
       (if-let [request (parse line)]
-        (let [denied (fn [r interrupted?]
-                       (audit! store (detail request "deny" r))
-                       (restore! (or pre-interrupted? interrupted?))
-                       (deny r))]
-          (if pre-interrupted?
-            (denied "timeout" true)
-            (let [refused (check env request budget)]
+        (let [[before _] (swap-vals! state #(if (= :open (:phase %)) (assoc % :request request) %))
+              deny! (fn [r interrupted?]
+                      (let [int? (or pre-interrupted? interrupted?)
+                            exp? (or (= "timeout" r) (expired? budget))
+                            res (submit-deny-owner! owner (detail request "deny" r) r
+                                                    {:await? (and (not int?) (not exp?))
+                                                     :expired-or-interrupted (cond int? :interrupted
+                                                                                   exp? :expired)})]
+                        (restore! int?)
+                        res))]
+          (cond
+            (not= :open (:phase before))
+            (do (restore! pre-interrupted?)
+                already-decided)
+
+            pre-interrupted?
+            (deny! "timeout" true)
+
+            :else
+            (let [refused (check env owner request budget)]
               (cond
-                (= ::interrupted refused) (denied "timeout" true)
-                refused (denied refused false)
+                (not (owner-open? owner)) already-decided
+                (= ::interrupted refused) (deny! "timeout" true)
+                refused (deny! refused false)
                 :else
                 (let [{:keys [bearer connection generation error interrupted?]}
                       (try
-                        (coordinator/acquire-access-token! coordinator
+                        (coordinator/acquire-access-token! (:coordinator env)
                                                            {:member     (:member request)
                                                             :account-id (:account-id request)
                                                             :deadline   (effective-deadline env deadline budget)})
                         (catch InterruptedException _
                           {:error "timeout" :interrupted? true}))]
                   (cond
-                    error (denied error interrupted?)
-                    (Thread/interrupted) (denied "timeout" true)
-                    :else (recheck! env request bearer {:connection connection :generation generation} budget commit-allow?)))))))
-        (let [ans (refuse! env "malformed")]
+                    (not (owner-open? owner)) (do (restore! interrupted?) already-decided)
+                    error (deny! error interrupted?)
+                    (Thread/interrupted) (deny! "timeout" true)
+                    :else (decide-and-await! owner request bearer {:connection connection :generation generation})))))))
+        (let [res (refuse-request! owner "malformed")]
           (restore! pre-interrupted?)
-          ans)))))
+          res)))))
+
+(defn- deref-uninterruptibly! [p]
+  (let [interrupted? (volatile! (Thread/interrupted))]
+    (try
+      (loop []
+        (let [v (try
+                  @p
+                  (catch InterruptedException _
+                    (vreset! interrupted? true)
+                    ::retry))]
+          (if (= ::retry v) (recur) v)))
+      (finally
+        (when @interrupted?
+          (.interrupt (Thread/currentThread)))))))
+
+(defn- await-delivery! [state target dp logged? await-ms]
+  (let [o (try
+            (deref dp (long await-ms) ::late)
+            (catch InterruptedException _
+              (.interrupt (Thread/currentThread))
+              ::interrupted))]
+    (cond
+      (or (= ::late o) (= ::interrupted o))
+      {:updated? false :delivery "unknown" :pending? true}
+
+      (:error o)
+      (do (log-once! logged? log-delivery-failure! (:error o))
+          (swap! state #(if (= target (:delivery %)) (assoc % :delivery :unknown) %))
+          {:updated? false :delivery "unknown" :error "unavailable"})
+
+      :else
+      (let [res (:result o)]
+        (when-not (:updated? res)
+          (swap! state #(if (= target (:delivery %))
+                          (assoc % :delivery (if (= "unknown" (:delivery res))
+                                               :unknown
+                                               (:delivery res)))
+                          %)))
+        res))))
+
+(defn record-delivery!
+  "Records local delivery state on the same audit row chosen by `owner`.
+
+  `delivery` must be `:not_started` (only when proven no bytes were
+  attempted) or `:frame_written` (only after a complete local write). Any
+  other value leaves `\"unknown\"`. Never modifies policy fields. On
+  update failure or overload, the row stays `\"unknown\"` and this
+  returns a sanitized failure map with `:updated? false`,
+  `:delivery \"unknown\"`, and `:error`.
+
+  `opts` may hold `:await?` (default true when caller thread is not
+  interrupted) and `:await-ms` (default 2000)."
+  ([owner delivery]
+   (record-delivery! owner delivery nil))
+  ([{:keys [env max-pending state]} delivery {:keys [await? await-ms] :or {await-ms 2000} :as opts}]
+   (if-let [target (delivery-states delivery)]
+     (let [{:keys [phase submit-ready audit-id]} @state]
+       (if (not= :submitted phase)
+         {:updated? false :delivery "unknown" :error "not_decided"}
+         (let [{:keys [promise overloaded error]} (deref-uninterruptibly! submit-ready)]
+           (cond
+             (or overloaded error (nil? promise))
+             {:updated? false :delivery "unknown" :error (if overloaded "busy" "unavailable")}
+
+             (and (realized? promise) (:error (deref-uninterruptibly! promise)))
+             {:updated? false :delivery "unknown" :error "unavailable"}
+
+             :else
+             (let [[before _] (swap-vals! state #(if (= :unknown (:delivery %)) (assoc % :delivery target) %))
+                   prev (:delivery before)]
+               (cond
+                 (= target prev)
+                 {:updated? false :delivery target :already-recorded? true}
+
+                 (not= :unknown prev)
+                 {:updated? false :delivery prev :error "already_set"}
+
+                 :else
+                 (let [logged? (atom false)
+                       dp (submit-bounded! (:store env) max-pending
+                                           {:command          :authorization/delivery
+                                            :decision-promise promise
+                                            :audit-id-atom    audit-id
+                                            :delivery         target
+                                            :logged-atom      logged?})]
+                   (if-not dp
+                     (do (log-overload! "delivery")
+                         (swap! state #(if (= target (:delivery %)) (assoc % :delivery :unknown) %))
+                         {:updated? false :delivery "unknown" :error "busy"})
+                     (let [should-await? (if (contains? opts :await?)
+                                           (boolean await?)
+                                           (not (.isInterrupted (Thread/currentThread))))]
+                       (if should-await?
+                         (await-delivery! state target dp logged? await-ms)
+                         {:updated? false :delivery "unknown" :pending? true}))))))))))
+     {:updated? false :delivery "unknown"})))
+
+(defn refuse!
+  "Returns the deny answer for a connection refused before its line is
+  read, with `reason` `peer`, `busy`, `timeout` or `malformed`, and queues
+  its immutable sanitized audit row of decision, reason and initial
+  delivery `\"unknown\"`."
+  [env reason]
+  (let [owner (open-request env nil)]
+    (:answer (refuse-request! owner reason {:await? false}))))
 
 (defn authorize!
   "Returns the answer to request `line`, a string without its newline,
@@ -638,10 +921,18 @@
   `not_found`, `reconnect_required`, then `setup` or `setup_expired` on
   setup, else `forbidden`, `not_found` and `access`. Token failures answer
   `reconnect_required` (invalid grant, which marks every link of the
-  Google account), `unavailable` or `timeout`. The recheck commits a safe
-  `deny`/`timeout` audit reservation on the store writer and durably
-  updates that row to `allow` before returning a bearer, failing closed
-  with `unavailable` on audit write failure and reverting the same row to
-  `deny`/`timeout` if the deadline passes."
+  Google account), `unavailable` or `timeout`. The final recheck runs once
+  on the store writer, checks expiry, full grants and the exact acquired
+  credential connection and generation, and inserts one immutable
+  sanitized audit row with `:delivery` initially `\"unknown\"`. No bearer
+  is returned until positive outer commit confirmation; if the deadline
+  passes or the caller is interrupted after submission, no bearer is
+  returned, local delivery is recorded as `not_started`, and the committed
+  policy decision is never rewritten."
   [env line ^Instant deadline]
-  (authorize-handoff! env line deadline nil))
+  (let [owner (open-request env deadline)
+        {:keys [answer status]} (authorize-request! owner line)]
+    (or answer
+        (do (when (#{:expired :interrupted} status)
+              (record-delivery! owner :not_started {:await? false}))
+            (deny "timeout")))))
