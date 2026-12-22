@@ -29,6 +29,7 @@
         # as in flake/nixos.nix.
         overlays = [
           (final: prev: {
+            camoucat = prev.callPackage ../pkgs/camoucat/package.nix { };
             inherit ((import ../overlays/last-known-good.nix) final prev) nix-update;
           })
         ]
