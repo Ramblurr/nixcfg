@@ -29,25 +29,19 @@ const (
 	ednsUDPSize   = 1232
 )
 
-// answerDNS decides one query under the grants the caller holds now, so a
-// long DNS session cannot outlive a revocation, and returns the response
-// to send back. Covered names are forwarded to the upstream resolver over network
-// and their A/AAAA answers are learned for raw flows. Everything else gets
-// REFUSED, with an Extended DNS Error saying why when the query carried
-// EDNS. A query that does not parse gets no answer, and an upstream answer
-// that does not validate gets SERVFAIL and teaches nothing.
+// answerDNS decides one ordinary standard DNS query under the grants the caller
+// holds now, so a long DNS session cannot outlive a revocation, and returns the
+// response to send back. Covered names are forwarded to the upstream resolver
+// over network and their A/AAAA answers are learned for raw flows. Everything
+// else gets REFUSED, with an Extended DNS Error saying why when the query
+// carried EDNS. Malformed messages, non-query opcodes, and non-ordinary DNS
+// queries fail closed with no answer and never reach upstream. An upstream
+// answer that does not validate gets SERVFAIL and teaches nothing.
 func (s *Server) answerDNS(ctx context.Context, rec *record, network string, query []byte) ([]byte, error) {
-	var p dnsmessage.Parser
-	hdr, err := p.Start(query)
-	if err != nil || hdr.Response {
-		return nil, errBadQuery
+	hdr, q, edns, err := parseQuery(query)
+	if err != nil {
+		return nil, err
 	}
-	qs, err := p.AllQuestions()
-	if err != nil || len(qs) != 1 {
-		return nil, errBadQuery
-	}
-	q := qs[0]
-	edns := hasEDNS(&p)
 	raw := q.Name.String()
 	// Decide sees the name as the query spelled it; the audit line and name
 	// learning use the normalized form for every verdict.
@@ -218,25 +212,62 @@ func (s *Server) serveDNSTCP(ctx context.Context, src, dst netip.AddrPort, c net
 	}
 }
 
-// hasEDNS reports whether the query p is parsing, already past its
-// questions, carries an OPT record. A reply carries one only if the query
-// did (RFC 6891).
-func hasEDNS(p *dnsmessage.Parser) bool {
-	if p.SkipAllAnswers() != nil || p.SkipAllAuthorities() != nil {
+const (
+	dnsTypeTKEY  dnsmessage.Type = 249
+	dnsTypeTSIG  dnsmessage.Type = 250
+	dnsTypeIXFR  dnsmessage.Type = 251
+	dnsTypeAXFR  dnsmessage.Type = 252
+	dnsTypeMAILB dnsmessage.Type = 253
+	dnsTypeMAILA dnsmessage.Type = 254
+)
+
+func isOrdinaryQueryType(t dnsmessage.Type) bool {
+	switch t {
+	case 0, dnsmessage.TypeOPT, dnsTypeTKEY, dnsTypeTSIG, dnsTypeIXFR, dnsTypeAXFR, dnsTypeMAILB, dnsTypeMAILA:
 		return false
+	default:
+		return true
 	}
+}
+
+// parseQuery validates that query is an ordinary standard DNS query (opcode 0,
+// single IN question, no answer or authority records, and at most one EDNS OPT
+// record in the additional section) and reports whether it carried EDNS.
+func parseQuery(query []byte) (dnsmessage.Header, dnsmessage.Question, bool, error) {
+	var p dnsmessage.Parser
+	hdr, err := p.Start(query)
+	if err != nil || hdr.Response || hdr.OpCode != 0 || hdr.Authoritative || hdr.Truncated || hdr.RecursionAvailable || hdr.RCode != dnsmessage.RCodeSuccess {
+		return dnsmessage.Header{}, dnsmessage.Question{}, false, errBadQuery
+	}
+	qs, err := p.AllQuestions()
+	if err != nil || len(qs) != 1 {
+		return dnsmessage.Header{}, dnsmessage.Question{}, false, errBadQuery
+	}
+	q := qs[0]
+	if q.Class != dnsmessage.ClassINET || !isOrdinaryQueryType(q.Type) {
+		return dnsmessage.Header{}, dnsmessage.Question{}, false, errBadQuery
+	}
+	if _, err := p.AnswerHeader(); !errors.Is(err, dnsmessage.ErrSectionDone) {
+		return dnsmessage.Header{}, dnsmessage.Question{}, false, errBadQuery
+	}
+	if _, err := p.AuthorityHeader(); !errors.Is(err, dnsmessage.ErrSectionDone) {
+		return dnsmessage.Header{}, dnsmessage.Question{}, false, errBadQuery
+	}
+	var edns bool
 	for {
 		h, err := p.AdditionalHeader()
-		if err != nil {
-			return false
+		if errors.Is(err, dnsmessage.ErrSectionDone) {
+			break
 		}
-		if h.Type == dnsmessage.TypeOPT {
-			return true
+		if err != nil || h.Type != dnsmessage.TypeOPT || h.Name.String() != "." || edns {
+			return dnsmessage.Header{}, dnsmessage.Question{}, false, errBadQuery
 		}
-		if p.SkipAdditional() != nil {
-			return false
+		if _, err := p.OPTResource(); err != nil {
+			return dnsmessage.Header{}, dnsmessage.Question{}, false, errBadQuery
 		}
+		edns = true
 	}
+	return hdr, q, edns, nil
 }
 
 func refused(q dnsmessage.Header, question dnsmessage.Question, edns bool, infoCode uint16) ([]byte, error) {
