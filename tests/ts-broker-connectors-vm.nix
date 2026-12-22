@@ -167,8 +167,8 @@ let
             break
         try:
             conn.settimeout(2.0)
-            conn.recv(4096)
-            conn.sendall(b'{"live":true}\n')
+            if conn.recv(4096):
+                conn.sendall(b'{"live":true}\n')
         finally:
             conn.close()
   '';
