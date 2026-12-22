@@ -570,6 +570,8 @@ assert lib.assertMsg (
     in
     env.MYCROFT_BOOTSTRAP_PROVIDER == "pi"
     && env.MYCROFT_BOOTSTRAP_MODEL == "cliproxy/gpt-6.3-astra"
+    && env.MYCROFT_BOOTSTRAP_MAIN_OPTIONS == "thinking=low"
+    && env.MYCROFT_BOOTSTRAP_BACKGROUND_OPTIONS == "thinking=medium"
     && builtins.elem env.MYCROFT_BOOTSTRAP_MODEL (map (model: "cliproxy/${model.id}") openaiModels)
     && env.MYCROFT_BACKGROUND_TASKS_FILE == "/run/mycroft-server-${m.id}/background-tasks.json"
     && lib.hasInfix "mycroft-background.py" service.serviceConfig.ExecStartPre.text

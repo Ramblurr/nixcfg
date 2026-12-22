@@ -267,6 +267,8 @@ let
     lib.optionalAttrs user.phoneBootstrap {
       MYCROFT_BOOTSTRAP_PROVIDER = "pi";
       MYCROFT_BOOTSTRAP_MODEL = "cliproxy/gpt-6.3-astra";
+      MYCROFT_BOOTSTRAP_MAIN_OPTIONS = "thinking=low";
+      MYCROFT_BOOTSTRAP_BACKGROUND_OPTIONS = "thinking=medium";
     }
     // lib.optionalAttrs (user.backgroundPromptsSha256 != null) {
       MYCROFT_BACKGROUND_TASKS_FILE = "/run/${mycroftUnit user}/background-tasks.json";
