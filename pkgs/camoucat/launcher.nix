@@ -46,10 +46,7 @@ let
     build-system = [ p.hatchling ];
     dependencies = [ cursory ];
   };
-  model = fetchurl {
-    url = "https://github.com/scrapfly/fingerprint-generator/releases/download/model-2/2026/model-release.zip";
-    hash = "sha256-ZTC4MizapOwEKSHI2aA2mg5uAmm6Y2wBpyA+Si8QmTY=";
-  };
+  model = import ./model.nix { inherit fetchurl; };
   fpgen = package "fpgen" "1.3.0" "sha256-AXzBXq83PswEEEvI49QX1KJIqcPD6TcW+UrF62QqU0w=" {
     build-system = [ p.poetry-core ];
     dependencies = [
