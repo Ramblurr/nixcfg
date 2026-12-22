@@ -698,7 +698,8 @@
 
 (deftest two-second-total-deadline-from-accept-covers-all-stages-and-blocks-late-allow
   (testing "stalled frame closes at the default 2 s deadline from accept with no frame and not_started audit"
-    (let [server (start! "slow-frame.sock")]
+    (let [server (start! "slow-frame.sock")
+          before-audits (count (auth-audits))]
       (try
         (let [started (System/nanoTime)
               raw (with-open [ch (connect server)]
@@ -707,7 +708,8 @@
               elapsed (millis-since started)]
           (is (= "" raw))
           (is (<= 1800 elapsed 2600) (str "elapsed ms: " elapsed))
-          (is (= {:decision "deny" :reason "timeout" :delivery "not_started"} (latest-auth-audit)))
+          (is (= {:decision "deny" :reason "timeout" :delivery "not_started"}
+                 (latest-auth-audit (inc before-audits))))
           (is (= [] (fake-google/calls *google* :refresh)))
           (is (eventually #(zero? (count @(:open server))))))
         (finally
@@ -715,6 +717,7 @@
 
   (testing "slow peer lookup consumes the total budget across frame read and refresh"
     (let [server (start! "slow-peer.sock" {:deadline-ms 600})
+          before-audits (count (auth-audits))
           real-peer listener/peer-user]
       (try
         (with-redefs [listener/peer-user (fn [ch] (Thread/sleep 350) (real-peer ch))]
@@ -725,18 +728,20 @@
             (is (= "" raw))
             (is (<= 550 elapsed 900) (str "elapsed ms: " elapsed))
             (is (= {:decision "deny" :reason "timeout" :delivery "not_started"}
-                   (select-keys (latest-auth-audit) [:decision :reason :delivery])))))
+                   (select-keys (latest-auth-audit (inc before-audits)) [:decision :reason :delivery])))))
         (finally
           (authorize-socket/stop! server)))))
 
   (testing "peer lookup past the deadline refuses before reading buffered input"
     (let [server (start! "peer-over.sock" {:deadline-ms 200})
+          before-audits (count (auth-audits))
           before-refreshes (count (fake-google/calls *google* :refresh))
           real-peer listener/peer-user]
       (try
         (with-redefs [listener/peer-user (fn [ch] (Thread/sleep 300) (real-peer ch))]
           (is (= "" (exchange-raw server (auth-line))))
-          (is (= {:decision "deny" :reason "timeout" :delivery "not_started"} (latest-auth-audit)))
+          (is (= {:decision "deny" :reason "timeout" :delivery "not_started"}
+                 (latest-auth-audit (inc before-audits))))
           (is (= before-refreshes (count (fake-google/calls *google* :refresh)))))
         (finally
           (authorize-socket/stop! server)))))
@@ -946,6 +951,7 @@
   (testing "backward wall-clock jump does not extend the monotonic accept budget"
     (advance! (Duration/ofHours 2))
     (let [server (start! "clock-backward.sock" {:deadline-ms 250 :max-connections 1})
+          before-audits (count (auth-audits))
           offset *offset*
           release (latch)]
       (try
@@ -961,7 +967,7 @@
           (is (<= 200 elapsed 650) (str "backward clock elapsed ms: " elapsed))
           (is (eventually #(zero? (count @(:open server)))) "slot released at monotonic deadline")
           (is (= {:decision "deny" :reason "timeout" :delivery "not_started"}
-                 (select-keys (latest-auth-audit) [:decision :reason :delivery]))))
+                 (select-keys (latest-auth-audit (inc before-audits)) [:decision :reason :delivery]))))
         (finally
           (.countDown release)
           (authorize-socket/stop! server))))))
