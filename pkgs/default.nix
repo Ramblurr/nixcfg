@@ -27,6 +27,11 @@ inputs: [
       himalaya = prev.himalaya.overrideAttrs (
         import ./himalaya/package.nix { inherit (prev) fetchFromGitHub rustPlatform; }
       );
+      camoucat = prev.callPackage ./camoucat/package.nix { };
+      camoucat-launcher = prev.callPackage ./camoucat/launcher.nix { inherit (_final) camoucat; };
+      mycroft-browser = prev.callPackage ./mycroft/browser.nix {
+        inherit (_final) camoucat-launcher;
+      };
       mycroft-server = prev.callPackage ./mycroft/server.nix {
         clojureNixLocker = inputs.clojure-nix-locker;
         inherit (inputs.nixpkgs.legacyPackages.${prev.stdenv.hostPlatform.system}) jdk27;

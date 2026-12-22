@@ -103,13 +103,20 @@ let
       grep -F '"tag": "v${camoucat.version}"' camoucat_pin/browser-pin.json
     '';
   };
+  executablePath = "${camoucat}/lib/camoucat/camoucat-bin";
   env = python3.withPackages (_: [ launcher ]);
 in
-writeShellScriptBin "camoucat-launcher" ''
-  export CAMOUCAT_EXECUTABLE_PATH=${camoucat}/lib/camoucat/camoucat-bin
+(writeShellScriptBin "camoucat-launcher" ''
+  export CAMOUCAT_EXECUTABLE_PATH=${executablePath}
   if [[ "$1" == python ]]; then
     shift
     exec ${env}/bin/python "$@"
   fi
   exec ${env}/bin/camoucat "$@"
-''
+'').overrideAttrs
+  {
+    passthru = {
+      inherit camoucat executablePath python3;
+      pythonPackage = launcher;
+    };
+  }
