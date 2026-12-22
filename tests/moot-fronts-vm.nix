@@ -449,6 +449,10 @@ pkgs.testers.runNixOSTest {
         as_swamp = "systemd-run --quiet --pipe --wait -p User=household-swamp -p SupplementaryGroups=mycroft-calendar-viki"
         debord.succeed(f"{as_swamp} test -w /run/mycroft-calendar-viki/agent.sock")
         debord.fail(f"{as_swamp} test -w /run/mycroft-calendar-viki/browser.sock")
+        debord.wait_until_succeeds("test -S /run/mycroft-calendar-viki/dev.sock")
+        debord.succeed("test $(stat -c %a /run/mycroft-calendar-viki/dev.sock) = 600")
+        debord.fail(f"{as_swamp} test -w /run/mycroft-calendar-viki/dev.sock")
+        debord.fail("runuser -u household-swamp-sync -- test -w /run/mycroft-calendar-viki/dev.sock")
         debord.fail(f"{as_swamp} test -r /var/lib/mycroft-calendar-viki")
         debord.fail("runuser -u household-swamp-sync -- test -w /run/mycroft-calendar-viki/agent.sock")
         debord.succeed("systemctl stop mycroft-calendar-viki.service")

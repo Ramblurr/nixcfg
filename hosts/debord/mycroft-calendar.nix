@@ -40,6 +40,7 @@ in
       CALENDAR_ORIGIN = origin;
       CALENDAR_LOGIN = "viki@passkey";
       CALENDAR_BROWSER_LOGIN = "Ramblurr@github";
+      CALENDAR_DEV_SOCKET = "/run/${unit}/dev.sock";
     };
     serviceConfig = {
       ExecStart = lib.getExe broker;
