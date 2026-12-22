@@ -236,6 +236,20 @@ it yet.
   calendar ID.
 - Subscribers hear once when a session leaves `open`, with no polling.
 
+`ts-broker.discovery` starts discovery on the loopback household Swamp MCP
+endpoint (`POST /mcp`, HTTP/1.1 only, no redirects, retries or subprocess)
+and orchestrates sessions in `ts-broker.setup`. Nothing wires it to the UI
+yet.
+
+- Each start opens a session for the member's unique reviewed definition
+  and sends one stateless `tools/call` of `behavior_run` for `discover` off
+  the store writer, reading the bearer token from its credential file.
+- A 10-second total deadline covers connect, headers and body. Failures
+  atomically end the open session as `swamp_unavailable` or
+  `start_refused`.
+- At most one start is in flight per link; opening a new session supersedes
+  the open one and coalesces onto a single pending slot.
+
 ## Upgrade and rollback
 
 A release that adds a schema version upgrades the database when it starts.
@@ -266,6 +280,7 @@ version 4:
 | `ts-broker.socket` | NDJSON decide server on the unix socket |
 | `ts-broker.connector` | Read-only connector server for the household swamp server |
 | `ts-broker.setup` | Setup sessions and the setup socket for calendar discovery reports |
+| `ts-broker.discovery` | Loopback HTTP/1.1 Swamp MCP discovery-start client and per-link session orchestration |
 | `ts-broker.connect` | Read-only Connect catalog. Field values are dropped. |
 | `ts-broker.http` | Datastar server. Each page opens one SSE stream, which re-renders from the database after each committed write. |
 | `ts-broker.lib` | `defview` and `defaction`: pages and actions as vars that carry their paths |
