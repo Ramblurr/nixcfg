@@ -1017,6 +1017,14 @@ pkgs.testers.runNixOSTest {
             timeout=timedelta(seconds=60),
         )
 
+        wrapper_pid = ward.succeed("systemctl show -P MainPID ts-broker.service").strip()
+        assert wrapper_pid.isdigit() and int(wrapper_pid) > 1, wrapper_pid
+        cgroup = ward.succeed("systemctl show -P ControlGroup ts-broker.service").strip()
+        cgroup_pids = ward.succeed(f"cat /sys/fs/cgroup{cgroup}/cgroup.procs").split()
+        child_pids = [p for p in cgroup_pids if p != wrapper_pid]
+        assert len(child_pids) == 1, f"expected one broker child alongside wrapper {wrapper_pid}, got {cgroup_pids}"
+        child_pid = child_pids[0]
+
         probe_body = json.dumps({"socket": AUTH_SOCK, "payload": AUTHORIZE_REQ})
         ward.succeed(
             "systemd-run --unit=drain-auth-probe --no-block -- "
@@ -1025,20 +1033,44 @@ pkgs.testers.runNixOSTest {
         )
         ward.wait_for_file("/run/fake-google/entered")
 
-        ward.succeed(
-            "systemd-run --unit=drain-release --no-block -- "
-            "${pkgs.bash}/bin/sh -c "
-            "'${pkgs.coreutils}/bin/sleep 1 && "
-            "${pkgs.systemd}/bin/systemctl kill -s SIGTERM --kill-who=main ts-broker.service || true; "
-            "${pkgs.coreutils}/bin/sleep 3 && "
-            "${pkgs.coreutils}/bin/touch /run/fake-google/release'"
-        )
-
         cursor = current_cursor()
         t0 = time.monotonic()
-        ward.succeed("systemctl stop ts-broker.service")
+        ward.succeed("systemctl stop --no-block ts-broker.service")
+        ward.wait_until_succeeds(
+            "test \"$(systemctl show -P SubState ts-broker.service)\" = stop-sigterm",
+            timeout=timedelta(seconds=15),
+        )
+        deadline = time.monotonic() + 15.0
+        while "stopping command gracefully" not in broker_journal_since(cursor):
+            assert time.monotonic() < deadline, broker_journal_since(cursor)
+            time.sleep(0.1)
+
+        assert ward.succeed("systemctl show -P MainPID ts-broker.service").strip() == wrapper_pid
+        ward.succeed(f"kill -0 {wrapper_pid} && kill -0 {child_pid}")
+
+        ward.succeed("systemctl kill -s SIGTERM --kill-who=main ts-broker.service")
+        deadline = time.monotonic() + 15.0
+        while "ignoring repeated signal" not in broker_journal_since(cursor):
+            assert time.monotonic() < deadline, broker_journal_since(cursor)
+            time.sleep(0.1)
+
+        time.sleep(1.5)
+        assert ward.succeed("systemctl show -P MainPID ts-broker.service").strip() == wrapper_pid
+        assert ward.succeed("systemctl show -P SubState ts-broker.service").strip() == "stop-sigterm"
+        ward.succeed(f"kill -0 {wrapper_pid} && kill -0 {child_pid}")
+        ward.fail("test -e /run/fake-google/responded")
+
+        ward.succeed("touch /run/fake-google/release")
+        ward.wait_until_succeeds(
+            "test \"$(systemctl show -P ActiveState ts-broker.service)\" = inactive",
+            timeout=timedelta(seconds=30),
+        )
         elapsed = time.monotonic() - t0
-        assert elapsed >= 3.5, f"systemctl stop returned too quickly ({elapsed:.2f}s); child did not drain"
+        assert elapsed >= 1.5, f"systemctl stop returned too quickly ({elapsed:.2f}s); child did not drain"
+        assert ward.succeed("systemctl show -P Result ts-broker.service").strip() == "success"
+        assert ward.succeed("systemctl show -P ExecMainStatus ts-broker.service").strip() == "0"
+        ward.fail(f"kill -0 {wrapper_pid}")
+        ward.fail(f"kill -0 {child_pid}")
         ward.succeed("test -e /run/fake-google/release")
         ward.succeed("test -e /run/fake-google/responded")
         ward.fail("test -e /run/fake-google/write-error")
@@ -1047,6 +1079,7 @@ pkgs.testers.runNixOSTest {
 
         log = broker_journal_since(cursor)
         assert "stopping command gracefully" in log, log
+        assert "ignoring repeated signal" in log, log
         assert "command exited cleanly" in log, log
         assert "shutdown incomplete" not in log, log
         assert "sending SIGKILL" not in log, log
@@ -1062,6 +1095,50 @@ pkgs.testers.runNixOSTest {
             f"sqlite3 {DB} 'select generation, refresh_token from google_connection where id = 1;'"
         ).strip()
         assert persisted == "2|synthetic-refresh-token-gen-2", persisted
+
+    with subtest("unexpected child SIGKILL during systemd stop propagates failure to systemd"):
+        ward.succeed("rm -f /run/fake-google/entered /run/fake-google/release /run/fake-google/responded /run/fake-google/write-error")
+        wrapper_pid = ward.succeed("systemctl show -P MainPID ts-broker.service").strip()
+        assert wrapper_pid.isdigit() and int(wrapper_pid) > 1, wrapper_pid
+        cgroup = ward.succeed("systemctl show -P ControlGroup ts-broker.service").strip()
+        cgroup_pids = ward.succeed(f"cat /sys/fs/cgroup{cgroup}/cgroup.procs").split()
+        child_pids = [p for p in cgroup_pids if p != wrapper_pid]
+        assert len(child_pids) == 1, f"expected one broker child alongside wrapper {wrapper_pid}, got {cgroup_pids}"
+        child_pid = child_pids[0]
+
+        probe_body = json.dumps({"socket": AUTH_SOCK, "payload": AUTHORIZE_REQ})
+        ward.succeed(
+            "systemd-run --unit=sigkill-auth-probe --no-block -- "
+            f"${pkgs.curl}/bin/curl -sf -X POST -H 'Content-Type: application/json' "
+            f"-d {shlex.quote(probe_body)} {EGRESS_PROBE_URL}/probe"
+        )
+        ward.wait_for_file("/run/fake-google/entered")
+
+        cursor = current_cursor()
+        ward.succeed("systemctl stop --no-block ts-broker.service")
+        ward.wait_until_succeeds(
+            "test \"$(systemctl show -P SubState ts-broker.service)\" = stop-sigterm",
+            timeout=timedelta(seconds=15),
+        )
+        deadline = time.monotonic() + 15.0
+        while "stopping command gracefully" not in broker_journal_since(cursor):
+            assert time.monotonic() < deadline, broker_journal_since(cursor)
+            time.sleep(0.1)
+
+        ward.succeed(f"kill -KILL {child_pid}")
+        ward.wait_until_succeeds(
+            "test \"$(systemctl show -P ActiveState ts-broker.service)\" = failed",
+            timeout=timedelta(seconds=15),
+        )
+        assert ward.succeed("systemctl show -P Result ts-broker.service").strip() == "exit-code"
+        assert ward.succeed("systemctl show -P ExecMainStatus ts-broker.service").strip() == "1"
+        log = broker_journal_since(cursor)
+        assert "command exited unexpectedly during shutdown" in log, log
+        assert "command exited cleanly" not in log, log
+        assert "Deactivated successfully." not in log, log
+
+        ward.succeed("touch /run/fake-google/release")
+        ward.succeed("systemctl reset-failed ts-broker.service")
 
     with subtest("rollback to baseline restores default wrapper shutdown and keeps ordinary broker running"):
         ward.succeed(f"{shlex.quote(baseline_gen)}/bin/switch-to-configuration test", timeout=timedelta(seconds=180))
