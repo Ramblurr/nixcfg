@@ -232,9 +232,24 @@
                                  (zero? (.getActiveCount completions))
                                  (.isEmpty (.getQueue completions))))))))
 
+(def ^:private settled-deliveries #{"frame_written" "not_started"})
+
 (defn- auth-audits []
   (flush-writer!)
   (vec (reverse (map :detail (read store/audit {:kind "authorization"} 200)))))
+
+(defn- auth-audit-count []
+  (flush-writer!)
+  (read #(-> (sq/query % ["select count(*) as n from audit where kind = 'authorization'"])
+             first
+             :n)))
+
+(defn- persisted-auth-audit-snapshot []
+  (flush-writer!)
+  (read (fn [db]
+          (sq/with-transaction db
+            {:db-count (:n (first (sq/query db ["select count(*) as n from audit where kind = 'authorization'"])))
+             :from-db  (first (store/audit db {:kind "authorization"} 1))}))))
 
 (defn- await-auth-audits!
   "Waits until at least `n` authorization audit rows exist (and when
@@ -246,28 +261,59 @@
                   (and (>= (count rows) n)
                        (or (not settled?)
                            (zero? n)
-                           (#{"frame_written" "not_started"} (:delivery (peek rows)))))))
+                           (settled-deliveries (:delivery (peek rows)))))))
    (auth-audits)))
 
 (defn- latest-auth-audit
-  ([] (latest-auth-audit nil))
-  ([min-count]
-   (eventually (fn []
-                 (flush-writer!)
-                 (let [cbs (filter #(= "authorization" (:kind %)) @*audits*)
-                       from-db (first (read store/audit {:kind "authorization"} 1))]
-                   (and from-db
-                        (seq cbs)
-                        (or (nil? min-count) (>= (count cbs) min-count))
-                        (#{"frame_written" "not_started"} (:delivery (:detail from-db)))))))
-   (let [from-cb (last (filter #(= "authorization" (:kind %)) @*audits*))
-         from-db (first (read store/audit {:kind "authorization"} 1))]
-     (is (= "unknown" (:delivery (:detail from-cb)))
-         "immutable policy callback always emits initial delivery unknown")
-     (is (= (dissoc (:detail from-cb) :delivery)
-            (dissoc (:detail from-db) :delivery))
-         "committed audit policy matches callback without rewriting policy")
-     (:detail from-db))))
+  "Waits until persisted SQLite authorization audit rows reach `min-count`
+  (at least 1), the latest audit callback matches that persisted row by
+  ID, and its delivery settles to `expected-delivery`. Fails assertions
+  and returns nil on timeout instead of returning a preceding row."
+  [min-count expected-delivery]
+  {:pre [(settled-deliveries expected-delivery)]}
+  (let [target (max 1 (long min-count))
+        probe (fn []
+                (let [{:keys [db-count from-db]} (persisted-auth-audit-snapshot)
+                      cbs (filterv #(= "authorization" (:kind %)) @*audits*)
+                      from-cb (peek cbs)
+                      delivery (get-in from-db [:detail :delivery])]
+                  {:db-count db-count
+                   :cb-count (count cbs)
+                   :from-db  from-db
+                   :from-cb  from-cb
+                   :delivery delivery
+                   :ready?   (boolean
+                              (and from-db
+                                   from-cb
+                                   (>= db-count target)
+                                   (= (:id from-cb) (:id from-db))
+                                   (= expected-delivery delivery)))}))
+        matched (eventually #(let [snap (probe)]
+                               (when (:ready? snap) snap)))]
+    (if-let [{:keys [from-db from-cb]} matched]
+      (do
+        (is (= "unknown" (:delivery (:detail from-cb)))
+            "immutable policy callback always emits initial delivery unknown")
+        (is (= (dissoc (:detail from-cb) :delivery)
+               (dissoc (:detail from-db) :delivery))
+            "committed audit policy matches callback without rewriting policy")
+        (:detail from-db))
+      (let [{:keys [db-count cb-count from-db from-cb delivery]} (probe)]
+        (is (some? matched)
+            (str "timed out waiting for fresh settled authorization audit row "
+                 "(expected db-count>=" target ", got db-count=" db-count
+                 ", cb-count=" cb-count
+                 ", db-id=" (:id from-db) ", cb-id=" (:id from-cb)
+                 ", expected-delivery=" expected-delivery
+                 ", got delivery=" (pr-str delivery) ")"))
+        (is (>= db-count target)
+            (str "expected persisted SQLite authorization audit count >= " target
+                 ", got " db-count))
+        (when (>= db-count target)
+          (is (= expected-delivery delivery)
+              (str "expected settled authorization audit delivery "
+                   expected-delivery ", got " (pr-str delivery))))
+        nil))))
 
 (def ^:private casey-list
   {"op"         "connector-authorize"
@@ -426,7 +472,7 @@
                             (exchange-raw target line)))
                     lines (mapv #(json/parse-string % true) (remove str/blank? (str/split-lines raw)))
                     after-refreshes (count (fake-google/calls *google* :refresh))
-                    audit (latest-auth-audit 1)]
+                    audit (latest-auth-audit 1 (if timeout-case? "not_started" "frame_written"))]
                 (if timeout-case?
                   (do
                     (is (= "" raw) "observed expiry writes no frame on the wire")
@@ -456,13 +502,15 @@
 
 (deftest exact-peer-check-uses-real-so-peercred
   (testing "default peer-user is ts-egress and refuses the test user before a line is sent"
-    (let [server (authorize-socket/start! (env) (str (fs/path *dir* "default.sock")) {})]
+    (let [server (authorize-socket/start! (env) (str (fs/path *dir* "default.sock")) {})
+          before-audits (auth-audit-count)]
       (try
         (with-open [ch (connect server)]
           (let [raw (read-all ch)
                 lines (remove str/blank? (str/split-lines raw))]
             (is (= [{:decision "deny" :reason "peer"}] (mapv #(json/parse-string % true) lines)))))
-        (is (= {:decision "deny" :reason "peer" :delivery "frame_written"} (latest-auth-audit)))
+        (is (= {:decision "deny" :reason "peer" :delivery "frame_written"}
+               (latest-auth-audit (inc before-audits) "frame_written")))
         (is (= [] (fake-google/calls *google* :refresh)))
         (is (str/includes? (str *log*) (str "authorize: refused peer " (pr-str me))))
         (finally
@@ -480,11 +528,13 @@
 
   (testing "unreadable SO_PEERCRED is refused as peer even when configured peer is nil"
     (let [server (start! "nil-peer.sock" {:peer-user nil})
+          before-audits (auth-audit-count)
           before (count (fake-google/calls *google* :refresh))]
       (try
         (with-redefs [listener/peer-user (constantly nil)]
           (is (= {:decision "deny" :reason "peer"} (exchange server (auth-line)))))
-        (is (= {:decision "deny" :reason "peer" :delivery "frame_written"} (latest-auth-audit)))
+        (is (= {:decision "deny" :reason "peer" :delivery "frame_written"}
+               (latest-auth-audit (inc before-audits) "frame_written")))
         (is (= before (count (fake-google/calls *google* :refresh))))
         (finally
           (authorize-socket/stop! server))))))
@@ -512,25 +562,27 @@
                ["empty EOF" (byte-array 0) true]
                ["invalid UTF-8" (byte-array [(unchecked-byte 0xff) (unchecked-byte 0xfe) 10]) false]]]
         (testing label
-          (is (= [{:decision "deny" :reason "malformed"}] (exchange-bytes server bytes end?)))
-          (is (= {:decision "deny" :reason "malformed" :delivery "frame_written"} (latest-auth-audit)))))
+          (let [before-audits (auth-audit-count)]
+            (is (= [{:decision "deny" :reason "malformed"}] (exchange-bytes server bytes end?)))
+            (is (= {:decision "deny" :reason "malformed" :delivery "frame_written"}
+                   (latest-auth-audit (inc before-audits) "frame_written"))))))
       (testing "4097 bytes without LF refuses immediately at the socket frame limit without waiting for timeout"
-        (let [started (System/nanoTime)
+        (let [before-audits (auth-audit-count)
+              started (System/nanoTime)
               answers (exchange-bytes server (.getBytes over-4k "UTF-8") false)]
           (is (= [{:decision "deny" :reason "malformed"}] answers))
           (is (< (millis-since started) 500))
-          (is (= {:decision "deny" :reason "malformed" :delivery "frame_written"} (latest-auth-audit)))))
+          (is (= {:decision "deny" :reason "malformed" :delivery "frame_written"}
+                 (latest-auth-audit (inc before-audits) "frame_written")))))
       (testing "only one frame per connection is answered before closing"
-        (let [before-audits (count (filter #(= "authorization" (:kind %)) @*audits*))
+        (let [before-audits (auth-audit-count)
               two-lines (.getBytes (str base "\n" base "\n") "UTF-8")
               answers (exchange-bytes server two-lines false)]
-          (flush-writer!)
           (is (= [{:decision "allow"
                    :bearer   "ya29.FIXTURE-sub1-SENTINEL"
                    :resource "c_casey-family@group.calendar.example.test"}]
                  answers))
-          (is (= (inc before-audits)
-                 (count (filter #(= "authorization" (:kind %)) @*audits*))))))
+          (is (= (inc before-audits) (auth-audit-count)))))
       (is (= 1 (count (fake-google/calls *google* :refresh))) "malformed frames trigger no refreshes")
       (finally
         (authorize-socket/stop! server)))))
@@ -547,7 +599,7 @@
           (is (= {:decision "deny" :reason "busy"} ans))
           (is (< (millis-since started) 300) "busy answers immediately without queueing")
           (is (= {:decision "deny" :reason "busy" :delivery "frame_written"}
-                 (latest-auth-audit (inc before-audits))))))
+                 (latest-auth-audit (inc before-audits) "frame_written")))))
       (is (= [] (fake-google/calls *google* :refresh)))
       (run! #(.close ^SocketChannel %) held)
       (is (eventually #(zero? (count @(:open server)))) "closing releases all 8 slots")
@@ -713,7 +765,7 @@
           (is (= "" raw))
           (is (<= 1800 elapsed 2600) (str "elapsed ms: " elapsed))
           (is (= {:decision "deny" :reason "timeout" :delivery "not_started"}
-                 (latest-auth-audit (inc before-audits))))
+                 (latest-auth-audit (inc before-audits) "not_started")))
           (is (= [] (fake-google/calls *google* :refresh)))
           (is (eventually #(zero? (count @(:open server))))))
         (finally
@@ -732,7 +784,8 @@
             (is (= "" raw))
             (is (<= 550 elapsed 900) (str "elapsed ms: " elapsed))
             (is (= {:decision "deny" :reason "timeout" :delivery "not_started"}
-                   (select-keys (latest-auth-audit (inc before-audits)) [:decision :reason :delivery])))))
+                   (select-keys (latest-auth-audit (inc before-audits) "not_started")
+                                [:decision :reason :delivery])))))
         (finally
           (authorize-socket/stop! server)))))
 
@@ -745,7 +798,7 @@
         (with-redefs [listener/peer-user (fn [ch] (Thread/sleep 300) (real-peer ch))]
           (is (= "" (exchange-raw server (auth-line))))
           (is (= {:decision "deny" :reason "timeout" :delivery "not_started"}
-                 (latest-auth-audit (inc before-audits))))
+                 (latest-auth-audit (inc before-audits) "not_started")))
           (is (= before-refreshes (count (fake-google/calls *google* :refresh)))))
         (finally
           (authorize-socket/stop! server)))))
@@ -778,6 +831,7 @@
 
   (testing "blocked store writer during recheck times out without auditing allow and watchdog does not wait on SQLite"
     (let [server (start! "recheck.sock" {:deadline-ms 350})
+          before-audits (auth-audit-count)
           _ (fake-google/script! *google* :refresh (constantly :ok))
           release (hold-writer!)]
       (try
@@ -792,7 +846,8 @@
           (release)
           (authorize-socket/stop! server)))
       (is (= {:decision "deny" :reason "timeout" :delivery "not_started"}
-             (select-keys (latest-auth-audit) [:decision :reason :delivery]))))))
+             (select-keys (latest-auth-audit (inc before-audits) "not_started")
+                          [:decision :reason :delivery]))))))
 
 (deftest stop-cleans-up-socket-closes-open-connections-and-restart-serves
   (let [path (fs/path *dir* "authorize.sock")
@@ -888,10 +943,6 @@
                                 (String. ^bytes (fs/read-all-bytes f) "ISO-8859-1")))]
         (assert-no-leaks! "database file and WAL" db-text (concat access-tokens [planted-bearer]))))))
 
-(defn- auth-audit-count []
-  (flush-writer!)
-  (count (filter #(= "authorization" (:kind %)) @*audits*)))
-
 (defn- await-uninterruptibly! [^CountDownLatch l ms]
   (let [end (+ (System/nanoTime) (* (long ms) 1000000))]
     (loop []
@@ -971,7 +1022,8 @@
           (is (<= 200 elapsed 650) (str "backward clock elapsed ms: " elapsed))
           (is (eventually #(zero? (count @(:open server)))) "slot released at monotonic deadline")
           (is (= {:decision "deny" :reason "timeout" :delivery "not_started"}
-                 (select-keys (latest-auth-audit (inc before-audits)) [:decision :reason :delivery]))))
+                 (select-keys (latest-auth-audit (inc before-audits) "not_started")
+                              [:decision :reason :delivery]))))
         (finally
           (.countDown release)
           (authorize-socket/stop! server))))))
@@ -994,7 +1046,8 @@
             (is (<= 200 elapsed 650) (str "slow encode elapsed ms: " elapsed))))
         (is (= (inc before-audits) (auth-audit-count)) "no competing timeout audit after committed allow")
         (is (= {:decision "allow" :reason nil :delivery "not_started"}
-               (select-keys (latest-auth-audit) [:decision :reason :delivery])))
+               (select-keys (latest-auth-audit (inc before-audits) "not_started")
+                            [:decision :reason :delivery])))
         (is (eventually #(zero? (count @(:open server)))) "slot released at deadline")
         (let [started (System/nanoTime)
               ans (exchange server (auth-line))
@@ -1020,7 +1073,8 @@
             (is (<= 200 elapsed 650) (str "stalled write elapsed ms: " elapsed))))
         (is (= (inc before-audits) (auth-audit-count)) "socket does not emit a second audit on write abort")
         (is (= {:decision "allow" :reason nil :delivery "not_started"}
-               (select-keys (latest-auth-audit) [:decision :reason :delivery]))
+               (select-keys (latest-auth-audit (inc before-audits) "not_started")
+                            [:decision :reason :delivery]))
             "write-channel! exited before attempting any socket write")
         (is (eventually #(zero? (count @(:open server)))) "slot released at deadline")
         (let [started (System/nanoTime)
@@ -1045,7 +1099,8 @@
             (is (not (str/includes? raw "ya29.")))))
         (is (= (inc before-audits) (auth-audit-count)))
         (is (= {:decision "allow" :reason nil :delivery "not_started"}
-               (select-keys (latest-auth-audit) [:decision :reason :delivery])))
+               (select-keys (latest-auth-audit (inc before-audits) "not_started")
+                            [:decision :reason :delivery])))
         (finally
           (authorize-socket/stop! server))))))
 
@@ -1586,7 +1641,8 @@
           (let [ok (exchange server (auth-line))]
             (is (= "allow" (:decision ok)))
             (is (= {:decision "allow" :reason nil :delivery "frame_written"}
-                   (select-keys (latest-auth-audit) [:decision :reason :delivery])))))
+                   (select-keys (latest-auth-audit (inc before) "frame_written")
+                                [:decision :reason :delivery])))))
         (finally
           (authorize-socket/stop! server))))))
 
@@ -1721,7 +1777,8 @@
             (let [ok (exchange server (auth-line))]
               (is (= "allow" (:decision ok)))
               (is (= {:decision "allow" :reason nil :delivery "frame_written"}
-                     (select-keys (latest-auth-audit) [:decision :reason :delivery]))))
+                     (select-keys (latest-auth-audit (+ before 2) "frame_written")
+                                  [:decision :reason :delivery]))))
             (finally
               (authorize-socket/stop! server))))))))
 
