@@ -68,6 +68,7 @@ in
   modules.services.ts-broker = {
     enable = true;
     hostname = "moot-broker";
+    inherit (import ../../config/moot-broker-members.nix) members admins;
     onepassword = {
       url = connectUrl;
       tokenFile = mootConnectToken;
