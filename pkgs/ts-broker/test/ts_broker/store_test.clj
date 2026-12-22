@@ -13,7 +13,8 @@
    [java.io BufferedReader InputStreamReader]
    [java.net StandardProtocolFamily UnixDomainSocketAddress]
    [java.nio.channels Channels SocketChannel]
-   [java.time Duration Instant]))
+   [java.time Duration Instant]
+   [java.util.concurrent LinkedBlockingQueue]))
 
 (def ^:dynamic *store* nil)
 (def ^:dynamic *dir* nil)
@@ -519,3 +520,21 @@
         (Thread/sleep 100)
         (is (= [allow] (ask-socket path [(json/generate-string request)]))
             "a closed connection frees its slot")))))
+
+(deftest timed-read-refuses-non-positive-wait-and-returns-reader-on-interrupt
+  (let [ran? (atom false)]
+    (doseq [wait [Duration/ZERO (Duration/ofMillis -10)]]
+      (is (= ::store/busy
+             (try
+               (store/read *store* wait (fn [_] (reset! ran? true)))
+               nil
+               (catch Exception e (:type (ex-data e))))))
+      (is (false? @ran?))))
+  (let [res (store/read *store* (Duration/ofSeconds 1)
+                        (fn [_]
+                          (.interrupt (Thread/currentThread))
+                          :ok))
+        interrupted? (Thread/interrupted)]
+    (is (= :ok res))
+    (is (true? interrupted?)))
+  (is (= (:readers *store*) (.size ^LinkedBlockingQueue (:pool *store*)))))

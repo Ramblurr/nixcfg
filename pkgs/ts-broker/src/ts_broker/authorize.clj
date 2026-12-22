@@ -4,11 +4,12 @@
   and the broker answers with a bearer and the Google calendar ID for that
   one request, or a deny reason.
 
-  [[authorize!]] checks the line, then the store at use time, gets the
-  bearer from [[ts-broker.coordinator/access-token!]], and checks the
-  store again in the store command that writes the audit row. A change
-  that lands during the refresh answers `stale`. Every step waits only
-  until the caller's deadline, and no allow leaves after it.
+  [[authorize!]] checks the line, then the store at use time on a bounded
+  worker pool, gets the bearer from [[ts-broker.coordinator/access-token!]],
+  and rechecks the store on the writer before the caller chooses the final
+  outcome and queues one sanitized audit row for it. A change that lands
+  during the refresh answers `stale`. Every step waits only until the
+  caller's deadline, and no allow leaves or is audited after it.
 
   Each authorization adds one audit row of kind `authorization` with the
   opaque references, decision and reason, or only decision and reason
@@ -27,7 +28,9 @@
   (:import
    [java.io StringReader]
    [java.nio.charset StandardCharsets]
-   [java.time Duration Instant]))
+   [java.time Duration Instant]
+   [java.util WeakHashMap]
+   [java.util.concurrent Callable CancellationException ExecutionException LinkedBlockingQueue Semaphore ThreadFactory ThreadPoolExecutor TimeUnit TimeoutException]))
 
 (def ^:private max-line
   "Longest request line in bytes, without its newline."
@@ -138,16 +141,13 @@
   nil)
 
 (defmethod store/command :authorization/recheck
-  [tx {:keys [request registry clock ^Instant deadline state]}]
-  (let [timed-out? (not (compare-and-set! state :pending :deciding))
-        f (when-not timed-out? (facts (:conn tx) request))
-        refused (cond
-                  (or timed-out? (not (.isBefore ^Instant (clock) deadline))) "timeout"
-                  (reason f request (setup-refusal registry request)) "stale")]
-    (store/audit! tx {:kind "authorization" :detail (detail request (if refused "deny" "allow") refused)})
-    (if refused
-      {:reason refused}
-      {:resource (get-in f [:calendar :google-id])})))
+  [tx {:keys [request registry clock ^Instant deadline]}]
+  (if-not (.isBefore ^Instant (clock) deadline)
+    {:reason "timeout"}
+    (let [f (facts (:conn tx) request)]
+      (if (reason f request (setup-refusal registry request))
+        {:reason "stale"}
+        {:resource (get-in f [:calendar :google-id])}))))
 
 (defn- deny [reason]
   {"decision" "deny" "reason" reason})
@@ -171,52 +171,151 @@
   (binding [*out* *err*]
     (println "authorize: store failed:" (.getSimpleName (class e)))))
 
+(def ^:private check-pools (WeakHashMap.))
+
+(defn- check-limit [store]
+  (let [readers (or (:readers store) 4)]
+    (max 1 (min 8 (if (> readers 1) (dec readers) 1)))))
+
+(defn- daemon-factory []
+  (let [n (atom 0)]
+    (reify ThreadFactory
+      (newThread [_ r]
+        (doto (Thread. r (str "ts-broker-authorize-check-" (swap! n inc)))
+          (.setDaemon true))))))
+
+(defn- check-pool [store]
+  (let [k (:pool store)]
+    (locking check-pools
+      (or (.get check-pools k)
+          (let [limit (check-limit store)
+                executor (doto (ThreadPoolExecutor. limit limit 2 TimeUnit/SECONDS
+                                                    (LinkedBlockingQueue.) (daemon-factory))
+                           (.allowCoreThreadTimeOut true))
+                pool {:limit limit :slots (Semaphore. limit) :executor executor}]
+            (.put check-pools k pool)
+            pool)))))
+
+(defn- acquire-slot! [^Semaphore slots env deadline]
+  (let [acquire-ns (.toNanos ^Duration (left env deadline))]
+    (and (pos? acquire-ns)
+         (try
+           (.tryAcquire slots acquire-ns TimeUnit/NANOSECONDS)
+           (catch InterruptedException _
+             (.interrupt (Thread/currentThread))
+             false)))))
+
+(defn- run-check
+  [{:keys [store registry] :as env} request deadline cancelled?]
+  (let [wait (left env deadline)]
+    (if (or @cancelled? (.isInterrupted (Thread/currentThread)) (.isZero ^Duration wait))
+      {:reason "timeout"}
+      (try
+        (store/read store wait
+                    (fn [db]
+                      (if (or @cancelled? (.isInterrupted (Thread/currentThread)) (passed? env deadline))
+                        {:reason "timeout"}
+                        {:reason (reason (facts db request) request (setup-refusal registry request))})))
+        (catch InterruptedException _
+          {:reason "timeout"})
+        (catch Exception e
+          (cond
+            (= ::store/busy (:type (ex-data e))) {:reason "timeout"}
+            (or @cancelled? (.isInterrupted (Thread/currentThread))) {:reason "timeout"}
+            :else (do (log-failure! e) {:reason "unavailable"})))))))
+
+(defn- await-check!
+  [{:keys [^Semaphore slots ^ThreadPoolExecutor executor]} env request deadline]
+  (let [state (atom :queued)
+        cancelled? (atom false)
+        release-queued! #(when (compare-and-set! state :queued :cancelled)
+                           (.release slots))]
+    (if (passed? env deadline)
+      (do (release-queued!) "timeout")
+      (let [task ^Callable (bound-fn []
+                             (when (compare-and-set! state :queued :running)
+                               (try
+                                 (run-check env request deadline cancelled?)
+                                 (finally
+                                   (Thread/interrupted)
+                                   (reset! state :done)
+                                   (.release slots)))))
+            fut (try
+                  (.submit executor task)
+                  (catch Throwable t
+                    (release-queued!)
+                    (throw t)))
+            cancel! (fn []
+                      (reset! cancelled? true)
+                      (.cancel fut true)
+                      (release-queued!))
+            wait-ns (.toNanos ^Duration (left env deadline))]
+        (if-not (pos? wait-ns)
+          (do (cancel!) "timeout")
+          (try
+            (let [outcome (.get fut wait-ns TimeUnit/NANOSECONDS)]
+              (if (passed? env deadline)
+                "timeout"
+                (:reason outcome)))
+            (catch TimeoutException _
+              (cancel!)
+              "timeout")
+            (catch CancellationException _
+              (release-queued!)
+              "timeout")
+            (catch ExecutionException e
+              (release-queued!)
+              (log-failure! (or (.getCause e) e))
+              "unavailable")
+            (catch InterruptedException _
+              (cancel!)
+              (.interrupt (Thread/currentThread))
+              "timeout")))))))
+
 (defn- check
   "Returns the deny reason of `request` against the store on a reader, or
-  nil. A wait or read that does not finish before `deadline` answers
-  `timeout`, a failed read `unavailable`."
-  [{:keys [store definitions registry] :as env} {:keys [definition-id definition-name member] :as request} deadline]
+  nil. Runs on a bounded worker pool per store so stalled reads cannot
+  spawn unbounded workers or exhaust every reader. Re-evaluates the time
+  left on the worker and on acquiring the reader, and cancels on timeout."
+  [{:keys [store definitions] :as env} {:keys [definition-id definition-name member] :as request} deadline]
   (cond
     (not (contains? definitions [definition-id definition-name member])) "definition"
     (passed? env deadline) "timeout"
     :else
-    (let [wait (left env deadline)
-          work (future
-                 (try
-                   {:reason (store/read store wait #(reason (facts % request) request (setup-refusal registry request)))}
-                   (catch Exception e
-                     (if (= ::store/busy (:type (ex-data e)))
-                       {:reason "timeout"}
-                       (do (log-failure! e) {:reason "unavailable"})))))
-          outcome (deref work (.toMillis wait) ::late)]
-      (if (or (= ::late outcome) (passed? env deadline))
-        "timeout"
-        (:reason outcome)))))
+    (let [{:keys [slots] :as pool} (check-pool store)]
+      (if (acquire-slot! slots env deadline)
+        (await-check! pool env request deadline)
+        "timeout"))))
 
 (defn- recheck!
-  "Checks `request` again in the store command that writes its audit row,
-  and returns the allow for `bearer`, or a deny: `stale` when the store
-  changed, `timeout` when the writer does not answer before `deadline`,
-  `unavailable` when the command fails."
+  "Checks `request` again on the store writer, chooses the final outcome
+  before `deadline`, queues one sanitized audit row for that exact
+  outcome, and returns the allow for `bearer` or a deny: `stale` when the
+  store changed, `timeout` when the writer does not answer before
+  `deadline`, `unavailable` when the command fails."
   [{:keys [store registry coordinator] :as env} request bearer deadline]
-  (if (passed? env deadline)
-    (do (audit! store (detail request "deny" "timeout"))
-        (deny "timeout"))
-    (let [state (atom :pending)
-          p (store/submit! store {:command  :authorization/recheck
-                                  :request  request
-                                  :registry registry
-                                  :clock    (:clock coordinator)
-                                  :deadline deadline
-                                  :state    state})
-          {:keys [result error] :as outcome} (deref p (.toMillis ^Duration (left env deadline)) ::late)]
-      (cond
-        (= ::late outcome) (do (compare-and-set! state :pending :timed-out)
-                               (deny "timeout"))
-        error (do (log-failure! error) (deny "unavailable"))
-        (:reason result) (deny (:reason result))
-        (passed? env deadline) (deny "timeout")
-        :else {"decision" "allow" "bearer" (oauth/reveal bearer) "resource" (:resource result)}))))
+  (let [respond (fn [decision reason resource]
+                  (audit! store (detail request decision reason))
+                  (if (= "allow" decision)
+                    {"decision" "allow" "bearer" (oauth/reveal bearer) "resource" resource}
+                    (deny reason)))]
+    (if (passed? env deadline)
+      (respond "deny" "timeout" nil)
+      (let [p (store/submit! store {:command  :authorization/recheck
+                                    :request  request
+                                    :registry registry
+                                    :clock    (:clock coordinator)
+                                    :deadline deadline})
+            wait (left env deadline)
+            {:keys [result error] :as outcome} (if (.isZero ^Duration wait)
+                                                 ::late
+                                                 (deref p (.toMillis ^Duration wait) ::late))]
+        (cond
+          (= ::late outcome) (respond "deny" "timeout" nil)
+          error (do (log-failure! error) (respond "deny" "unavailable" nil))
+          (:reason result) (respond "deny" (:reason result) nil)
+          (passed? env deadline) (respond "deny" "timeout" nil)
+          :else (respond "allow" nil (:resource result)))))))
 
 (defn refuse!
   "Returns the deny answer for a connection refused before its line is
@@ -249,9 +348,11 @@
   `not_found`, `reconnect_required`, then `setup` or `setup_expired` on
   setup, else `forbidden`, `not_found` and `access`. Token failures answer
   `reconnect_required` (invalid grant, which marks every link of the
-  Google account), `unavailable` or `timeout`. The audit row of an allow
-  commits before the answer leaves. When that commit is acknowledged only
-  at the deadline, the answer is `timeout` though the row says allow."
+  Google account), `unavailable` or `timeout`. The recheck runs on the
+  store writer without writing an audit row; the caller chooses the final
+  outcome before the deadline and queues one sanitized audit row for it,
+  so the answer and audit always agree and no allow leaves or is audited
+  after the deadline."
   [{:keys [store coordinator] :as env} line ^Instant deadline]
   (if (passed? env deadline)
     (refuse! env "timeout")

@@ -10,6 +10,7 @@
    [ts-broker.connections :as connections]
    [ts-broker.contract-world :as world]
    [ts-broker.coordinator :as coordinator]
+   [ts-broker.domain :as domain]
    [ts-broker.fake-google :as fake-google]
    [ts-broker.google :as google]
    [ts-broker.setup :as setup]
@@ -17,7 +18,7 @@
   (:import
    [java.io StringWriter]
    [java.time Duration Instant]
-   [java.util.concurrent CountDownLatch LinkedBlockingQueue TimeUnit]))
+   [java.util.concurrent CountDownLatch LinkedBlockingQueue Semaphore TimeUnit]))
 
 (def overlay (world/fixture "transport-world"))
 
@@ -165,6 +166,37 @@
   [f]
   (loop [n 100]
     (or (f) (when (pos? n) (Thread/sleep 20) (recur (dec n))))))
+
+(defn- auth-audits []
+  (flush-writer!)
+  (let [from-cb (mapv :detail (filter #(= "authorization" (:kind %)) @*audits*))
+        from-db (vec (reverse (map :detail (read store/audit {:kind "authorization"} 200))))]
+    (is (= from-cb from-db) "committed authorization audit rows match callbacks")
+    from-db))
+
+(defn- check-pool-stats []
+  (let [{:keys [limit ^Semaphore slots]} (#'authorize/check-pool *store*)]
+    {:limit limit :available (.availablePermits slots)}))
+
+(def ^:private ordinary-decide-request
+  (domain/parse-request
+   {:op "decide" :identity "tag:t3-casey" :node "t3-casey" :groups ["agents"]
+    :modes ["inject"] :credential "GITHUB_TOKEN" :host "api.github.com"
+    :header "Authorization" :mode "inject"}))
+
+(defn- await-uninterruptibly! [^CountDownLatch l]
+  (let [interrupted? (volatile! false)]
+    (try
+      (loop []
+        (let [done? (try
+                      (.await l 10 TimeUnit/SECONDS)
+                      (catch InterruptedException _
+                        (vreset! interrupted? true)
+                        false))]
+          (when-not done? (recur))))
+      (finally
+        (when @interrupted?
+          (.interrupt (Thread/currentThread)))))))
 
 (defn- latest-auth-audit []
   (flush-writer!)
@@ -653,32 +685,256 @@
       (is (= before (count (fake-google/calls *google* :refresh))) "abandoned queued refresh never reached Google"))))
 
 (deftest store-failures-answer-unavailable-and-log-only-the-exception-class
-  (testing "failure during check"
-    (let [db (sq/open (:path *store*))]
-      (sq/execute! db "alter table google_link rename to google_link_away")
+  (let [expected-audit {:operation  "calendar.events.list"
+                        :definition "google-calendar-casey"
+                        :member     "casey"
+                        :accountId  "acct_caseypersonalaaaaaaaaaaaaa"
+                        :calendarId "cal_familyaaaaaaaaaaaaaaaaaaaa"
+                        :decision   "deny"
+                        :reason     "unavailable"}]
+    (testing "failure during check audits deny/unavailable when audit is writable"
+      (let [db (sq/open (:path *store*))]
+        (sq/execute! db "alter table google_link rename to google_link_away")
+        (try
+          (is (= {"decision" "deny" "reason" "unavailable"} (call! (auth-line))))
+          (is (= [expected-audit] (auth-audits)))
+          (finally
+            (sq/execute! db "alter table google_link_away rename to google_link")
+            (sq/close! db)))))
+    (testing "failure during recheck rollback still audits deny/unavailable when audit is writable"
+      (let [db-path (:path *store*)]
+        (fake-google/script! *google* :refresh
+                             (fn [_]
+                               (let [db (sq/open db-path)]
+                                 (try
+                                   (sq/execute! db "alter table google_selection rename to google_selection_away")
+                                   (finally (sq/close! db))))
+                               :ok))
+        (try
+          (is (= {"decision" "deny" "reason" "unavailable"} (call! (auth-line))))
+          (is (= [expected-audit expected-audit] (auth-audits)))
+          (finally
+            (let [db (sq/open db-path)]
+              (sq/execute! db "alter table google_selection_away rename to google_selection")
+              (sq/close! db))))))
+    (let [log (str *log*)
+          audits-text (json/generate-string (auth-audits))]
+      (is (= 2 (count (re-seq #"authorize: store failed: ExceptionInfo" log))))
+      (assert-no-leaks! "error log" log (concat world-sentinels ["acct_" "cal_" "google_link" "google_selection" "casey"]))
+      (assert-no-leaks! "failure audits" audits-text (concat world-sentinels ["google_link" "google_selection" "ExceptionInfo"])))))
+
+(deftest recheck-timeout-before-commit-audits-timeout-once-and-never-allow
+  (is (= "allow" (get (call! (auth-line)) "decision")))
+  (flush-writer!)
+
+  (testing "batched commit delayed past caller deadline after recheck evaluated allow"
+    (let [before (count (auth-audits))
+          hold-1-entered (latch)
+          hold-1-release (latch)
+          hold-2-entered (latch)
+          hold-2-release (latch)
+          recheck-done (latch)
+          real-auth connections/authorization
+          calls (atom 0)
+          hold-1 (store/submit! *store* {:command ::hold :entered hold-1-entered :release hold-1-release})]
+      (is (await! hold-1-entered))
+      (with-redefs [connections/authorization
+                    (fn [& args]
+                      (let [res (apply real-auth args)]
+                        (when (= 2 (swap! calls inc))
+                          (.countDown recheck-done))
+                        res))]
+        (let [caller (future (call! (auth-line) (Duration/ofMillis 200)))]
+          (is (eventually #(pos? (.size ^LinkedBlockingQueue (:queue *store*))))
+              "recheck command queued behind first writer hold")
+          (let [hold-2 (store/submit! *store* {:command ::hold :entered hold-2-entered :release hold-2-release})]
+            (.countDown hold-1-release)
+            (is (await! recheck-done) "recheck evaluated grant before commit")
+            (is (await! hold-2-entered) "same writer transaction held open before commit")
+            (let [started (System/nanoTime)
+                  ans (deref caller 2000 ::hung)]
+              (is (= {"decision" "deny" "reason" "timeout"} ans))
+              (is (< (millis-since started) 600)))
+            (.countDown hold-2-release)
+            (deref hold-1 5000 nil)
+            (deref hold-2 5000 nil))))
+      (let [added (subvec (auth-audits) before)]
+        (is (= 1 (count added)))
+        (is (= {:decision "deny" :reason "timeout"}
+               (select-keys (first added) [:decision :reason]))))))
+
+  (testing "recheck stalled inside grant query past caller deadline"
+    (let [before (count (auth-audits))
+          entered (latch)
+          release (latch)
+          real-auth connections/authorization
+          calls (atom 0)]
+      (with-redefs [connections/authorization
+                    (fn [& args]
+                      (when (= 2 (swap! calls inc))
+                        (.countDown entered)
+                        (await! release))
+                      (apply real-auth args))]
+        (let [caller (future (call! (auth-line) (Duration/ofMillis 150)))]
+          (is (await! entered))
+          (is (= {"decision" "deny" "reason" "timeout"} (deref caller 2000 ::hung)))
+          (.countDown release)))
+      (let [added (subvec (auth-audits) before)]
+        (is (= 1 (count added)))
+        (is (= {:decision "deny" :reason "timeout"}
+               (select-keys (first added) [:decision :reason]))))))
+
+  (testing "recheck finishing right as clock crosses deadline still audits timeout once"
+    (let [before (count (auth-audits))
+          offset *offset*
+          real-auth connections/authorization
+          calls (atom 0)]
+      (with-redefs [connections/authorization
+                    (fn [& args]
+                      (let [res (apply real-auth args)]
+                        (when (= 2 (swap! calls inc))
+                          (swap! offset #(.plus ^Duration % (Duration/ofSeconds 3))))
+                        res))]
+        (is (= {"decision" "deny" "reason" "timeout"} (call! (auth-line) (Duration/ofSeconds 2)))))
+      (let [added (subvec (auth-audits) before)]
+        (is (= 1 (count added)))
+        (is (= {:decision "deny" :reason "timeout"}
+               (select-keys (first added) [:decision :reason])))))))
+
+(deftest check-bounds-workers-reevaluates-deadlines-and-recovers-under-pressure
+  (testing "delayed worker dispatch past deadline runs no store read, query or refresh"
+    (let [before-audits (count (auth-audits))
+          entered (latch)
+          release (latch)
+          store-reads (atom 0)
+          queries (atom 0)
+          real-run @#'authorize/run-check
+          real-read store/read
+          real-auth connections/authorization]
+      (with-redefs [authorize/run-check (fn [& args]
+                                          (.countDown entered)
+                                          (await-uninterruptibly! release)
+                                          (apply real-run args))
+                    store/read (fn [& args] (swap! store-reads inc) (apply real-read args))
+                    connections/authorization (fn [& args] (swap! queries inc) (apply real-auth args))]
+        (let [started (System/nanoTime)
+              ans (call! (auth-line) (Duration/ofMillis 80))]
+          (is (= {"decision" "deny" "reason" "timeout"} ans))
+          (is (< (millis-since started) 350))
+          (.countDown release)))
+      (is (eventually #(= (:limit (check-pool-stats)) (:available (check-pool-stats)))) "worker slot returned")
+      (is (= 0 @store-reads) "late worker never entered store/read")
+      (is (= 0 @queries) "late worker never queried SQLite")
+      (is (= [] (fake-google/calls *google* :refresh)))
+      (is (= (:readers *store*) (.size ^LinkedBlockingQueue (:pool *store*))))
+      (is (= [{:decision "deny" :reason "timeout"}]
+             (mapv #(select-keys % [:decision :reason]) (subvec (auth-audits) before-audits))))))
+
+  (testing "delayed worker dispatch re-evaluates remaining wait budget instead of stale caller wait"
+    (let [seen-waits (atom [])
+          real-run @#'authorize/run-check
+          real-read store/read
+          release (hold-readers!)]
       (try
-        (is (= {"decision" "deny" "reason" "unavailable"} (call! (auth-line))))
-        (finally
-          (sq/execute! db "alter table google_link_away rename to google_link")
-          (sq/close! db)))))
-  (testing "failure during recheck"
-    (let [db-path (:path *store*)]
-      (fake-google/script! *google* :refresh
-                           (fn [_]
-                             (let [db (sq/open db-path)]
-                               (try
-                                 (sq/execute! db "alter table google_selection rename to google_selection_away")
-                                 (finally (sq/close! db))))
-                             :ok))
+        (with-redefs [authorize/run-check (fn [& args]
+                                            (Thread/sleep 120)
+                                            (apply real-run args))
+                      store/read (fn [s ^Duration w f]
+                                   (swap! seen-waits conj (.toMillis w))
+                                   (real-read s w f))]
+          (is (= {"decision" "deny" "reason" "timeout"} (call! (auth-line) (Duration/ofMillis 260)))))
+        (finally (release)))
+      (is (eventually #(= (:limit (check-pool-stats)) (:available (check-pool-stats)))))
+      (is (= 1 (count @seen-waits)))
+      (is (< (first @seen-waits) 180) (str "expected re-evaluated wait < 180ms, got " @seen-waits))))
+
+  (testing "all readers held under burst pressure runs no late queries and leaves ordinary decisions fast"
+    (let [before-audits (count (auth-audits))
+          queries (atom 0)
+          real-auth connections/authorization
+          release (hold-readers!)]
       (try
-        (is (= {"decision" "deny" "reason" "unavailable"} (call! (auth-line))))
-        (finally
-          (let [db (sq/open db-path)]
-            (sq/execute! db "alter table google_selection_away rename to google_selection")
-            (sq/close! db))))))
-  (let [log (str *log*)]
-    (is (= 2 (count (re-seq #"authorize: store failed: ExceptionInfo" log))))
-    (assert-no-leaks! "error log" log (concat world-sentinels ["acct_" "cal_" "google_link" "google_selection" "casey"]))))
+        (with-redefs [connections/authorization (fn [& args] (swap! queries inc) (apply real-auth args))]
+          (let [started (System/nanoTime)
+                callers (doall (repeatedly 12 #(future (call! (auth-line) (Duration/ofMillis 180)))))]
+            (is (every? #(= {"decision" "deny" "reason" "timeout"} (deref % 2000 ::hung)) callers))
+            (is (< (millis-since started) 700)))
+          (let [d-start (System/nanoTime)
+                decision (deref (future (store/write! *store* {:command :decide :request ordinary-decide-request}))
+                                1000 ::hung)]
+            (is (map? decision) "ordinary decide answers while all readers are held")
+            (is (< (millis-since d-start) 250))))
+        (finally (release)))
+      (is (eventually #(= (:limit (check-pool-stats)) (:available (check-pool-stats)))))
+      (Thread/sleep 50)
+      (is (= 0 @queries) "released readers triggered no late queries")
+      (is (= [] (fake-google/calls *google* :refresh)))
+      (is (= (:readers *store*) (.size ^LinkedBlockingQueue (:pool *store*))))
+      (is (= 12 (count (subvec (auth-audits) before-audits))))
+      (is (every? #(= {:decision "deny" :reason "timeout"} (select-keys % [:decision :reason]))
+                  (subvec (auth-audits) before-audits)))))
+
+  (testing "reader acquired after clock crosses deadline runs no query and returns reader"
+    (let [queries (atom 0)
+          offset *offset*
+          real-read store/read
+          real-auth connections/authorization]
+      (with-redefs [store/read (fn [s w f]
+                                 (real-read s w (fn [db]
+                                                  (swap! offset #(.plus ^Duration % (Duration/ofSeconds 3)))
+                                                  (f db))))
+                    connections/authorization (fn [& args] (swap! queries inc) (apply real-auth args))]
+        (is (= {"decision" "deny" "reason" "timeout"} (call! (auth-line) (Duration/ofSeconds 2)))))
+      (is (eventually #(= (:limit (check-pool-stats)) (:available (check-pool-stats)))))
+      (is (= 0 @queries) "post-acquire deadline check prevented late SQLite query")
+      (is (= [] (fake-google/calls *google* :refresh)))
+      (is (= (:readers *store*) (.size ^LinkedBlockingQueue (:pool *store*))))))
+
+  (testing "stalled active reads with repeated deadline pressure cap workers, preserve a reader and ordinary decides, and recover"
+    (let [{:keys [limit]} (check-pool-stats)
+          before-audits (count (auth-audits))
+          entered (CountDownLatch. limit)
+          release (latch)
+          active (atom 0)
+          peak (atom 0)
+          real-auth connections/authorization]
+      (with-redefs [connections/authorization
+                    (fn [& args]
+                      (let [n (swap! active inc)]
+                        (swap! peak max n))
+                      (.countDown entered)
+                      (try
+                        (await-uninterruptibly! release)
+                        (apply real-auth args)
+                        (finally (swap! active dec))))]
+        (let [stalled (doall (repeatedly limit #(future (call! (auth-line) (Duration/ofMillis 120)))))]
+          (is (await! entered) "bounded worker slots saturated by stalled active reads")
+          (is (every? #(= {"decision" "deny" "reason" "timeout"} (deref % 2000 ::hung)) stalled))
+          (let [seq-results (mapv (fn [_] (call! (auth-line) (Duration/ofMillis 25))) (range 12))
+                par-callers (doall (repeatedly 8 #(future (call! (auth-line) (Duration/ofMillis 25)))))
+                par-results (mapv #(deref % 2000 ::hung) par-callers)]
+            (is (every? #(= {"decision" "deny" "reason" "timeout"} %) (concat seq-results par-results))))
+          (is (= limit @peak) "stalled reads spawned no replacement workers beyond bound")
+          (is (= limit @active) "only the original stalled workers remain active")
+          (is (pos? (.size ^LinkedBlockingQueue (:pool *store*)))
+              "at least one reader stays free while check workers are stalled")
+          (let [d-start (System/nanoTime)
+                decisions (mapv #(deref % 1000 ::hung)
+                                (doall (repeatedly 5 #(future (store/write! *store* {:command :decide :request ordinary-decide-request})))))]
+            (is (every? map? decisions) "ordinary decisions are not starved")
+            (is (< (millis-since d-start) 300)))
+          (is (= [] (fake-google/calls *google* :refresh)))
+          (.countDown release)))
+      (is (eventually #(and (zero? @active)
+                            (= limit (:available (check-pool-stats)))
+                            (= (:readers *store*) (.size ^LinkedBlockingQueue (:pool *store*)))))
+          "all stalled workers unwound with zero leaked slots or readers")
+      (is (= [] (fake-google/calls *google* :refresh)) "unwound stalled reads triggered no provider calls")
+      (let [added (subvec (auth-audits) before-audits)]
+        (is (= (+ limit 20) (count added)))
+        (is (every? #(= {:decision "deny" :reason "timeout"} (select-keys % [:decision :reason])) added)))
+      (is (= "allow" (get (call! (auth-line) (Duration/ofSeconds 2)) "decision")) "recovery succeeds after stall")
+      (is (= {:decision "allow" :reason nil} (select-keys (latest-auth-audit) [:decision :reason]))))))
 
 (deftest no-sensitive-values-enter-audit-logs-or-the-database-file
   (let [all-sentinels (concat world-sentinels ["stp_caseypersonalopenaaaaaaaa" "fixture-grant-"])]
