@@ -366,7 +366,7 @@
 
 (defn- refresh!
   "Gets an access token for stored credential `cred` from Google under its
-  subject's lock, once `go?` confirms a caller still waits, and records a
+  subject's lock, once `go?` confirms a caller still has time, and records a
   rotation or an invalid grant. Returns the cache entry or `{:error e}`.
 
   The lock stays held until the store answers a rotation: while it is
@@ -403,23 +403,27 @@
             {:error "unavailable"}))))))
 
 (defn- claim-refresh!
-  "Returns true when a caller still waits for refresh `p` under `k`.
-  Otherwise drops it, so the next caller starts a new one."
-  [{:keys [refreshes]} k p]
-  (let [[before] (swap-vals! refreshes (fn [rs]
-                                         (let [{:keys [promise waiting]} (get rs k)]
-                                           (cond-> rs (and (identical? p promise) (zero? waiting)) (dissoc k)))))
-        {:keys [promise waiting]} (get before k)]
-    (and (identical? p promise) (pos? waiting))))
+  "Returns true when a caller waiting for refresh `p` under `k` still has
+  time left on the clock. Otherwise drops the refresh, so the next caller
+  starts a new one."
+  [{:keys [refreshes clock]} k p]
+  (let [now (clock)
+        live? (fn [rs]
+                (and (identical? p (get-in rs [k :promise]))
+                     (some #(.isBefore now ^Instant %) (vals (get-in rs [k :deadlines])))))
+        [before] (swap-vals! refreshes #(cond-> % (and (identical? p (get-in % [k :promise])) (not (live? %))) (dissoc k)))]
+    (boolean (live? before))))
 
 (defn- join-refresh!
-  "Joins the refresh of stored credential `cred` as a waiting caller,
-  starting it when none runs. Returns `[k p]`, the refresh's key and
-  promise; leave it with [[leave-refresh!]]."
-  [{:keys [refreshes] :as coord} {:keys [connection generation] :as cred}]
+  "Joins the refresh of stored credential `cred` as a caller waiting until
+  `deadline`, starting it when none runs. Returns `[k p caller]`, the
+  refresh's key and promise and the caller's place; leave it with
+  [[leave-refresh!]]."
+  [{:keys [refreshes] :as coord} {:keys [connection generation] :as cred} deadline]
   (let [k [connection generation]
         p (promise)
-        running (get-in (swap! refreshes update k #(update (or % {:promise p :waiting 0}) :waiting inc))
+        caller (Object.)
+        running (get-in (swap! refreshes update k #(assoc-in (or % {:promise p}) [:deadlines caller] deadline))
                         [k :promise])]
     (when (identical? p running)
       (future
@@ -428,10 +432,10 @@
                           (catch Throwable _ {:error "unavailable"})))
           (finally
             (swap! refreshes #(cond-> % (identical? p (get-in % [k :promise])) (dissoc k)))))))
-    [k running]))
+    [k running caller]))
 
-(defn- leave-refresh! [{:keys [refreshes]} k p]
-  (swap! refreshes #(cond-> % (identical? p (get-in % [k :promise])) (update-in [k :waiting] dec))))
+(defn- leave-refresh! [{:keys [refreshes]} k p caller]
+  (swap! refreshes #(cond-> % (identical? p (get-in % [k :promise])) (update-in [k :deadlines] dissoc caller))))
 
 (defn- remaining-ms [{:keys [clock]} deadline]
   (.toMillis (Duration/between ^Instant (clock) deadline)))
@@ -449,11 +453,11 @@
       (usable? cached cred (clock)) (answer cached)
       (not (pos? (remaining-ms coord deadline))) {:error "timeout"}
       :else
-      (let [[k p] (join-refresh! coord cred)
+      (let [[k p caller] (join-refresh! coord cred deadline)
             result (try
                      (deref p (remaining-ms coord deadline) {:error "timeout"})
                      (finally
-                       (leave-refresh! coord k p)))]
+                       (leave-refresh! coord k p caller)))]
         (cond
           (:error result) result
           (not= (select-keys (credential) [:connection :generation])
@@ -475,8 +479,8 @@
   A cached token serves while it has a minute left. Otherwise one refresh
   runs per stored credential, shared by every caller, and each caller
   waits only until its own deadline. The refresh calls Google only while
-  a caller still waits for it; once called, it still fills the cache
-  after the last deadline. A token is handed out only when the link still
+  a waiting caller's deadline is still ahead on the coordinator's clock;
+  once called, it still fills the cache after the last deadline. A token is handed out only when the link still
   uses the credential generation that got it."
   [coord {:keys [member account-id deadline]}]
   (if-not (pos? (remaining-ms coord deadline))

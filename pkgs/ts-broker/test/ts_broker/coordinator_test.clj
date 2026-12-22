@@ -409,6 +409,54 @@
     (is (some? (:bearer (access! "casey" casey))))
     (is (= 1 (count (fake-google/calls *google* :refresh))) "the shared refresh filled the cache")))
 
+(defn- waiting-callers []
+  (transduce (map (comp count :deadlines)) + (vals @(:refreshes *coord*))))
+
+(deftest a-refresh-reaches-google-only-for-a-caller-within-its-deadline
+  (let [casey (:account-id (connect! "casey" "sub-1"))
+        _ (connect! "viki" "sub-1")
+        _ (advance! (Duration/ofHours 1))]
+    (testing "a refresh whose only caller's deadline passed on the clock never reaches Google"
+      (let [[consent release] (consent-holding-the-subject!)
+            caller (future (access! "casey" casey :within (Duration/ofSeconds 5)))]
+        (is (eventually #(= 1 (waiting-callers))) "the refresh waits for the subject")
+        (advance! (Duration/ofSeconds 10))
+        (release)
+        (is (= "already_linked" (:outcome @consent)))
+        (is (= {:error "timeout"} (deref caller 2000 ::hung)))
+        (settle!)
+        (is (= [] (fake-google/calls *google* :refresh)))
+        (is (some? (:bearer (access! "casey" casey))) "the next caller of the same credential refreshes")
+        (is (= 1 (count (fake-google/calls *google* :refresh))))))
+    (advance! (Duration/ofHours 1))
+    (testing "a caller still within its deadline keeps one shared refresh"
+      (let [[consent release] (consent-holding-the-subject!)
+            quick (future (access! "casey" casey :within (Duration/ofSeconds 5)))
+            deadline (.plus ^Instant (now) (Duration/ofSeconds 60))
+            patient #(future (coordinator/access-token! *coord* {:member "casey" :account-id casey :deadline deadline}))
+            patients [(patient) (patient)]]
+        (is (eventually #(= 3 (waiting-callers))) "callers with one deadline wait separately")
+        (advance! (Duration/ofSeconds 10))
+        (release)
+        (is (= "already_linked" (:outcome @consent)))
+        (is (= {:error "timeout"} (deref quick 2000 ::hung)) "the expired caller gets no token")
+        (is (= 1 (count (distinct (map #(some-> (deref % 2000 ::hung) :bearer oauth/reveal) patients)))))
+        (is (some? (:bearer @(first patients))))
+        (is (= 2 (count (fake-google/calls *google* :refresh))))))))
+
+(deftest a-refresh-at-google-outlives-its-callers-deadlines
+  (let [casey (:account-id (connect! "casey" "sub-1"))
+        at-google (latch)
+        answer (latch)]
+    (fake-google/script! *google* :refresh (fn [_] (.countDown at-google) (await! answer) :ok))
+    (let [caller (future (access! "casey" casey :within (Duration/ofSeconds 5)))]
+      (await! at-google)
+      (advance! (Duration/ofSeconds 10))
+      (.countDown answer)
+      (is (= {:error "timeout"} (deref caller 2000 ::hung))))
+    (is (some? (:bearer (access! "casey" casey))))
+    (is (= 1 (count (fake-google/calls *google* :refresh))) "the refresh filled the cache")))
+
 (deftest a-read-that-ends-after-the-deadline-starts-no-refresh
   (let [account (:account-id (connect! "casey" "sub-1"))
         _ (advance! (Duration/ofHours 1))
