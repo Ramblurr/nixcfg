@@ -70,6 +70,21 @@ let
   duplicateHostnames = duplicates allViewerHostnames;
   duplicateAuthKeys = duplicates (map (v: v.authKey) (builtins.attrValues viewers));
 
+  nonViewerGuestPorts =
+    node:
+    lib.unique (
+      [ node.t3Port ]
+      ++ lib.optional (node.builder != null) node.builder.daemonPort
+      ++ lib.concatLists (
+        lib.mapAttrsToList (_: m: [
+          m.t3Port
+          m.ingressPort
+        ]) node.members
+      )
+    );
+
+  nonViewerPortSet = node: lib.concatMapStringsSep "," toString (nonViewerGuestPorts node);
+
   nodePortSet =
     node:
     [
@@ -178,62 +193,146 @@ let
     ++ lib.concatLists (lib.mapAttrsToList vmFailures activeVms)
     ++ lib.concatLists (lib.mapAttrsToList viewerFailures viewers);
 
-  setupViewerFirewall = pkgs.writeShellScript "moot-viewer-firewall" ''
+  reconcileViewerFirewall = pkgs.writeShellScript "moot-viewer-firewall" ''
     set -euo pipefail
-    ns="moot-$1"
-    in_ns() { ip netns exec "$ns" "$@"; }
 
-    declare -a allow_rules=()
-    declare -a ports=()
-    declare -a uids=()
+    ip="${lib.getExe' pkgs.iproute2 "ip"}"
+    nft="${lib.getExe pkgs.nftables}"
+    id_bin="${pkgs.coreutils}/bin/id"
+    sha256_bin="${pkgs.coreutils}/bin/sha256sum"
+    cut_bin="${pkgs.coreutils}/bin/cut"
 
-    for entry in $MOOT_VIEWER_RULES; do
-      user="''${entry%%:*}"
-      port="''${entry##*:}"
-      uid="$(id -u "$user")"
-      if [ -z "$uid" ] || [ "$uid" -eq 0 ]; then
-        echo "moot-viewer-firewall: invalid uid '$uid' for $user" >&2
+    lockdown=0
+    if [ "''${1:-}" = "--lockdown" ]; then
+      lockdown=1
+      shift
+      if [ "$#" -ne 5 ]; then
+        echo "moot-viewer-firewall: --lockdown requires <vm> <tap> <tap-host> <guest> <nonviewer-ports>" >&2
         exit 1
       fi
-      allow_rules+=("meta skuid $uid oifname \"$MOOT_TAP\" ip saddr $MOOT_TAP_HOST ip daddr $MOOT_GUEST tcp dport $port accept")
-      ports+=("$port")
-      uids+=("$uid")
-    done
-
-    if [ "''${#ports[@]}" -eq 0 ]; then
-      echo "moot-viewer-firewall: no viewer rules configured for $1" >&2
-      exit 1
+      vm="$1"
+      MOOT_TAP="$2"
+      MOOT_TAP_HOST="$3"
+      MOOT_GUEST="$4"
+      MOOT_NONVIEWER_GUEST_PORTS="$5"
+      MOOT_VIEWER_RULES=""
+    else
+      if [ "$#" -ne 1 ]; then
+        echo "moot-viewer-firewall: expected <vm>" >&2
+        exit 1
+      fi
+      vm="$1"
     fi
 
-    port_set="$(IFS=,; echo "''${ports[*]}")"
-    uid_set="$(IFS=,; echo "''${uids[*]}")"
+    ns="moot-$vm"
+    in_ns() { "$ip" netns exec "$ns" "$@"; }
+
+    for var in MOOT_TAP MOOT_TAP_HOST MOOT_GUEST MOOT_NONVIEWER_GUEST_PORTS; do
+      if [ -z "''${!var:-}" ]; then
+        echo "moot-viewer-firewall: missing $var for $vm" >&2
+        exit 1
+      fi
+    done
+
+    declare -a input_allow_rules=()
+    declare -a output_allow_rules=()
+    declare -a uids=()
+    declare -A seen_ports=()
+    declare -A seen_uids=()
+    declare -A seen_marks=()
+
+    if [ "$lockdown" -eq 0 ]; then
+      for entry in ''${MOOT_VIEWER_RULES:-}; do
+        user="''${entry%%:*}"
+        port="''${entry##*:}"
+        if [ -z "$user" ] || [ -z "$port" ] || [ "$user" = "$entry" ] || ! [[ "$port" =~ ^[0-9]+$ ]]; then
+          echo "moot-viewer-firewall: malformed rule '$entry' for $vm" >&2
+          exit 1
+        fi
+        uid="$("$id_bin" -u "$user")"
+        if [ -z "$uid" ] || [ "$uid" -eq 0 ]; then
+          echo "moot-viewer-firewall: invalid uid '$uid' for $user" >&2
+          exit 1
+        fi
+        hex="$(printf '%s:%s' "$uid" "$port" | "$sha256_bin" | "$cut_bin" -c1-7)"
+        mark="0x8''${hex}"
+        if [ -n "''${seen_ports[$port]:-}" ] || [ -n "''${seen_uids[$uid]:-}" ] || [ -n "''${seen_marks[$mark]:-}" ]; then
+          echo "moot-viewer-firewall: duplicate viewer port/uid/mark for $entry on $vm" >&2
+          exit 1
+        fi
+        seen_ports[$port]=1
+        seen_uids[$uid]=1
+        seen_marks[$mark]=1
+        input_allow_rules+=("ct direction reply ct state established ct mark $mark tcp sport $port accept")
+        output_allow_rules+=("meta skuid $uid ct state new oifname \"$MOOT_TAP\" ip saddr $MOOT_TAP_HOST ip daddr $MOOT_GUEST tcp dport $port ct mark set $mark accept")
+        output_allow_rules+=("ct direction original ct state established ct mark $mark oifname \"$MOOT_TAP\" ip saddr $MOOT_TAP_HOST ip daddr $MOOT_GUEST tcp dport $port accept")
+        uids+=("$uid")
+      done
+
+      if [ "''${#uids[@]}" -eq 0 ]; then
+        echo "moot-viewer-firewall: no viewer rules configured for $vm" >&2
+        exit 1
+      fi
+    fi
 
     {
       echo "table inet moot-viewer"
       echo "flush table inet moot-viewer"
       echo "table inet moot-viewer {"
-      echo "  chain output {"
-      echo "    type filter hook output priority filter; policy accept;"
-      for rule in "''${allow_rules[@]}"; do
+      echo "  chain input {"
+      echo "    type filter hook input priority filter; policy accept;"
+      echo "    iifname != \"$MOOT_TAP\" accept"
+      echo "    ip saddr != $MOOT_GUEST accept"
+      echo "    ip daddr != $MOOT_TAP_HOST accept"
+      echo "    ct direction original accept"
+      echo "    ct direction reply tcp sport { $MOOT_NONVIEWER_GUEST_PORTS } accept"
+      for rule in "''${input_allow_rules[@]}"; do
         echo "    $rule"
       done
-      echo "    ct direction original ct state established,related oifname \"$MOOT_TAP\" ip saddr $MOOT_TAP_HOST ip daddr $MOOT_GUEST tcp dport { $port_set } accept"
-      echo "    ip daddr $MOOT_GUEST tcp dport { $port_set } counter reject with tcp reset"
-      echo "    ip daddr $MOOT_GUEST th dport { $port_set } counter drop"
-      echo "    meta skuid { $uid_set } ip daddr $MOOT_GUEST meta l4proto tcp counter reject with tcp reset"
-      echo "    meta skuid { $uid_set } ip daddr $MOOT_GUEST counter drop"
-      echo "    meta skuid { $uid_set } ip daddr $MOOT_TAP_HOST meta l4proto tcp counter reject with tcp reset"
-      echo "    meta skuid { $uid_set } ip daddr $MOOT_TAP_HOST counter drop"
-      echo "    meta skuid { $uid_set } ip daddr 127.0.0.1 tcp dport 15001 counter reject with tcp reset"
-      echo "    meta skuid { $uid_set } ip daddr 127.0.0.1 udp dport 15001 counter drop"
+      echo "    meta l4proto tcp counter reject with tcp reset"
+      echo "    counter drop"
+      echo "  }"
+      echo "  chain output {"
+      echo "    type filter hook output priority filter; policy accept;"
+      if [ "''${#uids[@]}" -gt 0 ]; then
+        uid_set="$(IFS=,; echo "''${uids[*]}")"
+        echo "    meta skuid { $uid_set } ip daddr $MOOT_TAP_HOST meta l4proto tcp counter reject with tcp reset"
+        echo "    meta skuid { $uid_set } ip daddr $MOOT_TAP_HOST counter drop"
+        echo "    meta skuid { $uid_set } ip daddr 127.0.0.1 tcp dport 15001 counter reject with tcp reset"
+        echo "    meta skuid { $uid_set } ip daddr 127.0.0.1 udp dport 15001 counter drop"
+      fi
+      echo "    ip daddr != $MOOT_GUEST accept"
+      echo "    ct direction reply ct state established accept"
+      for rule in "''${output_allow_rules[@]}"; do
+        echo "    $rule"
+      done
+      if [ "''${#uids[@]}" -gt 0 ]; then
+        echo "    meta skuid { $uid_set } ip daddr $MOOT_GUEST meta l4proto tcp counter reject with tcp reset"
+        echo "    meta skuid { $uid_set } ip daddr $MOOT_GUEST counter drop"
+      fi
+      echo "    oifname \"$MOOT_TAP\" ip saddr $MOOT_TAP_HOST ip daddr $MOOT_GUEST tcp dport { $MOOT_NONVIEWER_GUEST_PORTS } accept"
+      echo "    ip daddr $MOOT_GUEST meta l4proto tcp counter reject with tcp reset"
+      echo "    ip daddr $MOOT_GUEST counter drop"
       echo "  }"
       echo "  chain forward {"
       echo "    type filter hook forward priority filter - 1; policy drop;"
-      echo "    ip daddr $MOOT_GUEST th dport { $port_set } counter drop"
+      echo "    ip daddr $MOOT_GUEST counter drop"
       echo "  }"
       echo "}"
-    } | in_ns nft -f -
+    } | in_ns "$nft" -f -
   '';
+
+  lockdownCmd =
+    vm: node:
+    "${reconcileViewerFirewall} --lockdown ${
+      lib.escapeShellArgs [
+        vm
+        node.tap.id
+        node.tap.hostAddress
+        node.tap.guestAddress
+        (nonViewerPortSet node)
+      ]
+    }";
 
   startViewer = pkgs.writeShellScript "moot-viewer" ''
     set -euo pipefail
@@ -309,6 +408,41 @@ in
           inherit message;
         }) failures;
       }
+      (lib.mkIf (nodes != { }) {
+        system.activationScripts.mootViewerFirewall = {
+          deps = [
+            "etc"
+            "users"
+          ];
+          text = lib.concatStringsSep "\n" (
+            lib.mapAttrsToList (
+              vm: node:
+              let
+                isActive = activeVms ? ${vm};
+                envFile = "/etc/${etcFile vm "firewall.env"}";
+              in
+              if isActive then
+                ''
+                  if [ -e "/run/netns/moot-${vm}" ]; then
+                    (
+                      set -a
+                      # shellcheck disable=SC1090
+                      source ${lib.escapeShellArg envFile}
+                      set +a
+                      ${reconcileViewerFirewall} ${lib.escapeShellArg vm}
+                    )
+                  fi
+                ''
+              else
+                ''
+                  if [ -e "/run/netns/moot-${vm}" ] && ${lib.getExe' pkgs.iproute2 "ip"} netns exec "moot-${vm}" ${lib.getExe pkgs.nftables} list table inet moot-viewer >/dev/null 2>&1; then
+                    ${lockdownCmd vm node}
+                  fi
+                ''
+            ) nodes
+          );
+        };
+      })
       (lib.mkIf (viewers != { }) (
         lib.mkMerge [
           {
@@ -349,6 +483,7 @@ in
                     MOOT_TAP=${node.tap.id}
                     MOOT_TAP_HOST=${node.tap.hostAddress}
                     MOOT_GUEST=${node.tap.guestAddress}
+                    MOOT_NONVIEWER_GUEST_PORTS=${nonViewerPortSet node}
                     MOOT_VIEWER_RULES="${lib.concatMapStringsSep " " (v: "${v.user}:${toString v.port}") vmViewers}"
                   '';
                 }
@@ -359,18 +494,17 @@ in
                 description = "Viewer backend firewall for Moot VM %i";
                 bindsTo = [ "moot-node-netns@%i.service" ];
                 after = [ "moot-node-netns@%i.service" ];
-                before = [ "microvm@%i.service" ];
-                partOf = [ "microvm@%i.service" ];
-                path = [
-                  pkgs.coreutils
-                  pkgs.iproute2
-                  pkgs.nftables
+                before = [
+                  "microvm@%i.service"
+                  "microvm-tap-interfaces@%i.service"
                 ];
+                partOf = [ "microvm@%i.service" ];
                 serviceConfig = {
                   Type = "oneshot";
                   RemainAfterExit = true;
                   EnvironmentFile = "/etc/${etcFile "%i" "firewall.env"}";
-                  ExecStart = "${setupViewerFirewall} %i";
+                  ExecStart = "${reconcileViewerFirewall} %i";
+                  ExecReload = "${reconcileViewerFirewall} %i";
                 };
               };
               "moot-viewer@" = {
@@ -416,22 +550,46 @@ in
             // lib.concatMapAttrs (
               vm: _:
               let
+                node = nodes.${vm} or null;
                 vmViewers = viewersOf vm;
               in
               {
                 "microvm@${vm}" = {
                   overrideStrategy = "asDropin";
-                  wants = [
-                    "moot-viewer-firewall@${vm}.service"
-                  ]
-                  ++ map (v: "moot-viewer@${v.instance}.service") vmViewers;
+                  path = lib.mkForce [ ];
+                  requires = [ "moot-viewer-firewall@${vm}.service" ];
+                  wants = map (v: "moot-viewer@${v.instance}.service") vmViewers;
                   after = [ "moot-viewer-firewall@${vm}.service" ];
+                };
+                "microvm-tap-interfaces@${vm}" = {
+                  overrideStrategy = "asDropin";
+                  path = lib.mkForce [ ];
+                  requires = [ "moot-viewer-firewall@${vm}.service" ];
+                  after = [ "moot-viewer-firewall@${vm}.service" ];
+                };
+                "moot-viewer-firewall@${vm}" = {
+                  overrideStrategy = "asDropin";
+                  path = lib.mkForce [ ];
+                  unitConfig.X-StopOnRemoval = false;
+                  reloadTriggers = lib.optional (
+                    node != null
+                  ) config.environment.etc.${etcFile vm "firewall.env"}.source;
+                };
+              }
+              // lib.optionalAttrs (node != null) {
+                "moot-node-netns@${vm}" = {
+                  overrideStrategy = "asDropin";
+                  path = lib.mkForce [ ];
+                  unitConfig.X-StopOnRemoval = false;
+                  wants = [ "moot-viewer-firewall@${vm}.service" ];
+                  serviceConfig.ExecStartPost = [ (lockdownCmd vm node) ];
                 };
               }
             ) activeVms
             // lib.concatMapAttrs (instance: v: {
               "moot-viewer@${instance}" = {
                 overrideStrategy = "asDropin";
+                path = lib.mkForce [ ];
                 bindsTo = [ "moot-node-netns@${v.vm}.service" ];
                 requires = [ "moot-viewer-firewall@${v.vm}.service" ];
                 after = [
@@ -439,6 +597,10 @@ in
                   "moot-viewer-firewall@${v.vm}.service"
                 ];
                 partOf = [ "microvm@${v.vm}.service" ];
+                restartTriggers = lib.optionals (v.node != null) [
+                  config.environment.etc.${etcFile instance "env"}.source
+                  config.environment.etc.${etcFile instance "resolv.conf"}.source
+                ];
                 serviceConfig = {
                   NetworkNamespacePath = "/run/netns/moot-${v.vm}";
                 }
@@ -451,6 +613,10 @@ in
           }
           (lib.optionalAttrs hasImpermanence {
             environment.persistence."/persist".directories = [ "/var/lib/moot-viewers" ];
+            systemd.units."var-lib-moot\\x2dviewers.mount.d/no-stop-on-removal.conf".text = ''
+              [Unit]
+              X-StopOnRemoval=false
+            '';
           })
           (lib.optionalAttrs hasOnePasswordCreds (
             lib.mkIf (opViewers != { }) {

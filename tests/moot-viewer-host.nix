@@ -151,6 +151,16 @@ let
     assert !(defaultHost.systemd.services ? "moot-viewer-firewall@");
     assert !(defaultHost.users.users ? "moot-viewer-homestead-casey");
     assert !(defaultHost.environment.etc ? "moot-viewers/homestead-casey.env");
+    assert !(defaultHost.environment.etc ? "moot-viewers/homestead.firewall.env");
+    assert
+      !(builtins.elem "moot-viewer-firewall@homestead.service" (
+        defaultHost.systemd.services."microvm@homestead".requires or [ ]
+      ));
+    assert
+      !(builtins.elem "moot-viewer-firewall@homestead.service" (
+        defaultHost.systemd.services."microvm-tap-interfaces@homestead".requires or [ ]
+      ));
+    assert !(defaultHost.systemd.services ? "moot-node-netns@homestead");
     assert
       !(builtins.any (
         d: (d.directory or d) == "/var/lib/moot-viewers"
@@ -167,15 +177,38 @@ let
     assert enabledHost.systemd.services ? "moot-viewer@";
     assert enabledHost.systemd.services ? "moot-viewer-firewall@";
     assert builtins.elem "moot-viewer-firewall@homestead.service"
-      enabledHost.systemd.services."microvm@homestead".wants;
+      enabledHost.systemd.services."microvm@homestead".requires;
+    assert builtins.elem "moot-viewer-firewall@homestead.service"
+      enabledHost.systemd.services."microvm@homestead".after;
+    assert builtins.elem "moot-viewer-firewall@homestead.service"
+      enabledHost.systemd.services."microvm-tap-interfaces@homestead".requires;
+    assert builtins.elem "moot-viewer-firewall@homestead.service"
+      enabledHost.systemd.services."microvm-tap-interfaces@homestead".after;
+    assert builtins.elem "moot-viewer-firewall@homestead.service"
+      enabledHost.systemd.services."moot-node-netns@homestead".wants;
+    assert
+      !(lib.hasInfix "Environment=\"PATH="
+        enabledHost.systemd.units."moot-node-netns@homestead.service".text
+      );
+    assert enabledHost.systemd.services."moot-viewer-firewall@".serviceConfig ? ExecReload;
+    assert enabledHost.systemd.services."moot-viewer-firewall@homestead".reloadTriggers != [ ];
+    assert
+      enabledHost.systemd.services."moot-viewer-firewall@homestead".unitConfig.X-StopOnRemoval == false;
+    assert enabledHost.systemd.services."moot-viewer@homestead-casey".restartTriggers != [ ];
+    assert enabledHost.systemd.services."moot-viewer@homestead-viki".restartTriggers != [ ];
     assert builtins.elem "moot-viewer@homestead-casey.service"
       enabledHost.systemd.services."microvm@homestead".wants;
     assert builtins.elem "moot-viewer@homestead-viki.service"
       enabledHost.systemd.services."microvm@homestead".wants;
     assert
-      !(builtins.elem "moot-viewer-firewall@workstead.service"
-        enabledHost.systemd.services."microvm@workstead".wants
-      );
+      !(builtins.elem "moot-viewer-firewall@workstead.service" (
+        enabledHost.systemd.services."microvm@workstead".requires or [ ]
+      ));
+    assert
+      !(builtins.elem "moot-viewer-firewall@workstead.service" (
+        enabledHost.systemd.services."microvm@workstead".wants or [ ]
+      ));
+    assert !(enabledHost.systemd.services ? "moot-node-netns@workstead");
     assert !(enabledHost.environment.etc ? "moot-viewers/workstead.firewall.env");
     assert
       enabledHost.systemd.services."moot-node@".serviceConfig.ExecStart
@@ -459,6 +492,234 @@ let
     ip = socket.inet_ntoa(resp[-4:])
     print(f"{resolver}:{ip}")
   '';
+
+  guestEchoServer = pkgs.writers.writePython3Bin "guest-echo-server" { flakeIgnore = [ "E501" ]; } ''
+    import os
+    import selectors
+    import signal
+    import socket
+    import sys
+
+    bind_ip = sys.argv[1]
+    ctrl_path = sys.argv[2]
+    udp_log = sys.argv[3]
+    ports = [int(p) for p in sys.argv[4:]]
+
+    sel = selectors.DefaultSelector()
+    clients = {}
+    running = True
+
+
+    def stop(_sig, _frame):
+        global running
+        running = False
+
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    for port in ports:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((bind_ip, port))
+        srv.listen(32)
+        srv.setblocking(False)
+        sel.register(srv, selectors.EVENT_READ, ("tcp_listen", port))
+
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    udp.bind((bind_ip, 3981))
+    udp.setblocking(False)
+    sel.register(udp, selectors.EVENT_READ, ("udp", 3981))
+
+    if os.path.exists(ctrl_path):
+        os.unlink(ctrl_path)
+    ctrl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ctrl.bind(ctrl_path)
+    ctrl.listen(16)
+    ctrl.setblocking(False)
+    sel.register(ctrl, selectors.EVENT_READ, ("ctrl", 0))
+
+
+    def drop_client(sock):
+        try:
+            sel.unregister(sock)
+        except Exception:
+            pass
+        clients.pop(sock, None)
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+    while running:
+        for key, _ in sel.select(timeout=0.5):
+            kind, port = key.data
+            sock = key.fileobj
+            if kind == "tcp_listen":
+                conn, _ = sock.accept()
+                conn.setblocking(False)
+                clients[conn] = (port, b"")
+                sel.register(conn, selectors.EVENT_READ, ("tcp_client", port))
+            elif kind == "tcp_client":
+                try:
+                    data = sock.recv(4096)
+                except OSError:
+                    drop_client(sock)
+                    continue
+                if not data:
+                    drop_client(sock)
+                    continue
+                cport, buf = clients[sock]
+                buf += data
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    text = line.decode("utf-8", "replace").strip()
+                    reply = f"ECHO:{cport}:{text}\n".encode("utf-8")
+                    try:
+                        sock.sendall(reply)
+                    except OSError:
+                        drop_client(sock)
+                        buf = None
+                        break
+                if buf is not None:
+                    clients[sock] = (cport, buf)
+            elif kind == "udp":
+                data, _ = sock.recvfrom(4096)
+                with open(udp_log, "ab") as f:
+                    f.write(data)
+            elif kind == "ctrl":
+                conn, _ = sock.accept()
+                try:
+                    cmd = conn.recv(4096).decode("utf-8", "replace").strip()
+                    parts = cmd.split(" ", 2)
+                    if len(parts) == 3 and parts[0] == "PUSH":
+                        target_port = int(parts[1])
+                        payload = f"PUSH:{target_port}:{parts[2]}\n".encode("utf-8")
+                        sent = 0
+                        for csock, (cport, _) in list(clients.items()):
+                            if cport == target_port:
+                                try:
+                                    csock.sendall(payload)
+                                    sent += 1
+                                except OSError:
+                                    drop_client(csock)
+                        conn.sendall(f"OK {sent}\n".encode("utf-8"))
+                    else:
+                        conn.sendall(b"ERR bad-cmd\n")
+                finally:
+                    conn.close()
+  '';
+
+  tcpHold = pkgs.writers.writePython3Bin "tcp-hold" { flakeIgnore = [ "E501" ]; } ''
+    import os
+    import select
+    import socket
+    import sys
+
+    ctrl_path, dst_ip, dst_port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+    if os.path.exists(ctrl_path):
+        os.unlink(ctrl_path)
+
+    peer = socket.create_connection((dst_ip, dst_port), timeout=2.0)
+    peer.setblocking(True)
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(ctrl_path)
+    os.chmod(ctrl_path, 0o666)
+    srv.listen(8)
+
+
+    def recv_line(timeout):
+        ready, _, _ = select.select([peer], [], [], timeout)
+        if not ready:
+            return ("NODATA", "")
+        buf = b""
+        peer.settimeout(timeout)
+        while b"\n" not in buf:
+            chunk = peer.recv(4096)
+            if not chunk:
+                return ("EOF", buf.decode("utf-8", "replace").strip())
+            buf += chunk
+        return ("DATA", buf.split(b"\n", 1)[0].decode("utf-8", "replace").strip())
+
+
+    try:
+        while True:
+            conn, _ = srv.accept()
+            with conn:
+                cmd = conn.recv(4096).decode("utf-8", "replace").strip()
+                if cmd.startswith("PING "):
+                    token = cmd[5:]
+                    try:
+                        peer.settimeout(1.0)
+                        peer.sendall((token + "\n").encode("utf-8"))
+                        status, text = recv_line(1.0)
+                        if status == "DATA":
+                            conn.sendall(f"OK {text}\n".encode("utf-8"))
+                        else:
+                            conn.sendall(f"ERR {status}\n".encode("utf-8"))
+                    except OSError as exc:
+                        conn.sendall(f"ERR {exc}\n".encode("utf-8"))
+                elif cmd == "RECV":
+                    try:
+                        status, text = recv_line(0.5)
+                        conn.sendall(f"{status} {text}\n".encode("utf-8"))
+                    except OSError as exc:
+                        conn.sendall(f"ERR {exc}\n".encode("utf-8"))
+                elif cmd == "CLOSE":
+                    conn.sendall(b"OK\n")
+                    break
+                else:
+                    conn.sendall(b"ERR unknown\n")
+    finally:
+        try:
+            peer.close()
+        except Exception:
+            pass
+        try:
+            srv.close()
+        except Exception:
+            pass
+        if os.path.exists(ctrl_path):
+            os.unlink(ctrl_path)
+  '';
+
+  unixCmd = pkgs.writers.writePython3Bin "unix-cmd" { flakeIgnore = [ "E501" ]; } ''
+    import socket
+    import sys
+
+    path, msg = sys.argv[1], sys.argv[2]
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(3.0)
+    sock.connect(path)
+    sock.sendall(msg.encode("utf-8"))
+    out = sock.recv(4096).decode("utf-8", "replace").strip()
+    sock.close()
+    print(out)
+  '';
+
+  tcpOnce = pkgs.writers.writePython3Bin "tcp-once" { flakeIgnore = [ "E501" ]; } ''
+    import socket
+    import sys
+
+    ip, port, token = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+    s = socket.create_connection((ip, port), timeout=1.0)
+    s.settimeout(1.0)
+    s.sendall((token + "\n").encode("utf-8"))
+    data = b""
+    while b"\n" not in data:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    line = data.decode("utf-8", "replace").strip()
+    if not line:
+        sys.exit(1)
+    print(line)
+  '';
 in
 assert evalAssertions;
 pkgs.testers.runNixOSTest {
@@ -495,7 +756,11 @@ pkgs.testers.runNixOSTest {
     ];
 
     networking.hostName = "thingstead-test";
+    boot.loader.grub.enable = lib.mkForce false;
     environment.persistence."/persist".directories = [ "/var/lib/nixos" ];
+    system.activationScripts.fixPrivateStateDir = lib.stringAfter [ "createPersistentStorageDirs" ] ''
+      chmod 0700 /var/lib/private 2>/dev/null || true
+    '';
     networking.interfaces.eth1.ipv4.addresses = [
       {
         address = "192.168.1.1";
@@ -530,12 +795,43 @@ pkgs.testers.runNixOSTest {
       mootViewers = viewerConfig;
     };
 
+    specialisation = {
+      reassign-casey.configuration.modules.microvm-host.mootViewers = lib.mkForce {
+        homestead = {
+          casey = viewerConfig.homestead.casey // {
+            port = 3991;
+          };
+          inherit (viewerConfig.homestead) viki;
+        };
+      };
+      viki-only.configuration.modules.microvm-host.mootViewers = lib.mkForce {
+        homestead = {
+          inherit (viewerConfig.homestead) viki;
+        };
+      };
+      no-viewers.configuration.modules.microvm-host.mootViewers = lib.mkForce { };
+      viki-on-3981.configuration.modules.microvm-host.mootViewers = lib.mkForce {
+        homestead = {
+          casey = viewerConfig.homestead.casey // {
+            port = 3991;
+          };
+          viki = viewerConfig.homestead.viki // {
+            port = 3981;
+          };
+        };
+      };
+    };
+
     environment.systemPackages = [
       pkgs.socat
       pkgs.nftables
       pkgs.iproute2
       pkgs.util-linux
       dnsProbe
+      guestEchoServer
+      tcpHold
+      unixCmd
+      tcpOnce
     ];
   };
 
@@ -554,60 +850,88 @@ pkgs.testers.runNixOSTest {
     for name in ("homestead", "homestead-casey", "homestead-viki", "workstead"):
         host.succeed(f"printf 'tskey-auth-synthetic-node-{name}' > /run/keys/{name}-ts-authkey && chmod 0600 /run/keys/{name}-ts-authkey")
 
-    # Bring up shared host namespaces and viewer firewall for homestead only.
-    host.succeed("systemctl start moot-node-netns@homestead.service moot-node-netns@workstead.service")
-    host.succeed("systemctl start moot-viewer-firewall@homestead.service")
-
-    # workstead has no viewer firewall table or units.
-    host.fail("ip netns exec moot-workstead nft list table inet moot-viewer")
-    host.succeed("ip netns exec moot-workstead nft list table inet moot-node")
-
-    # Attach simulated guest tap pair mw-homestead (10.77.0.1) <-> sim-guest (10.77.0.2).
-    host.succeed("ip netns add sim-guest")
-    host.succeed("ip link add mw-homestead netns moot-homestead type veth peer name guest0 netns sim-guest")
-    host.succeed("ip netns exec moot-homestead ip addr add 10.77.0.1/30 dev mw-homestead")
-    host.succeed("ip netns exec moot-homestead ip link set mw-homestead up")
-    host.succeed("ip netns exec sim-guest ip link set lo up")
-    host.succeed("ip netns exec sim-guest ip addr add 10.77.0.2/30 dev guest0")
-    host.succeed("ip netns exec sim-guest ip link set guest0 up")
-    host.succeed("ip netns exec sim-guest ip route add default via 10.77.0.1")
-
-    # Start simulated guest backend listeners (viewer ports + existing splitter ports + UDP sink).
-    for port, label in [
-        (3981, "casey-viewer-backend"),
-        (3982, "viki-viewer-backend"),
-        (3881, "casey-splitter-backend"),
-        (3882, "viki-splitter-backend"),
-    ]:
-        host.succeed(
-            f"systemd-run --unit=sim-guest-{port} -p NetworkNamespacePath=/run/netns/sim-guest "
-            f"socat TCP-LISTEN:{port},bind=10.77.0.2,fork,reuseaddr SYSTEM:'echo {label}'"
-        )
+    # Install a lightweight offline MicroVM runner for homestead so microvm@homestead.service
+    # and microvm-tap-interfaces@homestead.service exercise the real systemd dependency graph.
+    host.succeed("ip netns add sim-guest && ip netns exec sim-guest ip link set lo up")
+    host.succeed("install -d -m 0755 -o microvm -g kvm /var/lib/microvms/homestead /var/lib/microvms/homestead/runner /var/lib/microvms/homestead/runner/bin")
+    host.succeed("ln -sfn /var/lib/microvms/homestead/runner /var/lib/microvms/homestead/current")
     host.succeed(
-        "systemd-run --unit=sim-guest-udp-3981 -p NetworkNamespacePath=/run/netns/sim-guest "
-        "socat -u UDP-RECV:3981,bind=10.77.0.2,reuseaddr OPEN:/run/guest-udp-3981,creat,append"
-    )
-
-    # Start simulated sibling proxy listeners inside moot-homestead netns.
-    host.succeed(
-        "systemd-run --unit=sim-proxy-1057 -p NetworkNamespacePath=/run/netns/moot-homestead "
-        "socat TCP-LISTEN:1057,bind=10.77.0.1,fork,reuseaddr SYSTEM:'echo member-proxy'"
+        """cat <<'EOF' > /var/lib/microvms/homestead/current/bin/tap-up
+    #!/bin/sh
+    set -eu
+    ${pkgs.systemd}/bin/systemctl stop sim-guest-echo.service 2>/dev/null || true
+    ${lib.getExe' pkgs.iproute2 "ip"} link delete mw-homestead 2>/dev/null || true
+    ${lib.getExe' pkgs.iproute2 "ip"} netns exec sim-guest ${lib.getExe' pkgs.iproute2 "ip"} link delete guest0 2>/dev/null || true
+    ${lib.getExe' pkgs.iproute2 "ip"} link add mw-homestead type veth peer name guest0 netns sim-guest
+    ${lib.getExe' pkgs.iproute2 "ip"} link set mw-homestead up
+    ${lib.getExe' pkgs.iproute2 "ip"} netns exec sim-guest ${lib.getExe' pkgs.iproute2 "ip"} addr replace 10.77.0.2/30 dev guest0
+    ${lib.getExe' pkgs.iproute2 "ip"} netns exec sim-guest ${lib.getExe' pkgs.iproute2 "ip"} link set guest0 up
+    ${lib.getExe' pkgs.iproute2 "ip"} netns exec sim-guest ${lib.getExe' pkgs.iproute2 "ip"} route replace default via 10.77.0.1
+    ${pkgs.systemd}/bin/systemd-run --no-block --unit=sim-guest-echo -p NetworkNamespacePath=/run/netns/sim-guest \
+      ${guestEchoServer}/bin/guest-echo-server 10.77.0.2 /run/sim-guest-ctrl.sock /run/guest-udp-3981 3981 3982 3991 3881 3882
+    EOF
+    chmod 0755 /var/lib/microvms/homestead/current/bin/tap-up"""
     )
     host.succeed(
-        "systemd-run --unit=sim-tproxy-15001 -p NetworkNamespacePath=/run/netns/moot-homestead "
-        "socat TCP-LISTEN:15001,bind=127.0.0.1,fork,reuseaddr SYSTEM:'echo tproxy'"
+        """cat <<'EOF' > /var/lib/microvms/homestead/current/bin/tap-down
+    #!/bin/sh
+    set -eu
+    ${pkgs.systemd}/bin/systemctl stop sim-guest-echo.service 2>/dev/null || true
+    ${lib.getExe' pkgs.iproute2 "ip"} link delete mw-homestead 2>/dev/null || true
+    ${lib.getExe' pkgs.iproute2 "ip"} netns exec sim-guest ${lib.getExe' pkgs.iproute2 "ip"} link delete guest0 2>/dev/null || true
+    EOF
+    chmod 0755 /var/lib/microvms/homestead/current/bin/tap-down"""
     )
+    host.succeed(
+        """cat <<'EOF' > /var/lib/microvms/homestead/current/bin/microvm-run
+    #!/bin/sh
+    set -eu
+    exec ${pkgs.coreutils}/bin/sleep infinity
+    EOF
+    chmod 0755 /var/lib/microvms/homestead/current/bin/microvm-run"""
+    )
+    host.succeed(
+        """cat <<'EOF' > /var/lib/microvms/homestead/current/bin/microvm-shutdown
+    #!/bin/sh
+    exit 0
+    EOF
+    chmod 0755 /var/lib/microvms/homestead/current/bin/microvm-shutdown"""
+    )
+    host.succeed("chown -R microvm:kvm /var/lib/microvms/homestead")
 
-    def tcp_in_ns(uid, host_ip, port):
+    def tcp_in_ns(uid, host_ip, port, token="probe"):
         return (
             f"ip netns exec moot-homestead setpriv --reuid={uid} --regid={uid} --clear-groups "
-            f"socat -T1 - TCP:{host_ip}:{port},connect-timeout=1 </dev/null"
+            f"tcp-once {host_ip} {port} {token}"
         )
 
-    casey_uid = int(host.succeed("id -u moot-viewer-homestead-casey").strip())
-    viki_uid = int(host.succeed("id -u moot-viewer-homestead-viki").strip())
-    nobody_uid = int(host.succeed("id -u nobody").strip())
-    assert casey_uid != viki_uid and casey_uid > 0 and viki_uid > 0
+    def open_hold(name, uid, port):
+        host.succeed("install -d -m 1777 /run/hold")
+        sock = f"/run/hold/{name}.sock"
+        unit = f"hold-{name}.service"
+        host.succeed(f"systemctl stop {unit} 2>/dev/null || true; rm -f {sock}")
+        host.succeed(
+            f"systemd-run --unit={unit} -p NetworkNamespacePath=/run/netns/moot-homestead "
+            f"${pkgs.util-linux}/bin/setpriv --reuid={uid} --regid={uid} --clear-groups "
+            f"${tcpHold}/bin/tcp-hold {sock} 10.77.0.2 {port}"
+        )
+        host.wait_until_succeeds(f"test -S {sock}", timeout=15)
+        return sock, unit
+
+    def hold_ping(sock, token):
+        return host.succeed(f"unix-cmd {sock} 'PING {token}'").strip()
+
+    def hold_recv(sock):
+        return host.succeed(f"unix-cmd {sock} 'RECV'").strip()
+
+    def guest_push(port, tag):
+        return host.succeed(f"unix-cmd /run/sim-guest-ctrl.sock 'PUSH {port} {tag}'").strip()
+
+    def unit_pid(unit):
+        return host.succeed(f"systemctl show -P MainPID {unit}").strip()
+
+    def unit_ts(unit):
+        return host.succeed(f"systemctl show -P ExecMainStartTimestampMonotonic {unit}").strip()
 
     def viewer_output_rejects():
         rules = json.loads(host.succeed("ip netns exec moot-homestead nft -j list chain inet moot-viewer output"))["nftables"]
@@ -625,61 +949,123 @@ pkgs.testers.runNixOSTest {
         exprs = [r["rule"]["expr"] for r in rules if "rule" in r]
         return sum(e["counter"]["packets"] for expr in exprs for e in expr if "counter" in e)
 
-    # 1. Positive tests: each viewer reaches its own guest backend port; non-viewer reaches splitter ports.
-    assert host.succeed(tcp_in_ns(casey_uid, "10.77.0.2", 3981)).strip() == "casey-viewer-backend"
-    assert host.succeed(tcp_in_ns(viki_uid, "10.77.0.2", 3982)).strip() == "viki-viewer-backend"
-    assert host.succeed(tcp_in_ns(nobody_uid, "10.77.0.2", 3881)).strip() == "casey-splitter-backend"
-    assert host.succeed(tcp_in_ns(nobody_uid, "10.77.0.2", 3882)).strip() == "viki-splitter-backend"
-    assert host.succeed(tcp_in_ns(0, "10.77.0.2", 3881)).strip() == "casey-splitter-backend"
+    casey_uid = int(host.succeed("id -u moot-viewer-homestead-casey").strip())
+    viki_uid = int(host.succeed("id -u moot-viewer-homestead-viki").strip())
+    nobody_uid = int(host.succeed("id -u nobody").strip())
+    assert casey_uid != viki_uid and casey_uid > 0 and viki_uid > 0
 
-    # 2. Negative tests: unrelated processes, sibling viewers, and confinement inside moot-homestead netns.
+    # 1. Fail-closed systemd dependency graph on fresh and renewed namespace.
+    host.succeed("install -d /run/systemd/system/moot-viewer-firewall@homestead.service.d")
+    host.succeed(
+        "printf '[Service]\\nExecStart=\\nExecStart=/bin/false\\n' > "
+        "/run/systemd/system/moot-viewer-firewall@homestead.service.d/99-fail.conf"
+    )
+    host.succeed("systemctl daemon-reload")
+
+    # Starting microvm@homestead through the actual systemd graph must fail closed.
+    host.fail("systemctl start microvm@homestead.service")
+    assert host.succeed("systemctl is-failed moot-viewer-firewall@homestead.service").strip() == "failed"
+    host.fail("systemctl is-active microvm@homestead.service")
+    host.fail("systemctl is-active microvm-tap-interfaces@homestead.service")
+    host.fail("systemctl is-active moot-viewer@homestead-casey.service")
+    host.fail("systemctl is-active moot-viewer@homestead-viki.service")
+    host.fail("ip netns exec moot-homestead ip link show mw-homestead")
+    # Even on the fresh namespace, ExecStartPost already installed zero-viewer lockdown.
+    host.succeed("ip netns exec moot-homestead nft list table inet moot-viewer")
+    assert "ct mark set" not in host.succeed("ip netns exec moot-homestead nft list table inet moot-viewer")
+
+    # Renewing the namespace while firewall is still broken stays fail-closed.
+    host.succeed("systemctl restart moot-node-netns@homestead.service")
+    host.wait_until_succeeds("systemctl is-failed moot-viewer-firewall@homestead.service")
+    host.succeed("ip netns exec moot-homestead nft list table inet moot-viewer")
+    assert "ct mark set" not in host.succeed("ip netns exec moot-homestead nft list table inet moot-viewer")
+    host.fail("systemctl start microvm@homestead.service")
+    host.fail("systemctl is-active microvm@homestead.service")
+    host.fail("systemctl is-active microvm-tap-interfaces@homestead.service")
+
+    # Recovery: remove fault and start ONLY microvm@homestead.service via systemd graph.
+    host.succeed("rm -f /run/systemd/system/moot-viewer-firewall@homestead.service.d/99-fail.conf")
+    host.succeed("systemctl daemon-reload")
+    host.succeed("systemctl reset-failed moot-viewer-firewall@homestead.service")
+    host.succeed("systemctl start microvm@homestead.service")
+
+    for unit in (
+        "moot-node-netns@homestead.service",
+        "moot-viewer-firewall@homestead.service",
+        "microvm-tap-interfaces@homestead.service",
+        "microvm@homestead.service",
+        "moot-node@homestead.service",
+        "moot-node@homestead-casey.service",
+        "moot-node@homestead-viki.service",
+        "moot-viewer@homestead-casey.service",
+        "moot-viewer@homestead-viki.service",
+    ):
+        host.wait_for_unit(unit)
+
+    host.wait_until_succeeds("test -S /run/sim-guest-ctrl.sock")
+    host.wait_until_succeeds("test -S /var/lib/private/moot-nodes/homestead-casey/localapi.sock")
+
+    # workstead remains completely untouched by viewer rules.
+    host.succeed("systemctl start moot-node-netns@workstead.service")
+    host.fail("ip netns exec moot-workstead nft list table inet moot-viewer")
+    host.succeed("ip netns exec moot-workstead nft list table inet moot-node")
+
+    # Start simulated sibling proxy listeners inside moot-homestead netns.
+    host.succeed(
+        "systemd-run --unit=sim-proxy-1057 -p NetworkNamespacePath=/run/netns/moot-homestead "
+        "socat TCP-LISTEN:1057,bind=10.77.0.1,fork,reuseaddr SYSTEM:'echo member-proxy'"
+    )
+    host.succeed(
+        "systemd-run --unit=sim-tproxy-15001 -p NetworkNamespacePath=/run/netns/moot-homestead "
+        "socat TCP-LISTEN:15001,bind=127.0.0.1,fork,reuseaddr SYSTEM:'echo tproxy'"
+    )
+
+    # 2. Baseline isolation, confinement, non-viewer paths, credentials, and DNS.
+    node_pid = int(unit_pid("moot-node@homestead-casey.service"))
+    node_uid = int(host.succeed(f"stat -c %u /proc/{node_pid}").strip())
+    assert node_uid not in (0, casey_uid, viki_uid)
+
+    # Positive viewer and non-viewer paths (including guest -> host proxy).
+    assert host.succeed(tcp_in_ns(casey_uid, "10.77.0.2", 3981, "ok")).strip() == "ECHO:3981:ok"
+    assert host.succeed(tcp_in_ns(viki_uid, "10.77.0.2", 3982, "ok")).strip() == "ECHO:3982:ok"
+    assert host.succeed(tcp_in_ns(nobody_uid, "10.77.0.2", 3881, "ok")).strip() == "ECHO:3881:ok"
+    assert host.succeed(tcp_in_ns(nobody_uid, "10.77.0.2", 3882, "ok")).strip() == "ECHO:3882:ok"
+    assert host.succeed(tcp_in_ns(0, "10.77.0.2", 3881, "ok")).strip() == "ECHO:3881:ok"
+    assert host.succeed(tcp_in_ns(node_uid, "10.77.0.2", 3881, "ok")).strip() == "ECHO:3881:ok"
+    assert host.succeed("ip netns exec sim-guest socat -T1 - TCP:10.77.0.1:1057,connect-timeout=1 </dev/null").strip() == "member-proxy"
+
+    # Negative isolation and confinement checks.
     before_rejects = viewer_output_rejects()
-    # Unrelated root and unprivileged processes blocked from both viewer ports.
-    host.fail(tcp_in_ns(0, "10.77.0.2", 3981))
-    host.fail(tcp_in_ns(0, "10.77.0.2", 3982))
-    host.fail(tcp_in_ns(nobody_uid, "10.77.0.2", 3981))
-    host.fail(tcp_in_ns(nobody_uid, "10.77.0.2", 3982))
-    # Cross-viewer sibling proxies blocked from each other's viewer port.
+    for uid in (0, nobody_uid, node_uid):
+        host.fail(tcp_in_ns(uid, "10.77.0.2", 3981))
+        host.fail(tcp_in_ns(uid, "10.77.0.2", 3982))
+        host.fail(tcp_in_ns(uid, "10.77.0.2", 3991))
     host.fail(tcp_in_ns(casey_uid, "10.77.0.2", 3982))
     host.fail(tcp_in_ns(viki_uid, "10.77.0.2", 3981))
-    # Viewers confined away from non-viewer guest ports and sibling host-netns proxies.
     host.fail(tcp_in_ns(casey_uid, "10.77.0.2", 3881))
     host.fail(tcp_in_ns(viki_uid, "10.77.0.2", 3882))
     host.fail(tcp_in_ns(casey_uid, "10.77.0.1", 1057))
     host.fail(tcp_in_ns(casey_uid, "127.0.0.1", 15001))
-    # UDP to viewer port dropped even from the owning viewer user.
     host.succeed(
         f"ip netns exec moot-homestead setpriv --reuid={casey_uid} --regid={casey_uid} --clear-groups "
         "sh -c 'echo udp-probe | socat -u - UDP:10.77.0.2:3981 || true'"
     )
     host.fail("test -s /run/guest-udp-3981")
-
     after_rejects = viewer_output_rejects()
-    assert after_rejects >= before_rejects + 10, f"expected >= 10 viewer output rejects, got {after_rejects - before_rejects}"
+    assert after_rejects >= before_rejects + 15, f"expected >= 15 rejects, got {after_rejects - before_rejects}"
 
-    # 3. Real moot-node@ sibling service running in moot-homestead netns is also blocked from viewer ports.
-    host.succeed("systemctl start moot-node@homestead-casey.service")
-    host.wait_until_succeeds("test -S /var/lib/private/moot-nodes/homestead-casey/localapi.sock")
-    node_pid = int(host.succeed("systemctl show -P MainPID moot-node@homestead-casey.service").strip())
-    node_uid = int(host.succeed(f"stat -c %u /proc/{node_pid}").strip())
-    assert node_uid not in (0, casey_uid, viki_uid)
-    host.fail(tcp_in_ns(node_uid, "10.77.0.2", 3981))
-    host.fail(tcp_in_ns(node_uid, "10.77.0.2", 3982))
-    assert host.succeed(tcp_in_ns(node_uid, "10.77.0.2", 3881)).strip() == "casey-splitter-backend"
-
-    # 4. Forwarding to viewer ports via uplink is blocked and counted (even with ip_forward=1 in netns).
+    # Forwarding from host root netns blocked even with ip_forward=1.
     before_fwd = viewer_forward_drops()
     host.succeed("ip route replace 10.77.0.2/32 via 172.31.255.2 dev mn-homestead")
-    host.fail("socat -T1 - TCP:10.77.0.2:3981,connect-timeout=1 </dev/null")
+    host.fail("tcp-once 10.77.0.2 3981 fwd1")
     host.succeed("ip netns exec moot-homestead sysctl -qw net.ipv4.ip_forward=1")
-    host.fail("socat -T1 - TCP:10.77.0.2:3981,connect-timeout=1 </dev/null")
+    host.fail("tcp-once 10.77.0.2 3981 fwd2")
     host.succeed("ip netns exec moot-homestead sysctl -qw net.ipv4.ip_forward=0")
     host.succeed("ip route del 10.77.0.2/32 via 172.31.255.2 dev mn-homestead")
     after_fwd = viewer_forward_drops()
-    assert after_fwd > before_fwd, f"expected forwarded viewer packet drop counter to increase ({before_fwd} -> {after_fwd})"
+    assert after_fwd > before_fwd, f"expected forward drops to increase ({before_fwd} -> {after_fwd})"
 
-    # 5. Start real moot-viewer@ units: exact-unit 1Password credentials, separate persistent state, cmdline, bootstrap DNS.
-    host.succeed("systemctl start moot-viewer@homestead-casey.service moot-viewer@homestead-viki.service")
+    # Verify real moot-viewer@ services, state dirs, cmdline flags, and bootstrap DNS.
     for member, port, expected_uid in [
         ("casey", 3981, casey_uid),
         ("viki", 3982, viki_uid),
@@ -687,18 +1073,11 @@ pkgs.testers.runNixOSTest {
         unit = f"moot-viewer@homestead-{member}.service"
         state_dir = f"/var/lib/moot-viewers/homestead-{member}"
         host.wait_until_succeeds(f"test -S {state_dir}/localapi.sock")
-        assert host.succeed(f"systemctl is-active {unit}").strip() == "active"
+        assert host.succeed(f"stat -c %a {state_dir}").strip() == "700"
+        assert int(host.succeed(f"stat -c %u {state_dir}").strip()) == expected_uid
 
-        # State directory permissions, ownership, and separation from moot-nodes.
-        mode = host.succeed(f"stat -c %a {state_dir}").strip()
-        owner_uid = int(host.succeed(f"stat -c %u {state_dir}").strip())
-        assert mode == "700", f"{state_dir} mode = {mode}, want 700"
-        assert owner_uid == expected_uid, f"{state_dir} owner = {owner_uid}, want {expected_uid}"
-
-        pid = int(host.succeed(f"systemctl show -P MainPID {unit}").strip())
-        proc_uid = int(host.succeed(f"stat -c %u /proc/{pid}").strip())
-        assert proc_uid == expected_uid, f"{unit} running as {proc_uid}, want {expected_uid}"
-
+        pid = int(unit_pid(unit))
+        assert int(host.succeed(f"stat -c %u /proc/{pid}").strip()) == expected_uid
         cmdline = host.succeed(f"tr '\\0' ' ' < /proc/{pid}/cmdline")
         assert f"-hostname wright-{member}-browser " in cmdline, cmdline
         assert f"-dir {state_dir} " in cmdline, cmdline
@@ -708,7 +1087,6 @@ pkgs.testers.runNixOSTest {
         for forbidden in ("-exit-node", "-dns-resolver", "-http-proxy", "-socks5", "-transparent-tcp", "-transparent-udp", "-advertise-tags", "-node-user-tag", "-node-users"):
             assert forbidden not in cmdline, f"unexpected {forbidden} in {cmdline}"
 
-        # Working bootstrap DNS inside the running viewer unit's mount + network namespace.
         resolv = host.succeed(f"nsenter -t {pid} -m -- cat /etc/resolv.conf").strip()
         assert resolv == "nameserver 198.51.100.53", f"unexpected resolv.conf: {resolv!r}"
         dns_out = host.succeed(
@@ -717,32 +1095,159 @@ pkgs.testers.runNixOSTest {
         ).strip()
         assert dns_out == "198.51.100.53:198.51.100.42", f"bootstrap DNS failed: {dns_out!r}"
 
-    # Verify peer DNS server received both real ts-plug bootstrap queries and our probes.
     peer.wait_until_succeeds("grep -q 'viewer-casey.bootstrap.test' /run/dns-queries.log")
     peer.wait_until_succeeds("grep -q 'viewer-viki.bootstrap.test' /run/dns-queries.log")
 
-    # 6. Exact-unit credential authorization: an unauthorized unit cannot fetch ts-authkey.
+    # Exact-unit 1Password credential authorization.
     host.fail(
         "systemd-run --wait --unit=unauthorized-viewer-probe "
         "-p LoadCredential=ts-authkey:/run/onepassword-credential-provider.sock /bin/true"
     )
 
-    # 7. Per-viewer and firewall restart isolation: moot-node@ and sibling viewer stay undisturbed.
-    netns_ts_before = host.succeed("systemctl show -P ExecMainStartTimestampMonotonic moot-node-netns@homestead.service").strip()
-    node_pid_before = host.succeed("systemctl show -P MainPID moot-node@homestead-casey.service").strip()
-    viki_pid_before = host.succeed("systemctl show -P MainPID moot-viewer@homestead-viki.service").strip()
+    # 3. Surviving-namespace generation transitions and flow provenance.
+    # Open persistent TCP sessions BEFORE switching generations.
+    casey_3981_sock, casey_3981_unit = open_hold("casey-3981", casey_uid, 3981)
+    casey_push_sock, casey_push_unit = open_hold("casey-push", casey_uid, 3981)
+    viki_3982_sock, viki_3982_unit = open_hold("viki-3982", viki_uid, 3982)
+    node_3881_sock, node_3881_unit = open_hold("node-3881", node_uid, 3881)
 
-    host.succeed("systemctl restart moot-viewer@homestead-casey.service")
-    host.wait_until_succeeds("test -S /var/lib/moot-viewers/homestead-casey/localapi.sock")
-    assert host.succeed("systemctl show -P ExecMainStartTimestampMonotonic moot-node-netns@homestead.service").strip() == netns_ts_before
-    assert host.succeed("systemctl show -P MainPID moot-node@homestead-casey.service").strip() == node_pid_before
-    assert host.succeed("systemctl show -P MainPID moot-viewer@homestead-viki.service").strip() == viki_pid_before
+    assert hold_ping(casey_3981_sock, "gen1") == "OK ECHO:3981:gen1"
+    assert hold_ping(casey_push_sock, "gen1p") == "OK ECHO:3981:gen1p"
+    assert hold_ping(viki_3982_sock, "gen1") == "OK ECHO:3982:gen1"
+    assert hold_ping(node_3881_sock, "gen1") == "OK ECHO:3881:gen1"
 
-    host.succeed("systemctl restart moot-viewer-firewall@homestead.service")
-    assert host.succeed("systemctl show -P ExecMainStartTimestampMonotonic moot-node-netns@homestead.service").strip() == netns_ts_before
-    assert host.succeed("systemctl show -P MainPID moot-node@homestead-casey.service").strip() == node_pid_before
-    # Rules still hold after firewall reload.
-    assert host.succeed(tcp_in_ns(casey_uid, "10.77.0.2", 3981)).strip() == "casey-viewer-backend"
-    host.fail(tcp_in_ns(0, "10.77.0.2", 3981))
+    vm_pid_0 = unit_pid("microvm@homestead.service")
+    tap_ts_0 = unit_ts("microvm-tap-interfaces@homestead.service")
+    netns_ts_0 = unit_ts("moot-node-netns@homestead.service")
+    node_pid_0 = unit_pid("moot-node@homestead-casey.service")
+    viki_pid_0 = unit_pid("moot-viewer@homestead-viki.service")
+    casey_pid_0 = unit_pid("moot-viewer@homestead-casey.service")
+
+    # --- Transition 1: Port reassignment (casey 3981 -> 3991, viki unchanged on 3982) ---
+    host.succeed("/run/booted-system/specialisation/reassign-casey/bin/switch-to-configuration switch")
+
+    # Shared VM, netns, moot-node@, and unaffected viki viewer MUST NOT restart.
+    assert unit_pid("microvm@homestead.service") == vm_pid_0
+    assert unit_ts("microvm-tap-interfaces@homestead.service") == tap_ts_0
+    assert unit_ts("moot-node-netns@homestead.service") == netns_ts_0
+    assert unit_pid("moot-node@homestead-casey.service") == node_pid_0
+    assert unit_pid("moot-viewer@homestead-viki.service") == viki_pid_0
+
+    # casey's viewer service restarted with the new backend port 3991.
+    host.wait_for_unit("moot-viewer@homestead-casey.service")
+    casey_pid_1 = unit_pid("moot-viewer@homestead-casey.service")
+    assert casey_pid_1 != casey_pid_0
+    assert "-https-port 443:10.77.0.2:3991 " in host.succeed(f"tr '\\0' ' ' < /proc/{casey_pid_1}/cmdline")
+
+    # Existing casey flow on retired 3981 is revoked in BOTH directions (client->guest AND guest->client).
+    assert hold_ping(casey_3981_sock, "stale").startswith("ERR ")
+    guest_push(3981, "revoked-frame")
+    push_res = hold_recv(casey_push_sock)
+    assert "revoked-frame" not in push_res, f"revoked viewer received guest push: {push_res!r}"
+
+    # Retired port 3981 stays CLOSED to everyone even though guest is still listening on 3981.
+    for uid in (casey_uid, viki_uid, 0, nobody_uid, node_uid):
+        host.fail(tcp_in_ns(uid, "10.77.0.2", 3981))
+
+    # Reassigned port 3991 is open ONLY to casey, and supports persistent established traffic.
+    casey_3991_sock, casey_3991_unit = open_hold("casey-3991", casey_uid, 3991)
+    assert hold_ping(casey_3991_sock, "reassigned") == "OK ECHO:3991:reassigned"
+    for uid in (viki_uid, 0, nobody_uid, node_uid):
+        host.fail(tcp_in_ns(uid, "10.77.0.2", 3991))
+
+    # Unaffected viki keeps BOTH existing established flow and fresh connections on 3982.
+    assert hold_ping(viki_3982_sock, "gen2") == "OK ECHO:3982:gen2"
+    assert host.succeed(tcp_in_ns(viki_uid, "10.77.0.2", 3982, "fresh2")).strip() == "ECHO:3982:fresh2"
+
+    # Existing and fresh non-viewer paths remain intact.
+    assert hold_ping(node_3881_sock, "gen2") == "OK ECHO:3881:gen2"
+    assert host.succeed(tcp_in_ns(nobody_uid, "10.77.0.2", 3881, "nv2")).strip() == "ECHO:3881:nv2"
+    assert host.succeed("ip netns exec sim-guest socat -T1 - TCP:10.77.0.1:1057,connect-timeout=1 </dev/null").strip() == "member-proxy"
+
+    # --- Transition 2: Disable ONE viewer (casey removed, viki unchanged on 3982) ---
+    host.succeed("/run/booted-system/specialisation/viki-only/bin/switch-to-configuration switch")
+
+    host.fail("systemctl is-active moot-viewer@homestead-casey.service")
+    assert unit_pid("microvm@homestead.service") == vm_pid_0
+    assert unit_ts("microvm-tap-interfaces@homestead.service") == tap_ts_0
+    assert unit_ts("moot-node-netns@homestead.service") == netns_ts_0
+    assert unit_pid("moot-node@homestead-casey.service") == node_pid_0
+    assert unit_pid("moot-viewer@homestead-viki.service") == viki_pid_0
+
+    # casey's established flow on 3991 is revoked, and retired 3991 + 3981 stay closed to everyone.
+    assert hold_ping(casey_3991_sock, "disabled").startswith("ERR ")
+    for port in (3981, 3991):
+        for uid in (casey_uid, viki_uid, 0, nobody_uid, node_uid):
+            host.fail(tcp_in_ns(uid, "10.77.0.2", port))
+
+    # Unaffected viki and non-viewer paths still work (existing + fresh).
+    assert hold_ping(viki_3982_sock, "gen3") == "OK ECHO:3982:gen3"
+    assert host.succeed(tcp_in_ns(viki_uid, "10.77.0.2", 3982, "fresh3")).strip() == "ECHO:3982:fresh3"
+    assert hold_ping(node_3881_sock, "gen3") == "OK ECHO:3881:gen3"
+
+    # --- Transition 3: Disable LAST viewer (mootViewers = {}, surviving namespace) ---
+    host.succeed("/run/booted-system/specialisation/no-viewers/bin/switch-to-configuration switch")
+
+    host.fail("systemctl is-active moot-viewer@homestead-viki.service")
+    assert unit_pid("microvm@homestead.service") == vm_pid_0
+    assert unit_ts("microvm-tap-interfaces@homestead.service") == tap_ts_0
+    assert unit_ts("moot-node-netns@homestead.service") == netns_ts_0
+    assert unit_pid("moot-node@homestead-casey.service") == node_pid_0
+
+    # viki's established flow on 3982 is revoked, and ALL retired viewer ports stay locked down.
+    assert hold_ping(viki_3982_sock, "last-disabled").startswith("ERR ")
+    for port in (3981, 3982, 3991):
+        for uid in (casey_uid, viki_uid, 0, nobody_uid, node_uid):
+            host.fail(tcp_in_ns(uid, "10.77.0.2", port))
+
+    # Non-viewer paths still work with zero regression.
+    assert hold_ping(node_3881_sock, "gen4") == "OK ECHO:3881:gen4"
+    assert host.succeed(tcp_in_ns(nobody_uid, "10.77.0.2", 3881, "nv4")).strip() == "ECHO:3881:nv4"
+    assert host.succeed(tcp_in_ns(nobody_uid, "10.77.0.2", 3882, "nv4")).strip() == "ECHO:3882:nv4"
+    assert host.succeed("ip netns exec sim-guest socat -T1 - TCP:10.77.0.1:1057,connect-timeout=1 </dev/null").strip() == "member-proxy"
+
+    for unit in (casey_3981_unit, casey_push_unit, casey_3991_unit, viki_3982_unit, node_3881_unit):
+        host.succeed(f"systemctl stop {unit} 2>/dev/null || true")
+
+    # 4. Disabled-default fresh start, unmarked flow revocation, and port takeover.
+    # Restart microvm@homestead under no-viewers to prove clean disabled defaults.
+    host.succeed("systemctl restart microvm@homestead.service")
+    host.wait_for_unit("microvm@homestead.service")
+    host.wait_until_succeeds("test -S /run/sim-guest-ctrl.sock")
+    host.fail("ip netns exec moot-homestead nft list table inet moot-viewer")
+
+    # Open pre-existing established connections to 3981 BEFORE viewer firewall exists
+    # (one from unauthorized nobody, one unmarked from casey_uid).
+    unauth_3981_sock, unauth_3981_unit = open_hold("unauth-3981", nobody_uid, 3981)
+    unmarked_casey_sock, unmarked_casey_unit = open_hold("unmarked-casey", casey_uid, 3981)
+    assert hold_ping(unauth_3981_sock, "pre") == "OK ECHO:3981:pre"
+    assert hold_ping(unmarked_casey_sock, "pre") == "OK ECHO:3981:pre"
+
+    # Switch back to booted generation (casey: 3981, viki: 3982) without restarting microvm@homestead.
+    vm_pid_1 = unit_pid("microvm@homestead.service")
+    host.succeed("/run/booted-system/bin/switch-to-configuration switch")
+    assert unit_pid("microvm@homestead.service") == vm_pid_1
+
+    # Both pre-existing unmarked flows (unauthorized AND pre-firewall casey) MUST be revoked immediately.
+    assert hold_ping(unauth_3981_sock, "post").startswith("ERR ")
+    assert hold_ping(unmarked_casey_sock, "post").startswith("ERR ")
+
+    # Fresh connection from casey to 3981 is admitted with provenance mark and works.
+    admitted_casey_sock, admitted_casey_unit = open_hold("admitted-casey", casey_uid, 3981)
+    assert hold_ping(admitted_casey_sock, "admitted") == "OK ECHO:3981:admitted"
+
+    # Cross-owner port takeover: reassign 3981 to viki (and casey to 3991).
+    # casey's previously-admitted established flow on 3981 MUST be revoked even though
+    # 3981 remains an active viewer port (now owned by viki).
+    host.succeed("/run/booted-system/specialisation/viki-on-3981/bin/switch-to-configuration switch")
+    assert unit_pid("microvm@homestead.service") == vm_pid_1
+    assert hold_ping(admitted_casey_sock, "takeover").startswith("ERR ")
+    assert host.succeed(tcp_in_ns(viki_uid, "10.77.0.2", 3981, "viki-owns-3981")).strip() == "ECHO:3981:viki-owns-3981"
+    assert host.succeed(tcp_in_ns(casey_uid, "10.77.0.2", 3991, "casey-owns-3991")).strip() == "ECHO:3991:casey-owns-3991"
+    host.fail(tcp_in_ns(casey_uid, "10.77.0.2", 3981))
+    host.fail(tcp_in_ns(viki_uid, "10.77.0.2", 3991))
+
+    for unit in (unauth_3981_unit, unmarked_casey_unit, admitted_casey_unit):
+        host.succeed(f"systemctl stop {unit} 2>/dev/null || true")
   '';
 }
