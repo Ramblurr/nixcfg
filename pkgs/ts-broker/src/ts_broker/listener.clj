@@ -47,7 +47,7 @@
       (let [b (.read in)]
         (cond
           (= -1 b) (when (pos? (.size buf)) ::unterminated)
-          (= 10 b) (.toString buf StandardCharsets/UTF_8)
+          (= 10 b) (.toByteArray buf)
           (>= (.size buf) limit) ::too-long
           :else (do (.write buf b) (recur)))))))
 
@@ -59,7 +59,24 @@
   [{:keys [^SocketChannel channel in ^ScheduledExecutorService timer read-timeout-ms max-line]}]
   (let [deadline (.schedule timer ^Runnable #(.close channel) (long read-timeout-ms) TimeUnit/MILLISECONDS)]
     (try
-      (read-line! in max-line)
+      (let [line (read-line! in max-line)]
+        (if (bytes? line) (String. ^bytes line StandardCharsets/UTF_8) line))
+      (finally
+        (.cancel deadline false)))))
+
+(defn next-frame!
+  "Returns the bytes of the next line of `conn` without its newline, or
+  the outcomes of [[next-line!]]. When the line does not arrive within
+  the read timeout, stops reading and returns `::timeout`; the connection
+  stays open for an answer."
+  [{:keys [^SocketChannel channel in ^ScheduledExecutorService timer read-timeout-ms max-line]}]
+  (let [late (volatile! false)
+        deadline (.schedule timer
+                            ^Runnable #(do (vreset! late true) (.shutdownInput channel))
+                            (long read-timeout-ms) TimeUnit/MILLISECONDS)]
+    (try
+      (let [frame (read-line! in max-line)]
+        (if @late ::timeout frame))
       (finally
         (.cancel deadline false)))))
 
@@ -90,8 +107,12 @@
             (serve-connection listener ch)
             (finally
               (.release slots))))
-        (do (log! listener "refused a connection: too many open")
-            (.close ^SocketChannel ch)))
+        (with-open [ch ch]
+          (log! listener "refused a connection: too many open")
+          (when-let [response (:busy-answer listener)]
+            (try
+              (answer! {:out (Channels/newOutputStream ch)} response)
+              (catch Exception _ nil)))))
       (recur))))
 
 (defn start!
@@ -109,7 +130,8 @@
   | `:serve`           | Function of one connection |
   | `:read-timeout-ms` | Time for one request line to arrive |
   | `:max-line`        | Longest request line in bytes |
-  | `:max-connections` | Connections served at once |"
+  | `:max-connections` | Connections served at once |
+  | `:busy-answer`     | Response written to a connection over the limit before it closes, or nil |"
   [path {:keys [name max-connections] :as opts}]
   (let [p (Path/of path (into-array String []))
         _ (Files/deleteIfExists p)
