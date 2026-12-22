@@ -13,12 +13,21 @@
   stalled delivery bookkeeping holds its worker thread until exit; if
   repeated leftovers saturate all `:max-workers` threads, new
   connections fail closed as busy rather than spawning unbounded
-  workers. Expiry callbacks (`:on-expire`) run on a separate bounded
-  completion pool so blocked callbacks or logging cannot stall the
-  shared deadline timer. [[stop!]] stops accepting, closes open
-  connections, drains timers, handlers, and expiry completions, and
-  removes the socket file; it throws `::drain-timeout` if active work
-  remains so callers do not tear down shared resources before draining."
+  workers. Expiry callbacks (`:on-expire` and `:on-timeout`) run on a
+  separate bounded completion pool so blocked callbacks or logging
+  cannot stall the shared deadline timer. Before admitting a connection
+  on a listener with expiry callbacks, the accept loop reserves one
+  bounded completion slot matching the completion pool's queue capacity;
+  if saturated, new connections fail closed as busy rather than
+  admitting work whose expiry callback could be dropped. Completed
+  writes and unexpired exits release their completion reservation
+  immediately; expired connections transfer their reservation to the
+  completion task until it finishes. [[stop!]] stops accepting, closes
+  open connections, drains timers and workers, then gracefully drains
+  all queued and running expiry completions without discarding queued
+  callbacks, and removes the socket file; it throws `::drain-timeout` if
+  active or queued work remains so callers do not tear down shared
+  resources before draining."
   (:require
    [cheshire.core :as json])
   (:import
@@ -184,54 +193,130 @@
     (catch Exception _
       :unknown)))
 
+(defn- close-unexpired!
+  "Atomically closes an unexpired `conn` to `:closed` and releases any
+  reserved completion permit once."
+  [{:keys [state ^Semaphore completion-slots]}]
+  (let [[before after]
+        (swap-vals! state
+                    (fn [{:keys [phase completion] :as s}]
+                      (if (contains? #{:done :timed-out :closed} phase)
+                        s
+                        (cond-> (assoc s :phase :closed)
+                          (= :reserved completion) (assoc :completion :released)))))]
+    (when (and completion-slots
+               (= :reserved (:completion before))
+               (= :released (:completion after)))
+      (.release completion-slots))))
+
+(defn- release-dispatched-completion! [{:keys [state ^Semaphore completion-slots]}]
+  (when completion-slots
+    (let [[before after]
+          (swap-vals! state
+                      (fn [s]
+                        (if (= :dispatched (:completion s))
+                          (assoc s :completion :released)
+                          s)))]
+      (when (and (= :dispatched (:completion before))
+                 (= :released (:completion after)))
+        (.release completion-slots)))))
+
+(defn- complete-write!
+  "Atomically moves `conn` from `:writing` to `:done` when `allow?`
+  returns truthy, releasing any reserved completion permit once because
+  a `:done` connection can never expire."
+  [{:keys [state ^Semaphore completion-slots]} allow?]
+  (let [[before after]
+        (swap-vals! state
+                    (fn [{:keys [phase completion] :as s}]
+                      (if (and (= :writing phase) (allow?))
+                        (cond-> (assoc s :phase :done)
+                          (= :reserved completion) (assoc :completion :released))
+                        s)))]
+    (when (and (= :writing (:phase before))
+               (= :done (:phase after)))
+      (when (and completion-slots
+                 (= :reserved (:completion before))
+                 (= :released (:completion after)))
+        (.release completion-slots))
+      true)))
+
+(defn- claim-expiry!
+  [{:keys [state completions on-timeout on-expire] :as conn}]
+  (let [[before after]
+        (swap-vals! state
+                    (fn [{:keys [phase completion] :as s}]
+                      (if (and (contains? #{:queued :open :authorizing :encoding :refusing :writing} phase)
+                               (not (stopped? conn)))
+                        (let [run-timeout? (boolean (and on-timeout
+                                                         (contains? #{:queued :open :authorizing :encoding} phase)))
+                              dispatch? (boolean (and completions (or run-timeout? on-expire)))]
+                          (cond-> (assoc s :phase :timed-out)
+                            (and (= :reserved completion) dispatch?) (assoc :completion :dispatched)
+                            (and (= :reserved completion) (not dispatch?)) (assoc :completion :released)))
+                        s)))]
+    (when (and (not= :timed-out (:phase before))
+               (= :timed-out (:phase after)))
+      (let [prev (:phase before)]
+        {:prev                prev
+         :run-timeout?        (boolean (and on-timeout
+                                            (contains? #{:queued :open :authorizing :encoding} prev)))
+         :dispatch?           (= :dispatched (:completion after))
+         :release-completion? (and (= :reserved (:completion before))
+                                   (= :released (:completion after)))}))))
+
 (defn- run-expiry-completion!
   [{:keys [^SocketChannel channel on-timeout on-expire timeout-written] :as conn} prev run-timeout? interrupt-worker?]
-  (when run-timeout?
-    (try
+  (try
+    (when run-timeout?
       (try
-        (when-let [response (on-timeout (assoc conn :timed-out-phase prev))]
-          (write-nonblocking! channel (encode-line response)))
-        (catch Throwable _ nil))
-      (finally
-        (close-channel! channel)
-        (when timeout-written (deliver timeout-written true))
-        (when interrupt-worker?
-          (interrupt-worker! conn)))))
-  (when on-expire
-    (try
-      (on-expire (assoc conn :timed-out-phase prev))
-      (catch Throwable _ nil))))
+        (try
+          (when-let [response (on-timeout (assoc conn :timed-out-phase prev))]
+            (write-nonblocking! channel (encode-line response)))
+          (catch Throwable _ nil))
+        (finally
+          (close-channel! channel)
+          (when timeout-written (deliver timeout-written true))
+          (when interrupt-worker?
+            (interrupt-worker! conn)))))
+    (when on-expire
+      (try
+        (on-expire (assoc conn :timed-out-phase prev))
+        (catch Throwable _ nil)))
+    (finally
+      (release-dispatched-completion! conn))))
 
 (defn- dispatch-expiry-completion!
   [{:keys [^ThreadPoolExecutor completions ^SocketChannel channel timeout-written] :as conn}
    prev run-timeout? interrupt-worker?]
-  (when (and completions (or run-timeout? (:on-expire conn)))
-    (try
-      (.execute completions
-                ^Runnable #(run-expiry-completion! conn prev run-timeout? interrupt-worker?))
-      (catch RuntimeException _
-        (when run-timeout?
-          (close-channel! channel)
-          (when timeout-written (deliver timeout-written true))
-          (when interrupt-worker?
-            (interrupt-worker! conn)))
-        nil))))
+  (try
+    (.execute completions
+              ^Runnable #(run-expiry-completion! conn prev run-timeout? interrupt-worker?))
+    (catch Throwable t
+      (when run-timeout?
+        (close-channel! channel)
+        (when timeout-written (deliver timeout-written true))
+        (when interrupt-worker?
+          (interrupt-worker! conn)))
+      (release-dispatched-completion! conn)
+      (throw t))))
 
 (defn- expire-connection!
-  [{:keys [^SocketChannel channel on-timeout timeout-written] :as conn} interrupt-worker?]
-  (when-let [prev (transition! conn #{:queued :open :authorizing :encoding :refusing :writing}
-                               :timed-out #(not (stopped? conn)))]
-    (let [run-timeout? (boolean (and on-timeout (contains? #{:queued :open :authorizing :encoding} prev)))
-          aborted? (abort-queued-worker! conn)
+  [{:keys [^SocketChannel channel ^Semaphore completion-slots timeout-written] :as conn} interrupt-worker?]
+  (when-let [{:keys [prev run-timeout? dispatch? release-completion?]} (claim-expiry! conn)]
+    (let [aborted? (abort-queued-worker! conn)
           should-interrupt? (and (not aborted?) interrupt-worker?)]
       (release-slot! conn)
+      (when (and release-completion? completion-slots)
+        (.release completion-slots))
       (if run-timeout?
         (try (.shutdownInput channel) (catch Exception _ nil))
         (do (close-channel! channel)
             (when timeout-written (deliver timeout-written true))
             (when should-interrupt?
               (interrupt-worker! conn))))
-      (dispatch-expiry-completion! conn prev run-timeout? (and run-timeout? should-interrupt?))
+      (when dispatch?
+        (dispatch-expiry-completion! conn prev run-timeout? (and run-timeout? should-interrupt?)))
       true)))
 
 (defn expire!
@@ -354,8 +439,7 @@
                         false))
              done? (and wrote?
                         (boolean
-                         (transition! conn #{:writing} :done
-                                      #(transition-budget-ok? conn allow?))))]
+                         (complete-write! conn #(transition-budget-ok? conn allow?))))]
          (if done?
            (do (detach-connection! conn)
                (when on-outcome (on-outcome :frame-written))
@@ -485,6 +569,7 @@
       (run-connection conn)
       (catch InterruptedException _ nil)
       (finally
+        (close-unexpired! conn)
         (detach-connection! conn)
         (worker-finish! conn)))))
 
@@ -502,11 +587,11 @@
                        (ArrayBlockingQueue. (max 16 (* 2 (int max-workers))))
                        (daemon-factory name)))
 
-(defn- completion-pool [name max-completions]
+(defn- completion-pool [name max-completions capacity]
   (doto (ThreadPoolExecutor. (int max-completions)
                              (int max-completions)
                              2 TimeUnit/SECONDS
-                             (ArrayBlockingQueue. (* 2 (int max-completions)))
+                             (ArrayBlockingQueue. (int capacity))
                              (daemon-factory (str name "-expire")))
     (.allowCoreThreadTimeOut true)))
 
@@ -527,80 +612,97 @@
     (finally
       (close-channel! ch))))
 
+(defn- cleanup-unstarted! [{:keys [^SocketChannel channel state on-timeout] :as conn}]
+  (cancel-timers! conn)
+  (close-unexpired! conn)
+  (when-not (and on-timeout (= :timed-out (:phase @state)))
+    (close-channel! channel))
+  (release-slot! conn)
+  (release-worker-slot! conn))
+
 (defn- accept-connection!
-  [{:keys [open ^ScheduledExecutorService timer ^ThreadPoolExecutor workers connection-timeout-ms on-accept] :as listener}
+  [{:keys [open ^ScheduledExecutorService timer ^ThreadPoolExecutor workers completion-slots connection-timeout-ms on-accept]
+    :as   listener}
    ^SocketChannel ch]
   (let [accepted-at (System/nanoTime)
-        accepted-instant (when-let [clock (:clock listener)] (clock))
-        deadline-ns (when connection-timeout-ms
-                      (+ accepted-at (* (long connection-timeout-ms) 1000000)))
         state (atom {:phase           :queued
                      :write-attempted false
                      :worker-state    :queued
                      :worker-thread   nil
                      :runnable        nil
-                     :watchdog        nil})
-        base-conn (cond-> (assoc listener
-                                 :channel         ch
-                                 :accepted-at     accepted-at
-                                 :state           state
-                                 :timeout-written (promise)
-                                 :slot-released   (atom false)
-                                 :worker-released (atom false))
-                    accepted-instant (assoc :accepted-instant accepted-instant)
-                    deadline-ns      (assoc :deadline-ns deadline-ns))
-        conn (if (and (not (stopped? listener)) on-accept)
-               (on-accept base-conn)
-               base-conn)
-        ^Runnable runnable #(run-worker! conn)]
-    (swap! state assoc :runnable runnable)
-    (swap! open conj ch)
-    (let [left-ns (when deadline-ns (- (long deadline-ns) (System/nanoTime)))]
-      (cond
-        (stopped? listener)
-        (do (close-channel! ch)
-            (release-slot! conn)
-            (release-worker-slot! conn))
+                     :watchdog        nil
+                     :completion      (if completion-slots :reserved :none)})
+        base-conn (assoc listener
+                         :channel         ch
+                         :accepted-at     accepted-at
+                         :state           state
+                         :timeout-written (promise)
+                         :slot-released   (atom false)
+                         :worker-released (atom false))]
+    (try
+      (let [accepted-instant (when-let [clock (:clock listener)] (clock))
+            deadline-ns (when connection-timeout-ms
+                          (+ accepted-at (* (long connection-timeout-ms) 1000000)))
+            base-conn (cond-> base-conn
+                        accepted-instant (assoc :accepted-instant accepted-instant)
+                        deadline-ns      (assoc :deadline-ns deadline-ns))
+            conn (if (and (not (stopped? listener)) on-accept)
+                   (on-accept base-conn)
+                   base-conn)
+            ^Runnable runnable #(run-worker! conn)]
+        (swap! state assoc :runnable runnable)
+        (swap! open conj ch)
+        (let [left-ns (when deadline-ns (- (long deadline-ns) (System/nanoTime)))]
+          (cond
+            (stopped? listener)
+            (cleanup-unstarted! conn)
 
-        (and (some? left-ns) (not (pos? (long left-ns))))
-        (do (abort-queued-worker! conn)
-            (expire-connection! conn false))
+            (and (some? left-ns) (not (pos? (long left-ns))))
+            (do (abort-queued-worker! conn)
+                (when-not (expire-connection! conn false)
+                  (cleanup-unstarted! conn)))
 
-        :else
-        (do
-          (when (some? left-ns)
-            (try
-              (let [watchdog (.schedule timer ^Runnable #(expire-connection! conn true)
-                                        (long left-ns) TimeUnit/NANOSECONDS)]
-                (swap! state assoc :watchdog watchdog))
-              (catch Exception _ nil)))
-          (if (and (= :queued (:phase @state)) (not (stopped? listener)))
-            (try
-              (.execute workers runnable)
-              (catch Throwable t
-                (cancel-timers! conn)
-                (close-channel! ch)
-                (release-slot! conn)
-                (release-worker-slot! conn)
-                (when-not (stopped? listener)
-                  (throw t))))
-            (do (cancel-timers! conn)
-                (close-channel! ch)
-                (release-slot! conn)
-                (release-worker-slot! conn))))))))
+            :else
+            (do
+              (when (some? left-ns)
+                (try
+                  (let [watchdog (.schedule timer ^Runnable #(expire-connection! conn true)
+                                            (long left-ns) TimeUnit/NANOSECONDS)]
+                    (swap! state assoc :watchdog watchdog))
+                  (catch Exception _ nil)))
+              (if (and (= :queued (:phase @state)) (not (stopped? listener)))
+                (try
+                  (.execute workers runnable)
+                  (catch Throwable t
+                    (cleanup-unstarted! conn)
+                    (when-not (stopped? listener)
+                      (throw t))))
+                (cleanup-unstarted! conn))))))
+      (catch Throwable t
+        (cleanup-unstarted! base-conn)
+        (when-not (stopped? listener)
+          (throw t))))))
 
-(defn- accept-loop [{:keys [^Semaphore slots ^Semaphore worker-slots] :as listener} ^ServerSocketChannel channel]
+(defn- try-admit! [{:keys [^Semaphore slots ^Semaphore worker-slots ^Semaphore completion-slots]}]
+  (when (.tryAcquire slots)
+    (if (.tryAcquire worker-slots)
+      (if (or (nil? completion-slots) (.tryAcquire completion-slots))
+        true
+        (do (.release worker-slots)
+            (.release slots)
+            false))
+      (do (.release slots)
+          false))))
+
+(defn- accept-loop [listener ^ServerSocketChannel channel]
   (loop []
     (when-let [ch (try (.accept channel) (catch Exception _ nil))]
       (cond
         (stopped? listener)
         (close-channel! ch)
 
-        (.tryAcquire slots)
-        (if (.tryAcquire worker-slots)
-          (accept-connection! listener ch)
-          (do (.release slots)
-              (send-busy! listener ch)))
+        (try-admit! listener)
+        (accept-connection! listener ch)
 
         :else
         (send-busy! listener ch))
@@ -743,7 +845,9 @@
                                  (int max-connections))))
         completions-count (when (or on-expire on-timeout)
                             (int (or max-completions
-                                     (max 2 (min 8 workers-count)))))]
+                                     (max 2 (min 8 workers-count)))))
+        completion-capacity (when completions-count
+                              (max (int max-connections) (* 3 (int completions-count))))]
     (when (< workers-count (int max-connections))
       (throw (IllegalArgumentException. ":max-workers must be at least :max-connections")))
     (when (and completions-count (< completions-count 1))
@@ -765,8 +869,10 @@
                                       :slots           (Semaphore. (int max-connections))
                                       :worker-slots    (Semaphore. workers-count)
                                       :open            (atom #{}))
-                         completions-count (assoc :max-completions completions-count
-                                                  :completions     (completion-pool name completions-count)))
+                         completions-count (assoc :max-completions     completions-count
+                                                  :completion-capacity completion-capacity
+                                                  :completions         (completion-pool name completions-count completion-capacity)
+                                                  :completion-slots    (Semaphore. (int completion-capacity))))
               thread (doto (Thread. #(accept-loop listener channel) (str "ts-broker-" name))
                        (.setDaemon true)
                        (.start))]
@@ -789,10 +895,19 @@
     (when-not (.isTerminated pool)
       (let [grace (min grace-ns (await-remaining-ns deadline-ns))]
         (when-not (and (pos? grace) (.awaitTermination pool grace TimeUnit/NANOSECONDS))
-          (.shutdownNow pool)
+          (doseq [^Runnable r (.shutdownNow pool)]
+            (.run r))
           (let [left (await-remaining-ns deadline-ns)]
             (when (pos? left)
               (.awaitTermination pool left TimeUnit/NANOSECONDS))))))))
+
+(defn- drain-completions! [^ThreadPoolExecutor pool ^long deadline-ns]
+  (when pool
+    (.shutdown pool)
+    (when-not (.isTerminated pool)
+      (let [left (await-remaining-ns deadline-ns)]
+        (when (pos? left)
+          (.awaitTermination pool left TimeUnit/NANOSECONDS))))))
 
 (defn- drain-state [name ^Thread thread ^ScheduledExecutorService timer ^ThreadPoolExecutor workers
                     ^ThreadPoolExecutor completions open]
@@ -837,8 +952,11 @@
        (drain-executor! workers deadline-ns grace-ns)
        (doseq [^SocketChannel ch @open]
          (close-channel! ch))
-       (when (and completions (or (.isTerminated workers) (pos? (await-remaining-ns deadline-ns))))
-         (drain-executor! completions deadline-ns grace-ns))
+       (when (and completions
+                  (not (and thread (.isAlive thread)))
+                  (.isTerminated timer)
+                  (.isTerminated workers))
+         (drain-completions! completions deadline-ns))
        (catch InterruptedException e
          (.interrupt (Thread/currentThread))
          (throw (ex-info (str name ": interrupted while draining active work")

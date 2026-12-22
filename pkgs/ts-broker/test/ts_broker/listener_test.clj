@@ -684,12 +684,15 @@
         entered (CountDownLatch. 1)
         release (CountDownLatch. 1)
         callback-threads (atom [])
+        completed (atom 0)
         s (listener/start! p {:name                  "iso"
                               :serve                 (fn [conn] (listener/next-frame! conn))
                               :on-expire             (fn [_]
                                                        (swap! callback-threads conj (.getName (Thread/currentThread)))
                                                        (.countDown entered)
-                                                       (await-uninterruptibly! release 5000))
+                                                       (await-uninterruptibly! release 5000)
+                                                       (swap! completed inc))
+                              :busy-answer           {"decision" "deny" "reason" "busy"}
                               :read-timeout-ms       120
                               :connection-timeout-ms 120
                               :max-line              4096
@@ -698,6 +701,7 @@
                               :max-completions       1
                               :stop-timeout-ms       60})]
     (try
+      (is (= 3 (:completion-capacity s)))
       (let [started (System/nanoTime)
             c1 (future (with-open [ch (connect s)]
                          (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
@@ -718,17 +722,26 @@
             (str "on-expire ran off the timer thread; threads: " (pr-str @callback-threads)))
         (is (= 2 (.availablePermits ^Semaphore (:slots s))))
         (is (empty? @(:open s))))
-      (dotimes [_ 4]
+      (let [started (System/nanoTime)
+            r3 (with-open [ch (connect s)]
+                 (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+                 (read-all ch))
+            elapsed (/ (- (System/nanoTime) started) 1e6)]
+        (is (= "" r3) "third admitted connection fills final bounded completion reservation")
+        (is (<= 90 elapsed 450) (str "third admitted expiry elapsed ms: " elapsed)))
+      (dotimes [_ 3]
         (let [started (System/nanoTime)
               raw (with-open [ch (connect s)]
-                    (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+                    (send-quietly! ch "{\"op\":")
                     (read-all ch))
               elapsed (/ (- (System/nanoTime) started) 1e6)]
-          (is (= "" raw) "saturated completion pool drops overflow without caller-runs on timer")
-          (is (<= 90 elapsed 450) (str "overflow expiry elapsed ms: " elapsed))))
+          (is (= {:decision "deny" :reason "busy"} (json/parse-string raw true))
+              "saturated completion capacity fails closed as busy instead of dropping callbacks")
+          (is (< elapsed 300) (str "busy refusal elapsed ms: " elapsed))))
       (is (<= (.getPoolSize ^ThreadPoolExecutor (:completions s)) 1)
           "completion pool thread count stays within :max-completions")
       (is (= 2 (.availablePermits ^Semaphore (:slots s))))
+      (is (= 0 (.availablePermits ^Semaphore (:completion-slots s))))
       (let [ex (try
                  (listener/stop! s {:stop-timeout-ms 60})
                  nil
@@ -736,9 +749,34 @@
         (is (= ::listener/drain-timeout (:type (ex-data ex)))
             "stop! throws ::drain-timeout while blocked expiry completion remains")
         (is (false? (:completions-terminated? (ex-data ex)))))
+      (let [stop-started (CountDownLatch. 1)
+            interrupted-stop (promise)
+            t (doto (Thread.
+                     (fn []
+                       (.countDown stop-started)
+                       (let [ex (try
+                                  (listener/stop! s {:stop-timeout-ms 2000})
+                                  nil
+                                  (catch clojure.lang.ExceptionInfo e e))]
+                         (deliver interrupted-stop {:ex ex :flag (.isInterrupted (Thread/currentThread))}))))
+                (.start))]
+        (is (.await stop-started 1 TimeUnit/SECONDS))
+        (Thread/sleep 30)
+        (.interrupt t)
+        (.join t 2000)
+        (let [{:keys [ex flag]} (deref interrupted-stop 2000 nil)]
+          (is (= ::listener/drain-timeout (:type (ex-data ex)))
+              "interrupted stop! throws ::drain-timeout without discarding queued callbacks")
+          (is (true? (:interrupted? (ex-data ex))))
+          (is (false? (:completions-terminated? (ex-data ex))))
+          (is (true? flag))))
       (.countDown release)
       (is (nil? (listener/stop! s {:stop-timeout-ms 2000}))
-          "retrying stop! after releasing blocked completion drains cleanly")
+          "retrying stop! after releasing blocked completion drains all queued callbacks cleanly")
+      (is (= 3 @completed) "every admitted expired connection ran on-expire with zero drops")
+      (is (= 2 (.availablePermits ^Semaphore (:slots s))))
+      (is (= 4 (.availablePermits ^Semaphore (:worker-slots s))))
+      (is (= 3 (.availablePermits ^Semaphore (:completion-slots s))))
       (is (.isTerminated ^ThreadPoolExecutor (:completions s)))
       (is (.isTerminated ^ThreadPoolExecutor (:workers s)))
       (is (.isTerminated ^ScheduledExecutorService (:timer s)))
@@ -798,7 +836,7 @@
         (is (= 1 (.availablePermits ^Semaphore (:slots s))))
         (is (= 0 (.availablePermits ^Semaphore (:worker-slots s)))))
       (let [busy (with-open [ch (connect s)]
-                   (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":\"3\"}\n" "UTF-8")))
+                   (send-quietly! ch "{\"op\":\"3\"}\n")
                    (read-all ch))]
         (is (= {:decision "deny" :reason "busy"} (json/parse-string busy true))
             "saturating bounded workers with stalled callbacks fails closed as busy")

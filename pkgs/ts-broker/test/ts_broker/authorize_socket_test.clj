@@ -219,13 +219,17 @@
 
 (defn- await-idle!
   "Waits until `server`'s worker and expiry-completion pools have no active
-  or queued tasks."
-  [{:keys [^ThreadPoolExecutor workers ^ThreadPoolExecutor completions ^Semaphore worker-slots max-workers]}]
-  (is (eventually #(and (= max-workers (.availablePermits worker-slots))
+  or queued tasks and all permits have returned."
+  [{:keys [^ThreadPoolExecutor workers ^ThreadPoolExecutor completions
+           ^Semaphore slots ^Semaphore worker-slots ^Semaphore completion-slots
+           max-connections max-workers completion-capacity]}]
+  (is (eventually #(and (= max-connections (.availablePermits slots))
+                        (= max-workers (.availablePermits worker-slots))
                         (zero? (.getActiveCount workers))
                         (.isEmpty (.getQueue workers))
                         (or (nil? completions)
-                            (and (zero? (.getActiveCount completions))
+                            (and (= completion-capacity (.availablePermits completion-slots))
+                                 (zero? (.getActiveCount completions))
                                  (.isEmpty (.getQueue completions))))))))
 
 (defn- auth-audits []
@@ -2152,6 +2156,8 @@
             (is (await! stall-1-entered))
             (is (= 1 (.availablePermits ^Semaphore (:slots server)))
                 "live admission permit released immediately on complete write")
+            (is (= (:completion-capacity server) (.availablePermits ^Semaphore (:completion-slots server)))
+                "completion reservation released immediately on complete write before stalled delivery finishes")
             (is (empty? @(:open server)))
             (is (= 1 (.availablePermits ^Semaphore (:worker-slots server)))
                 "one bounded worker permit remains occupied by stalled delivery callback"))
@@ -2162,6 +2168,7 @@
             (is (string? (:bearer ans2)))
             (is (await! stall-2-entered))
             (is (= 1 (.availablePermits ^Semaphore (:slots server))))
+            (is (= (:completion-capacity server) (.availablePermits ^Semaphore (:completion-slots server))))
             (is (= 0 (.availablePermits ^Semaphore (:worker-slots server)))))
           (let [started (System/nanoTime)
                 busy (exchange server (auth-line))]
@@ -2193,3 +2200,244 @@
       (finally
         (.countDown release)
         (try (authorize-socket/stop! server {:stop-timeout-ms 2000}) (catch Exception _ nil))))))
+
+(defn- send-incomplete-frame [server]
+  (with-open [ch (connect server)]
+    (try
+      (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+      (catch java.io.IOException _ nil))
+    (read-all ch)))
+
+(deftest saturated-expiry-completions-preserve-every-admitted-audit-and-recover
+  (let [limited-env (assoc (env) :max-pending-submissions 10)
+        server (authorize-socket/start! limited-env
+                                        (str (fs/path *dir* "sat-recover.sock"))
+                                        {:peer-user       me
+                                         :deadline-ms     120
+                                         :max-connections 2
+                                         :max-workers     4
+                                         :max-completions 1})
+        real-submit store/submit!
+        blocked? (atom false)
+        entered (latch)
+        release (latch)]
+    (try
+      (is (= "allow" (:decision (exchange server (auth-line)))) "warm token cache")
+      (await-idle! server)
+      (is (= 3 (:completion-capacity server)))
+      (let [before (count (auth-audits))]
+        (with-redefs [store/submit!
+                      (fn [st cmd]
+                        (if (and (= :authorization/record-deny (:command cmd))
+                                 (= "timeout" (get-in cmd [:detail :reason]))
+                                 (compare-and-set! blocked? false true))
+                          (do (.countDown entered)
+                              (await-uninterruptibly! release 5000)
+                              (real-submit st cmd))
+                          (real-submit st cmd)))]
+          (let [t0 (System/nanoTime)
+                c1 (future (send-incomplete-frame server))
+                c2 (future (send-incomplete-frame server))
+                r1 (deref c1 600 ::still-open)
+                r2 (deref c2 600 ::still-open)
+                elapsed (millis-since t0)]
+            (is (= ["" ""] [r1 r2]) "blocked expiry callback never stalls concurrent admitted expiry")
+            (is (<= 90 elapsed 500) (str "concurrent expiry elapsed ms: " elapsed))
+            (is (await! entered)))
+          (let [t3 (System/nanoTime)
+                r3 (send-incomplete-frame server)
+                e3 (millis-since t3)]
+            (is (= "" r3) "third admitted incomplete frame uses final bounded completion reservation")
+            (is (<= 90 e3 450) (str "third admitted expiry elapsed ms: " e3)))
+          (is (= 2 (.availablePermits ^Semaphore (:slots server))))
+          (is (eventually #(= 4 (.availablePermits ^Semaphore (:worker-slots server)))))
+          (is (= 0 (.availablePermits ^Semaphore (:completion-slots server))))
+          (let [t4 (System/nanoTime)
+                busy-incomplete (send-incomplete-frame server)
+                e4 (millis-since t4)
+                t5 (System/nanoTime)
+                busy-valid (exchange server (auth-line))
+                e5 (millis-since t5)]
+            (is (= {:decision "deny" :reason "busy"} (json/parse-string busy-incomplete true))
+                "incomplete frame beyond saturated completion capacity is rejected as busy")
+            (is (< e4 300) (str "busy incomplete refusal elapsed ms: " e4))
+            (is (= {:decision "deny" :reason "busy"} busy-valid)
+                "valid frame beyond saturated completion capacity is rejected as busy")
+            (is (< e5 300) (str "busy valid refusal elapsed ms: " e5)))
+          (is (<= (.getPoolSize ^ThreadPoolExecutor (:completions server)) 1))
+          (.countDown release))
+        (await-idle! server)
+        (let [added (subvec (auth-audits) before)
+              summary (frequencies (map #(select-keys % [:decision :reason :delivery]) added))]
+          (is (= 5 (count added))
+              "exactly one truthful SQLite row for every admitted timeout and every rejected busy")
+          (is (= {{:decision "deny" :reason "timeout" :delivery "not_started"} 3
+                  {:decision "deny" :reason "busy" :delivery "frame_written"}  2}
+                 summary)))
+        (dotimes [_ 3]
+          (let [healthy (exchange server (auth-line))
+                after-exp (send-incomplete-frame server)]
+            (is (= "allow" (:decision healthy)) "recovers for healthy allow after completion saturation")
+            (is (string? (:bearer healthy)))
+            (is (= "" after-exp) "recovers for admitted incomplete timeout after completion saturation")))
+        (await-idle! server)
+        (let [added (subvec (auth-audits) before)
+              summary (frequencies (map #(select-keys % [:decision :reason :delivery]) added))]
+          (is (= 11 (count added)))
+          (is (= {{:decision "deny" :reason "timeout" :delivery "not_started"} 6
+                  {:decision "deny" :reason "busy" :delivery "frame_written"}  2
+                  {:decision "allow" :reason nil :delivery "frame_written"}    3}
+                 summary)))
+        (is (not (str/includes? (str *log*) "pending submission limit reached"))
+            "bounded async audit permits recovered across 12 subsequent submissions on a 10-permit pool")
+        (assert-no-leaks! "saturated completion recovery log" (str *log*) world-sentinels))
+      (finally
+        (.countDown release)
+        (try (authorize-socket/stop! server {:stop-timeout-ms 2000}) (catch Exception _ nil))))))
+
+(deftest stop-timeout-and-interrupted-stop-preserve-queued-expiry-audits-until-retry-drains
+  (let [server (start! "sat-stop-retry.sock" {:deadline-ms     120
+                                              :max-connections 2
+                                              :max-workers     4
+                                              :max-completions 1
+                                              :stop-timeout-ms 60})
+        real-submit store/submit!
+        blocked? (atom false)
+        entered (latch)
+        release (latch)]
+    (try
+      (let [before (count (auth-audits))]
+        (with-redefs [store/submit!
+                      (fn [st cmd]
+                        (if (and (= :authorization/record-deny (:command cmd))
+                                 (= "timeout" (get-in cmd [:detail :reason]))
+                                 (compare-and-set! blocked? false true))
+                          (do (.countDown entered)
+                              (await-uninterruptibly! release 5000)
+                              (real-submit st cmd))
+                          (real-submit st cmd)))]
+          (is (= "" (send-incomplete-frame server)))
+          (is (await! entered))
+          (is (= "" (send-incomplete-frame server)))
+          (is (= "" (send-incomplete-frame server)))
+          (is (= {:decision "deny" :reason "busy"}
+                 (json/parse-string (send-incomplete-frame server) true))
+              "fourth request is rejected busy while three admitted expiries occupy completion capacity")
+          (let [ex1 (try
+                      (authorize-socket/stop! server {:stop-timeout-ms 60})
+                      nil
+                      (catch clojure.lang.ExceptionInfo e e))]
+            (is (= ::listener/drain-timeout (:type (ex-data ex1)))
+                "timed-out stop! refuses success while admitted expiry completions remain")
+            (is (false? (:completions-terminated? (ex-data ex1)))))
+          (let [stop-started (latch)
+                interrupted-stop (promise)
+                t (doto (Thread.
+                         (fn []
+                           (.countDown stop-started)
+                           (let [ex (try
+                                      (authorize-socket/stop! server {:stop-timeout-ms 2000})
+                                      nil
+                                      (catch clojure.lang.ExceptionInfo e e))]
+                             (deliver interrupted-stop {:ex ex :flag (.isInterrupted (Thread/currentThread))}))))
+                    (.start))]
+            (is (await! stop-started))
+            (Thread/sleep 30)
+            (.interrupt t)
+            (.join t 2000)
+            (let [{:keys [ex flag]} (deref interrupted-stop 2000 nil)]
+              (is (= ::listener/drain-timeout (:type (ex-data ex)))
+                  "interrupted stop! refuses success and preserves queued expiry audits")
+              (is (true? (:interrupted? (ex-data ex))))
+              (is (false? (:completions-terminated? (ex-data ex))))
+              (is (true? flag))))
+          (.countDown release)
+          (is (nil? (authorize-socket/stop! server {:stop-timeout-ms 2000}))
+              "retrying stop! succeeds only after all queued admitted expiry audits finish"))
+        (is (.isTerminated ^ThreadPoolExecutor (:completions server)))
+        (is (.isTerminated ^ThreadPoolExecutor (:workers server)))
+        (is (.isTerminated ^ScheduledExecutorService (:timer server)))
+        (is (= 2 (.availablePermits ^Semaphore (:slots server))))
+        (is (= 4 (.availablePermits ^Semaphore (:worker-slots server))))
+        (is (= 3 (.availablePermits ^Semaphore (:completion-slots server))))
+        (let [added (subvec (auth-audits) before)
+              summary (frequencies (map #(select-keys % [:decision :reason :delivery]) added))]
+          (is (= 4 (count added))
+              "every admitted expired request and rejected busy request produced one truthful SQLite row")
+          (is (= {{:decision "deny" :reason "timeout" :delivery "not_started"} 3
+                  {:decision "deny" :reason "busy" :delivery "frame_written"}  1}
+                 summary)))
+        (assert-no-leaks! "stop retry audit log" (str *log*) world-sentinels))
+      (finally
+        (.countDown release)
+        (try (authorize-socket/stop! server {:stop-timeout-ms 2000}) (catch Exception _ nil)))))
+
+  (testing "stalled worker and queued expiry completions drain in order across stop retries without losing audits"
+    (let [server (start! "sat-stop-worker-then-comp.sock" {:deadline-ms     120
+                                                           :max-connections 2
+                                                           :max-workers     4
+                                                           :max-completions 1
+                                                           :stop-timeout-ms 60})
+          real-submit store/submit!
+          worker-blocked? (atom false)
+          comp-blocked? (atom false)
+          worker-entered (latch)
+          worker-release (latch)
+          comp-entered (latch)
+          comp-release (latch)]
+      (try
+        (is (= "allow" (:decision (exchange server (auth-line)))) "warm token cache")
+        (await-idle! server)
+        (let [before (count (auth-audits))]
+          (with-redefs [store/submit!
+                        (fn [st cmd]
+                          (cond
+                            (and (= :authorization/delivery (:command cmd))
+                                 (= "frame_written" (:delivery cmd))
+                                 (compare-and-set! worker-blocked? false true))
+                            (do (.countDown worker-entered)
+                                (await-uninterruptibly! worker-release 5000)
+                                (real-submit st cmd))
+
+                            (and (= :authorization/record-deny (:command cmd))
+                                 (= "timeout" (get-in cmd [:detail :reason]))
+                                 (compare-and-set! comp-blocked? false true))
+                            (do (.countDown comp-entered)
+                                (await-uninterruptibly! comp-release 5000)
+                                (real-submit st cmd))
+
+                            :else
+                            (real-submit st cmd)))]
+            (is (= "allow" (:decision (exchange server (auth-line)))))
+            (is (await! worker-entered))
+            (is (= "" (send-incomplete-frame server)))
+            (is (await! comp-entered))
+            (is (= "" (send-incomplete-frame server)))
+            (let [ex1 (try
+                        (authorize-socket/stop! server {:stop-timeout-ms 60})
+                        nil
+                        (catch clojure.lang.ExceptionInfo e e))]
+              (is (= ::listener/drain-timeout (:type (ex-data ex1))))
+              (is (false? (:workers-terminated? (ex-data ex1))))
+              (is (false? (:completions-terminated? (ex-data ex1)))))
+            (.countDown worker-release)
+            (let [ex2 (try
+                        (authorize-socket/stop! server {:stop-timeout-ms 60})
+                        nil
+                        (catch clojure.lang.ExceptionInfo e e))]
+              (is (= ::listener/drain-timeout (:type (ex-data ex2))))
+              (is (true? (:workers-terminated? (ex-data ex2))))
+              (is (false? (:completions-terminated? (ex-data ex2)))))
+            (.countDown comp-release)
+            (is (nil? (authorize-socket/stop! server {:stop-timeout-ms 2000}))))
+          (let [added (subvec (auth-audits) before)
+                summary (frequencies (map #(select-keys % [:decision :reason :delivery]) added))]
+            (is (= 3 (count added)))
+            (is (= {{:decision "allow" :reason nil :delivery "frame_written"}    1
+                    {:decision "deny" :reason "timeout" :delivery "not_started"} 2}
+                   summary)))
+          (assert-no-leaks! "worker then completion stop retry log" (str *log*) world-sentinels))
+        (finally
+          (.countDown worker-release)
+          (.countDown comp-release)
+          (try (authorize-socket/stop! server {:stop-timeout-ms 2000}) (catch Exception _ nil)))))))

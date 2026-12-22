@@ -10,8 +10,9 @@
   without queueing. Expired connections release their live connection
   permit once at the deadline while uninterruptible leftover work holds
   its worker thread until exit; if repeated leftovers saturate all
-  `:max-workers` threads, new connections fail closed with `busy` rather
-  than spawning unbounded workers.
+  `:max-workers` threads, or blocked expiry completions saturate bounded
+  completion capacity, new connections fail closed with `busy` rather
+  than spawning unbounded workers or dropping admitted expiry audits.
 
   One monotonic deadline, 2 seconds from accept, covers dispatch, the
   peer check, reading the one frame of at most 4 KiB, store checks, any
