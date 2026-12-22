@@ -70,6 +70,12 @@
 (defn- read [{:keys [store]} f & args]
   (store/read store #(apply f % args)))
 
+(defn- read-before
+  "Like [[read]], but throws `:ts-broker.store/busy` when no reader frees
+  up before `deadline`."
+  [{:keys [store clock]} deadline f & args]
+  (store/read store (Duration/between (clock) deadline) #(apply f % args)))
+
 (defn- write!
   "Runs store command `cmd` and returns its result, or nil when the store
   fails."
@@ -351,39 +357,57 @@
 
       {:error "unavailable"})))
 
+(defn- remaining-ms [{:keys [clock]} deadline]
+  (.toMillis (Duration/between ^Instant (clock) deadline)))
+
+(defn- authorize
+  "Answers [[access-token!]] without its outer deadline. Every read waits
+  for a reader only until `deadline`."
+  [{:keys [tokens clock] :as coord} member account-id deadline]
+  (let [credential #(read-before coord deadline connections/link-credential member account-id)
+        answer (fn [{:keys [token expires-at]}] {:bearer token :expires-at expires-at})
+        cred (credential)
+        cached (when cred (get @tokens (:connection cred)))]
+    (cond
+      (nil? cred) {:error "reconnect_required"}
+      (usable? cached cred (clock)) (answer cached)
+      :else
+      (let [result (deref (single-flight coord [:refresh (:connection cred) (:generation cred)] {:error "unavailable"}
+                                         #(refresh! coord cred))
+                          (remaining-ms coord deadline)
+                          {:error "timeout"})]
+        (cond
+          (:error result) result
+          (not= (select-keys (credential) [:connection :generation])
+                (select-keys result [:connection :generation]))
+          {:error "stale"}
+          :else (answer result))))))
+
 (defn access-token!
   "Returns an access token for `member`'s link `account-id` before
   `deadline`, an `Instant`: `{:bearer secret :expires-at instant}`, or
   `{:error e}` with `reconnect_required`, `unavailable`, `timeout` or
   `stale`. The caller checks the link and the operation first.
 
+  The deadline covers everything: waiting for a store reader, the reads,
+  the refresh and the recheck. A call whose deadline has passed does no
+  work, and no token is handed out after it. A failed read answers
+  `unavailable`.
+
   A cached token serves while it has a minute left. Otherwise one refresh
   runs per stored credential, shared by every caller, and each caller
   waits only until its own deadline. A refresh that outlives a deadline
   still fills the cache. A token is handed out only when the link still
   uses the credential generation that got it."
-  [{:keys [tokens clock] :as coord} {:keys [member account-id deadline]}]
-  (let [cred (read coord connections/link-credential member account-id)
-        now (clock)
-        cached (when cred (get @tokens (:connection cred)))
-        answer (fn [{:keys [token expires-at]}] {:bearer token :expires-at expires-at})]
-    (cond
-      (not (.isBefore now deadline)) {:error "timeout"}
-      (nil? cred) {:error "reconnect_required"}
-      (usable? cached cred now) (answer cached)
-      :else
-      (let [wait-ms (.toMillis (Duration/between now deadline))
-            result (if (pos? wait-ms)
-                     (deref (single-flight coord [:refresh (:connection cred) (:generation cred)] {:error "unavailable"}
-                                           #(refresh! coord cred))
-                            wait-ms
-                            {:error "timeout"})
-                     {:error "timeout"})
-            current (read coord connections/link-credential member account-id)]
-        (cond
-          (:error result) result
-          (not (.isBefore ^Instant (clock) deadline)) {:error "timeout"}
-          (not (and current (= (select-keys current [:connection :generation])
-                               (select-keys result [:connection :generation]))))
-          {:error "stale"}
-          :else (answer result))))))
+  [coord {:keys [member account-id deadline]}]
+  (if-not (pos? (remaining-ms coord deadline))
+    {:error "timeout"}
+    (let [work (future
+                 (try
+                   (authorize coord member account-id deadline)
+                   (catch Exception e
+                     {:error (if (= ::store/busy (:type (ex-data e))) "timeout" "unavailable")})))
+          answer (deref work (remaining-ms coord deadline) {:error "timeout"})]
+      (if (and (:bearer answer) (not (pos? (remaining-ms coord deadline))))
+        {:error "timeout"}
+        answer))))

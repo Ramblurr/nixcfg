@@ -8,6 +8,7 @@
    [ts-broker.connections :as connections]
    [ts-broker.contract-world :as world]
    [ts-broker.coordinator :as coordinator]
+   [ts-broker.domain :as domain]
    [ts-broker.fake-google :as fake-google]
    [ts-broker.google :as google]
    [ts-broker.oauth :as oauth]
@@ -15,7 +16,7 @@
   (:import
    [java.net URI URLDecoder]
    [java.time Duration Instant]
-   [java.util.concurrent CountDownLatch TimeUnit]))
+   [java.util.concurrent CountDownLatch LinkedBlockingQueue TimeUnit]))
 
 (def ^:dynamic *google* nil)
 (def ^:dynamic *store* nil)
@@ -88,6 +89,20 @@
 
 (defn- await! [^CountDownLatch l]
   (.await l 10 TimeUnit/SECONDS))
+
+(defn- millis-since [start]
+  (/ (- (System/nanoTime) start) 1e6))
+
+(defn- hold-readers!
+  "Takes every reader connection of the store and returns the function
+  that gives them back."
+  []
+  (let [n (:readers *store*)
+        taken (CountDownLatch. n)
+        release (latch)
+        holders (doall (repeatedly n #(future (store/read *store* (fn [_] (.countDown taken) (await! release))))))]
+    (await! taken)
+    #(do (.countDown release) (run! deref holders))))
 
 ;; The authorization request
 
@@ -338,6 +353,55 @@
       (.countDown release)
       (is (= {:error "stale"} @pending)))
     (is (= {:error "reconnect_required"} (access! "casey" casey)))))
+
+;; Store limits
+
+(def ^:private decide-request
+  {:op "decide" :identity "tag:t3-alice" :node "t3-alice" :groups ["agents"] :modes ["inject"]
+   :credential "GITHUB_TOKEN" :host "api.github.com" :header "Authorization" :mode "inject"})
+
+(deftest an-authorization-never-waits-past-its-deadline-for-a-reader
+  (let [account (:account-id (connect! "casey" "sub-1"))
+        _ (advance! (Duration/ofHours 1))
+        release (hold-readers!)]
+    (try
+      (let [started (System/nanoTime)
+            callers (doall (repeatedly 16 #(future (access! "casey" account :within (Duration/ofMillis 300)))))]
+        (is (= (repeat 16 {:error "timeout"}) (mapv #(deref % 3000 ::hung) callers)))
+        (is (< (millis-since started) 1000) "every caller answers at its deadline"))
+      (is (= {:error "timeout"} (deref (future (access! "casey" account :within Duration/ZERO)) 200 ::hung))
+          "a passed deadline does no work")
+      (is (map? (deref (future (store/write! *store* {:command :decide :request (domain/parse-request decide-request)}))
+                       1000 ::hung))
+          "ordinary decisions do not wait for readers")
+      (finally
+        (release)))
+    (Thread/sleep 300)
+    (is (= [] (fake-google/calls *google* :refresh)) "an expired call does no work once readers free up")
+    (is (some? (:bearer (access! "casey" account))) "the pool recovers")
+    (is (= (:readers *store*) (.size ^LinkedBlockingQueue (:pool *store*))) "no reader leaks")))
+
+(deftest a-slow-read-never-outlives-the-deadline
+  (let [account (:account-id (connect! "casey" "sub-1"))
+        slow-read (let [real store/read]
+                    (fn [& args] (Thread/sleep 600) (apply real args)))
+        started (System/nanoTime)]
+    (is (= {:error "timeout"}
+           (with-redefs [store/read slow-read]
+             (access! "casey" account :within (Duration/ofMillis 300)))))
+    (is (< (millis-since started) 500) "the answer comes at the deadline, not after the read")))
+
+(deftest a-failed-read-answers-unavailable
+  (let [account (:account-id (connect! "casey" "sub-1"))
+        db (sq/open (:path *store*))]
+    (sq/execute! db "alter table google_link rename to google_link_away")
+    (try
+      (is (= {:error "unavailable"} (access! "casey" account)))
+      (finally
+        (sq/execute! db "alter table google_link_away rename to google_link")
+        (sq/close! db)))
+    (is (some? (:bearer (access! "casey" account))))
+    (is (= (:readers *store*) (.size ^LinkedBlockingQueue (:pool *store*))))))
 
 ;; Disconnect and revocation
 

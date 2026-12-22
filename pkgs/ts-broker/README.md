@@ -161,8 +161,9 @@ enables it.
   against Google's certificates, its issuer, audience and expiry. A code
   exchanged while Google revoked the same subject does not link.
 - Access tokens live in memory only. One refresh runs per stored
-  credential; each caller waits until its own deadline. A token is handed
-  out only while the link still uses the credential that got it.
+  credential; each caller waits until its own deadline, which also bounds
+  the wait for a store reader and the reads. A token is handed out only
+  while the link still uses the credential that got it.
 - Revocation presents the pending record's own refresh token. Concurrent
   retries of one record call Google once.
 

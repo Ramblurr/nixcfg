@@ -16,7 +16,7 @@
    [clojure.string :as str]
    [ts-broker.domain :as domain])
   (:import
-   [java.time Instant]
+   [java.time Duration Instant]
    [java.util ArrayList]
    [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
@@ -625,13 +625,22 @@
     (:errors (ex-data e))))
 
 (defn read
-  "Calls `f` with a reader connection and returns its result."
-  [{:keys [^LinkedBlockingQueue pool]} f]
-  (let [conn (.take pool)]
-    (try
-      (f conn)
-      (finally
-        (.put pool conn)))))
+  "Calls `f` with a reader connection and returns its result. With `wait`,
+  a `Duration`, throws `::busy` when no reader frees up within it."
+  ([{:keys [^LinkedBlockingQueue pool]} f]
+   (let [conn (.take pool)]
+     (try
+       (f conn)
+       (finally
+         (.put pool conn)))))
+  ([{:keys [^LinkedBlockingQueue pool]} ^Duration wait f]
+   (let [conn (.poll pool (.toMillis wait) TimeUnit/MILLISECONDS)]
+     (when-not conn
+       (throw (ex-info "No store reader is free." {:type ::busy})))
+     (try
+       (f conn)
+       (finally
+         (.put pool conn))))))
 
 (defn listen!
   "Calls `f` with the events of each batch that committed a command, under
