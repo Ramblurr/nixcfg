@@ -20,12 +20,12 @@ const (
 	scopeEvents   = "https://www.googleapis.com/auth/calendar.events"
 	scopeCalendar = "https://www.googleapis.com/auth/calendar.calendarlist.readonly"
 	maxUpstream   = 4 << 20
+	maxCalendars  = 500 // offered in one picker
+	maxName       = 256 // runes of a calendar name
 )
 
 // errInvalidGrant means Google no longer accepts the refresh token.
 var errInvalidGrant = errors.New("invalid grant")
-
-type calendar struct{ id, name string }
 
 func challengeFor(verifier string) string {
 	sum := sha256.Sum256([]byte(verifier))
@@ -34,7 +34,7 @@ func challengeFor(verifier string) string {
 
 func (b *broker) authURL(state, verifier string) string {
 	scope := scopeCalendar
-	if !b.browserOnly() {
+	if b.needsEvents() {
 		scope = scopeEvents + " " + scope
 	}
 	q := url.Values{
@@ -86,7 +86,7 @@ func (b *broker) exchange(ctx context.Context, code, verifier string) (tokenResp
 	}
 	scopes := strings.Fields(tr.Scope)
 	if status != http.StatusOK || tr.AccessToken == "" || tr.RefreshToken == "" ||
-		(!b.browserOnly() && !slices.Contains(scopes, scopeEvents)) || !slices.Contains(scopes, scopeCalendar) {
+		(b.needsEvents() && !slices.Contains(scopes, scopeEvents)) || !slices.Contains(scopes, scopeCalendar) {
 		return tr, errors.New("token exchange")
 	}
 	return tr, nil
@@ -122,31 +122,72 @@ func (b *broker) revoke(ctx context.Context, token string) error {
 	return nil
 }
 
-func (b *broker) writableCalendars(ctx context.Context, access string) ([]calendar, error) {
-	q := url.Values{"minAccessRole": {"writer"}, "maxResults": {"250"}}
-	status, body, err := b.send(ctx, http.MethodGet, b.cfg.google.api+"/users/me/calendarList?"+q.Encode(), bearer(access), nil)
-	if err != nil {
-		return nil, err
-	}
-	var list struct {
-		Items []struct {
-			ID              string `json:"id"`
-			Summary         string `json:"summary"`
-			SummaryOverride string `json:"summaryOverride"`
-		} `json:"items"`
-	}
-	if status != http.StatusOK || json.Unmarshal(body, &list) != nil {
-		return nil, errors.New("calendar list")
-	}
-	var cals []calendar
-	for _, it := range list.Items {
-		if it.ID == "" {
-			continue
+// calendarList returns the calendars whose events the member may at least
+// read, primary first, and whether the account has more than maxCalendars.
+func (b *broker) calendarList(ctx context.Context, token string) ([]option, bool, error) {
+	q := url.Values{"minAccessRole": {"reader"}, "maxResults": {"250"}}
+	var opts []option
+	for range 20 {
+		status, body, err := b.send(ctx, http.MethodGet, b.cfg.google.api+"/users/me/calendarList?"+q.Encode(), bearer(token), nil)
+		if err != nil {
+			return nil, false, err
 		}
-		name := cmp.Or(it.SummaryOverride, it.Summary, it.ID)
-		cals = append(cals, calendar{id: it.ID, name: name})
+		if status == http.StatusUnauthorized {
+			b.dropAccess(token)
+		}
+		var page struct {
+			Items []struct {
+				ID              string `json:"id"`
+				Summary         string `json:"summary"`
+				SummaryOverride string `json:"summaryOverride"`
+				AccessRole      string `json:"accessRole"`
+				Primary         bool   `json:"primary"`
+			} `json:"items"`
+			NextPageToken string `json:"nextPageToken"`
+		}
+		if status != http.StatusOK || json.Unmarshal(body, &page) != nil {
+			return nil, false, errors.New("calendar list")
+		}
+		for _, it := range page.Items {
+			var max access
+			switch it.AccessRole {
+			case "owner", "writer":
+				max = accessWrite
+			case "reader":
+				max = accessRead
+			}
+			if it.ID == "" || max == "" {
+				continue
+			}
+			if len(opts) == maxCalendars {
+				return sortOptions(opts), true, nil
+			}
+			name := cmp.Or(it.SummaryOverride, it.Summary)
+			if r := []rune(name); len(r) > maxName {
+				name = string(r[:maxName])
+			}
+			opts = append(opts, option{googleID: it.ID, name: name, primary: it.Primary, max: max})
+		}
+		if page.NextPageToken == "" {
+			return sortOptions(opts), false, nil
+		}
+		q.Set("pageToken", page.NextPageToken)
 	}
-	return cals, nil
+	return sortOptions(opts), true, nil
+}
+
+func sortOptions(opts []option) []option {
+	slices.SortStableFunc(opts, func(a, b option) int {
+		if a.primary != b.primary {
+			if a.primary {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(strings.Compare(strings.ToLower(a.name), strings.ToLower(b.name)),
+			strings.Compare(a.name, b.name), strings.Compare(a.googleID, b.googleID))
+	})
+	return opts
 }
 
 // send performs one upstream request with a bounded response body. Errors
@@ -180,14 +221,14 @@ func bearer(access string) http.Header {
 	return http.Header{"Authorization": {"Bearer " + access}}
 }
 
-// calendarCall sends one Calendar API request for the granted calendar.
+// calendarCall sends one Calendar API request for one of g's calendars.
 // path is relative to its events collection.
-func (b *broker) calendarCall(ctx context.Context, method, path string, query url.Values, etag string, payload any, out any) error {
-	access, cal, err := b.accessToken(ctx)
+func (b *broker) calendarCall(ctx context.Context, g *grant, googleID, method, path string, query url.Values, etag string, payload any, out any) error {
+	access, err := b.accessToken(ctx, g)
 	if err != nil {
 		return err
 	}
-	target := b.cfg.google.api + "/calendars/" + url.PathEscape(cal) + "/events" + path
+	target := b.cfg.google.api + "/calendars/" + url.PathEscape(googleID) + "/events" + path
 	if len(query) > 0 {
 		target += "?" + query.Encode()
 	}

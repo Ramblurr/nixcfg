@@ -36,7 +36,8 @@ type client struct{ id, secret, redirect string }
 type config struct {
 	origin       string // https://host[:port], no path
 	login        string // owner of the agent socket
-	browserLogin string // optional browser-only member, never bound to an agent socket
+	browserLogin string // optional browser member, never bound to agent.sock
+	devSocket    string // optional agent socket for the browser member
 	stateDir     string
 	client       *client // nil when credentials are missing or unusable
 	google       endpoints
@@ -55,7 +56,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	b, err := newBroker(cfg)
+	b, err := newBroker(cfg, agentMember)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -68,6 +69,7 @@ func configFromEnv() (config, error) {
 	cfg := config{
 		login:        os.Getenv("CALENDAR_LOGIN"),
 		browserLogin: os.Getenv("CALENDAR_BROWSER_LOGIN"),
+		devSocket:    os.Getenv("CALENDAR_DEV_SOCKET"),
 		stateDir:     os.Getenv("STATE_DIRECTORY"),
 		google:       googleEndpoints,
 		http:         &http.Client{Timeout: 30 * time.Second},
@@ -87,6 +89,14 @@ func configFromEnv() (config, error) {
 	for _, name := range []string{"STATE_DIRECTORY", "RUNTIME_DIRECTORY", "CREDENTIALS_DIRECTORY"} {
 		if v := os.Getenv(name); v == "" || !filepath.IsAbs(v) {
 			return cfg, fmt.Errorf("%s must be an absolute path", name)
+		}
+	}
+	if dev := cfg.devSocket; dev != "" {
+		base := filepath.Base(dev)
+		if cfg.browserLogin == "" || filepath.Clean(dev) != dev ||
+			filepath.Dir(dev) != filepath.Clean(os.Getenv("RUNTIME_DIRECTORY")) ||
+			!strings.HasSuffix(base, ".sock") || base == "agent.sock" || base == "browser.sock" {
+			return cfg, errors.New("CALENDAR_DEV_SOCKET must name a new socket in RUNTIME_DIRECTORY and needs CALENDAR_BROWSER_LOGIN")
 		}
 	}
 	cfg.client = loadClient(filepath.Join(os.Getenv("CREDENTIALS_DIRECTORY"), "google-client.json"), origin+"/oauth/callback")
@@ -123,8 +133,9 @@ func loadClient(path, redirect string) *client {
 	return &client{id: f.Web.ClientID, secret: f.Web.ClientSecret, redirect: redirect}
 }
 
-func (b *broker) browserOnly() bool { return b.cfg.login == b.cfg.browserLogin }
-
+// browserMember opens the browser member's broker in its own state
+// directory. With a dev socket it gets the agent member's scopes, otherwise
+// calendar names only.
 func (b *broker) browserMember() (*broker, error) {
 	cfg := b.cfg
 	cfg.login = cfg.browserLogin
@@ -133,16 +144,23 @@ func (b *broker) browserMember() (*broker, error) {
 	if err := os.MkdirAll(cfg.stateDir, 0o700); err != nil {
 		return nil, err
 	}
-	return newBroker(cfg)
+	kind := browserTest
+	if cfg.devSocket != "" {
+		kind = devMember
+	}
+	return newBroker(cfg, kind)
 }
 
-// serve listens on browser.sock (owner only, for the trusted ingress) and
-// agent.sock (owner and group) until ctx ends.
+// serve listens on browser.sock (owner only, for the trusted ingress),
+// agent.sock (owner and group) and the browser member's dev socket (owner
+// only) until ctx ends.
 func (b *broker) serve(ctx context.Context, runtimeDir string) error {
 	syscall.Umask(0o077)
 	handler := b.browserHandler()
+	var member *broker
 	if login := b.cfg.browserLogin; login != "" {
-		member, err := b.browserMember()
+		var err error
+		member, err = b.browserMember()
 		owner := handler
 		var other http.Handler
 		if err == nil {
@@ -170,6 +188,14 @@ func (b *broker) serve(ctx context.Context, runtimeDir string) error {
 		browserLn.Close()
 		return err
 	}
+	var devLn net.Listener
+	if b.cfg.devSocket != "" && member != nil {
+		if devLn, err = listenUnix(b.cfg.devSocket, 0o600); err != nil {
+			browserLn.Close()
+			agentLn.Close()
+			return err
+		}
+	}
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -178,14 +204,20 @@ func (b *broker) serve(ctx context.Context, runtimeDir string) error {
 		MaxHeaderBytes:    16 << 10,
 		ErrorLog:          log.New(io.Discard, "", 0),
 	}
-	errc := make(chan error, 2)
+	errc := make(chan error, 3)
 	go func() { errc <- srv.Serve(browserLn) }()
 	go func() { errc <- b.serveAgent(agentLn) }()
+	if devLn != nil {
+		go func() { errc <- member.serveAgent(devLn) }()
+	}
 	select {
 	case <-ctx.Done():
 	case err = <-errc:
 	}
 	agentLn.Close()
+	if devLn != nil {
+		devLn.Close()
+	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	srv.Shutdown(shutdown)

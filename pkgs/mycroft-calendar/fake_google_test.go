@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -19,8 +20,22 @@ const (
 	clientID     = "client-id.apps.example"
 	clientSecret = sentinel + "-client-secret"
 	familyCal    = "CALID-family@group.calendar.example"
+	twinCal      = "CALID-zfamily@group.calendar.example" // same name as familyCal
+	schoolCal    = "CALID-school@group.calendar.example"
+	busyCal      = "CALID-boss@example.com"
 	primaryCal   = "CALID-viki@example.com"
 )
+
+// calendarList is the account's calendar list, in Google's order.
+var calendarList = []map[string]any{
+	{"id": busyCal, "summary": "Boss", "accessRole": "freeBusyReader"},
+	{"id": familyCal, "summary": "Family <Kids>", "accessRole": "writer"},
+	{"id": schoolCal, "summary": "School", "summaryOverride": "School", "accessRole": "reader"},
+	{"id": twinCal, "summary": "Family <Kids>", "accessRole": "reader"},
+	{"id": primaryCal, "summary": "viki@example.com", "accessRole": "owner", "primary": true},
+}
+
+var roleRank = map[string]int{"freeBusyReader": 0, "reader": 1, "writer": 2, "owner": 3}
 
 type apiCall struct {
 	Method, Calendar, IfMatch string
@@ -45,17 +60,21 @@ type fakeGoogle struct {
 	scope      string
 	failRevoke bool
 	morePages  bool
+	pageSize   int
+	allRoles   bool // ignore minAccessRole, as a misbehaving list would
+	listCalls  int
 	calls      []apiCall
 	calendars  map[string]map[string]map[string]any // calendar -> id -> event
 }
 
 func newFakeGoogle(t *testing.T) *fakeGoogle {
 	f := &fakeGoogle{
-		t:       t,
-		codes:   map[string]string{},
-		refresh: map[string]bool{},
-		access:  map[string]bool{},
-		scope:   scopeEvents + " " + scopeCalendar,
+		t:        t,
+		codes:    map[string]string{},
+		refresh:  map[string]bool{},
+		access:   map[string]bool{},
+		scope:    scopeEvents + " " + scopeCalendar,
+		pageSize: 2,
 		calendars: map[string]map[string]map[string]any{
 			familyCal: {
 				"evt1": {
@@ -71,6 +90,13 @@ func newFakeGoogle(t *testing.T) *fakeGoogle {
 					"start": map[string]any{"date": "2026-12-24"}, "end": map[string]any{"date": "2026-12-27"},
 				},
 			},
+			schoolCal: {
+				"term1": {
+					"id": "term1", "etag": `"4"`, "status": "confirmed", "summary": "Term starts",
+					"start": map[string]any{"date": "2027-01-07"}, "end": map[string]any{"date": "2027-01-08"},
+				},
+			},
+			twinCal: {},
 			primaryCal: {
 				"private1": {
 					"id": "private1", "etag": `"3"`, "status": "confirmed", "summary": "Not shared",
@@ -221,18 +247,43 @@ func (f *fakeGoogle) authorized(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// calendarList pages through the account's calendars at or above
+// minAccessRole, pageSize at a time.
 func (f *fakeGoogle) calendarList(w http.ResponseWriter, r *http.Request) {
 	if !f.authorized(w, r) {
 		return
 	}
-	if r.URL.Query().Get("minAccessRole") != "writer" {
+	f.listCalls++
+	q := r.URL.Query()
+	minRank, ok := roleRank[q.Get("minAccessRole")]
+	if !ok {
 		reply(w, 400, nil)
 		return
 	}
-	reply(w, 200, map[string]any{"items": []any{
-		map[string]any{"id": primaryCal, "summary": "viki@example.com", "accessRole": "owner", "primary": true},
-		map[string]any{"id": familyCal, "summary": "Family <Kids>", "accessRole": "writer"},
-	}})
+	var items []any
+	for _, c := range calendarList {
+		if f.allRoles || roleRank[c["accessRole"].(string)] >= minRank {
+			items = append(items, c)
+		}
+	}
+	start, _ := strconv.Atoi(q.Get("pageToken"))
+	end := min(start+f.pageSize, len(items))
+	out := map[string]any{"items": items[start:end]}
+	if end < len(items) {
+		out["nextPageToken"] = strconv.Itoa(end)
+	}
+	reply(w, 200, out)
+}
+
+// writable mirrors Google refusing writes to a calendar the account may only
+// read.
+func writable(cal string) bool {
+	for _, c := range calendarList {
+		if c["id"] == cal {
+			return roleRank[c["accessRole"].(string)] >= roleRank["writer"]
+		}
+	}
+	return false
 }
 
 func (f *fakeGoogle) record(r *http.Request, body map[string]any) {
@@ -293,6 +344,10 @@ func (f *fakeGoogle) create(w http.ResponseWriter, r *http.Request) {
 	}
 	body := decodeBody(r)
 	f.record(r, body)
+	if !writable(r.PathValue("cal")) {
+		reply(w, 403, map[string]any{"error": map[string]any{"message": "Forbidden " + sentinel}})
+		return
+	}
 	if body == nil || body["summary"] == nil {
 		reply(w, 400, nil)
 		return
@@ -316,6 +371,9 @@ func (f *fakeGoogle) patch(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case !ok:
 		reply(w, 404, nil)
+		return
+	case !writable(r.PathValue("cal")):
+		reply(w, 403, nil)
 		return
 	case r.Header.Get("If-Match") != ev["etag"]:
 		reply(w, 412, map[string]any{"error": map[string]any{"message": "Precondition Failed " + sentinel}})

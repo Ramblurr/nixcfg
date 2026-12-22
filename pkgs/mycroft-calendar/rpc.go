@@ -122,6 +122,11 @@ func (b *broker) dispatch(ctx context.Context, raw []byte) (any, error) {
 			}
 		}
 		return map[string]string{"status": s}, nil
+	case "calendars":
+		if _, err := fields(args); err != nil {
+			return nil, err
+		}
+		return b.calendars()
 	case "list":
 		return b.list(ctx, args)
 	case "get":
@@ -243,6 +248,7 @@ func googleTime(v string, allDay, patch bool) map[string]any {
 }
 
 type event struct {
+	CalendarID  string `json:"calendarId"`
 	ID          string `json:"id"`
 	ETag        string `json:"etag"`
 	Summary     string `json:"summary"`
@@ -269,10 +275,11 @@ type googleEvent struct {
 	} `json:"end"`
 }
 
-// toEvent maps a Google event, or reports false for one the contract cannot
-// carry.
-func (g googleEvent) toEvent() (event, bool) {
+// toEvent maps a Google event of the given calendar, or reports false for
+// one the contract cannot carry.
+func (g googleEvent) toEvent(calendarID string) (event, bool) {
 	e := event{
+		CalendarID:  calendarID,
 		ID:          g.ID,
 		ETag:        g.ETag,
 		Summary:     g.Summary,
@@ -286,7 +293,7 @@ func (g googleEvent) toEvent() (event, bool) {
 }
 
 func (b *broker) list(ctx context.Context, raw json.RawMessage) (any, error) {
-	args, err := fields(raw, "timeMin", "timeMax")
+	args, err := fields(raw, "calendarId", "timeMin", "timeMax")
 	if err != nil {
 		return nil, err
 	}
@@ -300,6 +307,10 @@ func (b *broker) list(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err1 != nil || err2 != nil || !hi.After(lo) || hi.Sub(lo) > maxSpan {
 		return nil, errInvalid
 	}
+	t, err := b.target(args, false)
+	if err != nil {
+		return nil, err
+	}
 	var page struct {
 		Items         []googleEvent `json:"items"`
 		NextPageToken string        `json:"nextPageToken"`
@@ -311,14 +322,14 @@ func (b *broker) list(ctx context.Context, raw json.RawMessage) (any, error) {
 		"orderBy":      {"startTime"},
 		"maxResults":   {"100"},
 	}
-	if err := b.calendarCall(ctx, "GET", "", q, "", nil, &page); err != nil {
+	if err := t.call(ctx, "GET", "", q, "", nil, &page); err != nil {
 		return nil, err
 	}
 	truncated := page.NextPageToken != "" || len(page.Items) > maxEvents
 	events := []event{}
 	size := 64
 	for _, g := range page.Items[:min(len(page.Items), maxEvents)] {
-		e, ok := g.toEvent()
+		e, ok := g.toEvent(t.id)
 		if !ok {
 			truncated = true
 			continue
@@ -334,7 +345,7 @@ func (b *broker) list(ctx context.Context, raw json.RawMessage) (any, error) {
 }
 
 func (b *broker) get(ctx context.Context, raw json.RawMessage) (any, error) {
-	args, err := fields(raw, "id")
+	args, err := fields(raw, "calendarId", "id")
 	if err != nil {
 		return nil, err
 	}
@@ -342,16 +353,20 @@ func (b *broker) get(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil || !idOK(*id) {
 		return nil, errInvalid
 	}
-	g := new(googleEvent)
-	return b.eventReply(g, b.calendarCall(ctx, "GET", "/"+*id, nil, "", nil, g))
-}
-
-// eventReply wraps the Google event filled in by calendarCall.
-func (b *broker) eventReply(g *googleEvent, err error) (any, error) {
+	t, err := b.target(args, false)
 	if err != nil {
 		return nil, err
 	}
-	e, ok := g.toEvent()
+	g := new(googleEvent)
+	return t.eventReply(g, t.call(ctx, "GET", "/"+*id, nil, "", nil, g))
+}
+
+// eventReply wraps the Google event filled in by call.
+func (t target) eventReply(g *googleEvent, err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	e, ok := g.toEvent(t.id)
 	if !ok {
 		if g.Status == "cancelled" {
 			return nil, errNotFound
@@ -400,7 +415,7 @@ func eventFields(m map[string]json.RawMessage, patch bool) (map[string]any, erro
 }
 
 func (b *broker) create(ctx context.Context, raw json.RawMessage) (any, error) {
-	args, err := fields(raw, "summary", "start", "end", "description", "location")
+	args, err := fields(raw, "calendarId", "summary", "start", "end", "description", "location")
 	if err != nil {
 		return nil, err
 	}
@@ -408,12 +423,16 @@ func (b *broker) create(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	t, err := b.target(args, true)
+	if err != nil {
+		return nil, err
+	}
 	g := new(googleEvent)
-	return b.eventReply(g, b.calendarCall(ctx, "POST", "", nil, "", body, g))
+	return t.eventReply(g, t.call(ctx, "POST", "", nil, "", body, g))
 }
 
 func (b *broker) update(ctx context.Context, raw json.RawMessage) (any, error) {
-	args, err := fields(raw, "id", "etag", "changes")
+	args, err := fields(raw, "calendarId", "id", "etag", "changes")
 	if err != nil {
 		return nil, err
 	}
@@ -430,6 +449,59 @@ func (b *broker) update(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	t, err := b.target(args, true)
+	if err != nil {
+		return nil, err
+	}
 	g := new(googleEvent)
-	return b.eventReply(g, b.calendarCall(ctx, "PATCH", "/"+*id, nil, *etag, body, g))
+	return t.eventReply(g, t.call(ctx, "PATCH", "/"+*id, nil, *etag, body, g))
+}
+
+type calendarReply struct {
+	CalendarID string `json:"calendarId"`
+	Name       string `json:"name"`
+	Access     access `json:"access"`
+}
+
+// calendars lists the calendars the member selected.
+func (b *broker) calendars() (any, error) {
+	g := b.usableGrant()
+	if g == nil {
+		return nil, errNotConnected
+	}
+	out := []calendarReply{}
+	for _, s := range g.Calendars {
+		out = append(out, calendarReply{g.calendarID(s.GoogleID), s.Name, s.Access})
+	}
+	return map[string]any{"calendars": out}, nil
+}
+
+// target is one selected calendar an event operation acts on.
+type target struct {
+	b        *broker
+	g        *grant
+	id       string
+	googleID string
+}
+
+// target resolves the calendarId argument against the member's selection.
+// write requires the member to have chosen write access.
+func (b *broker) target(args map[string]json.RawMessage, write bool) (target, error) {
+	id, err := str(args, "calendarId", true)
+	if err != nil || !calendarIDChars.MatchString(*id) {
+		return target{}, errInvalid
+	}
+	g := b.usableGrant()
+	if g == nil {
+		return target{}, errNotConnected
+	}
+	s, ok := g.lookup(*id)
+	if !ok || (write && s.Access != accessWrite) {
+		return target{}, errForbidden
+	}
+	return target{b, g, *id, s.GoogleID}, nil
+}
+
+func (t target) call(ctx context.Context, method, path string, query url.Values, etag string, payload, out any) error {
+	return t.b.calendarCall(ctx, t.g, t.googleID, method, path, query, etag, payload, out)
 }
