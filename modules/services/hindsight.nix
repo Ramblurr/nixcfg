@@ -314,7 +314,7 @@ in
     image = lib.mkOption {
       type = lib.types.str;
       # renovate: docker-image
-      default = "ghcr.io/vectorize-io/hindsight:1.3.0@sha256:469ca4b49bf3863ec383cc0c509483bb58180def7c6ae0e6a592dc27369c9ff5";
+      default = "ghcr.io/vectorize-io/hindsight:1.4.0@sha256:608bcc867c373e7f2728d192b1c24def4f45ccbf2b31b3275fe16296ed2d59a2";
       description = "Hindsight standalone container image.";
     };
 
