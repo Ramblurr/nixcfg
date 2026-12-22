@@ -465,8 +465,13 @@
                      (mapv #(run-command writer clock %) batch))
                    (catch Throwable e
                      (mapv (constantly {:error e}) batch)))]
-    (doseq [[{:keys [promise]} {:keys [result error]}] (map vector batch outcomes)]
-      (deliver promise (if error {:error error} {:result result})))
+    (doseq [[{:keys [cmd promise]} {:keys [result error]}] (map vector batch outcomes)]
+      (let [settled (if error {:error error} {:result result})]
+        (when-let [on-complete (:on-complete cmd)]
+          (try
+            (on-complete settled)
+            (catch Throwable _)))
+        (deliver promise settled)))
     (doseq [entry (mapcat :audits outcomes)]
       (audit-out entry))
     (when (some :result outcomes)
@@ -602,7 +607,10 @@
 
 (defn submit!
   "Queues write command `cmd` and returns a promise of `{:result r}` or
-  `{:error e}`."
+  `{:error e}`. If `cmd` includes `:on-complete`, the writer calls it
+  once with `{:result r}` or `{:error e}` after the batch commits or
+  rolls back and before delivering the promise. `:on-complete` runs on
+  the writer thread and must return quickly without blocking."
   [store cmd]
   (let [p (promise)]
     (.offer ^LinkedBlockingQueue (:queue store) {:cmd cmd :promise p})

@@ -558,3 +558,57 @@
       (is (nil? thrown))
       (is (true? interrupted?))
       (is (= {:result allow} (deref promise 5000 ::hung))))))
+
+(deftest on-complete-settles-once-for-commit-rollback-and-pre-dispatch-failures
+  (seed! "auto")
+  (testing "runs once before promise delivery on commit and savepoint rollback"
+    (let [events (atom [])
+          p-ok (store/submit! *store* {:command     :decide
+                                       :request     (domain/parse-request request)
+                                       :on-complete #(swap! events conj [:ok (boolean (:result %)) (boolean (:error %))])})
+          p-bad (store/submit! *store* {:command     :approval/event
+                                        :id          999
+                                        :event       :approve
+                                        :grant       "once"
+                                        :actor       "casey"
+                                        :on-complete #(swap! events conj [:bad (boolean (:result %)) (boolean (:error %))])})]
+      (is (= {:result allow} (deref p-ok 5000 ::hung)))
+      (is (some? (:error (deref p-bad 5000 ::hung))))
+      (is (= [[:ok true false] [:bad false true]] @events))))
+
+  (testing "runs once per queued command when begin immediate, savepoint, or outer commit fails"
+    (doseq [failing-sql ["begin immediate" "savepoint command" "commit"]]
+      (testing failing-sql
+        (let [settled (atom [])
+              real-execute sq/execute!
+              failed? (atom false)
+              p1 (promise)
+              p2 (promise)]
+          (with-redefs [sq/execute!
+                        (fn [conn sql]
+                          (if (and (= failing-sql sql) (compare-and-set! failed? false true))
+                            (throw (ex-info (str "fail-" failing-sql) {:sql failing-sql}))
+                            (real-execute conn sql)))]
+            (let [s1 (store/submit! *store* {:command     :decide
+                                             :request     (domain/parse-request request)
+                                             :on-complete #(do (swap! settled conj [:c1 (boolean (:error %))])
+                                                               (deliver p1 %))})
+                  s2 (store/submit! *store* {:command     :decide
+                                             :request     (domain/parse-request request)
+                                             :on-complete #(do (swap! settled conj [:c2 (boolean (:error %))])
+                                                               (deliver p2 %))})]
+              (is (some? (:error (deref s1 5000 ::hung))))
+              (is (some? (deref s2 5000 ::hung)))
+              (is (some? (deref p1 5000 ::hung)))
+              (is (some? (deref p2 5000 ::hung)))))
+          (is (= #{:c1 :c2} (set (map first @settled))))
+          (is (= 2 (count @settled)) "each command settles exactly once")))))
+
+  (testing "throwing on-complete does not block promise delivery or later commands"
+    (let [p1 (store/submit! *store* {:command     :decide
+                                     :request     (domain/parse-request request)
+                                     :on-complete (fn [_] (throw (ex-info "callback-boom" {})))})
+          p2 (store/submit! *store* {:command :decide
+                                     :request (domain/parse-request request)})]
+      (is (= {:result allow} (deref p1 5000 ::hung)))
+      (is (= {:result allow} (deref p2 5000 ::hung))))))
