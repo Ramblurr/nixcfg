@@ -31,12 +31,13 @@
       :else (str (.toHours d) " h left"))))
 
 (def ^:private nav-items
-  [["/" "Approvals"]
-   ["/credentials" "Credentials"]
-   ["/catalog" "Catalog"]
-   ["/assign" "Assign"]
-   ["/identities" "Identities"]
-   ["/audit" "Audit"]])
+  [["/admin" "Approvals"]
+   ["/admin/credentials" "Credentials"]
+   ["/admin/catalog" "Catalog"]
+   ["/admin/assign" "Assign"]
+   ["/admin/identities" "Identities"]
+   ["/admin/audit" "Audit"]
+   ["/accounts" "Accounts"]])
 
 (defn- layout [request title & body]
   [:main#morph
@@ -48,7 +49,7 @@
    body])
 
 (defn- identity-link [identity]
-  [:a {:href (lib/href "/identity" {:id identity})} [:code identity]])
+  [:a {:href (lib/href "/admin/identity" {:id identity})} [:code identity]])
 
 (defn- subject-link [subject]
   (if (domain/group-name subject)
@@ -59,7 +60,7 @@
   "Returns a link to the page of the credential `name`, titled by the
   1Password titles of credential `c`, or by `name` when `c` is nil."
   [name c]
-  [:a {:href (lib/href "/credential" {:name name})} (if c (domain/title c) [:code name])])
+  [:a {:href (lib/href "/admin/credential" {:name name})} (if c (domain/title c) [:code name])])
 
 (defn- by-name [creds]
   (into {} (map (juxt :name identity)) creds))
@@ -117,7 +118,7 @@
   "Renders the approval queue, standing approvals and blocked list. Queued
   and standing approvals show the host they were requested for and the
   credential's current header and hosts."
-  {:path "/" :title "Broker approvals"}
+  {:path "/admin" :title "Broker approvals"}
   [{:keys [store clock]} request]
   (let [now (clock)
         [open creds] (store/read store (juxt store/open-approvals store/credentials))
@@ -140,12 +141,12 @@
 
 (lib/defview credentials-page
   "Renders the credential list."
-  {:path "/credentials" :title "Broker credentials"}
+  {:path "/admin/credentials" :title "Broker credentials"}
   [{:keys [store]} request]
   (let [[creds assignments] (store/read store (juxt store/credentials store/assignments))
         counts (frequencies (map :credential assignments))]
     (layout request "Credentials"
-            [:p [:a {:href "/catalog"} "Add a credential from the catalog"]]
+            [:p [:a {:href "/admin/catalog"} "Add a credential from the catalog"]]
             [:table
              [:thead [:tr [:th "Vault / item / field"] [:th "Placeholder"] [:th "Hosts"] [:th "Header"] [:th "Assignments"]]]
              [:tbody
@@ -183,7 +184,7 @@
 (lib/defview catalog-page
   "Renders the 1Password catalog: vaults, then the items of the vault in the
   `vault` parameter, then the fields of the item in `item`."
-  {:path "/catalog" :title "Broker catalog"}
+  {:path "/admin/catalog" :title "Broker catalog"}
   [{:keys [connect]} request]
   (let [vault-id (lib/param request :vault)
         item-id (lib/param request :item)]
@@ -197,14 +198,14 @@
                  [:nav.list
                   [:h2 "Vaults"]
                   (for [v vaults]
-                    [:a {:href (lib/href "/catalog" {:vault (:id v)})
+                    [:a {:href (lib/href "/admin/catalog" {:vault (:id v)})
                          :aria-current (when (= vault-id (:id v)) "page")}
                      (:name v)])]
                  (when vault
                    [:nav.list
                     [:h2 "Items"]
                     (for [i (connect/items connect (:id vault))]
-                      [:a {:href (lib/href "/catalog" {:vault (:id vault) :item (:id i)})
+                      [:a {:href (lib/href "/admin/catalog" {:vault (:id vault) :item (:id i)})
                            :aria-current (when (= item-id (:id i)) "page")}
                        (:title i) [:small.muted " " (some-> (:category i) str/lower-case)]])])
                  (when (and vault item-id)
@@ -263,7 +264,7 @@
 
 (lib/defview credential-page
   "Renders one credential with its edit form and who can use it."
-  {:path "/credential" :title "Broker credential"}
+  {:path "/admin/credential" :title "Broker credential"}
   [{:keys [store clock]} request]
   (let [name (lib/param request :name)
         [c assignments idents open]
@@ -273,10 +274,10 @@
                                 store/open-approvals))
         now (clock)]
     (if-not c
-      (layout request "Credential" [:p "No such credential. " [:a {:href "/credentials"} "All credentials"]])
+      (layout request "Credential" [:p "No such credential. " [:a {:href "/admin/credentials"} "All credentials"]])
       (layout request (domain/title c)
               (when (lib/param request :created)
-                [:p.message.ok "Created. " [:a {:href "/assign"} "Assign it"] " to let identities use it."])
+                [:p.message.ok "Created. " [:a {:href "/admin/assign"} "Assign it"] " to let identities use it."])
               (credential-facts c)
               [:section
                [:h2 "Who can use it"]
@@ -309,7 +310,7 @@
 
 (lib/defview assign-page
   "Renders the bulk assignment form and all assignments."
-  {:path "/assign" :title "Broker assignments"}
+  {:path "/admin/assign" :title "Broker assignments"}
   [{:keys [store]} request]
   (let [[form assignments creds] (store/read store (juxt #(actions/assign-form % nil :ok)
                                                        store/assignments
@@ -322,11 +323,11 @@
 
 (lib/defview identities-page
   "Renders the identities that sent requests."
-  {:path "/identities" :title "Broker identities"}
+  {:path "/admin/identities" :title "Broker identities"}
   [{:keys [store]} request]
   (let [idents (store/read store store/identities)]
     (layout request "Identities"
-            [:form {:method "get" :action "/identity" :class "actions"}
+            [:form {:method "get" :action "/admin/identity" :class "actions"}
              [:input {:name "id" :placeholder "tag:t3-alice" :required true}]
              [:button {:type "submit"} "Look up"]]
             [:table
@@ -345,7 +346,7 @@
 (lib/defview identity-page
   "Renders what one identity can use: its groups from its latest request,
   its own assignments, and its groups' assignments."
-  {:path "/identity" :title "Broker identity"}
+  {:path "/admin/identity" :title "Broker identity"}
   [{:keys [store clock]} request]
   (let [id (lib/param request :id)
         [idents assignments open creds]
@@ -384,26 +385,26 @@
                            (domain/live? a now) (approval-terms now a)
                            :else (name (:state a)))]])
                  (empty-row 5 "Nothing assigned."))]]]
-            [:p [:a {:href (lib/href "/audit" {:identity id})} "Audit log for this identity"]])))
+            [:p [:a {:href (lib/href "/admin/audit" {:identity id})} "Audit log for this identity"]])))
 
 (def ^:private audit-kinds ["request" "decision" "use" "approval" "assignment" "credential"])
 
 (lib/defview audit-page
   "Renders the newest audit rows, filtered by the `identity`, `credential`
   and `kind` parameters."
-  {:path "/audit" :title "Broker audit"}
+  {:path "/admin/audit" :title "Broker audit"}
   [{:keys [store]} request]
   (let [filters (into {} (keep (fn [k] (some->> (lib/param request k) not-empty (vector k))))
                       [:identity :credential :kind])
         entries (store/read store #(store/audit % filters 300))]
     (layout request "Audit"
             [:p.actions
-             [:a {:href "/audit" :aria-current (when (empty? filters) "page")} "all"]
+             [:a {:href "/admin/audit" :aria-current (when (empty? filters) "page")} "all"]
              (for [k audit-kinds]
-               [:a {:href (lib/href "/audit" (assoc filters :kind k))
+               [:a {:href (lib/href "/admin/audit" (assoc filters :kind k))
                     :aria-current (when (= k (:kind filters)) "page")} k])
              (for [[k v] (dissoc filters :kind)]
-               [:span.pill (name k) " " v " " [:a {:href (lib/href "/audit" (dissoc filters k))} "x"]])]
+               [:span.pill (name k) " " v " " [:a {:href (lib/href "/admin/audit" (dissoc filters k))} "x"]])]
             [:table.audit
              [:thead [:tr [:th "#"] [:th "At"] [:th "Kind"] [:th "Identity"] [:th "Actor"] [:th "Credential"] [:th "Detail"]]]
              [:tbody
@@ -413,9 +414,9 @@
                    [:td id]
                    [:td (fmt-time at)]
                    [:td kind]
-                   [:td (when identity [:a {:href (lib/href "/audit" (assoc filters :identity identity))} [:code identity]])]
+                   [:td (when identity [:a {:href (lib/href "/admin/audit" (assoc filters :identity identity))} [:code identity]])]
                    [:td actor]
-                   [:td (when credential [:a {:href (lib/href "/audit" (assoc filters :credential credential))} [:code credential]])]
+                   [:td (when credential [:a {:href (lib/href "/admin/audit" (assoc filters :credential credential))} [:code credential]])]
                    [:td [:code.detail (json/generate-string detail)]]])
                 (empty-row 7 "No audit rows."))]])))
 

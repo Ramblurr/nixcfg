@@ -2,22 +2,31 @@
   (:require
    [babashka.fs :as fs]
    [babashka.http-client :as http-client]
-   [clojure.string :as str]
    [cheshire.core :as json]
+   [clojure.java.io :as io]
+   [clojure.string :as str]
    [clojure.test :refer [deftest is testing use-fixtures]]
+   [ts-broker.accounts]
    [ts-broker.actions :as actions]
    [ts-broker.connect :as connect]
    [ts-broker.domain :as domain]
    [ts-broker.fake-connect :as fake-connect]
    [ts-broker.http :as http]
    [ts-broker.lib :as lib]
-   [ts-broker.pages :as pages]
+   [ts-broker.pages]
    [ts-broker.store :as store])
   (:import
    [java.net InetSocketAddress StandardProtocolFamily UnixDomainSocketAddress]
    [java.nio ByteBuffer]
    [java.nio.channels ServerSocketChannel SocketChannel]
    [java.time Instant]))
+
+(def world
+  "The synthetic household of the frozen ward connector contracts."
+  (json/parse-string (slurp (io/resource "ts_broker/fixtures/world.json"))))
+
+(defn- asset-body [asset-name]
+  (some #(when (= asset-name (get % "name")) (get % "body")) (get world "assets")))
 
 (def ^:dynamic *store* nil)
 (def ^:dynamic *base* nil)
@@ -67,13 +76,16 @@
           socket (str (fs/path dir "ui.sock"))
           fake (fake-connect/start!)
           st (store/start! (str (fs/path dir "broker.db")) {:audit-out (fn [_])})
-          server (http/start! (merge (lib/routes 'ts-broker.pages 'ts-broker.actions)
+          server (http/start! (merge (lib/routes 'ts-broker.accounts 'ts-broker.pages 'ts-broker.actions)
                                      {:socket      socket
                                       :ctx         {:store   st
                                                     :clock   #(Instant/now)
                                                     :connect (connect/client (:url fake) fake-connect/token)}
-                                      :css         pages/css
-                                      :datastar-js "export {}"}))
+                                      :css         (asset-body "css")
+                                      :datastar-js (asset-body "datastar")
+                                      :members     (http/parse-members
+                                                    (json/generate-string {"members" (get world "logins")
+                                                                           "admins"  (get world "admins")}))}))
           tcp (bridge socket)]
       (try
         (binding [*store* st *socket* socket *base* (str "http://127.0.0.1:" (:port tcp))]
@@ -85,7 +97,7 @@
           (store/stop! st)
           (fs/delete-tree dir))))))
 
-(def login {"Tailscale-User-Login" "casey@github"})
+(def login {"Tailscale-User-Login" "casey@example.test"})
 
 (def datastar
   "Headers a same-origin Datastar request from the browser carries."
@@ -123,9 +135,9 @@
     (.close ^java.io.InputStream (:body response))
     response))
 
-(defn- render [path]
+(defn- render [path & {:keys [headers] :or {headers datastar}}]
   (let [{:keys [body]} (http-client/request {:client client :method :post :uri (str *base* path)
-                                             :headers datastar
+                                             :headers headers
                                              :body "{}" :as :stream :timeout 5000})]
     (with-open [r (java.io.BufferedReader. (java.io.InputStreamReader. body))]
       (loop [lines []]
@@ -187,7 +199,7 @@
       "a retried action could send values the human edited after submitting"))
 
 (deftest creates-a-credential-from-the-catalog-by-field-id
-  (is (str/includes? (render "/catalog?vault=vlt0000000000000000000000a&item=itm0000000000000000000000a")
+  (is (str/includes? (render "/admin/catalog?vault=vlt0000000000000000000000a&item=itm0000000000000000000000a")
                      "value=\"credential\""))
   (let [body (:body (form-post actions/create-credential
                                {:vault  "vlt0000000000000000000000a"
@@ -196,7 +208,7 @@
                                 :name   "GITHUB_NOTE"
                                 :header "Authorization"
                                 :hosts  "api.github.com\n*.githubusercontent.com"}))
-        [_ name] (re-find #"window\.location\.href =\"/credential\?name=(BRK_[A-Z2-7]{8})&created=true\"" body)]
+        [_ name] (re-find #"window\.location\.href =\"/admin/credential\?name=(BRK_[A-Z2-7]{8})&created=true\"" body)]
     (is (some? name) "a successful create moves the browser to the new credential, named by the broker")
     (is (= {:name        name
             :field       "f2"
@@ -204,16 +216,16 @@
             :item-title  "GitHub token"
             :field-label "note"
             :hosts       ["api.github.com" "*.githubusercontent.com"]
-            :editor      "casey@github"}
+            :editor      "casey@example.test"}
            (select-keys (store/read *store* #(store/credential % name))
                         [:name :field :vault-title :item-title :field-label :hosts :editor])))
-    (let [page (render (str "/credential?name=" name "&created=true"))]
+    (let [page (render (str "/admin/credential?name=" name "&created=true"))]
       (is (str/includes? page "<h1>Agents / GitHub token / note</h1>"))
       (is (str/includes? page "Created."))
       (is (str/includes? page (str "<code>GITHUB_TOKEN=TS_EGRESS_PLACEHOLDER_" name "</code>")))))
   (testing "a refused create shows why next to the form, which morphing skips"
     (is (re-find #"data-ignore-morph[^>]*>.*id=\"create-feedback\""
-                 (render "/catalog?vault=vlt0000000000000000000000a&item=itm0000000000000000000000a")))
+                 (render "/admin/catalog?vault=vlt0000000000000000000000a&item=itm0000000000000000000000a")))
     (let [body (:body (form-post actions/create-credential
                                  {:vault "vlt0000000000000000000000a" :item "itm0000000000000000000000a"
                                   :field "f2" :name "GITHUB_NOTE" :header "Host" :hosts "x.com"}))]
@@ -221,13 +233,13 @@
                    body)))))
 
 (deftest the-create-button-is-disabled-while-its-request-is-in-flight
-  (let [page (render "/catalog?vault=vlt0000000000000000000000a&item=itm0000000000000000000000a")
-        [_ signal] (re-find #"<form [^>]*data-indicator=\"(\w+)\"[^>]*data-on:submit__prevent=\"@post\(&apos;/action/create-credential&apos;" page)]
+  (let [page (render "/admin/catalog?vault=vlt0000000000000000000000a&item=itm0000000000000000000000a")
+        [_ signal] (re-find #"<form [^>]*data-indicator=\"(\w+)\"[^>]*data-on:submit__prevent=\"@post\(&apos;/admin/action/create-credential&apos;" page)]
     (is (some? signal) "the create form sets a signal while its request is in flight")
     (is (str/includes? page (str "<button data-attr:disabled=\"$" signal "\" type=\"submit\">Create credential</button>")))))
 
 (defn- seed-credential! []
-  (store/write! *store* {:command :credential/create :actor "casey@github"
+  (store/write! *store* {:command :credential/create :actor "casey@example.test"
                          :credential {:name "GITHUB_TOKEN" :vault "v" :item "i" :field "f"
                                       :vault-title "Agents" :item-title "GitHub token" :field-label "credential"
                                       :header "Authorization" :hosts ["api.github.com"]}}))
@@ -241,16 +253,16 @@
                                                   :groups ["agents"] :modes ["inject"] :credential "GITHUB_TOKEN"
                                                   :host "api.github.com" :header "Authorization" :mode "inject"})})]
     (is (= {:decision "pending" :approval "1"} (decide)))
-    (is (str/includes? (render "/") "{payload: {&quot;id&quot;:1,&quot;event&quot;:&quot;approve&quot;,&quot;grant&quot;:&quot;once&quot;}, retryMaxCount: 0})"))
+    (is (str/includes? (render "/admin") "{payload: {&quot;id&quot;:1,&quot;event&quot;:&quot;approve&quot;,&quot;grant&quot;:&quot;once&quot;}, retryMaxCount: 0})"))
     (testing "an action ignores parameters in the query string"
       (is (str/includes? (:body (request :post (str actions/approval "?id=1&event=approve&grant=24h") :headers datastar))
                          "No such approval or event."))
       (is (= :pending (:state (store/read *store* #(store/approval % 1))))))
     (is (= 200 (:status (json-post actions/approval {:id 1 :event "approve" :grant "24h"}))))
     (is (= "allow" (:decision (decide))))
-    (is (= {:state :approved :approver "casey@github"}
+    (is (= {:state :approved :approver "casey@example.test"}
            (select-keys (store/read *store* #(store/approval % 1)) [:state :approver])))
-    (is (str/includes? (render "/identity?id=tag%3At3-alice") "h left"))))
+    (is (str/includes? (render "/admin/identity?id=tag%3At3-alice") "h left"))))
 
 (deftest approvals-show-the-requested-host-and-the-current-credential
   (seed-credential!)
@@ -260,7 +272,7 @@
                                    {:op "decide" :identity "tag:t3-alice" :node "t3-alice"
                                     :groups ["agents"] :modes ["inject"] :credential "GITHUB_TOKEN"
                                     :host "api.github.com" :header "Authorization" :mode "inject"})})
-  (let [page (render "/")]
+  (let [page (render "/admin")]
     (is (re-find #"<td><code>api\.github\.com</code></td><td><code>Authorization</code> <code class=\"pill\">api\.github\.com</code></td>"
                  page)))
   (let [revision (:revision (store/read *store* #(store/credential % "GITHUB_TOKEN")))]
@@ -268,7 +280,7 @@
                                             :hosts "*.github.com"}))
   (is (str/includes? (:body (json-post actions/approval {:id 1 :event "approve" :grant "once"}))
                      "Approval 1 was superseded by a change to its credential."))
-  (is (not (str/includes? (render "/") "api.github.com")) "a superseded approval leaves the queue"))
+  (is (not (str/includes? (render "/admin") "api.github.com")) "a superseded approval leaves the queue"))
 
 (deftest assigns-one-manual-subject-per-line
   (seed-credential!)
@@ -283,7 +295,7 @@
                  (:body (form-post actions/assign {:subject "tag:t3-bob" :mode "inject" :approval "ask"}))))))
 
 (deftest the-assign-button-submits-all-three-groups
-  (let [page (render "/assign")
+  (let [page (render "/admin/assign")
         form (re-find #"(?s)<form [^>]*id=\"assign-form\".*</form>" page)]
     (is (re-find #"</fieldset></div><div class=\"form-footer\"><button type=\"submit\">Assign</button>" form))
     (is (= 3 (count (re-seq #"<fieldset>" form))))))
@@ -301,17 +313,17 @@
 
 (deftest assign-checkboxes-keep-their-ids-when-a-re-render-reorders-them
   (doseq [[name title] [["BRK_AAAAAAAA" "Apple"] ["BRK_BBBBBBBB" "Berry"]]]
-    (store/write! *store* {:command :credential/create :actor "casey@github"
+    (store/write! *store* {:command :credential/create :actor "casey@example.test"
                            :credential {:name name :vault "v" :item name :field "f"
                                         :vault-title "Agents" :item-title title :field-label "credential"
                                         :header "Authorization" :hosts ["api.example.com"]}}))
   (form-post actions/assign {:credential "BRK_AAAAAAAA" :subjects "tag:t3-bob" :mode "inject" :approval "ask"})
-  (let [before (render "/assign")]
+  (let [before (render "/admin/assign")]
     (store/write! *store* {:command :credential/titles
                            :titles  [{:name "BRK_AAAAAAAA" :vault-title "Agents" :item-title "Zebra"
                                       :field-label "credential"}]})
     (form-post actions/assign {:credential "BRK_AAAAAAAA" :subjects "tag:t3-alice" :mode "inject" :approval "ask"})
-    (let [after (render "/assign")]
+    (let [after (render "/admin/assign")]
       (is (= [["BRK_AAAAAAAA" "BRK_BBBBBBBB" "tag:t3-bob"]
               ["BRK_BBBBBBBB" "BRK_AAAAAAAA" "tag:t3-alice" "tag:t3-bob"]]
              (map #(map :value (options %)) [before after]))
@@ -343,7 +355,7 @@
 
 (deftest the-edit-form-keeps-its-draft-and-revision-until-saved
   (seed-credential!)
-  (let [next-event (open-stream "/credential?name=GITHUB_TOKEN")
+  (let [next-event (open-stream "/admin/credential?name=GITHUB_TOKEN")
         shown (next-event)
         revision (form-revision shown)]
     (try
@@ -374,15 +386,15 @@
 (deftest deleting-an-assigned-credential-warns-that-its-placeholder-stops-working
   (seed-credential!)
   (let [warning #"<p class=\"warn-text\" id=\"assignment-warning\"> It has 1 assignment\. Deleting it removes them, and its placeholder stops working"]
-    (is (nil? (re-find warning (render "/credential?name=GITHUB_TOKEN"))))
+    (is (nil? (re-find warning (render "/admin/credential?name=GITHUB_TOKEN"))))
     (form-post actions/assign {:credential "GITHUB_TOKEN" :subjects "group:agents" :mode "inject" :approval "ask"})
-    (let [page (render "/credential?name=GITHUB_TOKEN")]
+    (let [page (render "/admin/credential?name=GITHUB_TOKEN")]
       (is (re-find warning page))
       (is (str/includes? page "data-confirm=\"Delete Agents / GitHub token / credential?\"")))))
 
 (deftest edits-the-credential-the-form-showed
   (seed-credential!)
-  (let [page (render "/credential?name=GITHUB_TOKEN")
+  (let [page (render "/admin/credential?name=GITHUB_TOKEN")
         revision (second (re-find #"name=\"revision\"[^>]*value=\"([^\"]+)\"" page))
         edit {:name "GITHUB_TOKEN" :revision (str revision) :header "X-Api-Key" :hosts "api.github.com"}]
     (is (some? revision))
@@ -390,3 +402,57 @@
     (is (= "X-Api-Key" (:header (store/read *store* #(store/credential % "GITHUB_TOKEN")))))
     (is (str/includes? (:body (form-post actions/update-credential (assoc edit :header "Authorization")))
                        "changed or was deleted since the form was shown"))))
+
+(def ^:private later-routes
+  "Path prefixes of route-access cases that the Google account tickets
+  implement. Until then these routes do not exist."
+  ["/accounts/google/acct_" "/accounts/action/" "/api/v1/connectors" "/oauth/"])
+
+(deftest answers-the-route-access-contract
+  (doseq [{:strs [case input expect]} (json/parse-string (slurp (io/resource "ts_broker/fixtures/route-access.json")))
+          :let [{:strs [login method path datastar accountId retryRef]} input]
+          :when (not-any? #(str/starts-with? path %) later-routes)]
+    (let [{:keys [status headers body]}
+          (http-client/request {:client  client
+                                :method  (keyword (str/lower-case method))
+                                :uri     (str *base* path)
+                                :headers (cond-> {"Content-Type" "application/json"}
+                                           login (assoc "Tailscale-User-Login" login)
+                                           datastar (assoc "Datastar-Request" "true" "Sec-Fetch-Site" "same-origin"))
+                                :body    (json/generate-string (cond-> {}
+                                                                 accountId (assoc :accountId accountId)
+                                                                 retryRef (assoc :retryRef retryRef)))
+                                :as      :stream
+                                :throw   false
+                                :timeout 5000})
+          text (with-open [^java.io.InputStream in body]
+                 (when-not (= "text/event-stream" (get headers "content-type"))
+                   (slurp in)))]
+      (is (= (get expect "status") status) case)
+      (when-let [reason (get expect "reason")]
+        (is (str/includes? (str text) (str "(" reason ")")) case)))))
+
+(deftest the-home-page-shows-accounts-and-links-administration-only-for-admins
+  (let [viki (assoc datastar "Tailscale-User-Login" "viki@example.test")]
+    (is (str/includes? (render "/" :headers viki) "<h1>Accounts</h1>"))
+    (is (not (str/includes? (render "/" :headers viki) "href=\"/admin\"")))
+    (is (str/includes? (render "/") "href=\"/admin\""))
+    (is (str/includes? (render "/accounts/google" :headers viki) "No Google account is linked."))))
+
+(deftest the-shell-page-loads-the-registered-assets
+  (let [page (:body (request :get "/accounts" :headers {"Tailscale-User-Login" "viki@example.test"}))
+        paths (map second (re-seq #"(?:href|src)=\"(/[A-Za-z0-9_-]{16})\"" page))]
+    (is (= ["/V0hO_vwC43bmckBw" "/RAOP6emjsgfD67HQ"] paths))
+    (is (= [(asset-body "css") (asset-body "datastar")]
+           (map #(:body (request :get % :headers {"Tailscale-User-Login" "viki@example.test"})) paths)))))
+
+(deftest the-member-table-must-name-members-and-admins-by-id
+  (is (= {:members {"casey@example.test" "casey"} :admins #{"casey"}}
+         (http/parse-members "{\"members\": {\"casey@example.test\": \"casey\"}, \"admins\": [\"casey\"]}")))
+  (doseq [table ["{\"members\": {}, \"admins\": [\"casey\"]}"
+                 "{\"members\": {\"casey@example.test\": \"Casey\"}, \"admins\": []}"
+                 "{\"members\": {\"casey@example.test\": \"casey\"}}"
+                 "{\"members\": {\"casey@example.test\": \"casey\"}, \"admins\": [\"casey@example.test\"]}"]]
+    (is (= :ts-broker.http/members
+           (:type (ex-data (try (http/parse-members table) (catch clojure.lang.ExceptionInfo e e)))))
+        table)))

@@ -25,6 +25,7 @@ ts-plug -hostname ts-broker -https-port 443:unix:/run/ts-broker/ui/ui.sock \
   -http-proxy unix:/run/ts-broker/ui/proxy.sock -- \
   ts-broker serve --db /var/lib/ts-broker/broker.db \
     --socket /run/ts-broker/decide.sock --ui-socket /run/ts-broker/ui/ui.sock \
+    --members /etc/ts-broker/members.json \
     --connect-url http://op-connect.tailnet-name.ts.net:8080 \
     --connect-proxy /run/ts-broker/ui/proxy.sock
 ```
@@ -50,8 +51,20 @@ host tailscaled.
 
 Every request must carry the `Tailscale-User-Login` header that ts-plug
 sets, or the broker answers 403. ts-plug leaves it empty for a tagged node,
-so only people reach the UI. The login is recorded as the editor or
-approver.
+so only people reach the UI. The login must also be in the member table,
+the JSON file given with `--members`, which maps logins to member IDs and
+names the admins:
+
+```json
+{"members": {"alice@github": "alice", "bob@github": "bob"}, "admins": ["alice"]}
+```
+
+Without the file no one reaches the UI. Every member gets the home page and
+Accounts at `/`, `/accounts` and `/accounts/google`. Administration, every
+page, stream and action under `/admin`, answers only admins, and the
+others get 403. The two assets are served at the digest of their content,
+to members only. Any other path is 404. The login is recorded as the editor
+or approver.
 
 Every response forbids framing (`Content-Security-Policy: frame-ancestors
 'none'` and `X-Frame-Options: DENY`). A POST needs `Datastar-Request: true`
@@ -131,8 +144,9 @@ line on stdout.
 | `ts-broker.connect` | Read-only Connect catalog. Field values are dropped. |
 | `ts-broker.http` | Datastar server. Each page opens one SSE stream, which re-renders from the database after each committed write. |
 | `ts-broker.lib` | `defview` and `defaction`: pages and actions as vars that carry their paths |
-| `ts-broker.pages` | Pages (approvals, credentials, catalog, assign, identities, audit) |
-| `ts-broker.actions` | Actions, each served at `/action/<name>` |
+| `ts-broker.accounts` | Member pages: the home page and Accounts |
+| `ts-broker.pages` | Administration pages under `/admin` (approvals, credentials, catalog, assign, identities, audit) |
+| `ts-broker.actions` | Administration actions, each served at `/admin/action/<name>` |
 | `ts-broker.main` | Command line |
 
 ## Development

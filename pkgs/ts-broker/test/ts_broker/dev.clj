@@ -54,8 +54,9 @@
 
 (defn start!
   "Starts a broker in directory `dir` with a fresh seeded database and a
-  fake Connect server. The UI listens on `dir`/ui.sock. Returns the system
-  with `:fake` added."
+  fake Connect server. The UI listens on `dir`/ui.sock. Its members are
+  `casey@github`, an admin, and `viki@github`. Returns the system with
+  `:fake` added."
   [dir]
   (fs/create-dirs dir)
   (doseq [f ["broker.db" "broker.db-wal" "broker.db-shm"]]
@@ -63,9 +64,12 @@
   (let [fake (fake-connect/start!)
         token-file (str (fs/path dir "token"))
         _ (spit token-file fake-connect/token)
+        members-file (str (fs/path dir "members.json"))
+        _ (spit members-file "{\"members\": {\"casey@github\": \"casey\", \"viki@github\": \"viki\"}, \"admins\": [\"casey\"]}")
         system (main/start! {:db                 (str (fs/path dir "broker.db"))
                              :socket             (str (fs/path dir "decide.sock"))
                              :ui-socket          (str (fs/path dir "ui.sock"))
+                             :members            members-file
                              :connect-url        (:url fake)
                              :connect-token-file token-file})]
     (doseq [cmd seed-commands]

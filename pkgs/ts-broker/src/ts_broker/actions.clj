@@ -82,7 +82,7 @@
                                                         :header (lib/param request :header)
                                                         :hosts  (domain/split-list (lib/param request :hosts))})
                                     :actor      (:actor request)})]
-      {:redirect (lib/href "/credential" {:name name :created true})})))
+      {:redirect (lib/href "/admin/credential" {:name name :created true})})))
 
 (lib/defaction delete-credential [{:keys [store]} request]
   (store/write! store {:command  :credential/delete
@@ -106,7 +106,7 @@
    (credential-form-fields c)
    [:div.actions
     [:button {:type "submit"} "Save"]
-    [:a {:href (lib/href "/credential" {:name name})} "Discard and reload"]
+    [:a {:href (lib/href "/admin/credential" {:name name})} "Discard and reload"]
     [:button.danger {:type "button"
                      :data-confirm  (str "Delete " (domain/title c) "?")
                      :data-on:click (str "confirm(el.dataset.confirm"

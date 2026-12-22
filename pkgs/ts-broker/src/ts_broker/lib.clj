@@ -4,7 +4,7 @@
 
   A [[defview]] var holds its page path. GET on the path serves the shell
   page, and POST opens the page's SSE stream. A [[defaction]] var holds the
-  POST path of its action, `/action/` and the action's name, so no route
+  POST path of its action, `/admin/action/` and the action's name, so no route
   table lists them. [[routes]] collects both from namespaces."
   (:require
    [cheshire.core :as json]
@@ -32,7 +32,7 @@
   {:clj-kondo/lint-as 'clojure.core/defn}
   [sym & more]
   (let [[doc args & body] (if (string? (first more)) more (cons nil more))]
-    (definition sym doc args body (str "/action/" sym) ::action {})))
+    (definition sym doc args body (str "/admin/action/" sym) ::action {})))
 
 (defmacro defview
   "Defines `sym` as the path of a page and `sym-fn` as its function of the

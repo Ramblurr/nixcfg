@@ -234,6 +234,11 @@ pkgs.testers.runNixOSTest {
         modules.services.ts-broker = {
           enable = true;
           authKeyFile = "/run/ts-broker-test/authkey";
+          members = {
+            "admin@example" = "casey";
+            "member@example" = "viki";
+          };
+          admins = [ "casey" ];
           onepassword = {
             url = brokerConnectUrl;
             tokenFile = "/run/ts-broker-test/token";
@@ -640,7 +645,17 @@ pkgs.testers.runNixOSTest {
           with subtest("ts-broker: the UI needs a person's Tailscale login"):
               assert curl("/", []) == "403"
               assert curl("/", ["Tailscale-User-Login;", "Tailscale-Node-Tags: tag:t3-alice"]) == "403"
-              assert act("/action/approval", {"id": 1, "event": "approve", "grant": "once"}, DATASTAR) == "403"
+              assert act("/admin/action/approval", {"id": 1, "event": "approve", "grant": "once"}, DATASTAR) == "403"
+
+          with subtest("ts-broker: members reach their accounts and only admins reach administration"):
+              MEMBER = "Tailscale-User-Login: member@example"
+              assert curl("/", ["Tailscale-User-Login: stranger@example"]) == "403"
+              assert [curl(p, [MEMBER]) for p in ["/", "/accounts", "/accounts/google"]] == ["200"] * 3
+              assert curl("/admin", [MEMBER]) == "403"
+              assert post("/admin", headers=(MEMBER, *DATASTAR)) == "403"
+              assert act("/admin/action/approval", {"id": 1, "event": "approve", "grant": "once"}, [MEMBER, *DATASTAR]) == "403"
+              assert curl("/admin", [ADMIN]) == "200"
+              assert [curl(p, [ADMIN]) for p in ["/credentials", "/action/approval", "/status"]] == ["404"] * 3
 
           with subtest("ts-broker: opens no TCP port, has no firewall table and holds no capability"):
               cgroup = machine.succeed("systemctl show -p ControlGroup --value ts-broker.service").strip()
@@ -661,19 +676,19 @@ pkgs.testers.runNixOSTest {
               refused = machine.succeed(f"{ui()} -D - -o /dev/null {UI}/").lower()
               assert "x-frame-options: deny" in refused, refused
               delete = {"name": credential}
-              assert act("/action/delete-credential", delete, [ADMIN, "Datastar-Request: true"]) == "403"
-              assert act("/action/delete-credential", delete, [ADMIN, "Datastar-Request: true", "Sec-Fetch-Site: cross-site"]) == "403"
-              assert act("/action/delete-credential", delete, [ADMIN, "Sec-Fetch-Site: same-origin"]) == "403"
+              assert act("/admin/action/delete-credential", delete, [ADMIN, "Datastar-Request: true"]) == "403"
+              assert act("/admin/action/delete-credential", delete, [ADMIN, "Datastar-Request: true", "Sec-Fetch-Site: cross-site"]) == "403"
+              assert act("/admin/action/delete-credential", delete, [ADMIN, "Sec-Fetch-Site: same-origin"]) == "403"
 
           with subtest("ts-broker: a credential is created from the catalog and assigned"):
-              assert post("/action/create-credential", {
+              assert post("/admin/action/create-credential", {
                   "vault": "vlt0000000000000000000000a", "item": "itm0000000000000000000000a",
                   "field": "fld0000000000000000000000a",
                   "header": "Authorization", "hosts": "api.github.com"}) == "200"
               cred = json.loads(sql("select name, field, vault_title, item_title, field_label, editor from credential"))
               credential = cred[0]["name"]
               assert re.fullmatch("BRK_[A-Z2-7]{8}", credential), cred
-              assert post("/action/assign", {"credential": credential, "subjects": "group:agents",
+              assert post("/admin/action/assign", {"credential": credential, "subjects": "group:agents",
                                              "mode": "inject", "approval": "auto"}) == "200"
               assert cred == [{"name": credential, "field": "fld0000000000000000000000a", "vault_title": "Agents",
                                "item_title": "GitHub token", "field_label": "credential",
@@ -693,21 +708,21 @@ pkgs.testers.runNixOSTest {
               assert decide(identity="tag:t3-bob", groups=[]) == {"decision": "deny", "reason": "unassigned"}
 
           with subtest("ts-broker: ask waits for an approval from the UI"):
-              assert post("/action/assign", {"credential": credential, "subjects": "group:agents",
+              assert post("/admin/action/assign", {"credential": credential, "subjects": "group:agents",
                                              "mode": "inject", "approval": "ask"}) == "200"
               assert decide() == {"decision": "pending", "approval": "1"}
               assert decide() == {"decision": "pending", "approval": "1"}
-              assert "No such approval or event." in flash("/action/approval?id=1&event=approve&grant=forever", {})
+              assert "No such approval or event." in flash("/admin/action/approval?id=1&event=approve&grant=forever", {})
               assert decide() == {"decision": "pending", "approval": "1"}
-              assert act("/action/approval", {"id": 1, "event": "approve", "grant": "forever"}) == "200"
+              assert act("/admin/action/approval", {"id": 1, "event": "approve", "grant": "forever"}) == "200"
               assert decide() == dict(allow, approval="1")
 
           with subtest("ts-broker: revoke, deny, and block"):
-              assert act("/action/approval", {"id": 1, "event": "revoke"}) == "200"
+              assert act("/admin/action/approval", {"id": 1, "event": "revoke"}) == "200"
               assert decide() == {"decision": "pending", "approval": "2"}
-              assert act("/action/approval", {"id": 2, "event": "deny"}) == "200"
+              assert act("/admin/action/approval", {"id": 2, "event": "deny"}) == "200"
               assert decide() == {"decision": "pending", "approval": "3"}
-              assert act("/action/approval", {"id": 3, "event": "block"}) == "200"
+              assert act("/admin/action/approval", {"id": 3, "event": "block"}) == "200"
               assert decide() == {"decision": "deny", "reason": "blocked"}
 
           with subtest("ts-broker: the audit log records requests, decisions, uses and changes"):

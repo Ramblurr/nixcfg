@@ -1,0 +1,21 @@
+{
+  "logins": {
+    "casey@example.test": "casey",
+    "viki@example.test": "viki"
+  },
+  "admins": [
+    "casey"
+  ],
+  "assets": [
+    {
+      "name": "css",
+      "contentType": "text/css; charset=utf-8",
+      "body": "synthetic stylesheet"
+    },
+    {
+      "name": "datastar",
+      "contentType": "text/javascript; charset=utf-8",
+      "body": "synthetic datastar bundle"
+    }
+  ]
+}

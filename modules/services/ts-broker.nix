@@ -20,6 +20,9 @@ let
   uiDir = "/run/ts-broker/ui";
   uiSocket = "${uiDir}/ui.sock";
   proxySocket = "${uiDir}/proxy.sock";
+  membersFile = pkgs.writeText "ts-broker-members.json" (
+    builtins.toJSON { inherit (cfg) members admins; }
+  );
   broker = [
     (lib.getExe cfg.package)
     "serve"
@@ -29,6 +32,8 @@ let
     "/run/ts-broker/decide.sock"
     "--ui-socket"
     uiSocket
+    "--members"
+    membersFile
   ]
   ++ lib.optionals connectEnabled [
     "--connect-url"
@@ -85,6 +90,24 @@ in
       '';
     };
 
+    members = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.strMatching "[a-z][a-z0-9-]{0,31}");
+      default = { };
+      example = {
+        "alice@github" = "alice";
+      };
+      description = ''
+        Tailscale logins of the household members, mapped to member IDs. Only
+        these logins reach the UI; every other caller gets 403.
+      '';
+    };
+
+    admins = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Member IDs that reach the administration pages under /admin.";
+    };
+
     socketGroup = lib.mkOption {
       type = lib.types.str;
       default = "ts-broker-clients";
@@ -119,6 +142,12 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = lib.all (id: lib.elem id (lib.attrValues cfg.members)) cfg.admins;
+        message = "modules.services.ts-broker.admins must name member IDs from modules.services.ts-broker.members.";
+      }
+    ];
     modules.motd.units = [ config.systemd.services.ts-broker.name ];
     users.users.ts-broker = {
       isSystemUser = true;

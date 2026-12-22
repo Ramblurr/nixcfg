@@ -9,6 +9,7 @@
    [ts-broker.http :as http]
    [ts-broker.socket :as socket]
    [ts-broker.store :as store]
+   [ts-broker.accounts]
    [ts-broker.actions]
    [ts-broker.lib :as lib]
    [ts-broker.pages :as pages])
@@ -23,6 +24,7 @@
                         :default "/run/ts-broker/decide.sock"}
    :ui-socket          {:desc    "Unix socket of the UI, for ts-plug"
                         :default "/run/ts-broker/ui/ui.sock"}
+   :members            {:desc "JSON file of the member table: Tailscale logins to member IDs, and admins. Without it no one reaches the UI"}
    :connect-url        {:desc "1Password Connect URL for the catalog"}
    :connect-proxy      {:desc "Unix socket of the HTTP proxy that Connect requests go through"}
    :connect-token-file {:desc "File with the Connect token (default: the op-connect-token systemd credential)"}})
@@ -30,8 +32,8 @@
 (def usage
   (str "Usage: ts-broker serve [options]\n\n"
        "Answers ts-egress decide requests on a unix socket and serves the\n"
-       "approval UI on another.\n\nOptions:\n"
-       (cli/format-opts {:spec spec :order [:db :socket :ui-socket :connect-url :connect-proxy :connect-token-file]})
+       "members' accounts and the administration UI on another.\n\nOptions:\n"
+       (cli/format-opts {:spec spec :order [:db :socket :ui-socket :members :connect-url :connect-proxy :connect-token-file]})
        "\n"))
 
 (def datastar-url
@@ -79,8 +81,12 @@
                (doto (ScheduledThreadPoolExecutor. 1)
                  (.scheduleWithFixedDelay #(refresh-titles! ctx) 0 10 TimeUnit/MINUTES)))
      :socket (socket/start! st (:socket opts) {})
-     :http   (http/start! (merge (lib/routes 'ts-broker.pages 'ts-broker.actions)
-                                 {:socket (:ui-socket opts) :ctx ctx :css pages/css :datastar-js (datastar-js)}))}))
+     :http   (http/start! (merge (lib/routes 'ts-broker.accounts 'ts-broker.pages 'ts-broker.actions)
+                                 {:socket      (:ui-socket opts)
+                                  :ctx         ctx
+                                  :css         pages/css
+                                  :datastar-js (datastar-js)
+                                  :members     (some-> (:members opts) slurp http/parse-members)}))}))
 
 (defn stop!
   "Stops `system`."
@@ -99,7 +105,7 @@
                 (let [system (try
                                (start! opts)
                                (catch clojure.lang.ExceptionInfo e
-                                 (if (= ::store/schema (:type (ex-data e)))
+                                 (if (#{::store/schema ::http/members} (:type (ex-data e)))
                                    (fail! (str "ts-broker: " (ex-message e)))
                                    (throw e))))]
                   (binding [*out* *err*]

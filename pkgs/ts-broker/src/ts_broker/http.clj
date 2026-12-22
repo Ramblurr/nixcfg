@@ -14,10 +14,13 @@
 
   The server listens on a unix socket that only ts-plug reaches. Every
   request needs the `Tailscale-User-Login` header, which ts-plug sets from
-  the caller's WhoIs and leaves empty for a tagged node. A POST also needs `Datastar-Request: true` and
-  `Sec-Fetch-Site: same-origin`. Without them the answer is 403. The login
-  is the request's `:actor`. Malformed URL encoding is a 400. No response
-  may be framed, errors included."
+  the caller's WhoIs and leaves empty for a tagged node, and the login must
+  be in the member table. A POST also needs `Datastar-Request: true` and
+  `Sec-Fetch-Site: same-origin`. Pages and actions under `/admin`, their
+  streams included, answer only members with the admin role. The login is
+  the request's `:actor`, its member ID `:member`, and `:admin?` tells the
+  role. A refusal names its reason in the body. Malformed URL encoding is a
+  400. No response may be framed, errors included."
   (:require
    [cheshire.core :as json]
    [clojure.string :as str]
@@ -198,42 +201,77 @@
           (println "request failed:" (ex-message e)))
         (text-response 500 "The request failed. See the broker log.\n"))))
 
-(defn- route [{:keys [pages actions assets] :as app} {:keys [request-method uri] :as request}]
-  (let [page (get pages uri)]
-    (case request-method
-      :get  (cond
-              page (html-response request (shell-page assets (:title page)))
-              (= uri (get-in assets [:css :path])) (asset-response (:css assets) request)
-              (= uri (get-in assets [:js :path])) (asset-response (:js assets) request)
-              :else {:status 404})
-      :post (cond
-              page (render-stream app (assoc request :params (parse-params (:query-string request))) (:fn page))
-              (get actions uri) (action-response app (assoc request :params (body-params request)) (get actions uri))
-              :else {:status 404})
-      {:status 405})))
+(defn- deny [status reason message]
+  (text-response status (str message " (" reason ")\n")))
+
+(defn- admin-route?
+  "Whether `uri` is an admin page or an admin action path."
+  [pages uri]
+  (or (and (contains? pages uri) (or (= "/admin" uri) (str/starts-with? uri "/admin/")))
+      (some? (re-matches #"/admin/action/[a-z-]{1,64}" uri))))
+
+(defn- route [{:keys [pages actions assets] :as app} {:keys [request-method uri admin?] :as request}]
+  (let [page (get pages uri)
+        asset (some #(when (= uri (:path %)) %) (vals assets))
+        get? (= :get request-method)]
+    (cond
+      asset (if get? (asset-response asset request) (deny 404 "not_found" "Not found"))
+      (and (admin-route? pages uri) (not admin?)) (deny 403 "admin_only" "Forbidden: administration only")
+      (and page get?) (html-response request (shell-page assets (:title page)))
+      page (render-stream app (assoc request :params (parse-params (:query-string request))) (:fn page))
+      (and (not get?) (get actions uri)) (action-response app (assoc request :params (body-params request)) (get actions uri))
+      :else (deny 404 "not_found" "Not found"))))
 
 (defn handler
   "Returns the Ring handler of `app`. See the namespace docstring for the
   rules every request must meet."
-  [app]
-  (fn [request]
-    (let [actor (some-> (get-in request [:headers "tailscale-user-login"]) str/trim not-empty)
-          headers (:headers request)
+  [{:keys [members] :as app}]
+  (fn [{:keys [headers request-method] :as request}]
+    (let [actor (some-> (get headers "tailscale-user-login") str/trim not-empty)
+          member (get-in members [:members actor])
           response (cond
                      (nil? actor)
-                     (text-response 403 "Forbidden: the Tailscale-User-Login header is missing.\n")
+                     (deny 403 "no_login" "Forbidden: the Tailscale-User-Login header is missing.")
 
-                     (and (not= :get (:request-method request))
+                     (nil? member)
+                     (deny 403 "not_member" "Forbidden: this login is not a member of the household.")
+
+                     (not (#{:get :post} request-method))
+                     (deny 405 "method" "Method not allowed")
+
+                     (and (= :post request-method)
                           (not (and (= "true" (get headers "datastar-request"))
                                     (= "same-origin" (get headers "sec-fetch-site")))))
-                     (text-response 403 "Forbidden: not a same-origin Datastar request.\n")
+                     (deny 403 "csrf" "Forbidden: not a same-origin Datastar request.")
 
                      :else
                      (try
-                       (route app (assoc request :actor actor))
+                       (route app (assoc request
+                                         :actor actor
+                                         :member member
+                                         :admin? (contains? (:admins members) member)))
                        (catch Exception e
                          (error-response e))))]
       (update response :headers merge security-headers))))
+
+(defn parse-members
+  "Returns the member table of the JSON text `s`, an object with `members`,
+  a map of Tailscale login to member ID, and `admins`, a list of member
+  IDs. Throws when the table has another shape, a malformed member ID or an
+  admin who is not a member."
+  [s]
+  (let [{:strs [members admins] :as m} (json/parse-string s)
+        id? #(and (string? %) (re-matches #"[a-z][a-z0-9-]{0,31}" %))]
+    (when-not (and (map? m)
+                   (= #{"members" "admins"} (set (keys m)))
+                   (map? members)
+                   (every? #(and (string? %) (not (str/blank? %))) (keys members))
+                   (every? id? (vals members))
+                   (sequential? admins)
+                   (every? (set (vals members)) admins))
+      (throw (ex-info "The member table needs members, a map of login to member ID, and admins, a list of member IDs."
+                      {:type ::members})))
+    {:members members :admins (set admins)}))
 
 (defn- refresh-fn
   "Returns a function that re-renders every open stream. Renders run one at
@@ -266,11 +304,13 @@
   | `:pages`       | Pages from [[ts-broker.lib/routes]] |
   | `:actions`     | Actions from [[ts-broker.lib/routes]] |
   | `:css`         | Stylesheet text |
-  | `:datastar-js` | Datastar bundle text |"
-  [{:keys [socket ctx pages actions css datastar-js]}]
+  | `:datastar-js` | Datastar bundle text |
+  | `:members`     | Member table from [[parse-members]]; none reaches the UI without it |"
+  [{:keys [socket ctx pages actions css datastar-js members]}]
   (let [renders (atom {})
         refresh (refresh-fn renders)
         app {:ctx     ctx
+             :members members
              :pages   pages
              :actions actions
              :renders renders

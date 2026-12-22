@@ -107,6 +107,11 @@ func startBroker(t *testing.T, connectURL string) *liveBroker {
 	if err := os.WriteFile(token, []byte(contractToken+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	members := filepath.Join(dir, "members.json")
+	table := `{"members": {"` + contractLogin + `": "root"}, "admins": ["root"]}`
+	if err := os.WriteFile(members, []byte(table), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	uiSocket := filepath.Join(dir, "ui.sock")
 	b := &liveBroker{socket: filepath.Join(dir, "decide.sock"), out: &syncBuf{}}
 	b.ui = &http.Client{Transport: &http.Transport{
@@ -115,7 +120,7 @@ func startBroker(t *testing.T, connectURL string) *liveBroker {
 		},
 	}}
 	b.cmd = exec.Command(bin, "serve", "--db", filepath.Join(dir, "broker.db"), "--socket", b.socket,
-		"--ui-socket", uiSocket, "--connect-url", connectURL, "--connect-token-file", token)
+		"--ui-socket", uiSocket, "--members", members, "--connect-url", connectURL, "--connect-token-file", token)
 	b.cmd.Stdout, b.cmd.Stderr = b.out, b.out
 	if err := b.cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -174,7 +179,7 @@ var createdRE = regexp.MustCompile(`/credential\?name=(BRK_[A-Z2-7]{8})&created=
 
 func (b *liveBroker) credential(t *testing.T, hosts string) string {
 	t.Helper()
-	body := b.post(t, "/action/create-credential", url.Values{
+	body := b.post(t, "/admin/action/create-credential", url.Values{
 		"vault": {contractVault}, "item": {contractItem}, "field": {contractField},
 		"header": {"Authorization"}, "hosts": {hosts},
 	})
@@ -187,14 +192,14 @@ func (b *liveBroker) credential(t *testing.T, hosts string) string {
 
 func (b *liveBroker) assign(t *testing.T, credential, subject, approval string) {
 	t.Helper()
-	b.post(t, "/action/assign", url.Values{
+	b.post(t, "/admin/action/assign", url.Values{
 		"credential": {credential}, "subject": {subject}, "mode": {"inject"}, "approval": {approval},
 	})
 }
 
 func (b *liveBroker) approval(t *testing.T, id, event string) {
 	t.Helper()
-	b.post(t, "/action/approval", url.Values{"id": {id}, "event": {event}, "grant": {"once"}})
+	b.post(t, "/admin/action/approval", url.Values{"id": {id}, "event": {event}, "grant": {"once"}})
 }
 
 func contractCaller(groups []string, tags ...string) *Caller {
