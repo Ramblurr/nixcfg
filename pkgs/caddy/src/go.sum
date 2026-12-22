@@ -98,8 +98,8 @@ github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6r
 github.com/bits-and-blooms/bitset v1.20.0/go.mod h1:7hO7Gc7Pp1vODcmWvKMRA9BNmbv6a/7QIWpPxHddWR8=
 github.com/bits-and-blooms/bitset v1.30.0 h1:6hfTqCR1/asc49NZlk4RR/X+IFGcl75YlV2AvKesMCk=
 github.com/bits-and-blooms/bitset v1.30.0/go.mod h1:7hO7Gc7Pp1vODcmWvKMRA9BNmbv6a/7QIWpPxHddWR8=
-github.com/caddy-dns/desec v1.1.0 h1:wIcSMPmn5FVJtqY606z0mOTO/eaSZfxDbHhgZRXnN2U=
-github.com/caddy-dns/desec v1.1.0/go.mod h1:DVuilduWR0k1NdLRNnPelWnGEAwa6bw5T/DqLGytFV0=
+github.com/caddy-dns/desec v1.1.1 h1:xdLVsx8Xz+UBUCRsEtHnJYSjGuULoQi0W17AVFr6qgM=
+github.com/caddy-dns/desec v1.1.1/go.mod h1:yRK7TJTndq+uIVRbF/7wR0BqkiebqRxRuIbFL4do2rY=
 github.com/caddyserver/caddy/v2 v2.11.9 h1:bhZtcRKQOq0fuLvEgCdPYvUxXyGn9kzjG4lh2332DTE=
 github.com/caddyserver/caddy/v2 v2.11.9/go.mod h1:jctG0eTy0tC4ST/Q7GIPKIfxox7mhSCtcwlwF82HLVM=
 github.com/caddyserver/certmagic v0.25.6 h1:vHMtFSLKTa6kuZz6w0SnRMpQ388tSkww8ye355BgAM4=
@@ -281,8 +281,8 @@ github.com/letsencrypt/challtestsrv v1.4.2 h1:0ON3ldMhZyWlfVNYYpFuWRTmZNnyfiL9Hh
 github.com/letsencrypt/challtestsrv v1.4.2/go.mod h1:GhqMqcSoeGpYd5zX5TgwA6er/1MbWzx/o7yuuVya+Wk=
 github.com/letsencrypt/pebble/v2 v2.10.1 h1:oKHx3lgN4e5Nno2LKTMrVx+b+NkDptkO9aDireiBDGE=
 github.com/letsencrypt/pebble/v2 v2.10.1/go.mod h1:KtYhQ4YTjT5MtoCZ6RTCXlbrrz6cKyXROCuTpIUDJFY=
-github.com/libdns/desec v1.1.0 h1:kQR65pFeymIRa5wZC9deRcK4nLYvxg4PZZBWFMvMUqg=
-github.com/libdns/desec v1.1.0/go.mod h1:sv+156kKcvdEsPOlvYjZQw92DPTJmydFCI7hcE46MgQ=
+github.com/libdns/desec v1.1.1 h1:1YLIxwfAw36PnZ7rYwvTI4pNgT+AFtICjwA45BQ3rug=
+github.com/libdns/desec v1.1.1/go.mod h1:sv+156kKcvdEsPOlvYjZQw92DPTJmydFCI7hcE46MgQ=
 github.com/libdns/libdns v1.1.1 h1:wPrHrXILoSHKWJKGd0EiAVmiJbFShguILTg9leS/P/U=
 github.com/libdns/libdns v1.1.1/go.mod h1:4Bj9+5CQiNMVGf87wjX4CY3HQJypUHRuLvlsfsZqLWQ=
 github.com/magiconair/properties v1.8.0/go.mod h1:PppfXfuXeibc/6YijjN8zIbojt8czPbwD3XqdrwzmxQ=
