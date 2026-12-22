@@ -989,43 +989,64 @@
           (finally
             (listener/stop! live-srv)))))))
 
-(deftest reserve-admission-gates-before-accept-and-releases-unconsumed-permits
+(deftest reserve-admission-transfers-ownership-to-accept-and-settles-via-on-expire-and-on-close
   (let [permits (Semaphore. 2)
         make-res (fn []
                    (when (.tryAcquire permits)
                      (let [state (atom :reserved)]
-                       {:state    state
-                        :consume! #(compare-and-set! state :reserved :consumed)
+                       {:take!    #(when (compare-and-set! state :reserved :owned)
+                                     permits)
                         :release! #(when (compare-and-set! state :reserved :released)
                                      (.release permits)
                                      true)})))
+        make-owner (fn [res]
+                     (let [taken ((:take! res))]
+                       (atom {:settled? false :slots taken})))
+        settle-owner! (fn [owner kind]
+                        (let [[before _] (swap-vals! owner
+                                                     #(if (:settled? %)
+                                                        %
+                                                        {:settled? true :kind kind :slots nil}))]
+                          (when-not (:settled? before)
+                            (when-let [^Semaphore s (:slots before)]
+                              (.release s))
+                            kind)))
+        settled (atom [])
+        hold-expire (atom nil)
         p (str (fs/path *dir* "reserve-adm.sock"))
-        held-consume (atom nil)
         s (listener/start! p {:name                  "adm"
                               :reserve-admission     make-res
+                              :on-accept             #(assoc % :owner (make-owner (:admission-reservation %)))
                               :busy-answer           {"decision" "deny" "reason" "busy"}
-                              :on-expire             (fn [{:keys [admission-reservation]}]
-                                                       (when (and admission-reservation @held-consume)
-                                                         ((:consume! admission-reservation))
-                                                         (@held-consume)))
+                              :on-expire             (fn [{:keys [owner]}]
+                                                       (if-let [hold-fn @hold-expire]
+                                                         (hold-fn owner)
+                                                         (when-let [k (settle-owner! owner :expired)]
+                                                           (swap! settled conj k))))
+                              :on-close              (fn [{:keys [owner]}]
+                                                       (when-let [k (settle-owner! owner :closed)]
+                                                         (swap! settled conj k)))
                               :read-timeout-ms       120
                               :connection-timeout-ms 120
                               :max-line              4096
                               :max-connections       2
                               :max-workers           4
                               :max-completions       1
-                              :serve                 (fn [conn]
+                              :serve                 (fn [{:keys [owner] :as conn}]
                                                        (let [frame (listener/next-frame! conn)]
                                                          (when (bytes? frame)
+                                                           (when-let [k (settle-owner! owner :served)]
+                                                             (swap! settled conj k))
                                                            (listener/answer! conn {:ok true}))))})]
     (try
-      (testing "complete write releases unconsumed admission reservation"
+      (testing "complete write settles via serve and never invokes on-close or on-expire"
         (with-open [ch (connect s)]
           (.write ch (ByteBuffer/wrap (.getBytes "hi\n" "UTF-8")))
           (is (= {:ok true} (read-answer ch))))
-        (is (= 2 (.availablePermits permits))))
+        (is (= 2 (.availablePermits permits)))
+        (is (= [:served] @settled)))
 
-      (testing "expired connection releases unconsumed reservation after on-expire finishes"
+      (testing "expired connection settles via on-expire on completion pool"
         (with-open [ch (connect s)]
           (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
           (is (= "" (read-all ch))))
@@ -1033,21 +1054,23 @@
           (when (and (pos? n) (< (.availablePermits permits) 2))
             (Thread/sleep 10)
             (recur (dec n))))
-        (is (= 2 (.availablePermits permits))))
+        (is (= 2 (.availablePermits permits)))
+        (is (= [:served :expired] @settled)))
 
-      (testing "consumed reservation stays held across on-expire exit and saturates admission before accept"
-        (let [released (atom 0)]
-          (reset! held-consume #(swap! released inc))
+      (testing "held owner reservation stays held across on-expire exit and saturates admission before accept"
+        (let [held-owners (atom [])]
+          (reset! hold-expire #(swap! held-owners conj %))
           (dotimes [_ 2]
             (with-open [ch (connect s)]
               (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
               (is (= "" (read-all ch)))))
           (loop [n 100]
-            (when (and (pos? n) (< @released 2))
+            (when (and (pos? n) (< (count @held-owners) 2))
               (Thread/sleep 10)
               (recur (dec n))))
-          (is (= 2 @released))
-          (is (= 0 (.availablePermits permits)))
+          (is (= 2 (count @held-owners)))
+          (is (= 0 (.availablePermits permits))
+              "listener completion cleanup never steals an owner-held reservation")
           (is (= {:decision "deny" :reason "busy"}
                  (with-open [ch (connect s)]
                    (read-answer ch)))
@@ -1055,10 +1078,11 @@
           (is (= 2 (.availablePermits ^Semaphore (:slots s))))
           (is (= 4 (.availablePermits ^Semaphore (:worker-slots s))))
           (is (= 3 (.availablePermits ^Semaphore (:completion-slots s))))
-          (.release permits 2)
-          (reset! held-consume nil)))
+          (doseq [o @held-owners]
+            (settle-owner! o :released))
+          (reset! hold-expire nil)))
 
-      (testing "idle open connections closed by stop! release their unused admission reservations"
+      (testing "idle open connections closed by stop! settle via on-close before stop! returns"
         (let [idle-1 (connect s)
               idle-2 (connect s)]
           (try
@@ -1068,10 +1092,98 @@
                 (recur (dec n))))
             (is (= 0 (.availablePermits permits)))
             (listener/stop! s)
-            (is (= 2 (.availablePermits permits))
-                "stop! returns unused admission reservations for closed idle connections")
+            (is (= 2 (.availablePermits permits)))
+            (is (= [:served :expired :closed :closed] @settled))
             (finally
               (.close idle-1)
               (.close idle-2)))))
       (finally
-        (try (listener/stop! s) (catch Exception _ nil))))))
+        (try (listener/stop! s) (catch Exception _ nil)))))
+
+  (testing "pre-accept failure releases raw admission reservation without invoking on-close and keeps serving"
+    (let [permits (Semaphore. 1)
+          on-close-calls (atom 0)
+          fail-first? (atom true)
+          p (str (fs/path *dir* "reserve-pre-accept-fail.sock"))
+          s (listener/start! p {:name                  "pre-fail"
+                                :reserve-admission     (fn []
+                                                         (when (.tryAcquire permits)
+                                                           (let [st (atom :reserved)]
+                                                             {:release! #(when (compare-and-set! st :reserved :released)
+                                                                           (.release permits)
+                                                                           true)})))
+                                :on-accept             (fn [conn]
+                                                         (if (compare-and-set! fail-first? true false)
+                                                           (throw (ex-info "boom" {}))
+                                                           conn))
+                                :on-close              (fn [{:keys [admission-reservation]}]
+                                                         (swap! on-close-calls inc)
+                                                         (when admission-reservation
+                                                           ((:release! admission-reservation))))
+                                :read-timeout-ms       200
+                                :connection-timeout-ms 200
+                                :max-line              1024
+                                :max-connections       1
+                                :serve                 (fn [conn]
+                                                         (let [frame (listener/next-frame! conn)]
+                                                           (when (bytes? frame)
+                                                             (when-let [res (:admission-reservation conn)]
+                                                               ((:release! res)))
+                                                             (listener/answer! conn {:ok true}))))})]
+      (try
+        (with-open [ch (connect s)]
+          (is (= "" (read-all ch))))
+        (loop [n 100]
+          (when (and (pos? n) (zero? (.availablePermits permits)))
+            (Thread/sleep 10)
+            (recur (dec n))))
+        (is (= 1 (.availablePermits permits)))
+        (is (= 1 (.availablePermits ^Semaphore (:slots s))))
+        (is (= (:completion-capacity s) (.availablePermits ^Semaphore (:completion-slots s))))
+        (is (zero? @on-close-calls))
+        (with-open [ch (connect s)]
+          (.write ch (ByteBuffer/wrap (.getBytes "ok\n" "UTF-8")))
+          (is (= {:ok true} (read-answer ch))))
+        (is (= 1 (.availablePermits permits)))
+        (finally
+          (listener/stop! s)))))
+
+  (testing "blocked on-close during stop! signals drain-timeout and preserves queued close callbacks until retry"
+    (let [entered (CountDownLatch. 1)
+          release (CountDownLatch. 1)
+          closed (atom 0)
+          p (str (fs/path *dir* "close-drain-retry.sock"))
+          s (listener/start! p {:name                  "close-drain"
+                                :on-close              (fn [_]
+                                                         (.countDown entered)
+                                                         (await-uninterruptibly! release 5000)
+                                                         (swap! closed inc))
+                                :read-timeout-ms       2000
+                                :connection-timeout-ms 2000
+                                :max-line              1024
+                                :max-connections       2
+                                :max-workers           2
+                                :max-completions       1
+                                :stop-timeout-ms       60
+                                :serve                 (fn [conn] (listener/next-frame! conn))})
+          c1 (connect s)
+          c2 (connect s)]
+      (try
+        (loop [n 100]
+          (when (and (pos? n) (< (count @(:open s)) 2))
+            (Thread/sleep 10)
+            (recur (dec n))))
+        (let [ex (try (listener/stop! s {:stop-timeout-ms 60}) nil
+                      (catch clojure.lang.ExceptionInfo e e))]
+          (is (.await entered 2 TimeUnit/SECONDS))
+          (is (= ::listener/drain-timeout (:type (ex-data ex))))
+          (is (true? (:workers-terminated? (ex-data ex))))
+          (is (false? (:completions-terminated? (ex-data ex)))))
+        (.countDown release)
+        (is (nil? (listener/stop! s {:stop-timeout-ms 2000})))
+        (is (= 2 @closed))
+        (finally
+          (.countDown release)
+          (.close c1)
+          (.close c2)
+          (try (listener/stop! s {:stop-timeout-ms 2000}) (catch Exception _ nil)))))))

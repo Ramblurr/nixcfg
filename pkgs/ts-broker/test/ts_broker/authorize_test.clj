@@ -2295,34 +2295,40 @@
           (let [o1 (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2))
                                            {:policy-reservation r1})
                 o2 (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2))
-                                           {:policy-reservation r2})
-                e1 (authorize/expire-request! o1)
-                e2 (authorize/refuse-request! o2 "malformed" {:await? false})]
-            (is (= {:won? true :status :decided :decision "deny" :reason "timeout" :persisted? :pending}
-                   (select-keys e1 [:won? :status :decision :reason :persisted?])))
-            (is (= {:status :decided :decision "deny" :reason "malformed" :persisted? :pending}
-                   (select-keys e2 [:status :decision :reason :persisted?])))
-            (is (nil? ((:release! r1))) "releasing a consumed reservation is a no-op")
-            (is (nil? ((:release! r2))) "releasing a consumed reservation is a no-op")
-            (is (= 0 (:policy (all-submission-pool-stats limit)))
-                "consumed permits stay held until outer SQLite completion")
-            (authorize/record-delivery! o1 :not_started {:await? false})
-            (authorize/record-delivery! o2 :not_started {:await? false})
-            (release)
-            (is (= {:limit limit :policy limit :delivery limit :busy limit :busy-delivery limit}
-                   (all-submission-pool-stats limit)))
-            (let [id1 @(:audit-id @(:state o1))
-                  id2 @(:audit-id @(:state o2))]
-              (is (integer? id1))
-              (is (integer? id2))
-              (is (not= id1 id2) "each admitted owner committed its own distinct audit row"))
-            (let [added (subvec (auth-audits) before)
-                  summary (frequencies (map #(select-keys % [:decision :reason :delivery]) added))]
-              (is (= 4 (count added)))
-              (is (= {{:decision "deny" :reason "busy" :delivery "frame_written"}      2
-                      {:decision "deny" :reason "timeout" :delivery "not_started"}     1
-                      {:decision "deny" :reason "malformed" :delivery "not_started"}   1}
-                     summary))))
+                                           {:policy-reservation r2})]
+            (is (nil? ((:release! r1))) "releasing a transferred reservation is a no-op even before claim")
+            (is (nil? ((:release! r2))) "releasing a transferred reservation is a no-op even before claim")
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"already taken or released"
+                                  (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2))
+                                                          {:policy-reservation r1}))
+                "a reservation cannot be shared by a second owner")
+            (let [e1 (authorize/expire-request! o1)
+                  e2 (authorize/refuse-request! o2 "malformed" {:await? false})]
+              (is (= {:won? true :status :decided :decision "deny" :reason "timeout" :persisted? :pending}
+                     (select-keys e1 [:won? :status :decision :reason :persisted?])))
+              (is (= {:status :decided :decision "deny" :reason "malformed" :persisted? :pending}
+                     (select-keys e2 [:status :decision :reason :persisted?])))
+              (is (nil? ((:release! r1))) "releasing a consumed reservation is a no-op")
+              (is (nil? ((:release! r2))) "releasing a consumed reservation is a no-op")
+              (is (= 0 (:policy (all-submission-pool-stats limit)))
+                  "consumed permits stay held until outer SQLite completion")
+              (authorize/record-delivery! o1 :not_started {:await? false})
+              (authorize/record-delivery! o2 :not_started {:await? false})
+              (release)
+              (is (= {:limit limit :policy limit :delivery limit :busy limit :busy-delivery limit}
+                     (all-submission-pool-stats limit)))
+              (let [id1 @(:audit-id @(:state o1))
+                    id2 @(:audit-id @(:state o2))]
+                (is (integer? id1))
+                (is (integer? id2))
+                (is (not= id1 id2) "each admitted owner committed its own distinct audit row"))
+              (let [added (subvec (auth-audits) before)
+                    summary (frequencies (map #(select-keys % [:decision :reason :delivery]) added))]
+                (is (= 4 (count added)))
+                (is (= {{:decision "deny" :reason "busy" :delivery "frame_written"}      2
+                        {:decision "deny" :reason "timeout" :delivery "not_started"}     1
+                        {:decision "deny" :reason "malformed" :delivery "not_started"}   1}
+                       summary)))))
           (finally
             (when r1 ((:release! r1)))
             (when r2 ((:release! r2)))
@@ -2351,4 +2357,81 @@
             "synchronous submit! failure returned reserved policy permit without leak")
         (is (= before (count (auth-audits))))
         (is (str/includes? (str *log*) "authorize: store failed: ExceptionInfo"))
-        (assert-no-leaks! "sync submit error log" (str *log*) ["sync-submit-secret"])))))
+        (assert-no-leaks! "sync submit error log" (str *log*) ["sync-submit-secret"])))
+
+    (testing "atomic reservation transfer at claim-decision! cannot be stolen by concurrent release, expiry, or shutdown"
+      (let [before (count (auth-audits))
+            release (hold-writer!)
+            r1 (authorize/reserve-policy-submission! limited-env)
+            o1 (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2))
+                                       {:policy-reservation r1})
+            real-claim @#'authorize/claim-decision!
+            claimed (latch)
+            proceed (latch)
+            paused? (atom false)]
+        (try
+          (with-redefs [authorize/claim-decision!
+                        (fn [owner]
+                          (let [res (real-claim owner)]
+                            (when (and res (compare-and-set! paused? false true))
+                              (.countDown claimed)
+                              (await-uninterruptibly! proceed))
+                            res))]
+            (let [worker (future (authorize/refuse-request! o1 "malformed" {:await? false}))]
+              (is (await! claimed))
+              (is (nil? ((:release! r1))))
+              (is (= {:won? false :status :already-submitted} (authorize/expire-request! o1)))
+              (is (= {:won? false :status :already-submitted} (authorize/shutdown-request! o1)))
+              (is (= {:updated? false :delivery "unknown" :pending? true}
+                     (authorize/record-delivery! o1 :not_started {:await? false})))
+              (is (= 1 (:policy (all-submission-pool-stats limit)))
+                  "claimed permit stays exclusively with claiming worker during pause")
+              (.countDown proceed)
+              (is (= {:status :decided :decision "deny" :reason "malformed" :persisted? :pending}
+                     (select-keys (deref worker 5000 ::hung) [:status :decision :reason :persisted?])))))
+          (release)
+          (is (= {:limit limit :policy limit :delivery limit :busy limit :busy-delivery limit}
+                 (all-submission-pool-stats limit)))
+          (let [added (subvec (auth-audits) before)]
+            (is (= 1 (count added)))
+            (is (= {:decision "deny" :reason "malformed" :delivery "not_started"}
+                   (first added)))
+            (is (integer? @(:audit-id @(:state o1)))))
+          (finally
+            (.countDown proceed)
+            (release)))))
+
+    (testing "shutdown-request! settles open owners truthfully without competing decisions after claim"
+      (let [before (count (auth-audits))
+            release (hold-writer!)
+            r1 (authorize/reserve-policy-submission! limited-env)
+            r2 (authorize/reserve-policy-submission! limited-env)
+            o1 (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2))
+                                       {:policy-reservation r1})
+            o2 (authorize/open-request limited-env (.minus ^Instant (now) (Duration/ofSeconds 1))
+                                       {:policy-reservation r2})]
+        (try
+          (let [s1 (authorize/shutdown-request! o1)
+                s2 (authorize/shutdown-request! o2)]
+            (is (= {:won? true :status :decided :decision "deny" :reason "unavailable" :answer nil :persisted? :pending}
+                   (select-keys s1 [:won? :status :decision :reason :answer :persisted?])))
+            (is (= {:won? true :status :decided :decision "deny" :reason "timeout" :answer nil :persisted? :pending}
+                   (select-keys s2 [:won? :status :decision :reason :answer :persisted?])))
+            (is (= {:won? false :status :already-submitted} (authorize/expire-request! o1)))
+            (is (= {:won? false :status :already-submitted} (authorize/shutdown-request! o1)))
+            (authorize/record-delivery! o1 :not_started {:await? false})
+            (authorize/record-delivery! o2 :not_started {:await? false}))
+          (release)
+          (is (= {:limit limit :policy limit :delivery limit :busy limit :busy-delivery limit}
+                 (all-submission-pool-stats limit)))
+          (let [added (subvec (auth-audits) before)
+                id1 @(:audit-id @(:state o1))
+                id2 @(:audit-id @(:state o2))]
+            (is (integer? id1))
+            (is (integer? id2))
+            (is (not= id1 id2))
+            (is (= [{:decision "deny" :reason "unavailable" :delivery "not_started"}
+                    {:decision "deny" :reason "timeout" :delivery "not_started"}]
+                   added)))
+          (finally
+            (release)))))))

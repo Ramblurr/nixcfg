@@ -197,26 +197,7 @@
   (when-let [release! (:release! admission-reservation)]
     (release!)))
 
-(defn- close-unexpired!
-  "Atomically closes an unexpired `conn` to `:closed` and releases any
-  reserved completion or admission permit once."
-  [{:keys [state ^Semaphore completion-slots] :as conn}]
-  (let [[before after]
-        (swap-vals! state
-                    (fn [{:keys [phase completion] :as s}]
-                      (if (contains? #{:done :timed-out :closed} phase)
-                        s
-                        (cond-> (assoc s :phase :closed)
-                          (= :reserved completion) (assoc :completion :released)))))]
-    (when (and (not= :closed (:phase before))
-               (= :closed (:phase after)))
-      (when (and completion-slots
-                 (= :reserved (:completion before))
-                 (= :released (:completion after)))
-        (.release completion-slots))
-      (release-admission! conn))))
-
-(defn- release-dispatched-completion! [{:keys [state ^Semaphore completion-slots] :as conn}]
+(defn- release-dispatched-completion! [{:keys [state ^Semaphore completion-slots]}]
   (when completion-slots
     (let [[before after]
           (swap-vals! state
@@ -226,14 +207,56 @@
                           s)))]
       (when (and (= :dispatched (:completion before))
                  (= :released (:completion after)))
-        (.release completion-slots))))
-  (release-admission! conn))
+        (.release completion-slots)))))
+
+(defn- run-close-completion!
+  [{:keys [on-close] :as conn} prev]
+  (try
+    (when on-close
+      (try
+        (on-close (assoc conn :closed-phase prev))
+        (catch Throwable _ nil)))
+    (finally
+      (release-dispatched-completion! conn))))
+
+(defn- dispatch-close-completion!
+  [{:keys [^ThreadPoolExecutor completions] :as conn} prev]
+  (try
+    (.execute completions
+              ^Runnable #(run-close-completion! conn prev))
+    (catch Throwable t
+      (release-dispatched-completion! conn)
+      (throw t))))
+
+(defn- close-unexpired!
+  "Atomically closes an unexpired `conn` to `:closed`, transferring any
+  reserved completion slot to `:on-close` on the bounded completion pool
+  or releasing it when no `:on-close` callback is set."
+  [{:keys [state ^Semaphore completion-slots completions on-close] :as conn}]
+  (let [[before after]
+        (swap-vals! state
+                    (fn [{:keys [phase completion] :as s}]
+                      (if (contains? #{:done :timed-out :closed} phase)
+                        s
+                        (let [dispatch? (boolean (and completions on-close))]
+                          (cond-> (assoc s :phase :closed)
+                            (and (= :reserved completion) dispatch?) (assoc :completion :dispatched)
+                            (and (= :reserved completion) (not dispatch?)) (assoc :completion :released))))))]
+    (when (and (not= :closed (:phase before))
+               (= :closed (:phase after)))
+      (let [dispatch? (= :dispatched (:completion after))]
+        (when (and completion-slots
+                   (= :reserved (:completion before))
+                   (= :released (:completion after)))
+          (.release completion-slots))
+        (when dispatch?
+          (dispatch-close-completion! conn (:phase before)))))))
 
 (defn- complete-write!
   "Atomically moves `conn` from `:writing` to `:done` when `allow?`
-  returns truthy, releasing any reserved completion or unconsumed
-  admission permit once because a `:done` connection can never expire."
-  [{:keys [state ^Semaphore completion-slots] :as conn} allow?]
+  returns truthy, releasing any reserved completion permit once because
+  a `:done` connection can never expire or close unexpired."
+  [{:keys [state ^Semaphore completion-slots]} allow?]
   (let [[before after]
         (swap-vals! state
                     (fn [{:keys [phase completion] :as s}]
@@ -247,7 +270,6 @@
                  (= :reserved (:completion before))
                  (= :released (:completion after)))
         (.release completion-slots))
-      (release-admission! conn)
       true)))
 
 (defn- claim-expiry!
@@ -318,8 +340,6 @@
       (release-slot! conn)
       (when (and release-completion? completion-slots)
         (.release completion-slots))
-      (when-not dispatch?
-        (release-admission! conn))
       (if run-timeout?
         (try (.shutdownInput channel) (catch Exception _ nil))
         (do (close-channel! channel)
@@ -638,6 +658,23 @@
   (release-slot! conn)
   (release-worker-slot! conn))
 
+(defn- abort-before-accept! [{:keys [^SocketChannel channel state ^Semaphore completion-slots] :as conn}]
+  (release-admission! conn)
+  (let [[before after]
+        (swap-vals! state
+                    (fn [{:keys [phase completion] :as s}]
+                      (if (contains? #{:done :timed-out :closed} phase)
+                        s
+                        (cond-> (assoc s :phase :closed)
+                          (= :reserved completion) (assoc :completion :released)))))]
+    (when (and completion-slots
+               (= :reserved (:completion before))
+               (= :released (:completion after)))
+      (.release completion-slots)))
+  (close-channel! channel)
+  (release-slot! conn)
+  (release-worker-slot! conn))
+
 (defn- accept-connection!
   [{:keys [open ^ScheduledExecutorService timer ^ThreadPoolExecutor workers completion-slots connection-timeout-ms on-accept]
     :as   listener}
@@ -658,7 +695,9 @@
                          :admission-reservation admission-reservation
                          :timeout-written       (promise)
                          :slot-released         (atom false)
-                         :worker-released       (atom false))]
+                         :worker-released       (atom false))
+        conn-v (volatile! base-conn)
+        accepted? (volatile! false)]
     (try
       (let [accepted-instant (when-let [clock (:clock listener)] (clock))
             deadline-ns (when connection-timeout-ms
@@ -666,9 +705,12 @@
             base-conn (cond-> base-conn
                         accepted-instant (assoc :accepted-instant accepted-instant)
                         deadline-ns      (assoc :deadline-ns deadline-ns))
-            conn (if (and (not (stopped? listener)) on-accept)
+            _ (vreset! conn-v base-conn)
+            conn (if on-accept
                    (on-accept base-conn)
                    base-conn)
+            _ (do (vreset! conn-v conn)
+                  (vreset! accepted? true))
             ^Runnable runnable #(run-worker! conn)]
         (swap! state assoc :runnable runnable)
         (swap! open conj ch)
@@ -698,10 +740,17 @@
                     (when-not (stopped? listener)
                       (throw t))))
                 (cleanup-unstarted! conn))))))
-      (catch Throwable t
-        (cleanup-unstarted! base-conn)
+      (catch Exception e
+        (if @accepted?
+          (cleanup-unstarted! @conn-v)
+          (abort-before-accept! base-conn))
         (when-not (stopped? listener)
-          (throw t))))))
+          (log! listener "accept failed:" (.getSimpleName (class e)))))
+      (catch Throwable t
+        (if @accepted?
+          (cleanup-unstarted! @conn-v)
+          (abort-before-accept! base-conn))
+        (throw t)))))
 
 (defn- try-admit! [{:keys [^Semaphore slots ^Semaphore worker-slots ^Semaphore completion-slots reserve-admission]}]
   (cond
@@ -858,24 +907,25 @@
   | `:max-line`              | Longest request line in bytes |
   | `:max-connections`       | Live connections served at once |
   | `:max-workers`           | Bounded worker pool threads (default `(* 2 max-connections)` when `:connection-timeout-ms` is set, else `max-connections`) |
-  | `:max-completions`       | Bounded expiry completion pool threads when `:on-expire` or `:on-timeout` is set (default `(max 2 (min 8 max-workers))`) |
+  | `:max-completions`       | Bounded completion pool threads when `:on-expire`, `:on-timeout`, or `:on-close` is set (default `(max 2 (min 8 max-workers))`) |
   | `:busy-answer`           | Response or 0-arg function returning one written to a connection over the limit before it closes, or nil |
   | `:on-busy`               | Optional 1-arg function of the excess `SocketChannel` called instead of `:busy-answer` before closing |
-  | `:reserve-admission`     | Optional 0-arg nonblocking reservation function returning `{:release! fn}` or nil before admission; attached as `:admission-reservation` and released if unconsumed on terminal exit |
-  | `:on-accept`             | Optional 1-arg function of the accepted connection map returning an updated connection map |
+  | `:reserve-admission`     | Optional 0-arg nonblocking reservation function returning `{:release! fn ...}` or nil before admission; passed to `:on-accept` as `:admission-reservation`, and released only if accept fails before `:on-accept` returns |
+  | `:on-accept`             | Optional 1-arg function of the accepted connection map returning an updated connection map; always runs for admitted connections to establish sole reservation ownership |
   | `:clock`                 | Optional 0-arg function called at accept; its value is passed as `:accepted-instant` |
   | `:connection-timeout-ms` | Optional total monotonic budget from accept through write and close |
   | `:on-expire`             | Optional 1-arg function dispatched off the timer onto a bounded completion pool after releasing the slot, closing the channel, and interrupting the worker; never writes a frame |
+  | `:on-close`              | Optional 1-arg function dispatched onto the bounded completion pool when an admitted connection closes without completing a write or expiring (such as shutdown before decision) |
   | `:on-timeout`            | Optional 1-arg function dispatched off the timer onto a bounded completion pool once on budget expiry before write; returns a response map or nil |
   | `:stop-timeout-ms`       | Milliseconds [[stop!]] waits for timers, workers, and completions to drain (default 5000) |"
-  [path {:keys [name max-connections max-workers max-completions connection-timeout-ms on-expire on-timeout stop-timeout-ms]
+  [path {:keys [name max-connections max-workers max-completions connection-timeout-ms on-expire on-close on-timeout stop-timeout-ms]
          :or   {stop-timeout-ms 5000}
          :as   opts}]
   (let [workers-count (int (or max-workers
                                (if connection-timeout-ms
                                  (* 2 (int max-connections))
                                  (int max-connections))))
-        completions-count (when (or on-expire on-timeout)
+        completions-count (when (or on-expire on-close on-timeout)
                             (int (or max-completions
                                      (max 2 (min 8 workers-count)))))
         completion-capacity (when completions-count

@@ -420,22 +420,23 @@
   store before admitting a connection, returning a single-use reservation
   token or nil when policy submission capacity is saturated.
 
-  Pass the reservation to [[open-request]] under `:policy-reservation`.
-  Its permit stays held through outer SQLite completion of the request's
-  one policy submission, or returns immediately via `(:release! res)`
-  when an admitted connection exits without submitting a policy
-  decision. Busy refusals and delivery updates never draw from this
-  pool."
+  Pass the reservation to [[open-request]] under `:policy-reservation`,
+  which atomically transfers sole ownership of the permit into the
+  request owner's state. Once transferred, `(:release! res)` is a no-op
+  and only the owner's single atomic claim transfers the permit to outer
+  SQLite completion. Calling `(:release! res)` before transfer returns
+  the permit once. Busy refusals and delivery updates never draw from
+  this pool."
   ([env] (reserve-policy-submission! env nil))
   ([env opts]
    (let [^Semaphore slots (pool-semaphore (:store env) (resolve-max-pending env opts) :policy)]
      (when (.tryAcquire slots)
        (let [state (atom :reserved)]
-         {:pool-slots slots
-          :consume!   #(compare-and-set! state :reserved :consumed)
-          :release!   #(when (compare-and-set! state :reserved :released)
-                         (.release slots)
-                         true)})))))
+         {:take!    #(when (compare-and-set! state :reserved :owned)
+                       slots)
+          :release! #(when (compare-and-set! state :reserved :released)
+                       (.release slots)
+                       true)})))))
 
 (defn- submit-pool!
   [store max-pending pool-kind cmd on-complete]
@@ -601,19 +602,21 @@
        :else (assoc m :status status :answer answer)))))
 
 (defn- claim-decision!
-  "Atomically claims the single decision submission slot on `owner`.
-  Returns nil when another path already submitted a decision; otherwise
-  returns `{:prior state-map :expired? bool}` captured at ownership
-  claim."
+  "Atomically claims the single decision submission slot on `owner` and
+  transfers any reserved policy permit out of `owner`'s state to the
+  claiming caller. Returns nil when another path already submitted a
+  decision; otherwise returns `{:prior state-map :reservation
+  slots-or-nil :expired? bool}` captured at ownership claim."
   [{:keys [budget state]}]
   (let [[before _] (swap-vals! state
                                (fn [s]
                                  (if (= :open (:phase s))
-                                   (assoc s :phase :submitted)
+                                   (assoc s :phase :submitted :reservation nil)
                                    s)))]
     (when (= :open (:phase before))
-      {:prior    before
-       :expired? (expired? budget)})))
+      {:prior       before
+       :reservation (:reservation before)
+       :expired?    (expired? budget)})))
 
 (defn- transition-pending-delivery! [state tok next-delivery]
   (swap! state #(if (= tok (get-in % [:delivery :token]))
@@ -702,22 +705,22 @@
                             :error    (if (= :overloaded (:status submission)) "busy" "unavailable")}))))))
 
 (defn- submit-claimed!
-  "Atomically claims `owner` and submits `(build-fn prior expired?)`
-  through the bounded store queue (consuming any pre-admission policy
-  reservation attached to `owner`). `build-fn` returns `{:cmd cmd}` plus
+  "Atomically claims `owner` (transferring any reserved policy permit
+  exclusively to this submission) and submits `(build-fn prior expired?)`
+  through the bounded store queue. `build-fn` returns `{:cmd cmd}` plus
   caller metadata. Returns `:already-decided`,
   `{:overloaded true :expired? bool ...}`,
   `{:submit-error true :expired? bool ...}`, or
   `{:promise p :expired? bool ...}`."
-  [{:keys [env max-pending policy-reservation] :as owner} overload-kind build-fn]
-  (if-let [{:keys [prior expired?]} (claim-decision! owner)]
+  [{:keys [env max-pending reserved?] :as owner} overload-kind build-fn]
+  (if-let [{:keys [prior reservation expired?]} (claim-decision! owner)]
     (let [logged? (atom false)
           failed? (atom false)
           built (try
                   (build-fn prior expired?)
                   (catch Throwable t
-                    (when-let [release! (:release! policy-reservation)]
-                      (release!))
+                    (when reservation
+                      (.release ^Semaphore reservation))
                     (publish-submission! owner {:status :error :error t})
                     (throw t)))
           on-complete (fn [outcome]
@@ -729,9 +732,8 @@
           pool-kind (or (:pool-kind built) :policy)
           p (try
               (cond
-                policy-reservation
-                (when ((:consume! policy-reservation))
-                  (submit-with-permit! (:store env) (:pool-slots policy-reservation) (:cmd built) on-complete))
+                reservation
+                (submit-with-permit! (:store env) reservation (:cmd built) on-complete)
 
                 (= :policy pool-kind)
                 (submit-bounded! (:store env) max-pending (:cmd built) on-complete)
@@ -757,7 +759,7 @@
         (do (publish-submission! owner {:status  :queued
                                         :promise p
                                         :failed? failed?
-                                        :busy?   (and (nil? policy-reservation) (= :busy pool-kind))})
+                                        :busy?   (and (not reserved?) (= :busy pool-kind))})
             (assoc built :promise p :expired? expired?))))
     :already-decided))
 
@@ -765,14 +767,14 @@
   "Claims `owner` and submits one immutable sanitized deny audit row.
   When the budget is already expired at ownership claim (or
   `force-timeout?` is true), selects `timeout` instead of `reason`."
-  [{:keys [budget policy-reservation] :as owner} request reason {:keys [await? explicit-await? interrupted? force-timeout?]}]
+  [{:keys [budget reserved?] :as owner} request reason {:keys [await? explicit-await? interrupted? force-timeout?]}]
   (let [sub (submit-claimed! owner "deny"
                              (fn [{:keys [audit-id] prior-req :request} claim-expired?]
                                (let [timeout? (or claim-expired? force-timeout? (= "timeout" reason))
                                      chosen (if timeout? "timeout" reason)
                                      req (or request prior-req)
                                      d (if req (detail req "deny" chosen) (refusal-detail chosen))
-                                     busy-pool? (and (nil? policy-reservation) (= "busy" chosen))]
+                                     busy-pool? (and (not reserved?) (= "busy" chosen))]
                                  {:cmd           {:command       :authorization/record-deny
                                                   :detail        d
                                                   :audit-id-atom audit-id}
@@ -911,9 +913,9 @@
   request.
 
   Pass the returned owner to [[refuse-request!]], [[expire-request!]],
-  [[authorize-request!]] and [[record-delivery!]]. At most one path wins
-  decision submission and inserts one immutable sanitized audit row with
-  `:delivery` initially `\"unknown\"`.
+  [[shutdown-request!]], [[authorize-request!]] and [[record-delivery!]].
+  At most one path wins decision submission and inserts one immutable
+  sanitized audit row with `:delivery` initially `\"unknown\"`.
 
   `opts` may hold:
 
@@ -921,22 +923,28 @@
   |----------------------------|-------------|
   | `:remaining-ns`            | 0-arg monotonic budget function returning remaining nanoseconds, capped by `coordinator`'s clock until `deadline` |
   | `:max-pending-submissions` | Positive bound on concurrent pending authorization store submissions for this store (default 64) |
-  | `:policy-reservation`      | Optional pre-admission reservation from [[reserve-policy-submission!]] held through outer policy completion |"
+  | `:policy-reservation`      | Optional pre-admission reservation from [[reserve-policy-submission!]]; ownership transfers into the owner's state at open |"
   ([env deadline]
    (open-request env deadline nil))
   ([env ^Instant deadline {:keys [remaining-ns policy-reservation] :as opts}]
-   {:env                env
-    :deadline           deadline
-    :budget             (if deadline
-                          (make-budget env deadline remaining-ns)
-                          (or remaining-ns (constantly Long/MAX_VALUE)))
-    :max-pending        (resolve-max-pending env opts)
-    :policy-reservation policy-reservation
-    :state              (atom {:phase      :open
-                               :request    nil
-                               :submission nil
-                               :audit-id   (atom nil)
-                               :delivery   {:status :unknown}})}))
+   (let [reserved-slots (when policy-reservation
+                          (or (when-let [take! (:take! policy-reservation)]
+                                (take!))
+                              (throw (ex-info "authorize: policy reservation already taken or released"
+                                              {:type ::invalid-reservation}))))]
+     {:env         env
+      :deadline    deadline
+      :budget      (if deadline
+                     (make-budget env deadline remaining-ns)
+                     (or remaining-ns (constantly Long/MAX_VALUE)))
+      :max-pending (resolve-max-pending env opts)
+      :reserved?   (some? reserved-slots)
+      :state       (atom {:phase       :open
+                          :reservation reserved-slots
+                          :request     nil
+                          :submission  nil
+                          :audit-id    (atom nil)
+                          :delivery    {:status :unknown}})})))
 
 (defn refuse-request!
   "Records an early pre-attribution refusal (`peer`, `busy`, `timeout` or
@@ -957,6 +965,32 @@
                        {:await?          await?
                         :explicit-await? (contains? opts :await?)})))
 
+(defn- submit-nonblocking-deny!
+  [owner fallback-reason force-timeout?]
+  (let [sub (submit-claimed! owner fallback-reason
+                             (fn [{:keys [request audit-id]} claim-expired?]
+                               (let [chosen (if (or force-timeout? claim-expired?) "timeout" fallback-reason)]
+                                 {:cmd           {:command       :authorization/record-deny
+                                                  :detail        (if request (detail request "deny" chosen) (refusal-detail chosen))
+                                                  :audit-id-atom audit-id}
+                                  :reason        chosen
+                                  :overload-kind chosen})))]
+    (cond
+      (= :already-decided sub)
+      {:won? false :status :already-submitted}
+
+      (:submit-error sub)
+      (request-result {:won? true :status :persistence-failed :decision "deny" :reason (:reason sub)
+                       :persisted? false :error "unavailable"})
+
+      (:overloaded sub)
+      (request-result {:won? true :status :overloaded :decision "deny" :reason (:reason sub)
+                       :persisted? false :error "busy"})
+
+      :else
+      (request-result {:won? true :status :decided :decision "deny" :reason (:reason sub)
+                       :persisted? :pending}))))
+
 (defn expire-request!
   "Handles monotonic deadline expiry on `owner`.
 
@@ -969,26 +1003,23 @@
   `{:won? false :status :already-submitted}`: never rewrites policy and
   never submits a competing denial."
   [owner]
-  (let [sub (submit-claimed! owner "timeout"
-                             (fn [{:keys [request audit-id]} _expired?]
-                               {:cmd {:command       :authorization/record-deny
-                                      :detail        (if request (detail request "deny" "timeout") (refusal-detail "timeout"))
-                                      :audit-id-atom audit-id}}))]
-    (cond
-      (= :already-decided sub)
-      {:won? false :status :already-submitted}
+  (submit-nonblocking-deny! owner "timeout" true))
 
-      (:submit-error sub)
-      (request-result {:won? true :status :persistence-failed :decision "deny" :reason "timeout"
-                       :persisted? false :error "unavailable"})
+(defn shutdown-request!
+  "Handles listener shutdown or terminal connection close before a
+  decision on `owner`.
 
-      (:overloaded sub)
-      (request-result {:won? true :status :overloaded :decision "deny" :reason "timeout"
-                       :persisted? false :error "busy"})
+  Before decision submission, atomically claims `owner`, submits one
+  immutable `deny`/`unavailable` audit row (or `deny`/`timeout` when the
+  budget had already elapsed at claim; attributed when the request line
+  was already parsed, else unattributed) without waiting on SQLite, and
+  returns `{:won? true ...}` with `:answer nil` so no frame is written.
 
-      :else
-      (request-result {:won? true :status :decided :decision "deny" :reason "timeout"
-                       :persisted? :pending}))))
+  After decision submission, does nothing and returns
+  `{:won? false :status :already-submitted}`: never rewrites policy and
+  never submits a competing denial."
+  [owner]
+  (submit-nonblocking-deny! owner "unavailable" false))
 
 (defn authorize-request!
   "Authorizes request `line`, a string without its newline, through

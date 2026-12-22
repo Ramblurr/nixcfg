@@ -63,6 +63,13 @@
                                        :policy-reservation (:admission-reservation conn)})]
     (assoc conn :owner owner :clock-deadline deadline)))
 
+(defn- settle-owner! [owner phase settle-fn]
+  (when owner
+    (let [{:keys [status]} (settle-fn owner)]
+      (when (and (not= :writing phase)
+                 (#{:decided :already-submitted} status))
+        (authorize/record-delivery! owner :not_started {:await? false})))))
+
 (defn- on-expire
   "Handles monotonic deadline expiry without waiting on SQLite or writing
   to the socket. Before submission, claims `deny`/`timeout` on the single
@@ -71,11 +78,19 @@
   `not_started` only when expiry happened before entering `:writing` and
   a policy submission exists."
   [{:keys [owner timed-out-phase]}]
-  (when owner
-    (let [{:keys [status]} (authorize/expire-request! owner)]
-      (when (and (not= :writing timed-out-phase)
-                 (#{:decided :already-submitted} status))
-        (authorize/record-delivery! owner :not_started {:await? false})))))
+  (settle-owner! owner timed-out-phase authorize/expire-request!))
+
+(defn- on-close
+  "Handles non-expiry terminal connection close (such as shutdown before
+  decision or unframed I/O abort) without waiting on SQLite or writing to
+  the socket. Before submission, claims one truthful denial
+  (`unavailable`, or `timeout` if already expired) on the single request
+  owner using its pre-admission policy reservation; after submission,
+  leaves the submitted policy untouched. Records `not_started` only when
+  close happened before entering `:writing` and a policy submission
+  exists."
+  [{:keys [owner closed-phase]}]
+  (settle-owner! owner closed-phase authorize/shutdown-request!))
 
 (defn- on-busy
   "Handles a pre-admission excess connection without waiting on SQLite or
@@ -190,6 +205,7 @@
                                  :on-accept             #(attach-owner env deadline-ms %)
                                  :on-busy               #(on-busy env %)
                                  :on-expire             on-expire
+                                 :on-close              on-close
                                  :clock                 (get-in env [:coordinator :clock])
                                  :read-timeout-ms       deadline-ms
                                  :connection-timeout-ms deadline-ms
