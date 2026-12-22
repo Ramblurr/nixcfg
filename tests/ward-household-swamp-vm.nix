@@ -115,7 +115,23 @@ pkgs.testers.runNixOSTest {
         home = "example.test";
         tailnet = "example.ts.net";
       };
-      site.net.mgmt.hosts4.onepassword-connect = [ "127.0.0.1" ];
+      site.net = {
+        mgmt.hosts4 = {
+          onepassword-connect = [ "127.0.0.1" ];
+          dewey = [ "192.0.2.14" ];
+        };
+        prim.hosts4 = {
+          dewey = [ "192.0.2.17" ];
+          debord = [ "192.0.2.21" ];
+        };
+        svc = {
+          hosts4 = {
+            dewey = [ "192.0.2.3" ];
+            addams = [ "192.0.2.1" ];
+          };
+          dhcp.router = "addams";
+        };
+      };
       environment.systemPackages = [
         pkgs.curl
         pkgs.git

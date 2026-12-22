@@ -65,6 +65,7 @@ let
   wardRequired = cfg: (credentials cfg).microvmSecrets.ward;
   connectTokenLoads = cfg: loads cfg "microvm-secret-ward-household-swamp-op-connect-token";
   optionalShare = cfg: cfg.modules.microvm-guest.optionalHostSecrets.enable;
+  lanGuard = cfg: cfg.networking.nftables.tables ? household-swamp;
   persisted = cfg: lib.concatMap (p: p.directories) (builtins.attrValues cfg.environment.persistence);
 
   atDebord = {
@@ -208,7 +209,15 @@ let
     ]) "a Moot service shares Swamp's slice"
     ++ lib.optional (
       !(w.systemd.slices.household-swamp.sliceConfig ? MemoryMax)
-    ) "Swamp's slice has no memory cap";
+    ) "Swamp's slice has no memory cap"
+    ++ lib.optional (lanGuard atDebord.ward) "ward guards Swamp's LAN endpoints while debord holds them"
+    ++ lib.optional (
+      lanGuard atDebord.debord || lanGuard atWard.debord
+    ) "debord carries Swamp's LAN guard"
+    ++ lib.optional (!(lanGuard w)) "ward does not guard Swamp's LAN endpoints"
+    ++ lib.optional (
+      (w.systemd.services.household-swamp-install.serviceConfig.IPAddressDeny or [ ]) == [ ]
+    ) "the installer may reach private addresses";
 in
 if failures == [ ] then
   pkgs.runCommand "household-swamp-placement" { } "touch $out"

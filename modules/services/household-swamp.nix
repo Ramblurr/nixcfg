@@ -273,6 +273,59 @@ let
       ${lib.getExe swamp} "$@"
   '';
 
+  endpoints =
+    description:
+    lib.mkOption {
+      type = lib.types.nonEmptyListOf (
+        lib.types.submodule {
+          options = {
+            address = lib.mkOption { type = lib.types.str; };
+            port = lib.mkOption { type = lib.types.port; };
+          };
+        }
+      );
+      inherit description;
+    };
+  private4 = [
+    "10.0.0.0/8"
+    "172.16.0.0/12"
+    "192.168.0.0/16"
+    "169.254.0.0/16"
+    "100.64.0.0/10"
+  ];
+  private6 = [
+    "fc00::/7"
+    "fe80::/10"
+  ];
+  nftSet =
+    name: entries:
+    let
+      pairs = lib.unique (map (e: "${e.address} . ${toString e.port}") entries);
+    in
+    ''
+      set ${name} {
+        type ipv4_addr . inet_service
+        elements = { ${lib.concatStringsSep ", " pairs} }
+      }
+    '';
+  lanRoutes = lan: ''
+    ${nftSet "server" lan.server}
+    ${nftSet "sync" lan.sync}
+    ${nftSet "guarded" (lan.server ++ lan.sync)}
+    chain output {
+      type filter hook output priority filter; policy accept;
+      oifname "lo" accept
+      meta skuid ${unit} ip daddr . tcp dport @server accept
+      meta skuid ${syncUnit} ip daddr . tcp dport @sync accept
+      meta skuid ${unit} ip daddr ${lan.resolver} meta l4proto { tcp, udp } th dport 53 accept
+      meta skuid ${syncUnit} ip daddr ${lan.resolver} meta l4proto { tcp, udp } th dport 53 accept
+      ip daddr . th dport @guarded counter reject comment "household swamp LAN endpoints, other users"
+      meta skuid ${syncUnit} counter reject comment "household swamp sync, not its forge"
+      meta skuid ${unit} ip daddr { ${lib.concatStringsSep ", " private4} } counter reject comment "household swamp server, other private"
+      meta skuid ${unit} ip6 daddr { ${lib.concatStringsSep ", " private6} } counter reject comment "household swamp server, other private"
+    }
+  '';
+
   hardening = {
     NoNewPrivileges = true;
     ProtectSystem = "strict";
@@ -353,6 +406,28 @@ in
         CPUQuota = "150%";
       };
       description = "systemd resource controls of household-swamp.slice, which holds the server, sync, install and activation.";
+    };
+    lan = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.submodule {
+          options = {
+            resolver = lib.mkOption {
+              type = lib.types.str;
+              description = "IPv4 address of the DNS server the units ask.";
+            };
+            server = endpoints "LAN endpoints the server's user reaches: its behaviors, its 1Password lookups and the admin CLI.";
+            sync = endpoints "LAN endpoints the sync unit fetches the repositories from.";
+          };
+        }
+      );
+      default = null;
+      description = ''
+        With endpoints, no other user on the machine reaches the server's or
+        the sync unit's endpoints, which on ward includes everything ts-egress
+        relays for the steads. The server's user reaches no other private
+        address, sync nothing but its endpoints, and the dynamic installer no
+        private address. Null adds no rules.
+      '';
     };
     shareFiles = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
@@ -607,6 +682,22 @@ in
             (_: {
               serviceConfig.Slice = "${unit}.slice";
             });
+      })
+      (lib.mkIf (cfg.lan != null) {
+        networking.nftables = {
+          enable = true;
+          tables.${unit} = {
+            family = "inet";
+            content = lanRoutes cfg.lan;
+          };
+          preCheckRuleset = ''
+            sed -i -e 's/skuid ${unit} /skuid nobody /' -e 's/skuid ${syncUnit} /skuid nobody /' ruleset.conf
+          '';
+        };
+        systemd.services.${installUnit}.serviceConfig = {
+          IPAddressDeny = private4 ++ private6;
+          IPAddressAllow = [ cfg.lan.resolver ];
+        };
       })
     ]
   );

@@ -53,6 +53,7 @@ let
     moot-peer-https-vm = import ../tests/moot-peer-https-vm.nix { inherit pkgs; };
     household-swamp-placement = import ../tests/household-swamp-placement.nix { inherit inputs pkgs; };
     ward-household-swamp-vm = import ../tests/ward-household-swamp-vm.nix { inherit inputs pkgs; };
+    ward-swamp-routes-vm = import ../tests/ward-swamp-routes-vm.nix { inherit pkgs; };
     immich-blob-retention = import ../tests/immich-blob-retention.nix { inherit pkgs; };
     immich-split = import ../tests/immich-split.nix { inherit pkgs; };
     immich-storage = import ../tests/immich-storage.nix { inherit pkgs; };

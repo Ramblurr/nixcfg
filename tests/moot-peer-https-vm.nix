@@ -233,7 +233,23 @@ testPkgs.testers.runNixOSTest {
           home = "example.test";
           inherit tailnet;
         };
-        site.net.mgmt.hosts4.onepassword-connect = [ "127.0.0.1" ];
+        site.net = {
+          mgmt.hosts4 = {
+            onepassword-connect = [ "127.0.0.1" ];
+            dewey = [ "192.0.2.14" ];
+          };
+          prim.hosts4 = {
+            dewey = [ "192.0.2.17" ];
+            debord = [ "192.0.2.21" ];
+          };
+          svc = {
+            hosts4 = {
+              dewey = [ "192.0.2.3" ];
+              addams = [ "192.0.2.1" ];
+            };
+            dhcp.router = "addams";
+          };
+        };
         modules.services.onepassword-systemd-credentials = {
           enable = true;
           connectHosts = [ "https://127.0.0.1:9443" ];
