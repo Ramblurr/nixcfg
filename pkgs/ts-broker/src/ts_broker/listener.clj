@@ -23,12 +23,12 @@
    [cheshire.core :as json])
   (:import
    [java.io BufferedInputStream ByteArrayOutputStream InputStream OutputStream]
-   [java.net StandardProtocolFamily UnixDomainSocketAddress]
+   [java.net ConnectException StandardProtocolFamily UnixDomainSocketAddress]
    [java.nio ByteBuffer]
    [java.nio.channels Channels ClosedChannelException SelectionKey Selector ServerSocketChannel SocketChannel]
    [java.nio.charset StandardCharsets]
-   [java.nio.file Files Path]
-   [java.nio.file.attribute PosixFilePermissions]
+   [java.nio.file Files LinkOption NoSuchFileException Path]
+   [java.nio.file.attribute BasicFileAttributes PosixFilePermissions]
    [java.util.concurrent ArrayBlockingQueue ScheduledExecutorService ScheduledFuture ScheduledThreadPoolExecutor Semaphore ThreadFactory ThreadPoolExecutor TimeUnit]
    [java.util.concurrent.atomic AtomicInteger]
    [jdk.net ExtendedSocketOptions]))
@@ -606,10 +606,112 @@
         (send-busy! listener ch))
       (recur))))
 
+(def ^:private ^"[Ljava.nio.file.LinkOption;" nofollow
+  (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+
+(def ^:private posix-file-type-mask 0xf000)
+(def ^:private posix-socket-type 0xc000)
+
+(defn- path-info [^Path path]
+  (try
+    (let [mode (int (Files/getAttribute path "unix:mode" nofollow))
+          attrs (Files/readAttributes path BasicFileAttributes nofollow)]
+      {:socket?  (= posix-socket-type (bit-and mode posix-file-type-mask))
+       :file-key (.fileKey attrs)})
+    (catch NoSuchFileException _
+      nil)))
+
+(defn socket-identity
+  "Returns the inode identity key of the unix socket at `path` without
+  following symlinks, or nil when `path` is absent or not a unix socket."
+  [^Path path]
+  (let [info (path-info path)]
+    (when (:socket? info)
+      (:file-key info))))
+
+(defn- probe-socket-state [^Path path]
+  (try
+    (with-open [ch (doto (SocketChannel/open StandardProtocolFamily/UNIX)
+                     (.configureBlocking false))]
+      (.connect ch (UnixDomainSocketAddress/of path))
+      :active)
+    (catch ConnectException _
+      :stale)
+    (catch NoSuchFileException _
+      :absent)
+    (catch Exception _
+      :unsafe)))
+
+(defn- unlink-stale-if-unchanged! [^Path path file-key]
+  (let [current (path-info path)]
+    (cond
+      (nil? current) :absent
+      (and (:socket? current) (= file-key (:file-key current)))
+      (do (Files/deleteIfExists path)
+          :removed)
+      :else :changed)))
+
+(defn cleanup-stale-socket!
+  "Removes `path` only when it is a stale unix domain socket with no
+  active listener. Never follows symlinks and preserves active sockets,
+  regular files, directories, symlinks, and FIFOs. Returns `:removed`,
+  `:absent`, or `:preserved`."
+  [^Path path]
+  (try
+    (if-let [{:keys [socket? file-key]} (path-info path)]
+      (if-not socket?
+        :preserved
+        (case (probe-socket-state path)
+          :absent :absent
+          :stale  (let [res (unlink-stale-if-unchanged! path file-key)]
+                    (if (= :changed res) :preserved res))
+          :preserved))
+      :absent)
+    (catch Exception _
+      :preserved)))
+
+(defn prepare-socket-path!
+  "Prepares `path` for binding a unix domain socket. Leaves absent paths
+  alone, unlinks a stale unix domain socket only after confirming no
+  active listener answers and its inode identity still matches, and
+  throws without unlinking for any non-socket (including regular files,
+  symlinks, directories, and FIFOs) or active listener."
+  [^Path path]
+  (when-let [{:keys [socket? file-key]} (path-info path)]
+    (when-not socket?
+      (throw (ex-info (str "Refusing to replace non-socket path: " path)
+                      {:type ::unsafe-socket-path :path (str path)})))
+    (case (probe-socket-state path)
+      :absent nil
+      :active
+      (throw (ex-info (str "Socket path is already in use: " path)
+                      {:type ::socket-in-use :path (str path)}))
+      :stale
+      (when (= :changed (unlink-stale-if-unchanged! path file-key))
+        (throw (ex-info (str "Refusing to replace changed socket path: " path)
+                        {:type ::unsafe-socket-path :path (str path)})))
+      (throw (ex-info (str "Refusing to replace unverified socket path: " path)
+                      {:type ::unsafe-socket-path :path (str path)})))))
+
+(defn delete-owned-socket!
+  "Removes `path` only when it is still a unix socket with the same inode
+  identity `socket-key` bound by this server. Never follows symlinks and
+  never removes regular files, directories, symlinks, or another
+  listener's socket."
+  [^Path path socket-key]
+  (when (and path socket-key)
+    (try
+      (let [info (path-info path)]
+        (when (and (:socket? info) (= socket-key (:file-key info)))
+          (Files/deleteIfExists path)))
+      (catch Exception _ nil))))
+
 (defn start!
   "Listens on the unix socket at `path` and calls `serve` with each
-  connection on a bounded worker pool. Replaces a stale socket file and
-  sets the file's mode to 0660. Returns a listener for [[stop!]].
+  connection on a bounded worker pool. Replaces a stale unix socket file
+  and sets the file's mode to 0660; refuses non-sockets (including
+  symlinks) and active listeners without unlinking. Returns a listener
+  for [[stop!]].
 
   `serve` takes a connection for [[next-line!]], [[next-frame!]] and
   [[answer!]], with `:channel` and the options below. The listener closes
@@ -647,27 +749,36 @@
     (when (and completions-count (< completions-count 1))
       (throw (IllegalArgumentException. ":max-completions must be at least 1")))
     (let [p (Path/of path (into-array String []))
-          _ (Files/deleteIfExists p)
-          channel (doto (ServerSocketChannel/open StandardProtocolFamily/UNIX)
-                    (.bind (UnixDomainSocketAddress/of p)))
-          listener (cond-> (assoc opts
-                                  :max-workers     workers-count
-                                  :stop-timeout-ms stop-timeout-ms
-                                  :stopping        (atom false)
-                                  :timer           (make-timer name)
-                                  :workers         (worker-pool name workers-count)
-                                  :slots           (Semaphore. (int max-connections))
-                                  :worker-slots    (Semaphore. workers-count)
-                                  :open            (atom #{}))
-                     completions-count (assoc :max-completions completions-count
-                                              :completions     (completion-pool name completions-count)))]
-      (Files/setPosixFilePermissions p (PosixFilePermissions/fromString "rw-rw----"))
-      (assoc listener
-             :channel channel
-             :path    p
-             :thread  (doto (Thread. #(accept-loop listener channel) (str "ts-broker-" name))
-                        (.setDaemon true)
-                        (.start))))))
+          _ (prepare-socket-path! p)
+          channel (ServerSocketChannel/open StandardProtocolFamily/UNIX)
+          socket-key (atom nil)]
+      (try
+        (.bind channel (UnixDomainSocketAddress/of p))
+        (reset! socket-key (socket-identity p))
+        (Files/setPosixFilePermissions p (PosixFilePermissions/fromString "rw-rw----"))
+        (let [listener (cond-> (assoc opts
+                                      :max-workers     workers-count
+                                      :stop-timeout-ms stop-timeout-ms
+                                      :stopping        (atom false)
+                                      :timer           (make-timer name)
+                                      :workers         (worker-pool name workers-count)
+                                      :slots           (Semaphore. (int max-connections))
+                                      :worker-slots    (Semaphore. workers-count)
+                                      :open            (atom #{}))
+                         completions-count (assoc :max-completions completions-count
+                                                  :completions     (completion-pool name completions-count)))
+              thread (doto (Thread. #(accept-loop listener channel) (str "ts-broker-" name))
+                       (.setDaemon true)
+                       (.start))]
+          (assoc listener
+                 :channel    channel
+                 :path       p
+                 :socket-key @socket-key
+                 :thread     thread))
+        (catch Throwable t
+          (try (.close channel) (catch Exception _ nil))
+          (delete-owned-socket! p @socket-key)
+          (throw t))))))
 
 (defn- await-remaining-ns ^long [^long deadline-ns]
   (max 0 (- deadline-ns (System/nanoTime))))
@@ -695,7 +806,7 @@
 
 (defn stop!
   "Stops accepting, closes open connections, drains timers, worker
-  threads, and expiry completions, and removes the socket file.
+  threads, and expiry completions, and removes the owned socket file.
   Idempotent once drained.
 
   Throws `ex-info` with `:type ::drain-timeout` when the accept loop,
@@ -705,7 +816,7 @@
   store as if drained. After blocked handlers or callbacks exit, calling
   [[stop!]] again completes the drain and returns nil."
   ([listener] (stop! listener nil))
-  ([{:keys [name ^ServerSocketChannel channel ^Path path ^ScheduledExecutorService timer ^ThreadPoolExecutor workers
+  ([{:keys [name ^ServerSocketChannel channel ^Path path socket-key ^ScheduledExecutorService timer ^ThreadPoolExecutor workers
             ^ThreadPoolExecutor completions open ^Thread thread stopping stop-timeout-ms]}
     opts]
    (let [wait-ms (long (or (:stop-timeout-ms opts) stop-timeout-ms 5000))
@@ -736,7 +847,7 @@
      (let [{:keys [accept-alive? timer-terminated? workers-terminated? completions-terminated?] :as state}
            (drain-state name thread timer workers completions open)]
        (when-not accept-alive?
-         (Files/deleteIfExists path))
+         (delete-owned-socket! path socket-key))
        (when-not (and (not accept-alive?) timer-terminated? workers-terminated? completions-terminated?)
          (throw (ex-info (str name ": stop timed out with active work remaining") state)))
        nil))))

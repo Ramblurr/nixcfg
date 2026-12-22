@@ -272,8 +272,9 @@ and exposes it to future UI handlers through the runtime handoff.
   "redirect_uris"}}`), requiring `<google-origin>/oauth/google/callback` in
   `redirect_uris`, ignoring endpoint URLs in the file, and always binding to
   Google's fixed production endpoints. `--google-consent` enables starting
-  consent flows (default false). No provider endpoint overrides or raw
-  secrets exist on the command line.
+  consent flows (default false; accepts only `true`, `false`, bare flag, or
+  `--no-google-consent`, and rejects unrecognized values). No provider
+  endpoint overrides or raw secrets exist on the command line.
 - `--swamp-url` and `--discovery-token-file`: loopback Swamp MCP discovery
   starter (`http://127.0.0.1:<port>`). Requires a running setup socket and a
   separate credential file distinct from `--google-client-file` and
@@ -293,18 +294,21 @@ back every socket and close the store before failing.
   `:definitions`, `:coordinator`, `:setup-registry`, `:discovery`,
   `:status`). No raw listener handles, tokens, or secrets appear in the
   handoff, and no new browser routes are added here.
-- Shutdown and drain boundary: `ts-broker.main/stop!` drains title
-  refreshes, HTTP, `ts-broker.runtime/stop!` (discovery workers,
-  authorization socket, coordinator drain hook, setup socket, connector
-  socket, then setup registry), and the decide socket before closing the
-  store. If any step does not drain in time, `stop!` throws
+- Shutdown and drain boundary: `ts-broker.main/stop!` marks the coordinator
+  stopping immediately (`coordinator/begin-stop!`), drains title refreshes,
+  HTTP, `ts-broker.runtime/stop!` (discovery workers, authorization socket
+  and background check reads, setup socket, connector socket,
+  `coordinator/stop!`, then setup registry), and the decide socket before
+  closing the store. If any step does not drain in time, `stop!` throws
   `:ts-broker.listener/drain-timeout`, leaves the store open, and may be
-  retried once active work finishes.
-- Single site for the coordinator drain fix:
-  `ts-broker.runtime/drain-coordinator!` runs immediately after HTTP and
-  `authorize.sock` stop accepting and before the setup registry and store
-  close. Plugging coordinator refresh draining there preserves the exact
-  fail-visible, store-stays-open contract.
+  retried once active work finishes. Process shutdown on `SIGTERM`
+  (`ts-broker.main/shutdown!`) retries across drain timeouts so in-flight
+  rotating refreshes commit before SQLite closes.
+- Socket path safety: `ts-broker.listener` refuses to unlink non-socket
+  paths (including regular files, databases, symlinks, directories, and
+  FIFOs) and active listeners, recovers only verified stale unix sockets,
+  removes a verified stale `authorize.sock` even when Google OAuth is
+  unconfigured, and removes on stop only the socket inode bound at startup.
 
 ## Upgrade and rollback
 

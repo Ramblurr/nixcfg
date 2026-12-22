@@ -190,6 +190,12 @@
   (binding [*out* *err*]
     (println (str "ts-broker: connectors " (name component) " disabled (" (name reason) ")"))))
 
+(defn- bind-failure-reason [e]
+  (case (:type (ex-data e))
+    ::listener/unsafe-socket-path :unsafe_socket_path
+    ::listener/socket-in-use      :socket_in_use
+    :bind_failed))
+
 (defn- claim-socket [claimed path]
   (let [canon (canonical-path path)]
     (cond
@@ -210,7 +216,7 @@
           (if error
             (do (log-disabled! :google error)
                 {:status {:state :failed :reason error}})
-            (let [consent? (boolean (:google-consent opts))
+            (let [consent? (true? (:google-consent opts))
                   coord (coordinator/coordinator store client {:consent? consent? :clock clock})]
               {:oauth       client
                :coordinator coord
@@ -234,9 +240,10 @@
                                            :configured? configured?})
                :status  {:state :running}
                :claimed next-claimed}
-              (catch Exception _
-                (log-disabled! :connector :bind_failed)
-                {:status {:state :failed :reason :bind_failed} :claimed claimed}))))))))
+              (catch Exception e
+                (let [reason (bind-failure-reason e)]
+                  (log-disabled! :connector reason)
+                  {:status {:state :failed :reason reason} :claimed claimed})))))))))
 
 (defn- start-setup-server [registry opts claimed]
   (if-not (some? (:setup-socket opts))
@@ -253,9 +260,10 @@
               {:server  (setup/start! registry (:setup-socket opts) {:peer-user peer})
                :status  {:state :running}
                :claimed next-claimed}
-              (catch Exception _
-                (log-disabled! :setup :bind_failed)
-                {:status {:state :failed :reason :bind_failed} :claimed claimed}))))))))
+              (catch Exception e
+                (let [reason (bind-failure-reason e)]
+                  (log-disabled! :setup reason)
+                  {:status {:state :failed :reason reason} :claimed claimed})))))))))
 
 (defn- start-discovery [registry setup-server opts reserved-credentials]
   (if-not (or (some? (:swamp-url opts)) (some? (:discovery-token-file opts)))
@@ -285,33 +293,37 @@
 (defn- start-authorize [store definitions registry coord opts claimed]
   (if-not (some? (:authorize-socket opts))
     {:status {:state :disabled} :claimed claimed}
-    (let [peer (or (:authorize-peer-user opts) default-authorize-peer)]
+    (let [peer (or (:authorize-peer-user opts) default-authorize-peer)
+          {:keys [error] next-claimed :claimed} (claim-socket claimed (:authorize-socket opts))]
       (cond
         (nil? coord)
-        (do (log-disabled! :authorize :google_unconfigured)
+        (do (when-not error
+              (listener/cleanup-stale-socket! (Path/of (:authorize-socket opts) (into-array String []))))
+            (log-disabled! :authorize :google_unconfigured)
             {:status {:state :failed :reason :google_unconfigured} :claimed claimed})
 
         (not (valid-peer? peer))
         (do (log-disabled! :authorize :invalid_peer)
             {:status {:state :failed :reason :invalid_peer} :claimed claimed})
 
+        error
+        (do (log-disabled! :authorize error)
+            {:status {:state :failed :reason error} :claimed claimed})
+
         :else
-        (let [{:keys [error] next-claimed :claimed} (claim-socket claimed (:authorize-socket opts))]
-          (if error
-            (do (log-disabled! :authorize error)
-                {:status {:state :failed :reason error} :claimed claimed})
-            (try
-              {:server  (authorize-socket/start! {:store       store
-                                                  :definitions definitions
-                                                  :registry    registry
-                                                  :coordinator coord}
-                                                 (:authorize-socket opts)
-                                                 {:peer-user peer})
-               :status  {:state :running}
-               :claimed next-claimed}
-              (catch Exception _
-                (log-disabled! :authorize :bind_failed)
-                {:status {:state :failed :reason :bind_failed} :claimed claimed}))))))))
+        (try
+          {:server  (authorize-socket/start! {:store       store
+                                              :definitions definitions
+                                              :registry    registry
+                                              :coordinator coord}
+                                             (:authorize-socket opts)
+                                             {:peer-user peer})
+           :status  {:state :running}
+           :claimed next-claimed}
+          (catch Exception e
+            (let [reason (bind-failure-reason e)]
+              (log-disabled! :authorize reason)
+              {:status {:state :failed :reason reason} :claimed claimed})))))))
 
 (defn handoff
   "Returns the sanitized runtime handoff map exposed to future
@@ -361,17 +373,41 @@
                               :type      (or (:type (ex-data e)) ::stop-failed)
                               :state     (ex-data e)})))))
 
+(defn- stop-authorize! [server opts failures]
+  (when server
+    (try
+      (if opts
+        (authorize-socket/stop! server opts)
+        (authorize-socket/stop! server))
+      (catch Exception e
+        (swap! failures conj {:component :authorize
+                              :type      (or (:type (ex-data e)) ::stop-failed)
+                              :state     (ex-data e)})))))
+
 (defn- drain-coordinator!
   "Single integration site for the coordinator refresh drain boundary.
-  Runs after HTTP and the authorization socket stop accepting and before
-  the setup registry and store close."
-  [_coordinator _opts _failures]
-  nil)
+  Marks the coordinator stopping and drains all foreground calls,
+  background token acquisitions, rotating refresh commits, and
+  revocations before the setup registry and store close."
+  [coord opts failures]
+  (when coord
+    (coordinator/begin-stop! coord)
+    (try
+      (coordinator/stop! coord (when opts (select-keys opts [:stop-timeout-ms])))
+      (catch clojure.lang.ExceptionInfo e
+        (swap! failures conj {:component :coordinator
+                              :type      (or (:type (ex-data e)) ::stop-failed)
+                              :state     (ex-data e)}))
+      (catch Exception _
+        (swap! failures conj {:component :coordinator
+                              :type      ::stop-failed})))))
 
 (defn stop!
-  "Stops every running connector subsystem in deterministic order,
-  draining discovery and all connector sockets before stopping the setup
-  registry. Idempotent once drained.
+  "Stops every running connector subsystem in deterministic order: marks
+  the coordinator stopping immediately, drains discovery and all
+  connector sockets (including authorization check reads), drains active
+  coordinator work (including rotating refresh commits), and only then
+  stops the setup registry. Idempotent once drained.
 
   Throws `ex-info` with `:type :ts-broker.listener/drain-timeout` when
   any subsystem still has active work, leaving the setup registry open
@@ -380,11 +416,13 @@
   ([{:keys [discovery authorize-server coordinator setup-server connector-server setup-registry]} opts]
    (let [wait-ms (long (or (:stop-timeout-ms opts) 5000))
          failures (atom [])]
+     (when coordinator
+       (coordinator/begin-stop! coordinator))
      (stop-discovery! discovery wait-ms failures)
-     (stop-listener! :authorize authorize-server opts failures)
-     (drain-coordinator! coordinator opts failures)
+     (stop-authorize! authorize-server opts failures)
      (stop-listener! :setup setup-server opts failures)
      (stop-listener! :connector connector-server opts failures)
+     (drain-coordinator! coordinator opts failures)
      (when (and setup-registry (empty? @failures))
        (let [deadline-ns (+ (System/nanoTime) (* wait-ms 1000000))]
          (setup/stop! setup-registry)

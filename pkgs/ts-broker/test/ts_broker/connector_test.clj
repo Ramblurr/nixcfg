@@ -13,7 +13,7 @@
    [java.io BufferedReader InputStreamReader StringWriter]
    [java.net StandardProtocolFamily UnixDomainSocketAddress]
    [java.nio ByteBuffer]
-   [java.nio.channels Channels SocketChannel]
+   [java.nio.channels Channels ServerSocketChannel SocketChannel]
    [java.time Duration]
    [java.util.concurrent CountDownLatch]))
 
@@ -249,10 +249,11 @@
       (is (closed-within? ch 2000) "stop closes an open connection")
       (finally
         (.close ch)))
-    (fs/create-file path)
+    (with-open [_stale (doto (ServerSocketChannel/open StandardProtocolFamily/UNIX)
+                         (.bind (UnixDomainSocketAddress/of path)))])
     (let [restarted (start! "connector.sock")]
       (try
-        (is (true? (:ok (:response (exchange restarted status-line)))) "a restart replaces a stale file")
+        (is (true? (:ok (:response (exchange restarted status-line)))) "a restart replaces a stale socket")
         (finally
           (connector/stop! restarted))))))
 

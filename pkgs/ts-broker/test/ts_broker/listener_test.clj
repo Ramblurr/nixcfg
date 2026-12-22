@@ -1,14 +1,17 @@
 (ns ts-broker.listener-test
   (:require
    [babashka.fs :as fs]
+   [babashka.process :as process]
    [cheshire.core :as json]
-   [clojure.test :refer [deftest is use-fixtures]]
+   [clojure.test :refer [deftest is testing use-fixtures]]
    [ts-broker.listener :as listener])
   (:import
    [java.io BufferedReader ByteArrayOutputStream InputStreamReader StringWriter]
    [java.net StandardProtocolFamily UnixDomainSocketAddress]
    [java.nio ByteBuffer]
-   [java.nio.channels Channels SocketChannel]
+   [java.nio.channels Channels ServerSocketChannel SocketChannel]
+   [java.nio.file Files LinkOption Path]
+   [java.nio.file.attribute FileAttribute]
    [java.time Instant]
    [java.util.concurrent CountDownLatch ScheduledExecutorService Semaphore ThreadPoolExecutor TimeUnit]))
 
@@ -817,3 +820,133 @@
       (finally
         (.countDown release)
         (try (listener/stop! s {:stop-timeout-ms 2000}) (catch Exception _ nil))))))
+
+(defn- create-stale-socket! [path]
+  (with-open [_srv (doto (ServerSocketChannel/open StandardProtocolFamily/UNIX)
+                     (.bind (UnixDomainSocketAddress/of ^String (str path))))])
+  path)
+
+(deftest start-refuses-non-sockets-and-active-listeners-and-recovers-stale-sockets
+  (let [opts {:name "safe" :read-timeout-ms 1000 :max-line 1024 :max-connections 2
+              :serve (fn [conn] (listener/answer! conn {:echo (listener/next-line! conn)}))}
+        nf (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])
+        no-attrs (into-array FileAttribute [])]
+    (testing "regular file is refused without unlinking or modifying contents"
+      (let [p (str (fs/path *dir* "regular.txt"))]
+        (spit p "keep-me")
+        (let [ex (try (listener/start! p opts) nil (catch clojure.lang.ExceptionInfo e e))]
+          (is (= ::listener/unsafe-socket-path (:type (ex-data ex))))
+          (is (Files/isRegularFile (Path/of p (into-array String [])) nf))
+          (is (= "keep-me" (slurp p))))))
+
+    (testing "symlinks (to regular file, to stale socket, and dangling) are refused without unlinking"
+      (let [target-reg (fs/path *dir* "target.txt")
+            target-stale (create-stale-socket! (fs/path *dir* "target-stale.sock"))
+            sym-reg (fs/path *dir* "sym-reg.sock")
+            sym-stale (fs/path *dir* "sym-stale.sock")
+            sym-dangling (fs/path *dir* "sym-dangling.sock")]
+        (spit (str target-reg) "target-data")
+        (Files/createSymbolicLink sym-reg target-reg no-attrs)
+        (Files/createSymbolicLink sym-stale target-stale no-attrs)
+        (Files/createSymbolicLink sym-dangling (fs/path *dir* "nonexistent") no-attrs)
+        (doseq [sym [sym-reg sym-stale sym-dangling]]
+          (let [ex (try (listener/start! (str sym) opts) nil (catch clojure.lang.ExceptionInfo e e))]
+            (is (= ::listener/unsafe-socket-path (:type (ex-data ex))) (str sym))
+            (is (Files/isSymbolicLink sym) (str "symlink preserved: " sym))))
+        (is (= "target-data" (slurp (str target-reg))))
+        (is (Files/exists target-stale nf))))
+
+    (testing "directory and FIFO are refused without unlinking"
+      (let [sub (fs/path *dir* "dir.sock")
+            fifo (fs/path *dir* "pipe.sock")]
+        (fs/create-dir sub)
+        @(process/process ["mkfifo" (str fifo)])
+        (doseq [p [sub fifo]]
+          (let [ex (try (listener/start! (str p) opts) nil (catch clojure.lang.ExceptionInfo e e))]
+            (is (= ::listener/unsafe-socket-path (:type (ex-data ex))) (str p))
+            (is (Files/exists p nf) (str "non-socket preserved: " p))))))
+
+    (testing "active listener is preserved and refuses a second bind"
+      (let [p (str (fs/path *dir* "active.sock"))
+            first-srv (listener/start! p opts)]
+        (try
+          (let [ex (try (listener/start! p opts) nil (catch clojure.lang.ExceptionInfo e e))]
+            (is (= ::listener/socket-in-use (:type (ex-data ex)))))
+          (with-open [ch (connect first-srv)]
+            (.write ch (ByteBuffer/wrap (.getBytes "ping\n" "UTF-8")))
+            (is (= {:echo "ping"} (read-answer ch))
+                "original active listener still answers after refused second bind"))
+          (finally
+            (listener/stop! first-srv)))))
+
+    (testing "stale unix socket recovers cleanly"
+      (let [p (str (create-stale-socket! (fs/path *dir* "stale.sock")))
+            srv (listener/start! p opts)]
+        (try
+          (with-open [ch (connect srv)]
+            (.write ch (ByteBuffer/wrap (.getBytes "recovered\n" "UTF-8")))
+            (is (= {:echo "recovered"} (read-answer ch))))
+          (finally
+            (listener/stop! srv)))
+        (is (not (fs/exists? p)))))))
+
+(deftest stop-and-failed-cleanup-never-remove-unrelated-path
+  (let [opts {:name "owned" :read-timeout-ms 1000 :max-line 1024 :max-connections 1
+              :serve (fn [conn] (listener/answer! conn {:ok (listener/next-line! conn)}))}
+        p (str (fs/path *dir* "owned.sock"))
+        path (Path/of p (into-array String []))
+        nf (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])]
+    (testing "stop! does not remove a regular file that replaced the socket path"
+      (let [srv (listener/start! p opts)]
+        (Files/deleteIfExists path)
+        (spit p "replacement-file")
+        (listener/stop! srv)
+        (is (Files/isRegularFile path nf))
+        (is (= "replacement-file" (slurp p)))
+        (Files/deleteIfExists path)))
+
+    (testing "stop! does not remove a newer listener's socket at the same path"
+      (let [srv1 (listener/start! p opts)
+            _ (Files/deleteIfExists path)
+            srv2 (listener/start! p opts)]
+        (try
+          (listener/stop! srv1)
+          (is (Files/exists path nf) "newer listener's socket survives older listener's stop!")
+          (with-open [ch (connect srv2)]
+            (.write ch (ByteBuffer/wrap (.getBytes "alive\n" "UTF-8")))
+            (is (= {:ok "alive"} (read-answer ch))))
+          (finally
+            (listener/stop! srv2)))))
+
+    (testing "delete-owned-socket! with nil key or mismatched key leaves regular file untouched"
+      (spit p "unrelated")
+      (listener/delete-owned-socket! path nil)
+      (listener/delete-owned-socket! path :wrong-key)
+      (is (= "unrelated" (slurp p))))
+
+    (testing "cleanup-stale-socket! removes only verified stale sockets and preserves everything else"
+      (let [stale (create-stale-socket! (fs/path *dir* "cleanup-stale.sock"))
+            live-path (str (fs/path *dir* "cleanup-live.sock"))
+            reg (fs/path *dir* "cleanup-reg.txt")
+            sub (fs/path *dir* "cleanup-dir")
+            sym (fs/path *dir* "cleanup-sym.sock")
+            live-srv (listener/start! live-path (assoc opts :max-connections 2))]
+        (try
+          (spit (str reg) "keep-cleanup")
+          (fs/create-dir sub)
+          (Files/createSymbolicLink sym reg (into-array FileAttribute []))
+          (is (= :removed (listener/cleanup-stale-socket! stale)))
+          (is (not (Files/exists stale nf)))
+          (is (= :absent (listener/cleanup-stale-socket! stale)))
+          (is (= :preserved (listener/cleanup-stale-socket! (Path/of live-path (into-array String [])))))
+          (is (= :preserved (listener/cleanup-stale-socket! reg)))
+          (is (= :preserved (listener/cleanup-stale-socket! sub)))
+          (is (= :preserved (listener/cleanup-stale-socket! sym)))
+          (is (= "keep-cleanup" (slurp (str reg))))
+          (is (Files/isDirectory sub nf))
+          (is (Files/isSymbolicLink sym))
+          (with-open [ch (connect live-srv)]
+            (.write ch (ByteBuffer/wrap (.getBytes "still-live\n" "UTF-8")))
+            (is (= {:ok "still-live"} (read-answer ch))))
+          (finally
+            (listener/stop! live-srv)))))))

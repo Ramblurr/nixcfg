@@ -9,6 +9,7 @@
    [ts-broker.actions]
    [ts-broker.connect :as connect]
    [ts-broker.connections]
+   [ts-broker.coordinator :as coordinator]
    [ts-broker.http :as http]
    [ts-broker.lib :as lib]
    [ts-broker.listener :as listener]
@@ -22,31 +23,48 @@
 
 (def spec
   {:db                   {:desc    "SQLite database file"
+                          :coerce  :string
                           :default "/var/lib/ts-broker/broker.db"}
    :socket               {:desc    "Unix socket for decide requests"
+                          :coerce  :string
                           :default "/run/ts-broker/decide.sock"}
    :ui-socket            {:desc    "Unix socket of the UI, for ts-plug"
+                          :coerce  :string
                           :default "/run/ts-broker/ui/ui.sock"}
-   :members              {:desc "JSON file of the member table: Tailscale logins to member IDs, and admins. Without it no one reaches the UI"}
-   :connect-url          {:desc "1Password Connect URL for the catalog"}
-   :connect-proxy        {:desc "Unix socket of the HTTP proxy that Connect requests go through"}
-   :connect-token-file   {:desc "File with the Connect token (default: the op-connect-token systemd credential)"}
-   :connector-socket     {:desc "Optional unix socket for household Swamp read-only connector queries (off by default)"}
+   :members              {:desc   "JSON file of the member table: Tailscale logins to member IDs, and admins. Without it no one reaches the UI"
+                          :coerce :string}
+   :connect-url          {:desc   "1Password Connect URL for the catalog"
+                          :coerce :string}
+   :connect-proxy        {:desc   "Unix socket of the HTTP proxy that Connect requests go through"
+                          :coerce :string}
+   :connect-token-file   {:desc   "File with the Connect token (default: the op-connect-token systemd credential)"
+                          :coerce :string}
+   :connector-socket     {:desc   "Optional unix socket for household Swamp read-only connector queries (off by default)"
+                          :coerce :string}
    :connector-peer-user  {:desc    "Exact unix peer user for --connector-socket"
+                          :coerce  :string
                           :default runtime/default-connector-peer}
-   :setup-socket         {:desc "Optional unix socket for household Swamp calendar discovery reports (off by default)"}
+   :setup-socket         {:desc   "Optional unix socket for household Swamp calendar discovery reports (off by default)"
+                          :coerce :string}
    :setup-peer-user      {:desc    "Exact unix peer user for --setup-socket"
+                          :coerce  :string
                           :default runtime/default-setup-peer}
-   :authorize-socket     {:desc "Optional unix socket for ts-egress Calendar authorization requests (off by default)"}
+   :authorize-socket     {:desc   "Optional unix socket for ts-egress Calendar authorization requests (off by default)"
+                          :coerce :string}
    :authorize-peer-user  {:desc    "Exact unix peer user for --authorize-socket"
+                          :coerce  :string
                           :default runtime/default-authorize-peer}
-   :google-origin        {:desc "Optional HTTPS origin of the broker for Google OAuth callbacks (off by default)"}
-   :google-client-file   {:desc "Optional canonical Google Web OAuth client JSON file (off by default)"}
+   :google-origin        {:desc   "Optional HTTPS origin of the broker for Google OAuth callbacks (off by default)"
+                          :coerce :string}
+   :google-client-file   {:desc   "Optional canonical Google Web OAuth client JSON file (off by default)"
+                          :coerce :string}
    :google-consent       {:desc    "Allow starting Google consent flows when Google OAuth is configured"
                           :coerce  :boolean
                           :default false}
-   :swamp-url            {:desc "Optional loopback household Swamp base URL (http://127.0.0.1:<port>) for setup discovery"}
-   :discovery-token-file {:desc "Optional separate credential file with the user:ts-broker-setup bearer token"}})
+   :swamp-url            {:desc   "Optional loopback household Swamp base URL (http://127.0.0.1:<port>) for setup discovery"
+                          :coerce :string}
+   :discovery-token-file {:desc   "Optional separate credential file with the user:ts-broker-setup bearer token"
+                          :coerce :string}})
 
 (def ^:private option-order
   [:db :socket :ui-socket :members :connect-url :connect-proxy :connect-token-file
@@ -128,6 +146,8 @@
   ([{:keys [store socket http connectors ^ScheduledThreadPoolExecutor titles store-stopped]} opts]
    (let [wait-ms (long (or (:stop-timeout-ms opts) 5000))
          failures (atom [])]
+     (when-let [coord (:coordinator connectors)]
+       (coordinator/begin-stop! coord))
      (stop-titles! titles wait-ms failures)
      (when http
        (try
@@ -175,7 +195,12 @@
         clock (or (:clock opts) #(Instant/now))
         store-opts (cond-> {:clock clock}
                      (:audit-out opts) (assoc :audit-out (:audit-out opts)))
-        reserved-sockets (into #{} (keep runtime/canonical-path) [(:socket opts) (:ui-socket opts)])
+        reserved-sockets (into #{} (keep runtime/canonical-path)
+                               [(:socket opts)
+                                (:ui-socket opts)
+                                (:db opts)
+                                (some-> (:db opts) (str "-wal"))
+                                (some-> (:db opts) (str "-shm"))])
         reserved-credentials (into #{} (keep runtime/canonical-path) [connect-token-path])
         st (store/start! (:db opts) store-opts)
         store-stopped (atom false)
@@ -223,13 +248,142 @@
                 (str (name k) "=" (name state) "(" (name reason) ")")
                 (str (name k) "=" (name state))))))
 
+(def ^:private valid-boolean-strings #{"true" "false"})
+
+(defn- cli-error! [cause message]
+  (throw (ex-info message {:type :org.babashka/cli :cause cause})))
+
+(defn- validate-raw-cli-args! [args cli-spec]
+  (let [v (vec args)
+        n (count v)]
+    (loop [i 0]
+      (when (< i n)
+        (let [tok (nth v i)]
+          (cond
+            (= "--" tok)
+            (cli-error! :unexpected-args "Unexpected argument: --")
+
+            (str/starts-with? tok "--")
+            (let [eq-idx (str/index-of tok "=")
+                  flag (if eq-idx (subs tok 0 eq-idx) tok)
+                  opt-key (keyword (subs flag 2))
+                  opt-spec (get cli-spec opt-key)
+                  coerce (:coerce opt-spec)]
+              (cond
+                (= :boolean coerce)
+                (if eq-idx
+                  (let [val-str (subs tok (inc eq-idx))]
+                    (cond
+                      (str/blank? val-str)
+                      (cli-error! :coerce (str "Missing value for option " flag))
+
+                      (not (contains? valid-boolean-strings val-str))
+                      (cli-error! :coerce (str "Invalid boolean value for " flag ": " (pr-str val-str) " (expected true or false)"))
+
+                      :else (recur (inc i))))
+                  (let [nxt (when (< (inc i) n) (nth v (inc i)))]
+                    (cond
+                      (or (nil? nxt) (str/starts-with? nxt "-"))
+                      (recur (inc i))
+
+                      (contains? valid-boolean-strings nxt)
+                      (recur (+ i 2))
+
+                      (str/blank? nxt)
+                      (cli-error! :coerce (str "Missing value for option " flag))
+
+                      :else
+                      (cli-error! :coerce (str "Invalid boolean value for " flag ": " (pr-str nxt) " (expected true or false)")))))
+
+                (= :string coerce)
+                (if eq-idx
+                  (let [val-str (subs tok (inc eq-idx))]
+                    (if (str/blank? val-str)
+                      (cli-error! :coerce (str "Missing value for option " flag))
+                      (recur (inc i))))
+                  (let [nxt (when (< (inc i) n) (nth v (inc i)))]
+                    (if (or (nil? nxt) (str/blank? nxt) (str/starts-with? nxt "-"))
+                      (cli-error! :coerce (str "Missing value for option " flag))
+                      (recur (+ i 2)))))
+
+                :else (recur (inc i))))
+
+            :else (recur (inc i))))))))
+
+(defn parse-opts
+  "Parses CLI option arguments against `cli-spec`, rejecting unknown
+  options, missing or blank option values, unrecognized boolean values
+  (only `true` and `false` are accepted), and unexpected positional
+  arguments. Throws `ex-info` with `:type :org.babashka/cli` on error."
+  [args cli-spec]
+  (validate-raw-cli-args! args cli-spec)
+  (let [{:keys [opts] remaining :args} (cli/parse-args args {:spec cli-spec :restrict (keys cli-spec)})]
+    (when (seq remaining)
+      (cli-error! :unexpected-args (str "Unexpected argument: " (pr-str (first remaining)))))
+    opts))
+
 (defn- parse-cli [args cli-spec]
   (try
-    (cli/parse-opts args {:spec cli-spec :restrict (keys cli-spec)})
+    (parse-opts args cli-spec)
     (catch clojure.lang.ExceptionInfo e
       (if (= :org.babashka/cli (:type (ex-data e)))
         (fail! (str "ts-broker: " (ex-message e)))
         (throw e)))))
+
+(def ^:private default-shutdown-timeout-ms 30000)
+(def ^:private default-shutdown-step-ms 5000)
+
+(defn shutdown!
+  "Drains `system` for process shutdown (such as SIGTERM), retrying on
+  `:ts-broker.listener/drain-timeout` until active work including
+  in-flight rotating refreshes completes and the store closes, or until
+  `:shutdown-timeout-ms` elapses (default 30000 ms). Never closes the
+  store while active work remains. Returns true when drained cleanly,
+  false when incomplete."
+  ([system] (shutdown! system nil))
+  ([system {:keys [shutdown-timeout-ms stop-timeout-ms retry-delay-ms]
+            :or   {shutdown-timeout-ms default-shutdown-timeout-ms
+                   stop-timeout-ms     default-shutdown-step-ms
+                   retry-delay-ms      50}}]
+   (let [deadline-ns (+ (System/nanoTime) (* (max 0 (long shutdown-timeout-ms)) 1000000))]
+     (loop []
+       (let [left-ns (- deadline-ns (System/nanoTime))
+             step-ms (min (long stop-timeout-ms)
+                          (if (pos? left-ns) (quot (+ left-ns 999999) 1000000) 0))
+             res (try
+                   (stop! system {:stop-timeout-ms step-ms})
+                   :drained
+                   (catch clojure.lang.ExceptionInfo e
+                     (if (= ::listener/drain-timeout (:type (ex-data e)))
+                       {:timeout e}
+                       {:error e}))
+                   (catch Exception e
+                     {:error e}))]
+         (cond
+           (= :drained res) true
+
+           (:timeout res)
+           (let [rem-ns (- deadline-ns (System/nanoTime))]
+             (if (pos? rem-ns)
+               (do (when (pos? (long retry-delay-ms))
+                     (try
+                       (Thread/sleep (min (long retry-delay-ms)
+                                          (quot (+ rem-ns 999999) 1000000)))
+                       (catch InterruptedException _
+                         (.interrupt (Thread/currentThread)))))
+                   (if (.isInterrupted (Thread/currentThread))
+                     (do (binding [*out* *err*]
+                           (println "ts-broker: shutdown incomplete:" (ex-message (:timeout res))))
+                         false)
+                     (recur)))
+               (do (binding [*out* *err*]
+                     (println "ts-broker: shutdown incomplete:" (ex-message (:timeout res))))
+                   false)))
+
+           :else
+           (do (binding [*out* *err*]
+                 (println "ts-broker: shutdown incomplete:" (ex-message (:error res))))
+               false)))))))
 
 (defn -main [& args]
   (let [[command & more] args]
@@ -240,7 +394,9 @@
                 (let [system (try
                                (start! opts)
                                (catch clojure.lang.ExceptionInfo e
-                                 (if (#{::store/schema ::http/members} (:type (ex-data e)))
+                                 (if (#{::store/schema ::http/members
+                                        ::listener/unsafe-socket-path ::listener/socket-in-use}
+                                      (:type (ex-data e)))
                                    (fail! (str "ts-broker: " (ex-message e)))
                                    (throw e))))]
                   (binding [*out* *err*]
@@ -248,11 +404,7 @@
                     (when (get-in system [:connectors :enabled?])
                       (println "ts-broker: connectors" (format-connector-status (get-in system [:connectors :status])))))
                   (.addShutdownHook (Runtime/getRuntime)
-                                    (Thread. #(try
-                                                (stop! system)
-                                                (catch Exception e
-                                                  (binding [*out* *err*]
-                                                    (println "ts-broker: shutdown incomplete:" (ex-message e)))))))
+                                    (Thread. #(shutdown! system)))
                   @(promise)))
       "downgrade" (let [{:keys [db]} (parse-cli more (select-keys spec [:db]))]
                     (try

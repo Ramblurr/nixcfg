@@ -21,7 +21,7 @@
    [java.io ByteArrayOutputStream StringWriter Writer]
    [java.net StandardProtocolFamily UnixDomainSocketAddress]
    [java.nio ByteBuffer]
-   [java.nio.channels Channels SocketChannel]
+   [java.nio.channels Channels ServerSocketChannel SocketChannel]
    [java.time Duration Instant]
    [java.util.concurrent CountDownLatch LinkedBlockingQueue ScheduledExecutorService Semaphore ThreadPoolExecutor TimeUnit]))
 
@@ -798,7 +798,8 @@
       (is (closed-within? stalled 2000) "stop closes open connections")
       (finally
         (.close stalled)))
-    (fs/create-file path)
+    (with-open [_stale (doto (ServerSocketChannel/open StandardProtocolFamily/UNIX)
+                         (.bind (UnixDomainSocketAddress/of path)))])
     (let [restarted (start! "authorize.sock")]
       (try
         (is (= "rw-rw----" (fs/posix->str (fs/posix-file-permissions path))))
@@ -806,7 +807,7 @@
                 :bearer   "ya29.FIXTURE-sub1-SENTINEL"
                 :resource "c_casey-family@group.calendar.example.test"}
                (exchange restarted (auth-line)))
-            "restart replaces a stale file and serves again")
+            "restart replaces a stale socket and serves again")
         (finally
           (authorize-socket/stop! restarted))))))
 
@@ -1748,6 +1749,7 @@
             (let [healthy (exchange server (auth-line))]
               (is (= "allow" (:decision healthy))
                   "healthy follow-up succeeds while paused submit! is still held"))
+            (is (eventually #(= 1 (.availablePermits ^Semaphore (:slots server)))))
             (is (eventually #(= 1 (.availablePermits ^Semaphore (:worker-slots server)))))
             (let [exp-start (System/nanoTime)
                   exp-raw (with-open [ch (connect server)]

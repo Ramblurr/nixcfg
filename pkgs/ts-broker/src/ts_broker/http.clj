@@ -28,6 +28,7 @@
    [org.httpkit.server :as server]
    [starfederation.datastar.clojure.adapter.http-kit :as hk-gen]
    [starfederation.datastar.clojure.api :as d*]
+   [ts-broker.listener :as listener]
    [ts-broker.store :as store])
   (:import
    [java.io ByteArrayOutputStream]
@@ -339,21 +340,32 @@
                        :js  (asset datastar-js "text/javascript; charset=utf-8")}}
         path (Path/of socket (into-array String []))
         address (UnixDomainSocketAddress/of path)
-        _ (Files/deleteIfExists path)
-        server (server/run-server (handler app)
-                                  {:address-finder       (constantly address)
-                                   :channel-factory      (fn [_] (ServerSocketChannel/open StandardProtocolFamily/UNIX))
-                                   :legacy-return-value? false})]
-    (Files/setPosixFilePermissions path (PosixFilePermissions/fromString "rw-------"))
-    (store/listen! (:store ctx) ::ui (fn [_events] (refresh)))
-    {:server server
-     :path   path
-     :ctx    ctx}))
+        _ (listener/prepare-socket-path! path)
+        server-ref (atom nil)
+        socket-key (atom nil)]
+    (try
+      (let [server (server/run-server (handler app)
+                                      {:address-finder       (constantly address)
+                                       :channel-factory      (fn [_] (ServerSocketChannel/open StandardProtocolFamily/UNIX))
+                                       :legacy-return-value? false})]
+        (reset! server-ref server)
+        (reset! socket-key (listener/socket-identity path))
+        (Files/setPosixFilePermissions path (PosixFilePermissions/fromString "rw-------"))
+        (store/listen! (:store ctx) ::ui (fn [_events] (refresh)))
+        {:server     server
+         :path       path
+         :socket-key @socket-key
+         :ctx        ctx})
+      (catch Throwable t
+        (when-let [srv @server-ref]
+          (try (some-> (server/server-stop! srv {:timeout 1000}) deref) (catch Exception _ nil)))
+        (listener/delete-owned-socket! path @socket-key)
+        (throw t)))))
 
 (defn stop!
-  "Stops the UI server and removes its socket file."
-  [{:keys [server ^Path path ctx]}]
+  "Stops the UI server and removes its owned socket file."
+  [{:keys [server ^Path path socket-key ctx]}]
   (store/unlisten! (:store ctx) ::ui)
   (some-> (server/server-stop! server {:timeout 1000}) deref)
-  (Files/deleteIfExists path)
+  (listener/delete-owned-socket! path socket-key)
   nil)

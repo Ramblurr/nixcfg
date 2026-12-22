@@ -1,7 +1,6 @@
 (ns ts-broker.runtime-test
   (:require
    [babashka.classpath :as cp]
-   [babashka.cli :as cli]
    [babashka.fs :as fs]
    [babashka.http-client :as http-client]
    [babashka.process :as process]
@@ -16,6 +15,7 @@
    [ts-broker.discovery :as discovery]
    [ts-broker.fake-connect :as fake-connect]
    [ts-broker.fake-google :as fake-google]
+   [ts-broker.http :as http]
    [ts-broker.listener :as listener]
    [ts-broker.main :as main]
    [ts-broker.oauth :as oauth]
@@ -28,7 +28,8 @@
    [java.nio ByteBuffer]
    [java.nio.channels Channels ServerSocketChannel SocketChannel]
    [java.nio.charset StandardCharsets]
-   [java.nio.file Files Path]
+   [java.nio.file Files LinkOption Path]
+   [java.nio.file.attribute FileAttribute]
    [java.time Instant]
    [java.util.concurrent CountDownLatch TimeUnit]))
 
@@ -289,13 +290,54 @@
           :setup-peer-user     "household-swamp"
           :authorize-peer-user "ts-egress"
           :google-consent      false}
-         (select-keys (cli/parse-opts [] {:spec main/spec :restrict (keys main/spec)})
+         (select-keys (main/parse-opts [] main/spec)
                       [:connector-peer-user :setup-peer-user :authorize-peer-user :google-consent])))
+  (testing "google-consent is opt-in only and accepts explicit true/false or bare flag"
+    (doseq [[expected args]
+            [[false []]
+             [true  ["--google-consent"]]
+             [true  ["--google-consent" "--db" "/tmp/broker.db"]]
+             [true  ["--google-consent=true"]]
+             [true  ["--google-consent" "true"]]
+             [false ["--google-consent=false"]]
+             [false ["--google-consent" "false"]]
+             [false ["--no-google-consent"]]]]
+      (is (= expected (:google-consent (main/parse-opts args main/spec)))
+          (pr-str args))))
+  (testing "unrecognized boolean values and missing values are rejected"
+    (doseq [args [["--google-consent=off"]
+                  ["--google-consent" "off"]
+                  ["--google-consent=no"]
+                  ["--google-consent" "no"]
+                  ["--google-consent=0"]
+                  ["--google-consent" "0"]
+                  ["--google-consent=1"]
+                  ["--google-consent=yes"]
+                  ["--google-consent=maybe"]
+                  ["--google-consent=FALSE"]
+                  ["--google-consent="]
+                  ["--google-consent" ""]
+                  ["--no-google-consent=true"]
+                  ["--no-google-consent" "off"]
+                  ["--db"]
+                  ["--db="]
+                  ["--db" ""]
+                  ["--db" "--google-consent"]
+                  ["--connector-socket"]
+                  ["--connector-socket="]
+                  ["--google-origin"]
+                  ["--"]
+                  ["unexpected-arg"]]]
+      (let [ex (try
+                 (main/parse-opts args main/spec)
+                 nil
+                 (catch clojure.lang.ExceptionInfo e e))]
+        (is (= :org.babashka/cli (:type (ex-data ex))) (pr-str args)))))
   (doseq [flag ["--google-endpoints" "--google-token-url" "--google-revoke-url"
                 "--google-certs-url" "--google-client-secret" "--discovery-token" "--swamp-token"]]
     (is (= :restrict
            (:cause (ex-data (try
-                              (cli/parse-opts [flag "x"] {:spec main/spec :restrict (keys main/spec)})
+                              (main/parse-opts [flag "x"] main/spec)
                               nil
                               (catch clojure.lang.ExceptionInfo e e)))))
         flag))
@@ -838,44 +880,332 @@
                 (.countDown release)
                 (try (main/stop! sys {:stop-timeout-ms 2000}) (catch Exception _ nil))))))
 
-        (testing "single coordinator drain boundary failure also keeps setup registry and store open until retry"
-          (let [sys (main/start! {:db                  db
-                                  :socket              decide
-                                  :ui-socket           ui
-                                  :members             members
-                                  :connector-socket    conn-sock
-                                  :connector-peer-user me
-                                  :setup-socket        setup-sock
-                                  :setup-peer-user     me
-                                  :authorize-socket    auth-sock
-                                  :authorize-peer-user me
-                                  :google-origin       fake-google/origin
-                                  :google-client-file  client-file
-                                  :clock               clock
-                                  :datastar-js         ""
-                                  :audit-out           (fn [_])})]
-            (try
-              (let [ex (with-redefs [ts-broker.runtime/drain-coordinator!
-                                     (fn [_coord _opts failures]
-                                       (swap! failures conj {:component :coordinator
-                                                             :type      ::listener/drain-timeout}))]
-                         (try
-                           (main/stop! sys {:stop-timeout-ms 500})
-                           nil
-                           (catch clojure.lang.ExceptionInfo e e)))]
-                (is (= ::listener/drain-timeout (:type (ex-data ex))))
-                (is (= [{:component :coordinator :type ::listener/drain-timeout}]
-                       (:failures (ex-data ex))))
-                (is (not (.isShutdown ^java.util.concurrent.ScheduledExecutorService
-                                      (get-in sys [:connectors :setup-registry :timer]))))
-                (is (vector? (store/read (:store sys) store/credentials))))
-              (is (nil? (main/stop! sys {:stop-timeout-ms 5000})))
-              (is (.isTerminated ^java.util.concurrent.ScheduledExecutorService
-                                 (get-in sys [:connectors :setup-registry :timer])))
-              (finally
-                (try (main/stop! sys {:stop-timeout-ms 2000}) (catch Exception _ nil)))))))
+        (testing "delayed rotating refresh drains through real runtime/stop!, keeps store open on timeout, and persists replacement on retry"
+          (let [refresh-entered (CountDownLatch. 1)
+                release-google (CountDownLatch. 1)
+                live-clock #(Instant/now)]
+            (fake-google/script! google :refresh
+                                 (fn [_token]
+                                   (.countDown refresh-entered)
+                                   (await-latch-uninterruptibly! release-google 10000)
+                                   :replace))
+            (let [sys (main/start! {:db                  db
+                                    :socket              decide
+                                    :ui-socket           ui
+                                    :members             members
+                                    :connector-socket    conn-sock
+                                    :connector-peer-user me
+                                    :setup-socket        setup-sock
+                                    :setup-peer-user     me
+                                    :authorize-socket    auth-sock
+                                    :authorize-peer-user me
+                                    :google-origin       fake-google/origin
+                                    :google-client-file  client-file
+                                    :clock               live-clock
+                                    :datastar-js         ""
+                                    :audit-out           (fn [_])})
+                  before-cred (store/read (:store sys) #(ts-broker.connections/link-credential % "casey" casey-acct))]
+              (try
+                (let [client (future
+                               (try
+                                 (uds-exchange auth-sock
+                                               {:op         "connector-authorize"
+                                                :operation  "calendar.events.list"
+                                                :access     "read"
+                                                :definition (select-keys casey-def [:id :name])
+                                                :member     "casey"
+                                                :accountId  casey-acct
+                                                :calendarId casey-cal
+                                                :setup      nil})
+                                 (catch Exception _ nil)))]
+                  (is (.await refresh-entered 5 TimeUnit/SECONDS) "fake Google holds rotating refresh")
+                  (is (nil? (deref client 4000 ::hung)) "client expires at authorize deadline while refresh continues")
+                  (let [ex (try
+                             (main/stop! sys {:stop-timeout-ms 100})
+                             nil
+                             (catch clojure.lang.ExceptionInfo e e))]
+                    (is (= ::listener/drain-timeout (:type (ex-data ex))))
+                    (is (some #(and (= :coordinator (:component %))
+                                    (= ::coordinator/drain-timeout (:type %))
+                                    (= 1 (get-in % [:state :tasks :refresh])))
+                              (:failures (ex-data ex)))
+                        "coordinator drain timeout is reported from real coordinator/stop!")
+                    (is (= [false false false false false]
+                           (mapv fs/exists? [decide ui conn-sock setup-sock auth-sock]))
+                        "ingress sockets stop accepting while coordinator refresh finishes")
+                    (is (not (.isShutdown ^java.util.concurrent.ScheduledExecutorService
+                                          (get-in sys [:connectors :setup-registry :timer])))
+                        "setup registry stays open while coordinator refresh remains")
+                    (is (.isAlive ^Thread (:thread (:store sys)))
+                        "SQLite store stays open while rotating refresh remains")
+                    (is (= {:error "unavailable"}
+                           (coordinator/access-token! (get-in sys [:connectors :coordinator])
+                                                      {:member     "casey"
+                                                       :account-id casey-acct
+                                                       :deadline   (.plusSeconds (live-clock) 2)}))
+                        "coordinator/begin-stop! refuses new work once shutdown starts"))
+                  (.countDown release-google)
+                  (is (nil? (main/stop! sys {:stop-timeout-ms 5000}))
+                      "retrying main/stop! drains rotating refresh and closes store")
+                  (is (not (.isAlive ^Thread (:thread (:store sys)))))
+                  (is (.isTerminated ^java.util.concurrent.ScheduledExecutorService
+                                     (get-in sys [:connectors :setup-registry :timer])))
+                  (is (nil? (main/stop! sys)) "subsequent stop is idempotent"))
+                (let [st2 (store/start! db {:audit-out (fn [_]) :clock live-clock})
+                      after-cred (store/read st2 #(ts-broker.connections/link-credential % "casey" casey-acct))]
+                  (store/stop! st2)
+                  (is (= (inc (:generation before-cred)) (:generation after-cred))
+                      "rotated credential generation persisted before store closed")
+                  (is (not= (:refresh-token before-cred) (:refresh-token after-cred))))
+                (finally
+                  (.countDown release-google)
+                  (try (main/stop! sys {:stop-timeout-ms 2000}) (catch Exception _ nil)))))))
+
+        (testing "main/shutdown! retries across drain timeouts until delayed rotating refresh commits"
+          (let [refresh-entered (CountDownLatch. 1)
+                release-google (CountDownLatch. 1)
+                live-clock #(Instant/now)]
+            (fake-google/script! google :refresh
+                                 (fn [_token]
+                                   (.countDown refresh-entered)
+                                   (await-latch-uninterruptibly! release-google 10000)
+                                   :replace))
+            (let [sys (main/start! {:db                  db
+                                    :socket              decide
+                                    :ui-socket           ui
+                                    :members             members
+                                    :authorize-socket    auth-sock
+                                    :authorize-peer-user me
+                                    :google-origin       fake-google/origin
+                                    :google-client-file  client-file
+                                    :clock               live-clock
+                                    :datastar-js         ""
+                                    :audit-out           (fn [_])})
+                  before-cred (store/read (:store sys) #(ts-broker.connections/link-credential % "casey" casey-acct))]
+              (try
+                (let [client (future
+                               (try
+                                 (uds-exchange auth-sock
+                                               {:op         "connector-authorize"
+                                                :operation  "calendar.events.list"
+                                                :access     "read"
+                                                :definition (select-keys casey-def [:id :name])
+                                                :member     "casey"
+                                                :accountId  casey-acct
+                                                :calendarId casey-cal
+                                                :setup      nil})
+                                 (catch Exception _ nil)))]
+                  (is (.await refresh-entered 5 TimeUnit/SECONDS))
+                  (let [shutting-down (future (main/shutdown! sys {:stop-timeout-ms     60
+                                                                   :shutdown-timeout-ms 5000
+                                                                   :retry-delay-ms      25}))]
+                    (Thread/sleep 200)
+                    (is (not (realized? shutting-down))
+                        "shutdown! keeps waiting across step timeouts while rotating refresh runs")
+                    (is (.isAlive ^Thread (:thread (:store sys))))
+                    (.countDown release-google)
+                    (is (true? (deref shutting-down 5000 ::timeout))
+                        "shutdown! completes cleanly once rotating refresh finishes")
+                    (deref client 4000 nil)))
+                (is (not (.isAlive ^Thread (:thread (:store sys)))))
+                (let [st2 (store/start! db {:audit-out (fn [_]) :clock live-clock})
+                      after-cred (store/read st2 #(ts-broker.connections/link-credential % "casey" casey-acct))]
+                  (store/stop! st2)
+                  (is (= (inc (:generation before-cred)) (:generation after-cred))
+                      "shutdown! preserved rotated refresh replacement")
+                  (is (not= (:refresh-token before-cred) (:refresh-token after-cred))))
+                (finally
+                  (.countDown release-google)
+                  (try (main/stop! sys {:stop-timeout-ms 2000}) (catch Exception _ nil))))))))
       (finally
         (fake-google/stop! google)
+        (fs/delete-tree dir)))))
+
+(defn- create-stale-socket! [path]
+  (with-open [_srv (doto (ServerSocketChannel/open StandardProtocolFamily/UNIX)
+                     (.bind (UnixDomainSocketAddress/of ^String (str path))))])
+  path)
+
+(deftest socket-startup-preserves-regular-files-db-symlinks-and-active-listeners
+  (let [dir (fs/create-temp-dir {:prefix "ts-broker-rt-safe-sock"})
+        db (str (fs/path dir "broker.db"))
+        decide (str (fs/path dir "decide.sock"))
+        ui (str (fs/path dir "ui.sock"))
+        regular (write-file! dir "important.txt" "do-not-delete-regular")
+        sym-target (write-file! dir "sym-target.txt" "do-not-delete-target")
+        sym-sock (fs/path dir "sym.sock")
+        active-sock (str (fs/path dir "active.sock"))
+        members (write-members! dir)
+        client-file (write-google-client! dir)
+        nf (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])]
+    (Files/createSymbolicLink sym-sock (Path/of sym-target (into-array String []))
+                              (into-array FileAttribute []))
+    (try
+      (let [active-srv (listener/start! active-sock
+                                        {:name            "existing"
+                                         :read-timeout-ms 1000
+                                         :max-line        1024
+                                         :max-connections 2
+                                         :serve           (fn [conn]
+                                                            (when (listener/next-line! conn)
+                                                              (listener/answer! conn {:alive true})))})]
+        (try
+          (testing "optional connector sockets pointing at regular file, DB path, symlink, or active listener fail closed while ordinary UI and decisions keep working"
+            (with-captured-err
+              (fn [_log]
+                (let [sys (main/start! {:db                  db
+                                        :socket              decide
+                                        :ui-socket           ui
+                                        :members             members
+                                        :connector-socket    regular
+                                        :connector-peer-user me
+                                        :setup-socket        db
+                                        :setup-peer-user     me
+                                        :authorize-socket    (str sym-sock)
+                                        :authorize-peer-user me
+                                        :google-origin       fake-google/origin
+                                        :google-client-file  client-file
+                                        :datastar-js         "// synthetic datastar"
+                                        :audit-out           (fn [_])})
+                      bridge (tcp-bridge ui)]
+                  (try
+                    (is (= {:connector {:state :failed :reason :unsafe_socket_path}
+                            :setup     {:state :failed :reason :socket_collision}
+                            :authorize {:state :failed :reason :unsafe_socket_path}}
+                           (select-keys (get-in sys [:http :ctx :connectors :status])
+                                        [:connector :setup :authorize])))
+                    (is (= "do-not-delete-regular" (slurp regular)))
+                    (is (Files/isSymbolicLink sym-sock))
+                    (is (= "do-not-delete-target" (slurp sym-target)))
+                    (seed-static-credential! (:store sys))
+                    (is (= "allow" (:decision (uds-exchange decide static-decide-request))))
+                    (is (= [200 200 403]
+                           (mapv #(:status (ui-get (:url bridge) %1 %2))
+                                 ["/" "/admin" "/admin"]
+                                 ["casey@example.test" "casey@example.test" "viki@example.test"])))
+                    (finally
+                      ((:stop bridge))
+                      (main/stop! sys)))
+                  (is (= "do-not-delete-regular" (slurp regular))
+                      "regular file survives full start/stop lifecycle")
+                  (is (Files/isRegularFile (Path/of db (into-array String [])) nf)
+                      "SQLite DB file survives full start/stop lifecycle")
+                  (is (Files/isSymbolicLink sym-sock)))))
+
+            (with-captured-err
+              (fn [_log]
+                (let [sys (main/start! {:db                  db
+                                        :socket              decide
+                                        :ui-socket           ui
+                                        :members             members
+                                        :connector-socket    active-sock
+                                        :connector-peer-user me
+                                        :datastar-js         ""
+                                        :audit-out           (fn [_])})]
+                  (try
+                    (is (= {:state :failed :reason :socket_in_use}
+                           (get-in sys [:http :ctx :connectors :status :connector])))
+                    (is (= {:alive true} (uds-exchange active-sock {:ping 1}))
+                        "active listener still answers after refused connector bind")
+                    (is (= "allow" (:decision (uds-exchange decide static-decide-request))))
+                    (finally
+                      (main/stop! sys)))
+                  (is (= {:alive true} (uds-exchange active-sock {:ping 2}))
+                      "stop! does not remove another listener's socket")))))
+
+          (testing "required decide or UI socket refuses regular file and DB path without unlinking and cleans up partial binds"
+            (let [conn-sock (str (fs/path dir "rollback-conn.sock"))]
+              (doseq [opts [{:db db :socket regular :ui-socket ui :datastar-js "" :audit-out (fn [_])}
+                            {:db db :socket db :ui-socket ui :datastar-js "" :audit-out (fn [_])}
+                            {:db db :socket decide :ui-socket regular :connector-socket conn-sock
+                             :connector-peer-user me :datastar-js "" :audit-out (fn [_])}
+                            {:db db :socket decide :ui-socket db :connector-socket conn-sock
+                             :connector-peer-user me :datastar-js "" :audit-out (fn [_])}]]
+                (let [ex (try (main/start! opts) nil (catch clojure.lang.ExceptionInfo e e))]
+                  (is (= ::listener/unsafe-socket-path (:type (ex-data ex))))
+                  (is (= "do-not-delete-regular" (slurp regular)))
+                  (is (Files/isRegularFile (Path/of db (into-array String [])) nf))
+                  (is (not (fs/exists? conn-sock)) "partial rollback removes owned connector socket")
+                  (is (not (fs/exists? decide)) "partial rollback removes owned decide socket")))))
+
+          (testing "http/stop! never removes a regular file that replaced ui.sock"
+            (let [st (store/start! db {:audit-out (fn [_])})
+                  srv (http/start! {:socket      ui
+                                    :ctx         {:store st}
+                                    :pages       {}
+                                    :actions     {}
+                                    :css         ""
+                                    :datastar-js ""
+                                    :members     nil})
+                  ui-path (Path/of ui (into-array String []))]
+              (try
+                (Files/deleteIfExists ui-path)
+                (spit ui "unrelated-after-start")
+                (http/stop! srv)
+                (is (= "unrelated-after-start" (slurp ui)))
+                (finally
+                  (Files/deleteIfExists ui-path)
+                  (store/stop! st)))))
+
+          (testing "restart after SIGKILL with missing Google credential removes stale authorize.sock while preserving live sockets, regular files, symlinks, and directories"
+            (let [stale-auth (str (create-stale-socket! (fs/path dir "stale-after-sigkill.sock")))
+                  missing-client (str (fs/path dir "missing-google-client.json"))
+                  auth-dir (fs/path dir "auth-dir.sock")]
+              (fs/create-dir auth-dir)
+              (with-captured-err
+                (fn [_log]
+                  (let [sys (main/start! {:db                  db
+                                          :socket              decide
+                                          :ui-socket           ui
+                                          :members             members
+                                          :authorize-socket    stale-auth
+                                          :authorize-peer-user me
+                                          :google-origin       fake-google/origin
+                                          :google-client-file  missing-client
+                                          :datastar-js         ""
+                                          :audit-out           (fn [_])})]
+                    (try
+                      (is (= {:google    {:state :failed :reason :missing_file}
+                              :authorize {:state :failed :reason :google_unconfigured}}
+                             (select-keys (get-in sys [:http :ctx :connectors :status]) [:google :authorize])))
+                      (is (not (Files/exists (Path/of stale-auth (into-array String [])) nf))
+                          "stale authorize.sock from prior SIGKILL is removed even when Google credential is missing")
+                      (is (= "allow" (:decision (uds-exchange decide static-decide-request))))
+                      (finally
+                        (main/stop! sys))))))
+
+              (doseq [[label target-path check-preserved]
+                      [["live socket" active-sock
+                        #(is (= {:alive true} (uds-exchange active-sock {:ping :after-missing-google})))]
+                       ["regular file" regular
+                        #(is (= "do-not-delete-regular" (slurp regular)))]
+                       ["directory" (str auth-dir)
+                        #(is (Files/isDirectory auth-dir nf))]
+                       ["symlink" (str sym-sock)
+                        #(is (Files/isSymbolicLink sym-sock))]]]
+                (with-captured-err
+                  (fn [_log]
+                    (let [sys (main/start! {:db                  db
+                                            :socket              decide
+                                            :ui-socket           ui
+                                            :members             members
+                                            :authorize-socket    target-path
+                                            :authorize-peer-user me
+                                            :google-origin       fake-google/origin
+                                            :google-client-file  missing-client
+                                            :datastar-js         ""
+                                            :audit-out           (fn [_])})]
+                      (try
+                        (is (= {:state :failed :reason :google_unconfigured}
+                               (get-in sys [:http :ctx :connectors :status :authorize]))
+                            label)
+                        (check-preserved)
+                        (finally
+                          (main/stop! sys)))
+                      (check-preserved)))))))
+          (finally
+            (listener/stop! active-srv))))
+      (finally
         (fs/delete-tree dir)))))
 
 (deftest restart-replaces-stale-sockets-and-preserves-state
@@ -923,7 +1253,7 @@
               (main/stop! sys1))))
         (is (every? #(not (fs/exists? %)) [decide ui conn-sock setup-sock auth-sock]))
         (doseq [p [decide ui conn-sock setup-sock auth-sock]]
-          (spit p "stale"))
+          (create-stale-socket! p))
         (let [sys2 (main/start! opts)]
           (try
             (is (= "allow" (:decision (uds-exchange decide static-decide-request)))
@@ -976,11 +1306,52 @@
                  (into [bb-bin "--config" empty-bb-edn "--classpath" classpath "-m" "ts-broker.main"] args))
         env (assoc (into {} (System/getenv)) "TS_BROKER_DATASTAR" datastar-file)]
     (try
-      (testing "CLI rejects provider override flag with exit code 2"
-        (let [res @(process/process (bb-cmd ["serve" "--google-endpoints" "http://127.0.0.1:1"])
+      (testing "CLI rejects provider override flag, unrecognized google-consent spellings, and missing values with exit code 2"
+        (doseq [bad-args [["serve" "--google-endpoints" "http://127.0.0.1:1"]
+                          ["serve" "--google-consent=off"]
+                          ["serve" "--google-consent" "off"]
+                          ["serve" "--google-consent=no"]
+                          ["serve" "--google-consent" "no"]
+                          ["serve" "--google-consent=0"]
+                          ["serve" "--google-consent" "0"]
+                          ["serve" "--google-consent=maybe"]
+                          ["serve" "--google-consent="]
+                          ["serve" "--google-consent" ""]
+                          ["serve" "--db"]
+                          ["serve" "--db="]
+                          ["serve" "--connector-socket"]
+                          ["serve" "--connector-socket="]
+                          ["serve" "--db" "--google-consent"]]]
+          (let [res @(process/process (bb-cmd bad-args)
+                                      {:out :string :err :string :extra-env env})]
+            (is (= 2 (:exit res)) (pr-str bad-args))
+            (is (str/includes? (:err res) "ts-broker:") (pr-str bad-args)))))
+
+      (testing "CLI refuses regular file as required socket without unlinking"
+        (let [existing (write-file! dir "keep-cli.txt" "cli-precious-data")
+              res @(process/process (bb-cmd ["serve" "--db" db "--socket" existing "--ui-socket" ui])
                                     {:out :string :err :string :extra-env env})]
           (is (= 2 (:exit res)))
-          (is (str/includes? (:err res) "--google-endpoints"))))
+          (is (= "cli-precious-data" (slurp existing)))))
+
+      (testing "CLI accepts explicit --google-consent=false and --google-consent false without failing"
+        (doseq [consent-args [["--google-consent=false"] ["--google-consent" "false"]]]
+          (let [proc (process/process (bb-cmd (into ["serve"
+                                                     "--db" db
+                                                     "--socket" decide
+                                                     "--ui-socket" ui
+                                                     "--members" members
+                                                     "--google-origin" fake-google/origin
+                                                     "--google-client-file" client-file]
+                                                    consent-args))
+                                      {:out :string :err :string :extra-env env})]
+            (try
+              (is (wait-for-sockets [decide ui] 10000) (pr-str consent-args))
+              (finally
+                (.destroy ^Process (:proc proc))))
+            (let [res (deref proc 10000 ::timeout)]
+              (is (not= ::timeout res))
+              (is (str/includes? (:err res) "ts-broker: connectors google=running"))))))
 
       (testing "CLI serve starts all opted-in sockets, answers requests, and drains cleanly on SIGTERM"
         (let [proc (process/process (bb-cmd ["serve"
@@ -1036,5 +1407,88 @@
               (is (str/includes? combined "ts-broker: connectors google=running"))
               (is (not (str/includes? combined google-client-secret-sentinel)))
               (is (not (str/includes? combined discovery-token-sentinel)))))))
+
+      (testing "real SIGTERM subprocess waits for delayed rotating refresh and persists replacement"
+        (let [sig-dir (fs/create-temp-dir {:prefix "ts-broker-rt-sigterm"})
+              sig-db (str (fs/path sig-dir "broker.db"))
+              sig-decide (str (fs/path sig-dir "decide.sock"))
+              sig-ui (str (fs/path sig-dir "ui.sock"))
+              sig-auth (str (fs/path sig-dir "authorize.sock"))
+              sig-members (write-members! sig-dir)
+              sig-client (write-google-client! sig-dir)
+              live-clock #(Instant/now)
+              google (fake-google/start! :clock live-clock)
+              refresh-entered (CountDownLatch. 1)
+              release-google (CountDownLatch. 1)]
+          (try
+            (let [init-st (store/start! sig-db {:audit-out (fn [_]) :clock live-clock})]
+              (store/stop! init-st))
+            (world/seed! sig-db transport-world)
+            (seed-google! google)
+            (fake-google/script! google :refresh
+                                 (fn [_token]
+                                   (.countDown refresh-entered)
+                                   (await-latch-uninterruptibly! release-google 10000)
+                                   :replace))
+            (let [before-st (store/start! sig-db {:audit-out (fn [_]) :clock live-clock})
+                  before-cred (store/read before-st #(ts-broker.connections/link-credential % "casey" casey-acct))
+                  _ (store/stop! before-st)
+                  endpoints-edn (pr-str (:endpoints google))
+                  bootstrap (str "(require '[ts-broker.main :as main] '[ts-broker.oauth :as oauth]) "
+                                 "(alter-var-root #'oauth/google-endpoints (constantly " endpoints-edn ")) "
+                                 "(apply main/-main *command-line-args*)")
+                  cmd [bb-bin "--config" empty-bb-edn "--classpath" classpath "-e" bootstrap "--"
+                       "serve"
+                       "--db" sig-db
+                       "--socket" sig-decide
+                       "--ui-socket" sig-ui
+                       "--members" sig-members
+                       "--authorize-socket" sig-auth
+                       "--authorize-peer-user" me
+                       "--google-origin" fake-google/origin
+                       "--google-client-file" sig-client]
+                  proc (process/process cmd {:out :string :err :string :extra-env env})]
+              (try
+                (is (wait-for-sockets [sig-decide sig-ui sig-auth] 10000)
+                    "subprocess bound sockets")
+                (let [client (future
+                               (try
+                                 (uds-exchange sig-auth
+                                               {:op         "connector-authorize"
+                                                :operation  "calendar.events.list"
+                                                :access     "read"
+                                                :definition (select-keys casey-def [:id :name])
+                                                :member     "casey"
+                                                :accountId  casey-acct
+                                                :calendarId casey-cal
+                                                :setup      nil})
+                                 (catch Exception _ nil)))]
+                  (is (.await refresh-entered 5 TimeUnit/SECONDS)
+                      "subprocess entered rotating refresh on fake Google")
+                  @(process/process ["sh" "-c" (str "kill -TERM " (.pid ^Process (:proc proc)))])
+                  (Thread/sleep 250)
+                  (is (.isAlive ^Process (:proc proc))
+                      "subprocess stays alive during SIGTERM while rotating refresh is held")
+                  (.countDown release-google)
+                  (let [res (deref proc 10000 ::timeout)]
+                    (is (not= ::timeout res) "subprocess exited cleanly after rotation committed")
+                    (is (not (str/includes? (str (:err res)) "shutdown incomplete"))
+                        "SIGTERM shutdown drained completely without incomplete warning")
+                    (is (every? #(not (fs/exists? %)) [sig-decide sig-ui sig-auth])
+                        "all sockets removed on SIGTERM drain"))
+                  (deref client 4000 nil))
+                (let [after-st (store/start! sig-db {:audit-out (fn [_]) :clock live-clock})
+                      after-cred (store/read after-st #(ts-broker.connections/link-credential % "casey" casey-acct))]
+                  (store/stop! after-st)
+                  (is (= (inc (:generation before-cred)) (:generation after-cred))
+                      "SIGTERM drain persisted rotated credential generation")
+                  (is (not= (:refresh-token before-cred) (:refresh-token after-cred))))
+                (finally
+                  (.countDown release-google)
+                  (.destroyForcibly ^Process (:proc proc)))))
+            (finally
+              (.countDown release-google)
+              (fake-google/stop! google)
+              (fs/delete-tree sig-dir)))))
       (finally
         (fs/delete-tree dir)))))
