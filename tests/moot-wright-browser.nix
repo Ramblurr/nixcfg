@@ -53,6 +53,166 @@ let
   '';
   mycroftMcpStub = pkgs.writeShellScriptBin "mycroft-mcp" "exec true";
 
+  sharedWaylandListener = pkgs.writeText "shared-wayland-listener.py" ''
+    import os
+    import socket
+    import struct
+    import sys
+
+    sock_path, log_path = sys.argv[1], sys.argv[2]
+    if os.path.exists(sock_path):
+        os.unlink(sock_path)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    os.umask(0o177)
+    server.bind(sock_path)
+    os.chmod(sock_path, 0o600)
+    server.listen(8)
+    while True:
+        conn, _ = server.accept()
+        with conn:
+            creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            pid, uid, _ = struct.unpack("3i", creds)
+            try:
+                comm = open(f"/proc/{pid}/comm").read().strip()
+            except OSError:
+                comm = "unknown"
+            with open(log_path, "a") as f:
+                f.write(f"{pid} {uid} {comm}\n")
+            conn.sendall(b"shared-wayland-ok\n")
+  '';
+
+  auditCgroupListeners = pkgs.writeText "audit-cgroup-listeners.py" ''
+    import json
+    import os
+    import re
+    import subprocess
+    import sys
+
+    targets = json.loads(sys.argv[1])
+
+
+    def walk_cgroup_pids(cg_rel):
+        cg_dir = os.path.join("/sys/fs/cgroup", cg_rel.lstrip("/"))
+        assert os.path.isdir(cg_dir), f"missing cgroup dir {cg_dir}"
+        pids = set()
+        for root, _, files in os.walk(cg_dir):
+            if "cgroup.procs" in files:
+                with open(os.path.join(root, "cgroup.procs")) as f:
+                    for line in f:
+                        line = line.strip()
+                        if line:
+                            pids.add(int(line))
+        return sorted(pids)
+
+
+    def read_proc_info(pid):
+        try:
+            comm = open(f"/proc/{pid}/comm").read().strip()
+        except OSError:
+            comm = ""
+        try:
+            cmdline = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+        except OSError:
+            cmdline = ""
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            exe = ""
+        return {"pid": pid, "comm": comm, "exe": exe, "cmdline": cmdline}
+
+
+    def is_firefox_proc(info):
+        hay = f"{info['comm']} {info['exe']} {info['cmdline']}".lower()
+        return any(tok in hay for tok in ("camoucat", "camoufox", "firefox"))
+
+
+    all_cgroup_pids = {}
+    summary = {}
+    daemon_pids_by_uid = {}
+
+    for item in targets:
+        key = f"{item['user']}/{item['unit']}"
+        pids = walk_cgroup_pids(item["cgroup"])
+        assert pids, f"empty cgroup for {key}: {item['cgroup']}"
+        procs = [read_proc_info(pid) for pid in pids]
+        summary[key] = {
+            "cgroup": item["cgroup"],
+            "pid_count": len(pids),
+            "comms": sorted({p["comm"] for p in procs if p["comm"]}),
+            "firefox_pids": [p["pid"] for p in procs if is_firefox_proc(p)],
+        }
+        if item["kind"] == "daemon":
+            assert any("browser-daemon" in p["cmdline"] for p in procs), f"missing browser-daemon in {key}: {procs}"
+            assert summary[key]["firefox_pids"], f"no loaded Firefox/Camoucat process in {key}: {procs}"
+            daemon_pids_by_uid[item["uid"]] = set(pids)
+        for p in procs:
+            all_cgroup_pids[p["pid"]] = (key, p)
+
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            uid = os.stat(f"/proc/{pid}").st_uid
+        except OSError:
+            continue
+        if uid not in daemon_pids_by_uid or pid in daemon_pids_by_uid[uid]:
+            continue
+        info = read_proc_info(pid)
+        assert not is_firefox_proc(info), f"Firefox/Camoucat process escaped daemon cgroup for uid {uid}: {info}"
+
+    inode_owners = {}
+    for pid, (unit_key, info) in all_cgroup_pids.items():
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(os.path.join(fd_dir, fd))
+            except OSError:
+                continue
+            if target.startswith("socket:[") and target.endswith("]"):
+                inode = target[8:-1]
+                inode_owners.setdefault(inode, []).append({"unit": unit_key, "pid": pid, "comm": info["comm"], "exe": info["exe"]})
+
+    proc_net_violations = []
+    for proto in ("tcp", "tcp6", "udp", "udp6", "raw", "raw6"):
+        path = f"/proc/net/{proto}"
+        if not os.path.exists(path):
+            continue
+        with open(path) as f:
+            lines = f.readlines()[1:]
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 10:
+                continue
+            local_addr, state, inode = parts[1], parts[3], parts[9]
+            if proto.startswith("tcp") and state != "0A":
+                continue
+            if inode in inode_owners:
+                proc_net_violations.append({
+                    "proto": proto,
+                    "local": local_addr,
+                    "state": state,
+                    "inode": inode,
+                    "owners": inode_owners[inode],
+                })
+
+    ss_out = subprocess.check_output(["ss", "-Htlunp"], text=True)
+    ss_violations = []
+    for line in ss_out.splitlines():
+        found_pids = [int(m) for m in re.findall(r"pid=(\d+)", line)]
+        matched = [pid for pid in found_pids if pid in all_cgroup_pids]
+        if matched:
+            ss_violations.append({"line": line, "pids": matched})
+
+    assert not proc_net_violations, f"cgroup processes opened network listeners/sockets: {json.dumps(proc_net_violations, indent=2)}"
+    assert not ss_violations, f"ss -Htlunp reported cgroup listener PIDs: {json.dumps(ss_violations, indent=2)}"
+    print(json.dumps({"units": summary, "checked_pid_count": len(all_cgroup_pids)}))
+  '';
+
   proxyScript = pkgs.writeText "member-browser-proxy.py" ''
     import json
     import sys
@@ -288,6 +448,13 @@ pkgs.testers.runNixOSTest {
         mcpPackage = mycroftMcpStub;
       };
     };
+    specialisation.casey-browser-disabled.configuration = {
+      modules.microvm-guest.mootWright.members = lib.mkForce [
+        (casey // { browser = false; })
+        viki
+        alex
+      ];
+    };
     virtualisation = {
       cores = 4;
       memorySize = 4096;
@@ -312,6 +479,14 @@ pkgs.testers.runNixOSTest {
         return f"runuser -l {user} -c {shlex.quote(cmd)}"
 
 
+    def display_unit(m):
+        return f"mycroft-browser-display-{m['id']}.service"
+
+
+    def daemon_unit(m):
+        return f"mycroft-browser-{m['id']}.service"
+
+
     def proxy_log(tag):
         raw = proxy.succeed(f"cat /run/proxy-{tag}.jsonl 2>/dev/null || true")
         return [json.loads(line) for line in raw.splitlines() if line.strip()]
@@ -321,6 +496,28 @@ pkgs.testers.runNixOSTest {
         m = re.search(rf'- {role} "{re.escape(name)}"[^\n]*\[ref=((?:f\d+)?e\d+)\]', snap)
         assert m, f'missing {role} "{name}" in:\n{snap}'
         return "@" + m[1]
+
+
+    def probe_shared_wayland(m):
+        user, uid = m["name"], m["uid"]
+        sock = f"/run/user/{uid}/wayland-1"
+        inode = guest.succeed(f"stat -c '%i' {sock}").strip()
+        reply = guest.succeed(as_login(user, f"socat -T2 - UNIX-CONNECT:{sock} </dev/null")).strip()
+        assert reply == "shared-wayland-ok", f"unexpected reply from shared {sock}: {reply!r}"
+        return inode
+
+
+    def audit_loaded_cgroups():
+        targets = []
+        for m in enabled:
+            user, uid = m["name"], m["uid"]
+            for kind, unit in [("display", display_unit(m)), ("daemon", daemon_unit(m))]:
+                cg = guest.succeed(as_login(user, f"systemctl --user show -P ControlGroup {unit}")).strip()
+                assert cg, f"empty ControlGroup for {user}/{unit}"
+                targets.append({"user": user, "uid": uid, "unit": unit, "kind": kind, "cgroup": cg})
+        result = json.loads(guest.succeed(f"${lib.getExe pkgs.python3} ${auditCgroupListeners} {shlex.quote(json.dumps(targets))}"))
+        guest.log(f"cgroup listener audit: {json.dumps(result, sort_keys=True)}")
+        return result
 
 
     proxy.start()
@@ -334,22 +531,28 @@ pkgs.testers.runNixOSTest {
         for m in enabled:
             user = m["name"]
             uid = m["uid"]
-            guest.wait_until_succeeds(as_login(user, "systemctl --user is-active mycroft-browser-display.service"), timeout=120)
-            guest.wait_until_succeeds(as_login(user, "systemctl --user is-active mycroft-browser.service"), timeout=120)
-            display_pid = guest.succeed(as_login(user, "systemctl --user show -P MainPID mycroft-browser-display.service")).strip()
-            daemon_pid = guest.succeed(as_login(user, "systemctl --user show -P MainPID mycroft-browser.service")).strip()
+            disp = display_unit(m)
+            daem = daemon_unit(m)
+            guest.wait_until_succeeds(as_login(user, f"systemctl --user is-active {disp}"), timeout=120)
+            guest.wait_until_succeeds(as_login(user, f"systemctl --user is-active {daem}"), timeout=120)
+            display_pid = guest.succeed(as_login(user, f"systemctl --user show -P MainPID {disp}")).strip()
+            daemon_pid = guest.succeed(as_login(user, f"systemctl --user show -P MainPID {daem}")).strip()
             assert int(display_pid) > 0 and int(daemon_pid) > 0, (display_pid, daemon_pid)
             assert guest.succeed(f"stat -c %u /proc/{display_pid}").strip() == str(uid)
             assert guest.succeed(f"stat -c %u /proc/{daemon_pid}").strip() == str(uid)
-            display_log = guest.succeed(as_login(user, "journalctl --user -u mycroft-browser-display.service --no-pager"))
+            display_log = guest.succeed(as_login(user, f"journalctl --user -u {disp} --no-pager"))
             assert "Renderer: software (Pixman)" in display_log, display_log
             assert f"unix:///run/user/{uid}/mycroft-browser/selkies.sock" in display_log, display_log
             guest.fail(f"ls -l /proc/{display_pid}/fd | grep -q /dev/dri")
+
+            display_env = guest.succeed(f"tr '\\0' '\\n' < /proc/{display_pid}/environ").splitlines()
+            assert f"XDG_RUNTIME_DIR=/run/user/{uid}/mycroft-browser/wayland" in display_env, display_env
 
             daemon_env = guest.succeed(f"tr '\\0' '\\n' < /proc/{daemon_pid}/environ").splitlines()
             for want in [
                 f"HTTPS_PROXY=http://{host_addr}:{m['proxyPort']}",
                 f"HTTP_PROXY=http://{host_addr}:{m['proxyPort']}",
+                f"XDG_RUNTIME_DIR=/run/user/{uid}/mycroft-browser/wayland",
                 "WAYLAND_DISPLAY=wayland-1",
                 "MOZ_ENABLE_WAYLAND=1",
                 "GDK_BACKEND=wayland",
@@ -375,28 +578,41 @@ pkgs.testers.runNixOSTest {
         alex_user = alex["name"]
         alex_uid = alex["uid"]
         guest.wait_for_unit(f"user@{alex_uid}.service")
-        for unit in ["mycroft-browser-display.service", "mycroft-browser.service"]:
-            guest.fail(as_login(alex_user, f"systemctl --user is-active {unit}"))
-            assert "ConditionResult=no" in guest.succeed(as_login(alex_user, f"systemctl --user show -p ConditionResult {unit}"))
+        guest.fail(as_login(alex_user, f"systemctl --user cat {display_unit(alex)}"))
+        guest.fail(as_login(alex_user, f"systemctl --user cat {daemon_unit(alex)}"))
+        for m in enabled:
+            for unit in [display_unit(m), daemon_unit(m)]:
+                guest.fail(as_login(alex_user, f"systemctl --user is-active {unit}"))
+                assert "ConditionResult=no" in guest.succeed(as_login(alex_user, f"systemctl --user show -p ConditionResult {unit}"))
         guest.fail(as_login(alex_user, "command -v browser"))
         assert "MYCROFT_BROWSER_" not in guest.succeed(as_login(alex_user, "env"))
         guest.succeed(f"! test -e /etc/moot-wright/{alex_user}-browser.env")
         guest.succeed(f"! test -e /home/{alex_user}/.local/state/mycroft-browser")
         guest.succeed(f"! test -e /run/user/{alex_uid}/mycroft-browser")
 
-    with subtest("no external or loopback TCP listener is exposed and phone splitter is untouched"):
-        listeners = guest.succeed("ss -Htlunp")
-        assert "selkies" not in listeners, f"selkies opened a TCP/UDP socket:\n{listeners}"
-        assert "browser-daemon" not in listeners, f"browser-daemon opened a TCP/UDP socket:\n{listeners}"
-        guest.wait_for_unit("phone-splitter-casey.socket")
-        guest.wait_for_unit("mycroft-server-casey.service")
-        splitter_exec = guest.succeed("systemctl show -P ExecStart phone-splitter-casey.service")
-        assert "selkies" not in splitter_exec, splitter_exec
-        match = re.search(r"--config\s+(\S+)", splitter_exec)
-        assert match is not None, splitter_exec
-        caddyfile = match.group(1)
-        caddy_text = guest.succeed(f"cat {shlex.quote(caddyfile)}")
-        assert "selkies" not in caddy_text and "/mycroft/*" in caddy_text, caddy_text
+    with subtest("private Wayland runtime preserves a preexisting same-UID listener at shared wayland-1"):
+        c_user, c_uid = casey["name"], casey["uid"]
+        c_disp, c_daem = display_unit(casey), daemon_unit(casey)
+        shared_sock = f"/run/user/{c_uid}/wayland-1"
+        shared_log = f"/run/user/{c_uid}/unrelated-wayland.log"
+        guest.succeed(f"! test -e {shared_sock}")
+
+        guest.succeed(as_login(c_user, f"systemctl --user stop {c_disp}"))
+        guest.fail(as_login(c_user, f"systemctl --user is-active {c_daem}"))
+        guest.succeed(as_login(
+            c_user,
+            f"systemd-run --user --unit=unrelated-wayland-listener ${lib.getExe pkgs.python3} ${sharedWaylandListener} {shared_sock} {shared_log}",
+        ))
+        guest.wait_until_succeeds(f"test -S {shared_sock}", timeout=30)
+        shared_wayland_inode = probe_shared_wayland(casey)
+
+        guest.succeed(as_login(c_user, f"systemctl --user start {c_disp}"))
+        guest.wait_until_succeeds(as_login(c_user, f"systemctl --user is-active {c_daem}"), timeout=120)
+        assert probe_shared_wayland(casey) == shared_wayland_inode, "start replaced shared wayland-1"
+
+        guest.succeed(as_login(c_user, f"systemctl --user restart {c_disp}"))
+        guest.wait_until_succeeds(as_login(c_user, f"systemctl --user is-active {c_daem}"), timeout=120)
+        assert probe_shared_wayland(casey) == shared_wayland_inode, "restart replaced shared wayland-1"
 
     with subtest("socket and profile permissions isolate members from each other"):
         for m in enabled:
@@ -405,9 +621,10 @@ pkgs.testers.runNixOSTest {
             assert guest.succeed(f"stat -c '%U %a' /home/{user}/.local/state/mycroft-browser").strip() == f"{user} 700"
             assert guest.succeed(f"stat -c '%U %a' /home/{user}/.local/state/mycroft-browser/identity.json").strip() == f"{user} 600"
             assert guest.succeed(f"stat -c '%U %a' /run/user/{uid}/mycroft-browser").strip() == f"{user} 700"
+            assert guest.succeed(f"stat -c '%U %a' /run/user/{uid}/mycroft-browser/wayland").strip() == f"{user} 700"
             assert guest.succeed(f"stat -c '%U %a %F' /run/user/{uid}/mycroft-browser/browser.sock").strip() == f"{user} 600 socket"
             assert guest.succeed(f"stat -c '%U %a %F' /run/user/{uid}/mycroft-browser/selkies.sock").strip() == f"{user} 600 socket"
-            assert guest.succeed(f"stat -c '%U %a %F' /run/user/{uid}/wayland-1").strip() == f"{user} 600 socket"
+            assert guest.succeed(f"stat -c '%U %a %F' /run/user/{uid}/mycroft-browser/wayland/wayland-1").strip() == f"{user} 600 socket"
 
             headers = guest.succeed(as_login(user, f"curl -s -D - -o /dev/null --unix-socket /run/user/{uid}/mycroft-browser/selkies.sock http://localhost/"))
             assert "HTTP/1.1 200 OK" in headers, headers
@@ -429,8 +646,10 @@ pkgs.testers.runNixOSTest {
                 a_user = attacker["name"]
                 guest.fail(as_login(a_user, f"ls /home/{v_user}/.local/state/mycroft-browser"))
                 guest.fail(as_login(a_user, f"ls /run/user/{v_uid}/mycroft-browser"))
+                guest.fail(as_login(a_user, f"ls /run/user/{v_uid}/mycroft-browser/wayland"))
                 guest.fail(as_login(a_user, f"curl -sf --unix-socket /run/user/{v_uid}/mycroft-browser/selkies.sock http://localhost/"))
                 guest.fail(as_login(a_user, f"socat -T2 - UNIX-CONNECT:/run/user/{v_uid}/mycroft-browser/browser.sock </dev/null"))
+                guest.fail(as_login(a_user, f"socat -T2 - UNIX-CONNECT:/run/user/{v_uid}/mycroft-browser/wayland/wayland-1 </dev/null"))
                 if attacker["browser"]:
                     guest.fail(as_login(a_user, f"MYCROFT_BROWSER_RUNTIME_DIR=/run/user/{v_uid}/mycroft-browser browser tab list"))
 
@@ -447,6 +666,27 @@ pkgs.testers.runNixOSTest {
         viki_hosts = {entry["host"] for entry in proxy_log("viki")}
         assert "casey-app.invalid" in casey_hosts and "viki-app.invalid" not in casey_hosts, casey_hosts
         assert "viki-app.invalid" in viki_hosts and "casey-app.invalid" not in viki_hosts, viki_hosts
+
+        shared_hits = guest.succeed(f"cat /run/user/{casey['uid']}/unrelated-wayland.log").splitlines()
+        assert shared_hits and all(line.split()[2] == "socat" for line in shared_hits), f"browser or display connected to shared wayland-1: {shared_hits}"
+
+    with subtest("no network control listeners exist across display and daemon cgroups after both Firefox instances load"):
+        audit = audit_loaded_cgroups()
+        for m in enabled:
+            daem_key = f"{m['name']}/{daemon_unit(m)}"
+            disp_key = f"{m['name']}/{display_unit(m)}"
+            assert audit["units"][disp_key]["pid_count"] > 0, audit
+            assert audit["units"][daem_key]["firefox_pids"], audit
+
+        guest.wait_for_unit("phone-splitter-casey.socket")
+        guest.wait_for_unit("mycroft-server-casey.service")
+        splitter_exec = guest.succeed("systemctl show -P ExecStart phone-splitter-casey.service")
+        assert "selkies" not in splitter_exec, splitter_exec
+        match = re.search(r"--config\s+(\S+)", splitter_exec)
+        assert match is not None, splitter_exec
+        caddyfile = match.group(1)
+        caddy_text = guest.succeed(f"cat {shlex.quote(caddyfile)}")
+        assert "selkies" not in caddy_text and "/mycroft/*" in caddy_text, caddy_text
 
     with subtest("T3 thread sessions isolate tab selections and member workspace transfers stay confined"):
         c_user = casey["name"]
@@ -475,39 +715,92 @@ pkgs.testers.runNixOSTest {
         uploads = [entry for entry in proxy_log("casey") if entry["method"] == "POST" and entry["path"] == "/upload"]
         assert len(uploads) == 1 and "workspace-upload-payload" in uploads[0]["body"], uploads
 
-    with subtest("profile and identity persist across display/daemon restart without disturbing the other member"):
+    with subtest("disabling Casey via NixOS generation switch stops Casey cleanly without disturbing Viki and re-enabling retains Casey's profile"):
         c_user, c_uid = casey["name"], casey["uid"]
-        v_user = viki["name"]
+        v_user, v_uid = viki["name"], viki["uid"]
+        c_disp, c_daem = display_unit(casey), daemon_unit(casey)
+        v_disp, v_daem = display_unit(viki), daemon_unit(viki)
+
+        enabled_gen = guest.succeed("readlink -f /run/booted-system").strip()
+        disabled_gen = guest.succeed(f"readlink -f {shlex.quote(enabled_gen)}/specialisation/casey-browser-disabled").strip()
+        assert enabled_gen != disabled_gen
+
         identity_before = guest.succeed(f"cat /home/{c_user}/.local/state/mycroft-browser/identity.json")
-        viki_display_pid = guest.succeed(as_login(v_user, "systemctl --user show -P MainPID mycroft-browser-display.service")).strip()
-        viki_daemon_pid = guest.succeed(as_login(v_user, "systemctl --user show -P MainPID mycroft-browser.service")).strip()
+        viki_display_pid = guest.succeed(as_login(v_user, f"systemctl --user show -P MainPID {v_disp}")).strip()
+        viki_daemon_pid = guest.succeed(as_login(v_user, f"systemctl --user show -P MainPID {v_daem}")).strip()
+        viki_firefox_pids_before = audit_loaded_cgroups()["units"][f"{v_user}/{v_daem}"]["firefox_pids"]
+        viki_socket_inodes = guest.succeed(
+            f"stat -c '%i' /run/user/{v_uid}/mycroft-browser/selkies.sock /run/user/{v_uid}/mycroft-browser/browser.sock /run/user/{v_uid}/mycroft-browser/wayland/wayland-1"
+        ).splitlines()
 
-        guest.succeed(as_login(c_user, "systemctl --user stop mycroft-browser-display.service"))
-        guest.fail(as_login(c_user, "systemctl --user is-active mycroft-browser.service"))
+        guest.succeed(f"{shlex.quote(disabled_gen)}/bin/switch-to-configuration test", timeout=180)
+        assert guest.succeed("readlink -f /run/current-system").strip() == disabled_gen
+
+        for unit in [c_disp, c_daem]:
+            guest.fail(as_login(c_user, f"systemctl --user is-active {unit}"))
+            guest.fail(as_login(c_user, f"systemctl --user cat {unit}"))
+        guest.fail(f"pgrep -u {c_uid} -f 'selkies|browser-daemon|camoucat|camoufox|firefox'")
         guest.succeed(f"! test -e /run/user/{c_uid}/mycroft-browser/selkies.sock")
-        guest.succeed(f"! test -e /run/user/{c_uid}/wayland-1")
-        assert guest.succeed(as_login(v_user, "systemctl --user show -P MainPID mycroft-browser-display.service")).strip() == viki_display_pid
-        assert guest.succeed(as_login(v_user, "systemctl --user show -P MainPID mycroft-browser.service")).strip() == viki_daemon_pid
+        guest.succeed(f"! test -e /run/user/{c_uid}/mycroft-browser/browser.sock")
+        guest.succeed(f"! test -e /run/user/{c_uid}/mycroft-browser/wayland/wayland-1")
+        assert guest.succeed(f"find /run/user/{c_uid}/mycroft-browser -type s 2>/dev/null || true").strip() == ""
+        guest.succeed(f"! test -e /etc/moot-wright/{c_user}-browser.env")
+        guest.fail(as_login(c_user, "command -v browser"))
+        assert "MYCROFT_BROWSER_" not in guest.succeed(as_login(c_user, "env"))
+        assert probe_shared_wayland(casey) == shared_wayland_inode, "disable generation broke shared wayland-1"
+        assert guest.succeed(f"cat /home/{c_user}/.local/state/mycroft-browser/identity.json") == identity_before
+        guest.succeed(f"test -d /home/{c_user}/.local/state/mycroft-browser/profile")
+        guest.succeed("systemctl is-active phone-splitter-casey.socket")
+        guest.succeed("systemctl is-active mycroft-server-casey.service")
 
-        guest.succeed(as_login(c_user, "systemctl --user start mycroft-browser-display.service"))
-        guest.wait_until_succeeds(as_login(c_user, "systemctl --user is-active mycroft-browser.service"), timeout=120)
+        assert guest.succeed(as_login(v_user, f"systemctl --user show -P MainPID {v_disp}")).strip() == viki_display_pid
+        assert guest.succeed(as_login(v_user, f"systemctl --user show -P MainPID {v_daem}")).strip() == viki_daemon_pid
+        viki_sockets_during = guest.succeed(
+            f"stat -c '%i' /run/user/{v_uid}/mycroft-browser/selkies.sock /run/user/{v_uid}/mycroft-browser/browser.sock /run/user/{v_uid}/mycroft-browser/wayland/wayland-1"
+        ).splitlines()
+        assert viki_sockets_during == viki_socket_inodes, (viki_sockets_during, viki_socket_inodes)
+        guest.succeed(as_login(v_user, "browser open http://viki-app.invalid/check"))
+        v_check = guest.succeed(as_login(v_user, "browser snapshot"))
+        assert "cookie=session=viki-99" in v_check and "storage=viki-99" in v_check, v_check
+
+        guest.succeed(f"{shlex.quote(enabled_gen)}/bin/switch-to-configuration test", timeout=180)
+        assert guest.succeed("readlink -f /run/current-system").strip() == enabled_gen
+        guest.wait_until_succeeds(as_login(c_user, f"systemctl --user is-active {c_disp}"), timeout=120)
+        guest.wait_until_succeeds(as_login(c_user, f"systemctl --user is-active {c_daem}"), timeout=120)
+        assert guest.succeed(f"stat -c '%U %a %F' /run/user/{c_uid}/mycroft-browser/selkies.sock").strip() == f"{c_user} 600 socket"
+        assert guest.succeed(f"stat -c '%U %a %F' /run/user/{c_uid}/mycroft-browser/browser.sock").strip() == f"{c_user} 600 socket"
+        assert guest.succeed(f"stat -c '%U %a %F' /run/user/{c_uid}/mycroft-browser/wayland/wayland-1").strip() == f"{c_user} 600 socket"
+        assert probe_shared_wayland(casey) == shared_wayland_inode, "re-enable generation broke shared wayland-1"
         assert guest.succeed(f"cat /home/{c_user}/.local/state/mycroft-browser/identity.json") == identity_before
 
         guest.succeed(as_login(c_user, "browser open http://casey-app.invalid/check"))
         c_snap = guest.succeed(as_login(c_user, "browser snapshot"))
         assert "cookie=session=casey-42" in c_snap and "storage=casey-42" in c_snap, c_snap
 
-        casey_display_pid = guest.succeed(as_login(c_user, "systemctl --user show -P MainPID mycroft-browser-display.service")).strip()
-        casey_daemon_pid = guest.succeed(as_login(c_user, "systemctl --user show -P MainPID mycroft-browser.service")).strip()
-        guest.succeed(as_login(c_user, "systemctl --user restart mycroft-browser.service"))
-        assert guest.succeed(as_login(c_user, "systemctl --user show -P MainPID mycroft-browser-display.service")).strip() == casey_display_pid
-        assert guest.succeed(as_login(c_user, "systemctl --user show -P MainPID mycroft-browser.service")).strip() != casey_daemon_pid
+        casey_display_pid = guest.succeed(as_login(c_user, f"systemctl --user show -P MainPID {c_disp}")).strip()
+        casey_daemon_pid = guest.succeed(as_login(c_user, f"systemctl --user show -P MainPID {c_daem}")).strip()
+        guest.succeed(as_login(c_user, f"systemctl --user restart {c_daem}"))
+        assert guest.succeed(as_login(c_user, f"systemctl --user show -P MainPID {c_disp}")).strip() == casey_display_pid
+        assert guest.succeed(as_login(c_user, f"systemctl --user show -P MainPID {c_daem}")).strip() != casey_daemon_pid
         guest.succeed(as_login(c_user, "browser open http://casey-app.invalid/check"))
         c_snap2 = guest.succeed(as_login(c_user, "browser snapshot"))
         assert "cookie=session=casey-42" in c_snap2 and "storage=casey-42" in c_snap2, c_snap2
 
+        assert guest.succeed(as_login(v_user, f"systemctl --user show -P MainPID {v_disp}")).strip() == viki_display_pid
+        assert guest.succeed(as_login(v_user, f"systemctl --user show -P MainPID {v_daem}")).strip() == viki_daemon_pid
+        audit_after = audit_loaded_cgroups()
+        assert audit_after["units"][f"{v_user}/{v_daem}"]["firefox_pids"] == viki_firefox_pids_before, (
+            audit_after["units"][f"{v_user}/{v_daem}"]["firefox_pids"],
+            viki_firefox_pids_before,
+        )
+        viki_sockets_after = guest.succeed(
+            f"stat -c '%i' /run/user/{v_uid}/mycroft-browser/selkies.sock /run/user/{v_uid}/mycroft-browser/browser.sock /run/user/{v_uid}/mycroft-browser/wayland/wayland-1"
+        ).splitlines()
+        assert viki_sockets_after == viki_socket_inodes, (viki_sockets_after, viki_socket_inodes)
         guest.succeed(as_login(v_user, "browser open http://casey-app.invalid/check"))
         v_snap = guest.succeed(as_login(v_user, "browser snapshot"))
         assert "casey-42" not in v_snap and "storage=none" in v_snap, v_snap
+        shared_hits_after = guest.succeed(f"cat /run/user/{c_uid}/unrelated-wayland.log").splitlines()
+        assert all(line.split()[2] == "socat" for line in shared_hits_after), f"browser or display connected to shared wayland-1: {shared_hits_after}"
   '';
 }

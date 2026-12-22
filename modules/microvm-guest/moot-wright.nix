@@ -443,8 +443,11 @@ let
 
   envFile = user: "moot-wright/${user}.env";
   browserEnvFile = user: "moot-wright/${user}-browser.env";
+  browserDisplayUnit = user: "mycroft-browser-display-${user.id}";
+  browserDaemonUnit = user: "mycroft-browser-${user.id}";
   browserState = user: "/home/${user.name}/.local/state/mycroft-browser";
   browserRuntime = user: "/run/user/${toString user.uid}/mycroft-browser";
+  browserWaylandRuntime = user: "${browserRuntime user}/wayland";
   browserWorkspace = user: "/home/${user.name}/mycroft/${user.id}/workspace";
   browserWaylandIndex = 1;
   browserWaylandDisplay = "wayland-${toString browserWaylandIndex}";
@@ -453,6 +456,7 @@ let
     vm.proxyEnvFor user.proxyPort
     // {
       inherit (caEnv) SSL_CERT_FILE;
+      XDG_RUNTIME_DIR = browserWaylandRuntime user;
       MYCROFT_BROWSER_STATE_DIR = browserState user;
       MYCROFT_BROWSER_RUNTIME_DIR = browserRuntime user;
       MYCROFT_BROWSER_WORKSPACE_DIR = browserWorkspace user;
@@ -465,9 +469,11 @@ let
   browserDisplayPrepare = pkgs.writeShellScript "mycroft-browser-display-prepare" ''
     set -euo pipefail
     umask 077
-    runtime="$XDG_RUNTIME_DIR/mycroft-browser"
-    ${lib.getExe' pkgs.coreutils "install"} -d -m 0700 "$runtime"
-    for sock in "$runtime/selkies.sock" "$XDG_RUNTIME_DIR/${browserWaylandDisplay}"; do
+    runtime="$1"
+    wayland_runtime="$2"
+    ${lib.getExe' pkgs.coreutils "install"} -d -m 0700 "$runtime" "$wayland_runtime"
+    ${lib.getExe' pkgs.coreutils "chmod"} 0700 "$runtime" "$wayland_runtime"
+    for sock in "$runtime/selkies.sock" "$wayland_runtime/${browserWaylandDisplay}"; do
       if [ -e "$sock" ] || [ -L "$sock" ]; then
         if [ ! -S "$sock" ]; then
           echo "mycroft-browser-display: $sock exists and is not a socket" >&2
@@ -476,11 +482,21 @@ let
         ${lib.getExe' pkgs.coreutils "rm"} -f "$sock"
       fi
     done
+    lock="$wayland_runtime/${browserWaylandDisplay}.lock"
+    if [ -e "$lock" ] || [ -L "$lock" ]; then
+      if [ ! -f "$lock" ] || [ -L "$lock" ]; then
+        echo "mycroft-browser-display: $lock exists and is not a regular file" >&2
+        exit 1
+      fi
+      ${lib.getExe' pkgs.coreutils "rm"} -f "$lock"
+    fi
   '';
   browserDisplayWait = pkgs.writeShellScript "mycroft-browser-display-wait" ''
     set -euo pipefail
-    wayland="$XDG_RUNTIME_DIR/${browserWaylandDisplay}"
-    sock="$XDG_RUNTIME_DIR/mycroft-browser/selkies.sock"
+    runtime="$1"
+    wayland_runtime="$2"
+    wayland="$wayland_runtime/${browserWaylandDisplay}"
+    sock="$runtime/selkies.sock"
     for _ in $(${lib.getExe' pkgs.coreutils "seq"} 150); do
       if [ -S "$wayland" ] && [ -S "$sock" ]; then
         ${lib.getExe' pkgs.coreutils "chmod"} 0600 "$wayland" "$sock"
@@ -497,11 +513,18 @@ let
   '';
   browserDisplayCleanup = pkgs.writeShellScript "mycroft-browser-display-cleanup" ''
     set -euo pipefail
-    for sock in "$XDG_RUNTIME_DIR/mycroft-browser/selkies.sock" "$XDG_RUNTIME_DIR/${browserWaylandDisplay}"; do
-      if [ -S "$sock" ]; then
-        ${lib.getExe' pkgs.coreutils "rm"} -f "$sock"
+    runtime="$1"
+    wayland_runtime="$2"
+    if [ -S "$runtime/selkies.sock" ]; then
+      ${lib.getExe' pkgs.coreutils "rm"} -f "$runtime/selkies.sock"
+    fi
+    if [ -d "$wayland_runtime" ] && [ ! -L "$wayland_runtime" ]; then
+      ${lib.getExe' pkgs.findutils "find"} "$wayland_runtime" -maxdepth 1 -type s -delete
+      lock="$wayland_runtime/${browserWaylandDisplay}.lock"
+      if [ -f "$lock" ] && [ ! -L "$lock" ]; then
+        ${lib.getExe' pkgs.coreutils "rm"} -f "$lock"
       fi
-    done
+    fi
   '';
   browserDaemonWait = pkgs.writeShellScript "mycroft-browser-daemon-wait" ''
     set -euo pipefail
@@ -519,40 +542,42 @@ let
     echo "mycroft-browser: timed out waiting for $sock" >&2
     exit 1
   '';
-  browserDisplayExecStart = lib.concatStringsSep " " [
-    (lib.getExe cfg.browser.selkiesPackage)
-    "--unix-socket %t/mycroft-browser/selkies.sock"
-    "--enable-basic-auth=false"
-    "--mode websockets"
-    "--enable-dual-mode=false"
-    "--wayland=true"
-    "--wayland-socket-index=${toString browserWaylandIndex}"
-    "--auto-gpu=false"
-    "--use-cpu=true"
-    "--encoder h264enc"
-    "--wm=true"
-    "--desktop=false|locked"
-    "--wm-maximize=true|locked"
-    "--wm-decorations=false"
-    "--wm-menus=false"
-    "--wm-keybinds=false"
-    "--session-switch=false"
-    "--enable-resize=true"
-    "--resize-min-short-side=560"
-    "--audio-enabled=false"
-    "--microphone-enabled=false"
-    "--webcam-enabled=false"
-    "--gamepad-enabled=false"
-    "--enable-clipboard=false"
-    "--command-enabled=false"
-    "--file-transfers none"
-    "--file-dialogs=false"
-    "--printing-enabled=false"
-    "--enable-sharing=false"
-    "--pelorus=false"
-    "--enable-metrics-http=false"
-    "--frame-ancestors \"'none'\""
-  ];
+  browserDisplayExecStart =
+    user:
+    lib.concatStringsSep " " [
+      (lib.getExe cfg.browser.selkiesPackage)
+      "--unix-socket ${browserRuntime user}/selkies.sock"
+      "--enable-basic-auth=false"
+      "--mode websockets"
+      "--enable-dual-mode=false"
+      "--wayland=true"
+      "--wayland-socket-index=${toString browserWaylandIndex}"
+      "--auto-gpu=false"
+      "--use-cpu=true"
+      "--encoder h264enc"
+      "--wm=true"
+      "--desktop=false|locked"
+      "--wm-maximize=true|locked"
+      "--wm-decorations=false"
+      "--wm-menus=false"
+      "--wm-keybinds=false"
+      "--session-switch=false"
+      "--enable-resize=true"
+      "--resize-min-short-side=560"
+      "--audio-enabled=false"
+      "--microphone-enabled=false"
+      "--webcam-enabled=false"
+      "--gamepad-enabled=false"
+      "--enable-clipboard=false"
+      "--command-enabled=false"
+      "--file-transfers none"
+      "--file-dialogs=false"
+      "--printing-enabled=false"
+      "--enable-sharing=false"
+      "--pelorus=false"
+      "--enable-metrics-http=false"
+      "--frame-ancestors \"'none'\""
+    ];
 
   instructionParts =
     { extraText, extraFiles, ... }:
@@ -1761,60 +1786,72 @@ in
             }
           ) browserMembers
         );
-        systemd.user.services = {
-          mycroft-browser-display = {
-            description = "Private CPU-only Selkies Wayland display for the Mycroft browser";
-            wantedBy = [ "default.target" ];
-            wants = [ "mycroft-browser.service" ];
-            unitConfig = {
-              ConditionUser = map (user: "|${user.name}") browserMembers;
-              ConditionPathExists = "/etc/${browserEnvFile "%u"}";
-            };
-            serviceConfig = {
-              Type = "exec";
-              UMask = "0077";
-              UnsetEnvironment = [
-                "DISPLAY"
-                "XAUTHORITY"
-                "WAYLAND_DISPLAY"
-              ];
-              ExecStartPre = browserDisplayPrepare;
-              ExecStart = browserDisplayExecStart;
-              ExecStartPost = browserDisplayWait;
-              ExecStopPost = browserDisplayCleanup;
-              TimeoutStopSec = 15;
-              Restart = "on-failure";
-              RestartSec = 5;
-            };
-          };
-          mycroft-browser = {
-            description = "Persistent Mycroft browser daemon";
-            wantedBy = [ "default.target" ];
-            bindsTo = [ "mycroft-browser-display.service" ];
-            after = [ "mycroft-browser-display.service" ];
-            unitConfig = {
-              ConditionUser = map (user: "|${user.name}") browserMembers;
-              ConditionPathExists = "/etc/${browserEnvFile "%u"}";
-            };
-            restartTriggers = map (
-              user: config.environment.etc.${browserEnvFile user.name}.source
-            ) browserMembers;
-            serviceConfig = {
-              Type = "exec";
-              UMask = "0077";
-              EnvironmentFile = "/etc/${browserEnvFile "%u"}";
-              UnsetEnvironment = [
-                "DISPLAY"
-                "XAUTHORITY"
-              ];
-              ExecStart = lib.getExe' cfg.browser.package "browser-daemon";
-              ExecStartPost = browserDaemonWait;
-              TimeoutStopSec = 30;
-              Restart = "on-failure";
-              RestartSec = 5;
-            };
-          };
-        };
+        systemd.user.services = lib.listToAttrs (
+          lib.concatMap (
+            user:
+            let
+              displayUnit = browserDisplayUnit user;
+              daemonUnit = browserDaemonUnit user;
+              runtime = browserRuntime user;
+              waylandRuntime = browserWaylandRuntime user;
+            in
+            [
+              (lib.nameValuePair displayUnit {
+                description = "Private CPU-only Selkies Wayland display for ${user.name}'s Mycroft browser";
+                wantedBy = [ "default.target" ];
+                wants = [ "${daemonUnit}.service" ];
+                unitConfig = {
+                  ConditionUser = user.name;
+                  ConditionPathExists = "/etc/${browserEnvFile user.name}";
+                };
+                environment = {
+                  XDG_RUNTIME_DIR = waylandRuntime;
+                };
+                serviceConfig = {
+                  Type = "exec";
+                  UMask = "0077";
+                  UnsetEnvironment = [
+                    "DISPLAY"
+                    "XAUTHORITY"
+                    "WAYLAND_DISPLAY"
+                  ];
+                  ExecStartPre = "${browserDisplayPrepare} ${runtime} ${waylandRuntime}";
+                  ExecStart = browserDisplayExecStart user;
+                  ExecStartPost = "${browserDisplayWait} ${runtime} ${waylandRuntime}";
+                  ExecStopPost = "${browserDisplayCleanup} ${runtime} ${waylandRuntime}";
+                  TimeoutStopSec = 15;
+                  Restart = "on-failure";
+                  RestartSec = 5;
+                };
+              })
+              (lib.nameValuePair daemonUnit {
+                description = "Persistent Mycroft browser daemon for ${user.name}";
+                wantedBy = [ "default.target" ];
+                bindsTo = [ "${displayUnit}.service" ];
+                after = [ "${displayUnit}.service" ];
+                unitConfig = {
+                  ConditionUser = user.name;
+                  ConditionPathExists = "/etc/${browserEnvFile user.name}";
+                };
+                restartTriggers = [ config.environment.etc.${browserEnvFile user.name}.source ];
+                serviceConfig = {
+                  Type = "exec";
+                  UMask = "0077";
+                  EnvironmentFile = "/etc/${browserEnvFile user.name}";
+                  UnsetEnvironment = [
+                    "DISPLAY"
+                    "XAUTHORITY"
+                  ];
+                  ExecStart = lib.getExe' cfg.browser.package "browser-daemon";
+                  ExecStartPost = browserDaemonWait;
+                  TimeoutStopSec = 30;
+                  Restart = "on-failure";
+                  RestartSec = 5;
+                };
+              })
+            ]
+          ) browserMembers
+        );
       })
 
       (lib.mkIf (mailMembers != [ ]) {

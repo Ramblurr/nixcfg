@@ -566,27 +566,49 @@ assert lib.assertMsg
             viki
           ];
         }).config;
+      bothBrowserGuest =
+        (mkGuest "casey@example.org" {
+          modules.microvm-guest.mootWright.members = lib.mkForce [
+            (casey // { browser = true; })
+            (viki // { browser = true; })
+          ];
+        }).config;
+      vikiOnlyBrowserGuest =
+        (mkGuest "casey@example.org" {
+          modules.microvm-guest.mootWright.members = lib.mkForce [
+            casey
+            (viki // { browser = true; })
+          ];
+        }).config;
       browserPkgs = browserGuest.nixpkgs.pkgs;
-      displayUnit = browserGuest.systemd.user.services.mycroft-browser-display;
-      daemonUnit = browserGuest.systemd.user.services.mycroft-browser;
+      displayUnit = browserGuest.systemd.user.services."mycroft-browser-display-${casey.id}";
+      daemonUnit = browserGuest.systemd.user.services."mycroft-browser-${casey.id}";
+      caseyRuntime = "/run/user/${toString casey.uid}/mycroft-browser";
+      caseyWayland = "${caseyRuntime}/wayland";
       caseyBrowserEnv = browserGuest.environment.etc."moot-wright/${casey.name}-browser.env".text;
       caseyEnv = browserGuest.environment.etc."moot-wright/${casey.name}.env".text;
       vikiEnv = browserGuest.environment.etc."moot-wright/${viki.name}.env".text;
     in
     lib.all (m: !m.browser) homesteadMembers
-    && !(c.systemd.user.services ? mycroft-browser)
-    && !(c.systemd.user.services ? mycroft-browser-display)
+    && !(lib.any (lib.hasPrefix "mycroft-browser") (lib.attrNames c.systemd.user.services))
     && !(lib.any (m: c.environment.etc ? "moot-wright/${m.name}-browser.env") homesteadMembers)
     && !(lib.hasInfix "MYCROFT_BROWSER_" c.environment.extraInit)
     && lib.all (
       m: !(lib.elem c.nixpkgs.pkgs.mycroft-browser c.users.users.${m.name}.packages)
     ) homesteadMembers
-    && displayUnit.unitConfig.ConditionUser == [ "|${casey.name}" ]
-    && daemonUnit.unitConfig.ConditionUser == [ "|${casey.name}" ]
-    && daemonUnit.bindsTo == [ "mycroft-browser-display.service" ]
-    && daemonUnit.after == [ "mycroft-browser-display.service" ]
-    && displayUnit.wants == [ "mycroft-browser.service" ]
-    && lib.hasInfix "--unix-socket %t/mycroft-browser/selkies.sock" displayUnit.serviceConfig.ExecStart
+    && !(browserGuest.systemd.user.services ? "mycroft-browser-display-${viki.id}")
+    && !(browserGuest.systemd.user.services ? "mycroft-browser-${viki.id}")
+    && displayUnit.unitConfig.ConditionUser == casey.name
+    && daemonUnit.unitConfig.ConditionUser == casey.name
+    && displayUnit.environment.XDG_RUNTIME_DIR == caseyWayland
+    && daemonUnit.bindsTo == [ "mycroft-browser-display-${casey.id}.service" ]
+    && daemonUnit.after == [ "mycroft-browser-display-${casey.id}.service" ]
+    && displayUnit.wants == [ "mycroft-browser-${casey.id}.service" ]
+    &&
+      daemonUnit.restartTriggers == [
+        browserGuest.environment.etc."moot-wright/${casey.name}-browser.env".source
+      ]
+    && lib.hasInfix "--unix-socket ${caseyRuntime}/selkies.sock" displayUnit.serviceConfig.ExecStart
     && lib.hasInfix "--wayland=true" displayUnit.serviceConfig.ExecStart
     && lib.hasInfix "--auto-gpu=false" displayUnit.serviceConfig.ExecStart
     && lib.hasInfix "--use-cpu=true" displayUnit.serviceConfig.ExecStart
@@ -596,13 +618,20 @@ assert lib.assertMsg
     && !(lib.hasInfix "--https-port" displayUnit.serviceConfig.ExecStart)
     && !(lib.hasInfix "--public" displayUnit.serviceConfig.ExecStart)
     && daemonUnit.serviceConfig.ExecStart == lib.getExe' browserPkgs.mycroft-browser "browser-daemon"
+    &&
+      bothBrowserGuest.systemd.user.units."mycroft-browser-display-${viki.id}.service".text
+      == vikiOnlyBrowserGuest.systemd.user.units."mycroft-browser-display-${viki.id}.service".text
+    &&
+      bothBrowserGuest.systemd.user.units."mycroft-browser-${viki.id}.service".text
+      == vikiOnlyBrowserGuest.systemd.user.units."mycroft-browser-${viki.id}.service".text
     && browserGuest.environment.etc ? "moot-wright/${casey.name}-browser.env"
     && !(browserGuest.environment.etc ? "moot-wright/${viki.name}-browser.env")
     && lib.hasInfix "HTTPS_PROXY=http://${network.hostAddress}:${toString casey.proxyPort}\n" caseyBrowserEnv
+    && lib.hasInfix "XDG_RUNTIME_DIR=${caseyWayland}\n" caseyBrowserEnv
     && lib.hasInfix "WAYLAND_DISPLAY=wayland-1\n" caseyBrowserEnv
     && lib.hasInfix "MOZ_ENABLE_WAYLAND=1\n" caseyBrowserEnv
     && lib.hasInfix "MYCROFT_BROWSER_STATE_DIR=/home/${casey.name}/.local/state/mycroft-browser\n" caseyBrowserEnv
-    && lib.hasInfix "MYCROFT_BROWSER_RUNTIME_DIR=/run/user/${toString casey.uid}/mycroft-browser\n" caseyBrowserEnv
+    && lib.hasInfix "MYCROFT_BROWSER_RUNTIME_DIR=${caseyRuntime}\n" caseyBrowserEnv
     && lib.hasInfix "MYCROFT_BROWSER_WORKSPACE_DIR=/home/${casey.name}/mycroft/${casey.id}/workspace\n" caseyBrowserEnv
     && !(lib.hasInfix "SWAMP_API_KEY" caseyBrowserEnv)
     && !(lib.hasInfix "MYCROFT_PHONE_TOKEN_FILE" caseyBrowserEnv)
