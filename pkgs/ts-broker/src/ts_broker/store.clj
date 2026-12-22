@@ -593,7 +593,7 @@
 (defn stop!
   "Stops the writer after the queued commands and closes all connections."
   [{:keys [^LinkedBlockingQueue queue ^Thread thread ^LinkedBlockingQueue pool readers writer]}]
-  (.put queue ::stop)
+  (.offer queue ::stop)
   (.join thread 10000)
   (dotimes [_ readers]
     (sq/close! (.poll pool 10 TimeUnit/SECONDS)))
@@ -605,7 +605,7 @@
   `{:error e}`."
   [store cmd]
   (let [p (promise)]
-    (.put ^LinkedBlockingQueue (:queue store) {:cmd cmd :promise p})
+    (.offer ^LinkedBlockingQueue (:queue store) {:cmd cmd :promise p})
     p))
 
 (defn outcome

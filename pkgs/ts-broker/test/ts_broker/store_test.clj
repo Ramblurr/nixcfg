@@ -538,3 +538,23 @@
     (is (= :ok res))
     (is (true? interrupted?)))
   (is (= (:readers *store*) (.size ^LinkedBlockingQueue (:pool *store*)))))
+
+(deftest submit-queues-command-when-caller-thread-is-interrupted
+  (seed! "auto")
+  (let [res (promise)
+        t (Thread.
+           ^Runnable
+           (bound-fn []
+             (.interrupt (Thread/currentThread))
+             (deliver res
+                      (try
+                        (let [p (store/submit! *store* {:command :decide :request (domain/parse-request request)})]
+                          {:promise p :interrupted? (.isInterrupted (Thread/currentThread))})
+                        (catch Throwable e
+                          {:thrown (.getName (class e))})))))]
+    (.start t)
+    (let [{:keys [promise interrupted? thrown]} (deref res 5000 ::hung)]
+      (.join t 5000)
+      (is (nil? thrown))
+      (is (true? interrupted?))
+      (is (= {:result allow} (deref promise 5000 ::hung))))))
