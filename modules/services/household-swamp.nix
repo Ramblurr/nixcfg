@@ -355,12 +355,13 @@ in
         "debord"
         "ward"
       ];
-      default = "debord";
+      default = (import ../../config/household-swamp.nix).host;
       description = ''
         The one machine that runs the household swamp server, its sync,
-        install and activation units, and the moot-swamp front. Every
-        machine that imports this module reads this one value, so the
-        server and its front never run on two.
+        install and activation units, and the moot-swamp front. Set in
+        config/household-swamp.nix, which every machine that runs or admits
+        the server reads, so the server and its front never run on two and
+        dewey admits the machine that has them.
       '';
     };
     secretsDir = lib.mkOption {

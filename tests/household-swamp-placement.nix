@@ -13,11 +13,12 @@ let
   optional = "/run/optional-host-secrets";
   swampFile = name: lib.hasPrefix "household-swamp" name || lib.hasPrefix "moot-lan-swamp" name;
 
+  placement = (import ../config/household-swamp.nix).host;
   place = host: { modules.services.household-swamp.host = lib.mkForce host; };
 
-  ward =
-    host:
-    (inputs.self.lib.nixcfg.mkGuest "ward" {
+  wardWith =
+    modules:
+    inputs.self.lib.nixcfg.mkGuest "ward" {
       extraModules = [
         {
           repo.secretFiles = {
@@ -26,17 +27,17 @@ let
             local = lib.mkForce ./fixtures/immich/local.nix;
           };
         }
-        (place host)
-      ];
-    }).config;
+      ]
+      ++ modules;
+    };
+  ward = host: (wardWith [ (place host) ]).config;
 
-  debord =
-    host:
-    (inputs.nixpkgs.lib.nixosSystem {
+  debordWith =
+    modules:
+    inputs.nixpkgs.lib.nixosSystem {
       specialArgs = { inherit inputs; };
       modules = [
         ./lib/debord-household-swamp.nix
-        (place host)
         {
           nixpkgs.pkgs = pkgs;
           boot.loader.grub.enable = false;
@@ -46,9 +47,15 @@ let
           };
           system.stateVersion = "26.05";
         }
-      ];
-    }).config;
-
+      ]
+      ++ modules;
+    };
+  debord = host: (debordWith [ (place host) ]).config;
+  placesItself =
+    system:
+    system.options.modules.services.household-swamp.host.highestPrio != (lib.mkOptionDefault null)
+    .priority
+    || system.config.modules.services.household-swamp.host != placement;
   pairs = map (endpoint: "${endpoint.address}:${toString endpoint.port}");
   laserPrinter = "10.9.5.1:631";
 
@@ -224,7 +231,11 @@ let
     ++ lib.optional (
       !(lib.elem laserPrinter (pairs w.modules.services.household-swamp.lan.server))
     ) "the server does not reach the laser printer"
-    ++ lib.optional (lib.elem laserPrinter (pairs w.modules.services.household-swamp.lan.sync)) "sync reaches the laser printer";
+    ++ lib.optional (lib.elem laserPrinter (pairs w.modules.services.household-swamp.lan.sync)) "sync reaches the laser printer"
+    ++ lib.optional (lib.any placesItself [
+      (wardWith [ ])
+      (debordWith [ ])
+    ]) "a machine places the server itself instead of reading config/household-swamp.nix";
 in
 if failures == [ ] then
   pkgs.runCommand "household-swamp-placement" { } "touch $out"

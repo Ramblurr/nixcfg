@@ -15,6 +15,7 @@ in
     ./hardware.nix
     ./disk-config.nix
     ./guests.nix
+    (import ./household-swamp.nix (import ../../config/household-swamp.nix).host)
     ./immich-home.nix
     ./moot-home-git.nix
     ./opencloud-home.nix
