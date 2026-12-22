@@ -59,6 +59,10 @@ names the admins:
 {"members": {"alice@github": "alice", "bob@github": "bob"}, "admins": ["alice"]}
 ```
 
+The table may also list the reviewed household Swamp definitions under
+`definitions`, each `{"id": uuid, "name": name, "member": member ID}`, with
+distinct IDs and names. The connector socket answers only for these.
+
 Without the file no one reaches the UI. Every member gets the home page and
 Accounts at `/`, `/accounts` and `/accounts/google`. Administration, every
 page, stream and action under `/admin`, answers only admins, and the
@@ -183,6 +187,30 @@ The database, its WAL and every copy of it hold refresh tokens, so protect
 them as secrets. Audit rows of kind `account` record the actor, member,
 action, outcome and opaque IDs only.
 
+## Connector socket
+
+`ts-broker.connector` serves the household swamp server read-only Google
+account facts, as `broker-connector-socket/1` in the ward connectors work
+item defines. Nothing starts it yet.
+
+- It serves one peer user, `household-swamp` by default, read with
+  `SO_PEERCRED` on accept. Another user gets `{"v": 1, "ok": false,
+  "error": "peer"}` and the connection closes.
+- One JSON object per line, one answer line each. A line arrives within 5
+  seconds and is at most 16 KiB; a longer or unterminated line is answered
+  `malformed` and closes. Duplicate keys are malformed. At most 8
+  connections are open.
+- `status`, `accounts` and `calendars(accountId)` name the definition's
+  `{id, name}` and its member, and the pair must map to that member in the
+  member table, else `definition`. A link of another member answers
+  `not_found`, like a missing one.
+- Answers hold opaque IDs, labels, calendar names and access only. No
+  request writes. A store reader not free within 2 seconds answers
+  `unavailable`. Log lines name no request content.
+
+The socket goes in its own setgid directory, `/run/ts-broker-connector`,
+so it takes the connector group; the broker sets mode 0660.
+
 ## Upgrade and rollback
 
 A release that adds a schema version upgrades the database when it starts.
@@ -209,7 +237,9 @@ version 4:
 | `ts-broker.connections` | Store commands and queries for Google connections, links, selections and pending revocations |
 | `ts-broker.oauth` | Google OAuth client: the authorization URL, code exchange with ID token verification, refresh and revocation |
 | `ts-broker.coordinator` | Consent flows, the access token cache, disconnect and revocation retries, between `oauth` and the store |
+| `ts-broker.listener` | Bounded unix socket listener for line protocols: connection slots, line limits and deadlines, peer user, stop and restart |
 | `ts-broker.socket` | NDJSON decide server on the unix socket |
+| `ts-broker.connector` | Read-only connector server for the household swamp server |
 | `ts-broker.connect` | Read-only Connect catalog. Field values are dropped. |
 | `ts-broker.http` | Datastar server. Each page opens one SSE stream, which re-renders from the database after each committed write. |
 | `ts-broker.lib` | `defview` and `defaction`: pages and actions as vars that carry their paths |

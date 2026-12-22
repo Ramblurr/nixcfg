@@ -1,0 +1,139 @@
+[
+  {"case": "status for Casey", "kind": "accept",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "status", "member": "casey",
+                         "definition": {"id": "11111111-2222-4333-8444-555555555555", "name": "google-calendar-casey"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": true, "configured": true,
+                                            "accounts": {"connected": 3, "reconnect_required": 0, "disabled": 0}}}},
+
+  {"case": "Viki's accounts in ID order with their own states", "kind": "accept",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "accounts", "member": "viki",
+                         "definition": {"id": "66666666-7777-4888-8999-aaaaaaaaaaaa", "name": "google-calendar-viki"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": true, "accounts": [
+     {"accountId": "acct_vikiclubaaaaaaaaaaaaaaaaaa", "label": "Club", "state": "connected"},
+     {"accountId": "acct_vikinewaaaaaaaaaaaaaaaaaaa", "label": "School", "state": "disabled"},
+     {"accountId": "acct_vikisharedaaaaaaaaaaaaaaaa", "label": "Family", "state": "connected"},
+     {"accountId": "acct_vikiworkaaaaaaaaaaaaaaaaaa", "label": null, "state": "reconnect_required"}]}}},
+
+  {"case": "effective access is the lowest of selection, link ceiling and Google role", "kind": "accept",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "calendars", "member": "casey", "accountId": "acct_caseypersonalaaaaaaaaaaaaa",
+                         "definition": {"id": "11111111-2222-4333-8444-555555555555", "name": "google-calendar-casey"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": true, "accountId": "acct_caseypersonalaaaaaaaaaaaaa", "calendars": [
+     {"calendarId": "cal_familyaaaaaaaaaaaaaaaaaaaa", "name": "Family", "access": "edit"},
+     {"calendarId": "cal_birthdaysaaaaaaaaaaaaaaaaa", "name": "Birthdays", "access": "read"}]}}},
+
+  {"case": "shared subject: Viki's read ceiling holds while Casey's link edits", "kind": "accept",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "calendars", "member": "viki", "accountId": "acct_vikisharedaaaaaaaaaaaaaaaa",
+                         "definition": {"id": "66666666-7777-4888-8999-aaaaaaaaaaaa", "name": "google-calendar-viki"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": true, "accountId": "acct_vikisharedaaaaaaaaaaaaaaaa", "calendars": [
+     {"calendarId": "cal_familyaaaaaaaaaaaaaaaaaaac", "name": "Family", "access": "read"}]}}},
+
+  {"case": "Casey's edit selection is capped by the read-only stored credential", "kind": "accept",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "calendars", "member": "casey", "accountId": "acct_caseyclubaaaaaaaaaaaaaaaaa",
+                         "definition": {"id": "11111111-2222-4333-8444-555555555555", "name": "google-calendar-casey"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": true, "accountId": "acct_caseyclubaaaaaaaaaaaaaaaaa", "calendars": [
+     {"calendarId": "cal_clubaaaaaaaaaaaaaaaaaaaaaa", "name": "Club", "access": "read"}]}}},
+
+  {"case": "Viki on the same subject is capped by the same read-only credential", "kind": "accept",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "calendars", "member": "viki", "accountId": "acct_vikiclubaaaaaaaaaaaaaaaaaa",
+                         "definition": {"id": "66666666-7777-4888-8999-aaaaaaaaaaaa", "name": "google-calendar-viki"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": true, "accountId": "acct_vikiclubaaaaaaaaaaaaaaaaaa", "calendars": [
+     {"calendarId": "cal_clubaaaaaaaaaaaaaaaaaaaaab", "name": "Club", "access": "read"}]}}},
+
+  {"case": "disabled link lists no calendars", "kind": "accept",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "calendars", "member": "viki", "accountId": "acct_vikinewaaaaaaaaaaaaaaaaaaa",
+                         "definition": {"id": "66666666-7777-4888-8999-aaaaaaaaaaaa", "name": "google-calendar-viki"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": true, "accountId": "acct_vikinewaaaaaaaaaaaaaaaaaaa", "calendars": []}}},
+
+  {"case": "sync user is not the Swamp service", "kind": "reject",
+   "input": {"peer": "household-swamp-sync",
+             "request": {"v": 1, "op": "status", "member": "casey",
+                         "definition": {"id": "11111111-2222-4333-8444-555555555555", "name": "google-calendar-casey"}}},
+   "expect": {"close": true, "response": {"v": 1, "ok": false, "error": "peer"}}},
+
+  {"case": "egress user", "kind": "reject",
+   "input": {"peer": "ts-egress",
+             "request": {"v": 1, "op": "accounts", "member": "casey",
+                         "definition": {"id": "11111111-2222-4333-8444-555555555555", "name": "google-calendar-casey"}}},
+   "expect": {"close": true, "response": {"v": 1, "ok": false, "error": "peer"}}},
+
+  {"case": "unknown version", "kind": "reject",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 2, "op": "status", "member": "casey",
+                         "definition": {"id": "11111111-2222-4333-8444-555555555555", "name": "google-calendar-casey"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": false, "error": "version"}}},
+
+  {"case": "token or authorize operations are not part of v1", "kind": "reject",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "authorize", "member": "casey",
+                         "definition": {"id": "11111111-2222-4333-8444-555555555555", "name": "google-calendar-casey"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": false, "error": "unsupported"}}},
+
+  {"case": "member from a method argument does not match the definition", "kind": "reject",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "accounts", "member": "viki",
+                         "definition": {"id": "11111111-2222-4333-8444-555555555555", "name": "google-calendar-casey"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": false, "error": "definition"}}},
+
+  {"case": "renamed definition keeps no grant", "kind": "reject",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "accounts", "member": "viki",
+                         "definition": {"id": "66666666-7777-4888-8999-aaaaaaaaaaaa", "name": "google-calendar-viki-2"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": false, "error": "definition"}}},
+
+  {"case": "unknown definition", "kind": "reject",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "status", "member": "casey",
+                         "definition": {"id": "99999999-2222-4333-8444-555555555555", "name": "caldav-casey"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": false, "error": "definition"}}},
+
+  {"case": "definition with tags spoofing a member", "kind": "reject",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "status", "member": "casey",
+                         "definition": {"id": "11111111-2222-4333-8444-555555555555", "name": "google-calendar-casey", "member": "viki"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": false, "error": "definition"}}},
+
+  {"case": "another member's link answers like a missing one", "kind": "reject",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "calendars", "member": "viki", "accountId": "acct_caseypersonalaaaaaaaaaaaaa",
+                         "definition": {"id": "66666666-7777-4888-8999-aaaaaaaaaaaa", "name": "google-calendar-viki"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": false, "error": "not_found"}}},
+
+  {"case": "unknown link", "kind": "reject",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "calendars", "member": "viki", "accountId": "acct_nonexistentaaaaaaaaaaaaa",
+                         "definition": {"id": "66666666-7777-4888-8999-aaaaaaaaaaaa", "name": "google-calendar-viki"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": false, "error": "not_found"}}},
+
+  {"case": "expired link asks for reconnect", "kind": "reject",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "calendars", "member": "viki", "accountId": "acct_vikiworkaaaaaaaaaaaaaaaaaa",
+                         "definition": {"id": "66666666-7777-4888-8999-aaaaaaaaaaaa", "name": "google-calendar-viki"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": false, "error": "reconnect_required"}}},
+
+  {"case": "extra key on an operation", "kind": "reject",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "accounts", "member": "casey", "accountId": "acct_caseypersonalaaaaaaaaaaaaa",
+                         "definition": {"id": "11111111-2222-4333-8444-555555555555", "name": "google-calendar-casey"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": false, "error": "malformed"}}},
+
+  {"case": "calendars without its link", "kind": "reject",
+   "input": {"peer": "household-swamp",
+             "request": {"v": 1, "op": "calendars", "member": "casey",
+                         "definition": {"id": "11111111-2222-4333-8444-555555555555", "name": "google-calendar-casey"}}},
+   "expect": {"close": false, "response": {"v": 1, "ok": false, "error": "malformed"}}},
+
+  {"case": "not JSON", "kind": "reject",
+   "input": {"peer": "household-swamp", "raw": "status casey"},
+   "expect": {"close": false, "response": {"v": 1, "ok": false, "error": "malformed"}}},
+
+  {"case": "two values on one line", "kind": "reject",
+   "input": {"peer": "household-swamp", "raw": "{\"v\":1,\"op\":\"status\"} {\"v\":1}"},
+   "expect": {"close": false, "response": {"v": 1, "ok": false, "error": "malformed"}}}
+]

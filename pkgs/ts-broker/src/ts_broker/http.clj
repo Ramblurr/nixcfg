@@ -254,24 +254,45 @@
                          (error-response e))))]
       (update response :headers merge security-headers))))
 
+(defn- definition? [member-ids d]
+  (and (map? d)
+       (= #{"id" "name" "member"} (set (keys d)))
+       (string? (d "id"))
+       (re-matches #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" (d "id"))
+       (string? (d "name"))
+       (re-matches #"[a-z][a-z0-9-]{0,63}" (d "name"))
+       (member-ids (d "member"))))
+
 (defn parse-members
   "Returns the member table of the JSON text `s`, an object with `members`,
-  a map of Tailscale login to member ID, and `admins`, a list of member
-  IDs. Throws when the table has another shape, a malformed member ID or an
-  admin who is not a member."
+  a map of Tailscale login to member ID, `admins`, a list of member IDs,
+  and optional `definitions`, a list of the reviewed Swamp definitions as
+  `{id, name, member}`. Throws when the table has another shape, a
+  malformed member ID, an admin who is not a member, or a definition that
+  is malformed, names no member, or repeats an ID or name.
+
+  Returns `{:members :admins :definitions}`, with `:definitions` a set of
+  `[id name member]`."
   [s]
-  (let [{:strs [members admins] :as m} (json/parse-string s)
-        id? #(and (string? %) (re-matches #"[a-z][a-z0-9-]{0,31}" %))]
+  (let [{:strs [members admins definitions] :or {definitions []} :as m} (json/parse-string s)
+        id? #(and (string? %) (re-matches #"[a-z][a-z0-9-]{0,31}" %))
+        member-ids (set (when (map? members) (vals members)))]
     (when-not (and (map? m)
-                   (= #{"members" "admins"} (set (keys m)))
+                   (contains? #{#{"members" "admins"} #{"members" "admins" "definitions"}} (set (keys m)))
                    (map? members)
                    (every? #(and (string? %) (not (str/blank? %))) (keys members))
                    (every? id? (vals members))
                    (sequential? admins)
-                   (every? (set (vals members)) admins))
-      (throw (ex-info "The member table needs members, a map of login to member ID, and admins, a list of member IDs."
+                   (every? member-ids admins)
+                   (sequential? definitions)
+                   (every? #(definition? member-ids %) definitions)
+                   (apply distinct? nil (map #(% "id") definitions))
+                   (apply distinct? nil (map #(% "name") definitions)))
+      (throw (ex-info "The member table needs members, a map of login to member ID, admins, a list of member IDs, and optionally definitions, a list of distinct {id, name, member}."
                       {:type ::members})))
-    {:members members :admins (set admins)}))
+    {:members     members
+     :admins      (set admins)
+     :definitions (into #{} (map (juxt #(% "id") #(% "name") #(% "member"))) definitions)}))
 
 (defn- refresh-fn
   "Returns a function that re-renders every open stream. Renders run one at

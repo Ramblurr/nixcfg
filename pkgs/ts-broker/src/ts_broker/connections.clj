@@ -337,14 +337,14 @@
            :access      (:access row)
            :access-role (:access_role row)})
         (query db "select s.* from google_selection s join google_calendar c using (calendar_id)
-                   where c.account_id = ? order by s.calendar_id"
+                   where c.account_id = ? order by s.rowid"
                account-id)))
 
 (defn account
   "Returns `member`'s link `account-id` as `{:account-id :label :state
   :ceiling :revision :credential-ceiling :selections}`, or nil when it is
   not the member's. `:selections` holds `{:calendar-id :name :access
-  :access-role}`."
+  :access-role}` in the order the member saved them."
   [db member account-id]
   (when-let [link (member-link db member account-id)]
     (-> (select-keys link [:account-id :label :state :ceiling :revision])
@@ -353,8 +353,8 @@
 
 (defn calendars
   "Returns `member`'s selected calendars of link `account-id` with their
-  effective access as `{:calendars [{:calendar-id :name :access}]}`,
-  omitting calendars whose access is off, or `{:error e}` with
+  effective access as `{:calendars [{:calendar-id :name :access}]}`, in
+  the order the member saved them, omitting calendars whose access is off, or `{:error e}` with
   `not_found` or `reconnect_required`."
   [db member account-id]
   (let [{:keys [state ceiling credential] :as link} (member-link db member account-id)]

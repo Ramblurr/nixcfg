@@ -446,13 +446,27 @@
     (is (= [(asset-body "css") (asset-body "datastar")]
            (map #(:body (request :get % :headers {"Tailscale-User-Login" "viki@example.test"})) paths)))))
 
+(def ^:private casey-definition
+  {"id" "11111111-2222-4333-8444-555555555555" "name" "google-calendar-casey" "member" "casey"})
+
+(defn- member-table [definitions]
+  (json/generate-string {"members" {"casey@example.test" "casey"} "admins" ["casey"] "definitions" definitions}))
+
 (deftest the-member-table-must-name-members-and-admins-by-id
-  (is (= {:members {"casey@example.test" "casey"} :admins #{"casey"}}
+  (is (= {:members {"casey@example.test" "casey"} :admins #{"casey"} :definitions #{}}
          (http/parse-members "{\"members\": {\"casey@example.test\": \"casey\"}, \"admins\": [\"casey\"]}")))
+  (is (= #{["11111111-2222-4333-8444-555555555555" "google-calendar-casey" "casey"]}
+         (:definitions (http/parse-members (member-table [casey-definition])))))
   (doseq [table ["{\"members\": {}, \"admins\": [\"casey\"]}"
                  "{\"members\": {\"casey@example.test\": \"Casey\"}, \"admins\": []}"
                  "{\"members\": {\"casey@example.test\": \"casey\"}}"
-                 "{\"members\": {\"casey@example.test\": \"casey\"}, \"admins\": [\"casey@example.test\"]}"]]
+                 "{\"members\": \"casey\", \"admins\": []}"
+                 "{\"members\": {\"casey@example.test\": \"casey\"}, \"admins\": [\"casey@example.test\"]}"
+                 (member-table [(assoc casey-definition "member" "viki")])
+                 (member-table [(assoc casey-definition "id" "casey")])
+                 (member-table [(assoc casey-definition "tags" {})])
+                 (member-table [casey-definition (assoc casey-definition "name" "google-calendar-casey-2")])
+                 (member-table [casey-definition (assoc casey-definition "id" "11111111-2222-4333-8444-666666666666")])]]
     (is (= :ts-broker.http/members
            (:type (ex-data (try (http/parse-members table) (catch clojure.lang.ExceptionInfo e e)))))
         table)))
