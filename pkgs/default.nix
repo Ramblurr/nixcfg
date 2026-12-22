@@ -134,6 +134,7 @@ inputs: [
       kud-qobuz = prev.callPackage ./kud-qobuz/package.nix { };
       udpbroadcastrelay = prev.callPackage ./udpbroadcastrelay.nix { };
       brepl = prev.lib.callPackageWith (prev // { inherit pkgs-lib; }) ./brepl/package.nix { };
+      selkies = prev.callPackage ./selkies/package.nix { };
       spel = prev.callPackage ./spel/package.nix {
         clojureNixLocker = inputs.clojure-nix-locker;
         pkgs = prev;
