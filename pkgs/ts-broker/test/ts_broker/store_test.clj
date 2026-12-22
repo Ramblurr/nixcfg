@@ -3,7 +3,9 @@
    [babashka.fs :as fs]
    [babashka.sqlite :as sq]
    [cheshire.core :as json]
+   [clojure.string :as str]
    [clojure.test :refer [deftest is testing use-fixtures]]
+   [ts-broker.connections]
    [ts-broker.domain :as domain]
    [ts-broker.socket :as socket]
    [ts-broker.store :as store])
@@ -227,7 +229,11 @@
     (catch clojure.lang.ExceptionInfo e
       (ex-message e))))
 
-(deftest opens-only-a-database-of-the-current-schema
+(defn- refusal [path version]
+  (str "The database " path " has schema version " version " and ts-broker opens versions 3 to "
+       store/schema-version "."))
+
+(deftest opens-only-the-schema-versions-it-knows
   (is (= [{:user_version store/schema-version}] (sq/query (:writer *store*) "pragma user_version")))
   (is (nil? (start-error (:path *store*))) "a database it created opens again")
   (let [unversioned (str (fs/path *dir* "unversioned.db"))
@@ -236,9 +242,7 @@
     (doto (sq/open first-release)
       (sq/execute! "pragma user_version = 1")
       (sq/close!))
-    (is (= (str "The database " first-release " has schema version 1 and ts-broker needs "
-                store/schema-version ". ts-broker does not migrate databases.")
-           (start-error first-release))
+    (is (= (refusal first-release 1) (start-error first-release))
         "approvals became per host after version 1")
     (doto (sq/open unversioned)
       (sq/execute! "create table credential (name text primary key)")
@@ -246,11 +250,114 @@
     (doto (sq/open newer)
       (sq/execute! "pragma user_version = 99")
       (sq/close!))
-    (is (= [(str "The database " unversioned " has schema version 0 and ts-broker needs "
-                 store/schema-version ". ts-broker does not migrate databases.")
-            (str "The database " newer " has schema version 99 and ts-broker needs "
-                 store/schema-version ". ts-broker does not migrate databases.")]
+    (is (= [(refusal unversioned 0) (refusal newer 99)]
            [(start-error unversioned) (start-error newer)]))))
+
+;; Upgrade and rollback
+
+(def ^:private v3-rows
+  ["insert into credential values ('GITHUB_TOKEN', 'vlt1', 'itm1', 'fld1', 'Agents', 'GitHub token', 'credential',
+     'Authorization', '[\"api.github.com\"]', 'rev-1', '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z', 'casey')"
+   "insert into assignment values ('group:agents', 'GITHUB_TOKEN', 'inject', 'ask', 'casey', '2026-11-01T10:00:00Z')"
+   "insert into approval values (1, 'tag:t3-alice', 'GITHUB_TOKEN', 'inject', 'rev-1', 'api.github.com', 'approved',
+     '2026-11-01T10:01:00Z', '2026-11-01T10:02:00Z', 'casey', null, null)"
+   "insert into audit values (1, '2026-11-01T10:01:00Z', 'approval', 'tag:t3-alice', 'casey', 'GITHUB_TOKEN', '{\"state\":\"approved\"}')"])
+
+(defn- v3-database!
+  "Writes a database of schema version 3, as the previous release left it,
+  holding one credential, assignment, standing approval and audit row,
+  and `extra` statements."
+  [path & extra]
+  (let [conn (sq/open path)]
+    (doseq [stmt (concat (second (first store/migrations)) v3-rows extra)]
+      (sq/execute! conn stmt))
+    (sq/execute! conn "pragma user_version = 3")
+    (sq/close! conn)))
+
+(defn- contents [st]
+  (store/read st (fn [db] {:credentials (store/credentials db)
+                           :assignments (store/assignments db)
+                           :approvals   (store/open-approvals db)
+                           :audit       (store/audit db {} 100)})))
+
+(defn- user-version [path]
+  (let [conn (sq/open path)]
+    (try (:user_version (first (sq/query conn "pragma user_version")))
+         (finally (sq/close! conn)))))
+
+(defn- tables [path]
+  (let [conn (sq/open path)]
+    (try (set (map :name (sq/query conn "select name from sqlite_master where type = 'table' and name not like 'sqlite_%'")))
+         (finally (sq/close! conn)))))
+
+(defn- with-open-store [path f]
+  (let [st (store/start! path {:audit-out (fn [_])})]
+    (try (f st) (finally (store/stop! st)))))
+
+(deftest upgrades-a-version-3-database-and-keeps-its-grants
+  (let [path (str (fs/path *dir* "v3.db"))
+        _ (v3-database! path)
+        st (store/start! path {:audit-out (fn [_])})]
+    (try
+      (is (= store/schema-version (user-version path)))
+      (is (= {:credentials ["GITHUB_TOKEN"] :assignments [["group:agents" "ask"]] :approvals [[1 :approved]] :audit [1]}
+             (-> (contents st)
+                 (update :credentials #(mapv :name %))
+                 (update :assignments #(mapv (juxt :subject :approval) %))
+                 (update :approvals #(mapv (juxt :id :state) %))
+                 (update :audit #(mapv :id %)))))
+      (is (= (assoc allow :approval "1")
+             (store/write! st {:command :decide :request (domain/parse-request request)}))
+          "the standing approval still allows")
+      (finally
+        (store/stop! st)))))
+
+(deftest a-failed-upgrade-leaves-version-3-untouched
+  (let [path (str (fs/path *dir* "v3.db"))]
+    (v3-database! path "create table google_link (account_id text)")
+    (is (= "sqlite3: table google_link already exists" (start-error path)))
+    (is (= 3 (user-version path)))
+    (is (not (contains? (tables path) "google_connection")))
+    (doto (sq/open path)
+      (sq/execute! "drop table google_link")
+      (sq/close!))
+    (is (nil? (start-error path)) "a later start upgrades once the conflict is gone")
+    (is (= store/schema-version (user-version path)))))
+
+(deftest downgrade-returns-to-version-3-only-without-google-accounts
+  (let [path (str (fs/path *dir* "v4.db"))
+        _ (v3-database! path)
+        st (store/start! path {:audit-out (fn [_])})
+        consent {:command :google/consent :actor "casey@example.test" :member "casey" :intent "add"
+                 :issuer "https://accounts.google.com" :client-id "client-1" :subject "sub-downgrade"
+                 :scopes ["openid" "email" "https://www.googleapis.com/auth/calendar.calendarlist.readonly"
+                          "https://www.googleapis.com/auth/calendar.events"]
+                 :refresh-token "rt-downgrade-secret"}
+        {:keys [account-id]} (store/write! st consent)]
+    (store/stop! st)
+    (let [e (try (store/downgrade! path) nil (catch clojure.lang.ExceptionInfo e e))]
+      (is (= {:type ::store/downgrade :path path :held {"google_connection" 1 "google_link" 1}} (ex-data e)))
+      (is (not (str/includes? (ex-message e) "rt-downgrade-secret"))))
+    (is (= store/schema-version (user-version path)) "a refused downgrade changes nothing")
+    (let [st (store/start! path {:audit-out (fn [_])})
+          {:keys [retry-ref]} (store/write! st {:command :google/disconnect :actor "casey@example.test" :member "casey"
+                                                :account-id account-id :confirm account-id})]
+      (store/stop! st)
+      (is (= {"google_revocation" 1} (:held (ex-data (try (store/downgrade! path) (catch Exception e e)))))
+          "a pending revocation still holds a grant")
+      (let [st (store/start! path {:audit-out (fn [_])})]
+        (store/write! st {:command :google/revocation-finished :actor "casey@example.test" :member "casey"
+                          :retry-ref retry-ref :upstream "ok"})
+        (store/stop! st)))
+    (let [before (with-open-store path contents)]
+      (store/downgrade! path)
+      (is (= 3 (user-version path)))
+      (is (= #{"credential" "assignment" "approval" "audit"} (tables path)))
+      (is (= before (with-open-store path contents)) "upgrading again keeps every row"))
+    (is (= store/schema-version (user-version path)))
+    (testing "only the current version downgrades"
+      (store/downgrade! path)
+      (is (= ::store/schema (:type (ex-data (try (store/downgrade! path) (catch Exception e e)))))))))
 
 (defn- credential []
   (store/read *store* #(store/credential % "GITHUB_TOKEN")))

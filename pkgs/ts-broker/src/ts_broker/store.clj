@@ -20,12 +20,11 @@
    [java.util ArrayList]
    [java.util.concurrent LinkedBlockingQueue TimeUnit]))
 
-(def schema-version
-  "The `user_version` of a database with [[schema]]."
-  3)
-
-(def schema
-  ["create table credential (
+(def migrations
+  "Steps that take a database to each schema version, in order. A new
+  database runs every step. Never change a step that has shipped; add a
+  new one."
+  [[3 ["create table credential (
       name text primary key,
       vault text not null,
       item text not null,
@@ -39,7 +38,7 @@
       created text not null,
       updated text not null,
       editor text not null)"
-   "create table assignment (
+       "create table assignment (
       subject text not null,
       credential text not null,
       mode text not null,
@@ -47,7 +46,7 @@
       editor text not null,
       created text not null,
       primary key (subject, credential, mode))"
-   "create table approval (
+       "create table approval (
       id integer primary key,
       identity text not null,
       credential text not null,
@@ -60,10 +59,10 @@
       approver text,
       expires_at text,
       uses_left integer)"
-   "create unique index approval_open
+       "create unique index approval_open
       on approval (identity, credential, mode, host)
       where state in ('pending', 'approved', 'blocked')"
-   "create table audit (
+       "create table audit (
       id integer primary key,
       at text not null,
       kind text not null,
@@ -71,7 +70,64 @@
       actor text,
       credential text,
       detail text not null)"
-   "create index audit_identity on audit (kind, identity)"])
+       "create index audit_identity on audit (kind, identity)"]]
+   [4 ["create table google_connection (
+          id integer primary key autoincrement,
+          issuer text not null,
+          client_id text not null,
+          subject text not null,
+          refresh_token text not null,
+          scopes text not null,
+          working integer not null check (working in (0, 1)),
+          generation integer not null,
+          created text not null,
+          updated text not null,
+          unique (issuer, client_id, subject))"
+       "create table google_link (
+          account_id text primary key,
+          member text not null,
+          connection integer not null references google_connection (id),
+          label text,
+          ceiling text not null check (ceiling in ('read', 'edit')),
+          state text not null check (state in ('ok', 'reconnect_required')),
+          revision text not null,
+          created text not null,
+          updated text not null,
+          unique (member, connection))"
+       "create table google_calendar (
+          calendar_id text primary key,
+          account_id text not null references google_link (account_id) on delete cascade,
+          google_id text not null,
+          unique (account_id, google_id))"
+       "create table google_selection (
+          calendar_id text primary key references google_calendar (calendar_id) on delete cascade,
+          name text,
+          access_role text not null,
+          access text not null check (access in ('read', 'edit')))"
+       "create table google_revocation (
+          retry_ref text primary key,
+          member text not null,
+          issuer text not null,
+          client_id text not null,
+          subject text not null,
+          refresh_token text not null,
+          label text,
+          attempts integer not null,
+          created text not null,
+          updated text not null,
+          unique (issuer, client_id, subject))"]]])
+
+(def schema-version
+  "The `user_version` of a database after every step of [[migrations]]."
+  (first (peek migrations)))
+
+(def ^:private oldest-version
+  "The oldest schema version that [[start!]] upgrades."
+  (first (first migrations)))
+
+(def ^:private connector-tables
+  "Tables that version 4 adds, in the order a downgrade drops them."
+  ["google_selection" "google_calendar" "google_link" "google_revocation" "google_connection"])
 
 (def ^:private instant-columns #{:at :created :updated :requested-at :decided-at :expires-at})
 
@@ -163,7 +219,9 @@
                (merge {:identity identity :seen at}
                       (select-keys detail [:node :groups :modes]))))))
 
-(defn- audit! [tx {:keys [detail] :as entry}]
+(defn audit!
+  "Appends audit `entry` in transaction context `tx` of a [[command]]."
+  [tx {:keys [detail] :as entry}]
   (let [entry (assoc entry :at ((:clock tx)))
         {:keys [last-insert-rowid]}
         (sq/execute! (:conn tx)
@@ -427,32 +485,75 @@
             (when-not (some #(= ::stop %) items)
               (recur))))))))
 
-(defn- create-schema! [conn]
+(defn- schema-error [path version]
+  (ex-info (str "The database " path " has schema version " version
+                " and ts-broker opens versions " oldest-version " to " schema-version ".")
+           {:type ::schema :path path :version version}))
+
+(defn- migrate!
+  "Runs every step of [[migrations]] above `version` in one transaction."
+  [conn version]
   (sq/with-transaction conn
-    (doseq [stmt schema]
-      (sq/execute! conn stmt))
-    (sq/execute! conn (str "pragma user_version = " schema-version))))
+    (doseq [[to statements] migrations
+            :when (> to version)]
+      (doseq [stmt statements]
+        (sq/execute! conn stmt))
+      (sq/execute! conn (str "pragma user_version = " to)))))
+
+(defn- schema-version-of
+  "Returns the `user_version` of `conn`, or nil for an empty database."
+  [conn]
+  (let [[{version :user_version}] (sq/query conn "pragma user_version")
+        [{tables :n}] (sq/query conn "select count(*) as n from sqlite_master")]
+    (when-not (and (zero? version) (zero? tables))
+      version)))
 
 (defn- open-writer
   "Opens the writer connection to `path`. Creates the schema in an empty
-  database. Throws when the database has another schema version."
+  database and upgrades one from [[oldest-version]] on. Throws when the
+  database has any other schema version."
   [path]
   (let [conn (sq/open path)
-        [{version :user_version}] (sq/query conn "pragma user_version")
-        [{tables :n}] (sq/query conn "select count(*) as n from sqlite_master")]
-    (cond
-      (and (zero? version) (zero? tables))
-      (create-schema! conn)
-
-      (not= schema-version version)
-      (do (sq/close! conn)
-          (throw (ex-info (str "The database " path " has schema version " version
-                               " and ts-broker needs " schema-version
-                               ". ts-broker does not migrate databases.")
-                          {:type ::schema :path path :version version}))))
+        version (schema-version-of conn)]
+    (when-not (or (nil? version) (<= oldest-version version schema-version))
+      (sq/close! conn)
+      (throw (schema-error path version)))
     (sq/query conn "pragma journal_mode = wal")
     (sq/execute! conn "pragma synchronous = full")
+    (sq/execute! conn "pragma foreign_keys = on")
+    (sq/execute! conn "pragma secure_delete = on")
+    (when (< (or version 0) schema-version)
+      (migrate! conn (or version 0)))
     conn))
+
+(defn downgrade!
+  "Returns the database at `path` from [[schema-version]] to version 3, so
+  that the previous release opens it. Keeps credentials, assignments,
+  approvals and audit. Refuses while a Google connection, link or pending
+  revocation exists, because dropping one would leave its grant at Google
+  without a way to revoke it. Run it while the broker is stopped."
+  [path]
+  (let [conn (sq/open path)]
+    (try
+      (let [version (schema-version-of conn)]
+        (when-not (= schema-version version)
+          (throw (schema-error path version)))
+        (sq/with-transaction conn
+          (let [held (into {}
+                           (for [t ["google_connection" "google_link" "google_revocation"]
+                                 :let [[{n :n}] (sq/query conn (str "select count(*) as n from " t))]
+                                 :when (pos? n)]
+                             [t n]))]
+            (when (seq held)
+              (throw (ex-info (str "The database " path " still holds Google accounts: "
+                                   (str/join ", " (for [[t n] held] (str n " in " t)))
+                                   ". Disconnect them, so that their grants are revoked, before a downgrade.")
+                              {:type ::downgrade :path path :held held})))
+            (doseq [t connector-tables]
+              (sq/execute! conn (str "drop table " t)))
+            (sq/execute! conn (str "pragma user_version = " oldest-version)))))
+      (finally
+        (sq/close! conn)))))
 
 (defn print-audit
   "Prints audit `entry` as one JSON line on stdout."
@@ -461,8 +562,8 @@
 
 (defn start!
   "Opens the database at `path` and starts the writer. Creates the schema
-  in a new database and throws when an existing one has another
-  [[schema-version]].
+  in a new database, upgrades an older one in one transaction, and throws
+  when it has a version outside [[migrations]].
 
   Options:
 

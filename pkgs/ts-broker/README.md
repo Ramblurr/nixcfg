@@ -30,9 +30,9 @@ ts-plug -hostname ts-broker -https-port 443:unix:/run/ts-broker/ui/ui.sock \
     --connect-proxy /run/ts-broker/ui/proxy.sock
 ```
 
-The broker creates the schema in a new database and refuses to start on a
-database whose `user_version` is not the current schema version. It does
-not migrate.
+The broker creates the schema in a new database and upgrades an older one
+in place, in one transaction, at start. It refuses a database from before
+version 3 or from a newer release. See [Upgrade and rollback](#upgrade-and-rollback).
 
 The Connect token comes from `--connect-token-file` or the
 `op-connect-token` systemd credential. `modules/services/ts-broker.nix` runs
@@ -134,12 +134,52 @@ Every request, decision, use, and change to credentials, assignments and
 approvals adds an audit row. The broker also prints each row as one JSON
 line on stdout.
 
+## Google accounts
+
+Schema version 4 stores members' Google accounts for the household Calendar
+connector. Nothing serves them yet: consent, token refresh, the account
+pages and the connector socket come later.
+
+- A connection holds one refresh credential per issuer, OAuth client and
+  verified Google subject. Access tokens are never stored.
+- A link joins one member to one connection under an opaque `acct_` ID, with
+  the member's own ceiling, `read` or `edit`. Two members who link the same
+  Google account have independent links; a narrower consent by one never
+  replaces the credential the other relies on.
+- A calendar gets an opaque `cal_` ID per link, kept when it is deselected.
+  Only selected calendars keep a name.
+- The last link's disconnect moves the credential into a pending revocation
+  record under an opaque `rvk_` ID, owned by the member who disconnected.
+  The record blocks new consent for that Google account until its owner's
+  retry revokes the grant.
+
+The database, its WAL and every copy of it hold refresh tokens, so protect
+them as secrets. Audit rows of kind `account` record the actor, member,
+action, outcome and opaque IDs only.
+
+## Upgrade and rollback
+
+A release that adds a schema version upgrades the database when it starts.
+An older release refuses to start on the newer database. To roll back from
+version 4:
+
+1. Stop the broker.
+2. Disconnect every Google account first, if any is connected, so that its
+   grant is revoked at Google.
+3. Run `ts-broker downgrade --db /var/lib/ts-broker/broker.db` with the
+   current release. It drops the Google tables and keeps credentials,
+   assignments, approvals and audit. It refuses while a Google connection,
+   link or pending revocation remains.
+4. Start the previous release.
+
 ## Design
 
 | Namespace | Role |
 |-----------|------|
 | `ts-broker.domain` | Pure rules: request parsing, host patterns, the transition table, `decide` |
-| `ts-broker.store` | SQLite in WAL mode. One writer thread runs queued commands in batches, one transaction per batch and one savepoint per command. A pool of reader connections serves reads. |
+| `ts-broker.store` | SQLite in WAL mode. One writer thread runs queued commands in batches, one transaction per batch and one savepoint per command. A pool of reader connections serves reads. Schema migrations and the downgrade |
+| `ts-broker.google` | Pure Google account rules: scope ceilings, what a consent does to the stored credential, effective Calendar access, calendar selection, opaque IDs |
+| `ts-broker.connections` | Store commands and queries for Google connections, links, selections and pending revocations |
 | `ts-broker.socket` | NDJSON decide server on the unix socket |
 | `ts-broker.connect` | Read-only Connect catalog. Field values are dropped. |
 | `ts-broker.http` | Datastar server. Each page opens one SSE stream, which re-renders from the database after each committed write. |
@@ -162,4 +202,5 @@ bb dev        # nREPL; (ts-broker.dev/start! dir) runs a seeded broker
 
 After changing `deps.edn`, run the package's `locker` passthru from this
 directory to update `deps.lock.json`. `nix build .#ts-broker` runs the
-tests. `nix build .#checks.x86_64-linux.ts-broker` runs the NixOS VM test.
+tests. `nix build .#checks.x86_64-linux.ts-broker-contract` runs
+ts-egress's contract test against the packaged broker.

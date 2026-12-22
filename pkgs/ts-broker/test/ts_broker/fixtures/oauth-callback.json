@@ -1,0 +1,1626 @@
+[ {
+  "case" : "new subject: link created, picker next",
+  "kind" : "accept",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "linked",
+    "consumed" : true,
+    "credential" : "created",
+    "link" : "created",
+    "ceiling" : "edit",
+    "redirect" : "/accounts/google/{new}/calendar?return=live"
+  }
+}, {
+  "case" : "direct browser entry keeps no return variant",
+  "kind" : "accept",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : null
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "linked",
+    "consumed" : true,
+    "credential" : "created",
+    "link" : "created",
+    "ceiling" : "edit",
+    "redirect" : "/accounts/google/{new}/calendar"
+  }
+}, {
+  "case" : "second member, same subject, narrower consent: first credential kept, new link read-only",
+  "kind" : "accept",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ {
+      "sub" : "100000000000000000009",
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "working" : true,
+      "links" : [ {
+        "accountId" : "acct_caseyninesubaaaaaaaaaaaaa",
+        "member" : "casey"
+      } ]
+    } ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events.readonly" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "linked",
+    "consumed" : true,
+    "credential" : "kept",
+    "link" : "created",
+    "ceiling" : "read",
+    "redirect" : "/accounts/google/{new}/calendar?return=live"
+  }
+}, {
+  "case" : "second member, same subject, broader consent replaces the narrower credential",
+  "kind" : "accept",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ {
+      "sub" : "100000000000000000009",
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events.readonly" ],
+      "working" : true,
+      "links" : [ {
+        "accountId" : "acct_caseyninesubaaaaaaaaaaaaa",
+        "member" : "casey"
+      } ]
+    } ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "linked",
+    "consumed" : true,
+    "credential" : "replaced",
+    "link" : "created",
+    "ceiling" : "edit",
+    "redirect" : "/accounts/google/{new}/calendar?return=live"
+  }
+}, {
+  "case" : "read-only events grant links read-only (unproven with real Google, proofs P3)",
+  "kind" : "accept",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events.readonly" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "linked",
+    "consumed" : true,
+    "credential" : "created",
+    "link" : "created",
+    "ceiling" : "read",
+    "redirect" : "/accounts/google/{new}/calendar?return=live"
+  }
+}, {
+  "case" : "reconnect an expired link with the same subject",
+  "kind" : "accept",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "returnVariant" : "live",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "reconnect",
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "accountId" : "acct_vikiworkaaaaaaaaaaaaaaaaaa",
+      "used" : false
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ {
+      "sub" : "100000000000000000003",
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "working" : false,
+      "links" : [ {
+        "accountId" : "acct_vikiworkaaaaaaaaaaaaaaaaaa",
+        "member" : "viki"
+      } ]
+    } ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000003"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "reconnected",
+    "consumed" : true,
+    "credential" : "replaced",
+    "link" : "updated",
+    "ceiling" : "edit",
+    "redirect" : "/accounts/google/acct_vikiworkaaaaaaaaaaaaaaaaaa?return=live"
+  }
+}, {
+  "case" : "repeat consent without a refresh token keeps the working credential",
+  "kind" : "accept",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "returnVariant" : "live",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "reconnect",
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "accountId" : "acct_vikisharedaaaaaaaaaaaaaaaa",
+      "used" : false
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ {
+      "sub" : "100000000000000000002",
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "working" : true,
+      "links" : [ {
+        "accountId" : "acct_caseysharedaaaaaaaaaaaaaaa",
+        "member" : "casey"
+      }, {
+        "accountId" : "acct_vikisharedaaaaaaaaaaaaaaaa",
+        "member" : "viki"
+      } ]
+    } ],
+    "exchange" : {
+      "refreshToken" : false,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000002"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "reconnected",
+    "consumed" : true,
+    "credential" : "kept",
+    "link" : "updated",
+    "ceiling" : "edit",
+    "redirect" : "/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa?return=live"
+  }
+}, {
+  "case" : "reconnect with narrower consent narrows only this link; the shared credential stays",
+  "kind" : "accept",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "returnVariant" : "live",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "reconnect",
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "accountId" : "acct_vikisharedaaaaaaaaaaaaaaaa",
+      "used" : false
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ {
+      "sub" : "100000000000000000002",
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "working" : true,
+      "links" : [ {
+        "accountId" : "acct_caseysharedaaaaaaaaaaaaaaa",
+        "member" : "casey"
+      }, {
+        "accountId" : "acct_vikisharedaaaaaaaaaaaaaaaa",
+        "member" : "viki"
+      } ]
+    } ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events.readonly" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000002"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "reconnected",
+    "consumed" : true,
+    "credential" : "kept",
+    "link" : "updated",
+    "ceiling" : "read",
+    "redirect" : "/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa?return=live"
+  }
+}, {
+  "case" : "Casey asks for edit on a subject Viki holds read-only, no new refresh token: Casey's link stays read",
+  "kind" : "accept",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "casey",
+      "binding" : "bind-casey",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "casey@example.test",
+    "cookie" : "bind-casey",
+    "connections" : [ {
+      "sub" : "100000000000000000009",
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events.readonly" ],
+      "working" : true,
+      "links" : [ {
+        "accountId" : "acct_vikininesubaaaaaaaaaaaaaa",
+        "member" : "viki"
+      } ]
+    } ],
+    "exchange" : {
+      "refreshToken" : false,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "linked",
+    "consumed" : true,
+    "credential" : "kept",
+    "link" : "created",
+    "ceiling" : "read",
+    "redirect" : "/accounts/google/{new}/calendar?return=live"
+  }
+}, {
+  "case" : "Viki asks for edit on a subject Casey holds read-only, no new refresh token: Viki's link stays read",
+  "kind" : "accept",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ {
+      "sub" : "100000000000000000009",
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events.readonly" ],
+      "working" : true,
+      "links" : [ {
+        "accountId" : "acct_caseyninesubaaaaaaaaaaaaa",
+        "member" : "casey"
+      } ]
+    } ],
+    "exchange" : {
+      "refreshToken" : false,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "linked",
+    "consumed" : true,
+    "credential" : "kept",
+    "link" : "created",
+    "ceiling" : "read",
+    "redirect" : "/accounts/google/{new}/calendar?return=live"
+  }
+}, {
+  "case" : "Casey's edit consent with a new refresh token replaces Viki's read-only credential",
+  "kind" : "accept",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "casey",
+      "binding" : "bind-casey",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "casey@example.test",
+    "cookie" : "bind-casey",
+    "connections" : [ {
+      "sub" : "100000000000000000009",
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events.readonly" ],
+      "working" : true,
+      "links" : [ {
+        "accountId" : "acct_vikininesubaaaaaaaaaaaaaa",
+        "member" : "viki"
+      } ]
+    } ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "linked",
+    "consumed" : true,
+    "credential" : "replaced",
+    "link" : "created",
+    "ceiling" : "edit",
+    "redirect" : "/accounts/google/{new}/calendar?return=live"
+  }
+}, {
+  "case" : "Casey's narrower consent keeps Viki's edit credential and links Casey read-only",
+  "kind" : "accept",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "casey",
+      "binding" : "bind-casey",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "casey@example.test",
+    "cookie" : "bind-casey",
+    "connections" : [ {
+      "sub" : "100000000000000000009",
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "working" : true,
+      "links" : [ {
+        "accountId" : "acct_vikininesubaaaaaaaaaaaaaa",
+        "member" : "viki"
+      } ]
+    } ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events.readonly" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "linked",
+    "consumed" : true,
+    "credential" : "kept",
+    "link" : "created",
+    "ceiling" : "read",
+    "redirect" : "/accounts/google/{new}/calendar?return=live"
+  }
+}, {
+  "case" : "reconnect asking for edit over a read-only credential without a refresh token stays read",
+  "kind" : "accept",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "returnVariant" : "live",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "reconnect",
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "accountId" : "acct_vikisharedaaaaaaaaaaaaaaaa",
+      "used" : false
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ {
+      "sub" : "100000000000000000002",
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events.readonly" ],
+      "working" : true,
+      "links" : [ {
+        "accountId" : "acct_caseysharedaaaaaaaaaaaaaaa",
+        "member" : "casey"
+      }, {
+        "accountId" : "acct_vikisharedaaaaaaaaaaaaaaaa",
+        "member" : "viki"
+      } ]
+    } ],
+    "exchange" : {
+      "refreshToken" : false,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000002"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "reconnected",
+    "consumed" : true,
+    "credential" : "kept",
+    "link" : "updated",
+    "ceiling" : "read",
+    "redirect" : "/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa?return=live"
+  }
+}, {
+  "case" : "consent denied",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "error" : "access_denied"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "consent_denied",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=consent_denied&return=live"
+  }
+}, {
+  "case" : "other provider error",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "error" : "server_error"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "consent_failed",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=consent_failed&return=live"
+  }
+}, {
+  "case" : "callback without a code",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "consent_failed",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=consent_failed&return=live"
+  }
+}, {
+  "case" : "expired flow",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:10:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "flow_expired",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=flow_expired&return=live"
+  }
+}, {
+  "case" : "duplicate callback",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : true,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "flow_used",
+    "consumed" : false,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=flow_used&return=live"
+  }
+}, {
+  "case" : "unknown state",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "unkn0wn-unkn0wn-unkn0wn-unkn0wn-unkn0wn-unkn",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "flow_unknown",
+    "consumed" : false,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=flow_unknown"
+  }
+}, {
+  "case" : "malformed state",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "x",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "flow_unknown",
+    "consumed" : false,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=flow_unknown"
+  }
+}, {
+  "case" : "another member finishes the flow",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "casey@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "flow_foreign",
+    "consumed" : false,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=flow_foreign"
+  }
+}, {
+  "case" : "another browser finishes the flow",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-other",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "flow_foreign",
+    "consumed" : false,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=flow_foreign"
+  }
+}, {
+  "case" : "token exchange fails",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "error" : "invalid_grant"
+    }
+  },
+  "expect" : {
+    "outcome" : "exchange_failed",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=exchange_failed&return=live"
+  }
+}, {
+  "case" : "ID token for another client",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "other.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "identity_invalid",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=identity_invalid&return=live"
+  }
+}, {
+  "case" : "ID token with a foreign nonce",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce-other-n0nce-other-n0nce-other-n0nce-o",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "identity_invalid",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=identity_invalid&return=live"
+  }
+}, {
+  "case" : "expired ID token",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1700000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "identity_invalid",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=identity_invalid&return=live"
+  }
+}, {
+  "case" : "ID token from another issuer",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://evil.example",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "identity_invalid",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=identity_invalid&return=live"
+  }
+}, {
+  "case" : "identity only, no Calendar grant",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "insufficient_scope",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=insufficient_scope&return=live"
+  }
+}, {
+  "case" : "events without the calendar list",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "insufficient_scope",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=insufficient_scope&return=live"
+  }
+}, {
+  "case" : "subject awaits upstream revocation",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : {
+      "rvk_caseyninesubaaaaaaaaaaaaa" : {
+        "member" : "casey",
+        "sub" : "100000000000000000009"
+      }
+    },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "revocation_pending",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=revocation_pending&return=live"
+  }
+}, {
+  "case" : "reconnect chose a different Google account",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "returnVariant" : "live",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "reconnect",
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "accountId" : "acct_vikiworkaaaaaaaaaaaaaaaaaa",
+      "used" : false
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "wrong_account",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=wrong_account&return=live"
+  }
+}, {
+  "case" : "reconnect names another member's link",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "returnVariant" : "live",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "reconnect",
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "accountId" : "acct_caseypersonalaaaaaaaaaaaaa",
+      "used" : false
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000001"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "not_found",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=not_found&return=live"
+  }
+}, {
+  "case" : "member already linked this subject",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ {
+      "sub" : "100000000000000000009",
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "working" : true,
+      "links" : [ {
+        "accountId" : "acct_vikiduplicateaaaaaaaaaaaa",
+        "member" : "viki"
+      } ]
+    } ],
+    "exchange" : {
+      "refreshToken" : true,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "already_linked",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google/acct_vikiduplicateaaaaaaaaaaaa?notice=already_linked&return=live"
+  }
+}, {
+  "case" : "new subject without a refresh token",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ ],
+    "exchange" : {
+      "refreshToken" : false,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "no_refresh_token",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=no_refresh_token&return=live"
+  }
+}, {
+  "case" : "no refresh token and the stored credential is broken",
+  "kind" : "reject",
+  "input" : {
+    "clientId" : "client-1.apps.googleusercontent.com",
+    "pendingRevocations" : { },
+    "now" : "2026-12-22T10:00:00Z",
+    "params" : {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "code" : "4/0Aredacted"
+    },
+    "flows" : [ {
+      "state" : "st4te-st4te-st4te-st4te-st4te-st4te-st4te-s",
+      "member" : "viki",
+      "binding" : "bind-viki",
+      "intent" : "add",
+      "expiresAt" : "2026-12-22T10:10:00Z",
+      "used" : false,
+      "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+      "returnVariant" : "live"
+    } ],
+    "login" : "viki@example.test",
+    "cookie" : "bind-viki",
+    "connections" : [ {
+      "sub" : "100000000000000000009",
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "working" : false,
+      "links" : [ {
+        "accountId" : "acct_caseyninesubaaaaaaaaaaaaa",
+        "member" : "casey"
+      } ]
+    } ],
+    "exchange" : {
+      "refreshToken" : false,
+      "scopes" : [ "openid", "email", "https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events" ],
+      "idToken" : {
+        "iss" : "https://accounts.google.com",
+        "aud" : "client-1.apps.googleusercontent.com",
+        "exp" : 1900000000,
+        "nonce" : "n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n0nce_n",
+        "sub" : "100000000000000000009"
+      }
+    }
+  },
+  "expect" : {
+    "outcome" : "no_refresh_token",
+    "consumed" : true,
+    "credential" : "none",
+    "link" : "none",
+    "redirect" : "/accounts/google?notice=no_refresh_token&return=live"
+  }
+} ]

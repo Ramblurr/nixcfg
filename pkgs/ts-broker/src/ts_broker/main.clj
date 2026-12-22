@@ -6,6 +6,7 @@
    [babashka.http-client :as http-client]
    [clojure.string :as str]
    [ts-broker.connect :as connect]
+   [ts-broker.connections]
    [ts-broker.http :as http]
    [ts-broker.socket :as socket]
    [ts-broker.store :as store]
@@ -30,9 +31,14 @@
    :connect-token-file {:desc "File with the Connect token (default: the op-connect-token systemd credential)"}})
 
 (def usage
-  (str "Usage: ts-broker serve [options]\n\n"
-       "Answers ts-egress decide requests on a unix socket and serves the\n"
-       "members' accounts and the administration UI on another.\n\nOptions:\n"
+  (str "Usage: ts-broker serve [options]\n"
+       "       ts-broker downgrade [--db file]\n\n"
+       "serve answers ts-egress decide requests on a unix socket and serves the\n"
+       "members' accounts and the administration UI on another. It upgrades an\n"
+       "older database in place.\n\n"
+       "downgrade returns a stopped broker's database to the schema of the\n"
+       "previous release, so that it can start again. It refuses while a Google\n"
+       "account is connected or awaits revocation.\n\nOptions:\n"
        (cli/format-opts {:spec spec :order [:db :socket :ui-socket :members :connect-url :connect-proxy :connect-token-file]})
        "\n"))
 
@@ -112,5 +118,14 @@
                     (println "ts-broker: decide on" (:socket opts) "and UI on" (:ui-socket opts)))
                   (.addShutdownHook (Runtime/getRuntime) (Thread. #(stop! system)))
                   @(promise)))
+      "downgrade" (let [{:keys [db]} (cli/parse-opts more {:spec (select-keys spec [:db]) :restrict [:db]})]
+                    (try
+                      (store/downgrade! db)
+                      (binding [*out* *err*]
+                        (println "ts-broker: downgraded" db "to the previous release's schema."))
+                      (catch clojure.lang.ExceptionInfo e
+                        (if (#{::store/schema ::store/downgrade} (:type (ex-data e)))
+                          (fail! (str "ts-broker: " (ex-message e)))
+                          (throw e)))))
       ("help" "--help" "-h" nil) (print usage)
       (fail! (str "ts-broker: unknown command " (pr-str command) "\n\n" usage)))))
