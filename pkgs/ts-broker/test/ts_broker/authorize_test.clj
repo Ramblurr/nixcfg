@@ -46,7 +46,7 @@
   (swap! *offset* #(.plus ^Duration % d)))
 
 (defn- set-clock! [^Instant target]
-  (let [elapsed (Duration/between ^Instant *base-wall* (Instant/now))]
+  (let [elapsed (if *base-wall* (Duration/between ^Instant *base-wall* (Instant/now)) Duration/ZERO)]
     (reset! *offset* (Duration/between (.plus ^Instant base-sim elapsed) target))))
 
 (defn- read [f & args]
@@ -69,43 +69,48 @@
     (fake-google/grant! google (name sub) scopes credentialHandle))
   (fake-google/script! google :access #(get-in overlay [:tokens (keyword %) :bearer])))
 
-(defn- with-system [f]
-  (let [dir (fs/create-temp-dir {:prefix "ts-broker-authorize"})
-        path (str (fs/path dir "broker.db"))
-        base-wall (Instant/now)
-        offset (atom Duration/ZERO)
-        clock #(-> base-sim
-                   (.plus (Duration/between base-wall (Instant/now)))
-                   (.plus ^Duration @offset))
-        audits (atom [])
-        log (StringWriter.)
-        err *err*
-        google (fake-google/start! :clock clock)
-        st (store/start! path {:audit-out #(swap! audits conj %) :clock clock})
-        coord (coordinator/coordinator st (fake-google/client google) {:consent? true :clock clock})
-        reg (setup/registry st definitions {:clock clock})]
-    (world/seed! path transport-world)
-    (seed-google! google)
-    (seed-sessions! reg)
-    (alter-var-root #'*err* (constantly log))
-    (try
-      (binding [*err*       log
-                *dir*       dir
-                *store*     st
-                *google*    google
-                *coord*     coord
-                *reg*       reg
-                *audits*    audits
-                *log*       log
-                *offset*    offset
-                *base-wall* base-wall]
-        (f))
-      (finally
-        (alter-var-root #'*err* (constantly err))
-        (setup/stop! reg)
-        (store/stop! st)
-        (fake-google/stop! google)
-        (fs/delete-tree dir)))))
+(defn- with-system
+  ([f]
+   (with-system {:real-clock? true} f))
+  ([{:keys [real-clock?]} f]
+   (let [dir (fs/create-temp-dir {:prefix "ts-broker-authorize"})
+         path (str (fs/path dir "broker.db"))
+         base-wall (when real-clock? (Instant/now))
+         offset (atom Duration/ZERO)
+         clock (if real-clock?
+                 #(-> base-sim
+                      (.plus (Duration/between base-wall (Instant/now)))
+                      (.plus ^Duration @offset))
+                 #(.plus ^Instant base-sim ^Duration @offset))
+         audits (atom [])
+         log (StringWriter.)
+         err *err*
+         google (fake-google/start! :clock clock)
+         st (store/start! path {:audit-out #(swap! audits conj %) :clock clock})
+         coord (coordinator/coordinator st (fake-google/client google) {:consent? true :clock clock})
+         reg (setup/registry st definitions {:clock clock})]
+     (world/seed! path transport-world)
+     (seed-google! google)
+     (seed-sessions! reg)
+     (alter-var-root #'*err* (constantly log))
+     (try
+       (binding [*err*       log
+                 *dir*       dir
+                 *store*     st
+                 *google*    google
+                 *coord*     coord
+                 *reg*       reg
+                 *audits*    audits
+                 *log*       log
+                 *offset*    offset
+                 *base-wall* base-wall]
+         (f))
+       (finally
+         (alter-var-root #'*err* (constantly err))
+         (setup/stop! reg)
+         (store/stop! st)
+         (fake-google/stop! google)
+         (fs/delete-tree dir))))))
 
 (use-fixtures :each with-system)
 
@@ -405,7 +410,7 @@
 (deftest frozen-authorize-cases
   (doseq [{:keys [case input expect]} (world/fixture "authorize")]
     (testing case
-      (with-system
+      (with-system {:real-clock? false}
         (fn []
           (let [before-marked (set (reconnect-required-accounts))
                 {:keys [answer] :as got} (run-authorize-input input)]
@@ -452,7 +457,7 @@
 (defn- run-sequence-suite [suite]
   (doseq [{:keys [input expect] case-name :case} (world/fixture suite)]
     (testing case-name
-      (with-system
+      (with-system {:real-clock? false}
         (fn []
           (doseq [[step expected] (map vector (:steps input) expect)]
             (case (:step step)
@@ -1686,3 +1691,421 @@
           "audit rows omit internal credential binding and bearer fields")
       (assert-no-leaks! "credential binding audits" (json/generate-string (read store/audit {} 200)) all-tokens)
       (assert-no-leaks! "credential binding log" (str *log*) all-tokens))))
+
+(deftest expired-refusal-and-attributed-denial-claim-timeout-once
+  (testing "already expired early refusals claim timeout once instead of original reason"
+    (doseq [reason ["peer" "busy" "malformed"]]
+      (let [before (count (auth-audits))
+            owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2))
+                                          {:remaining-ns (constantly 0)})
+            res (authorize/refuse-request! owner reason)]
+        (is (= {:status :expired :decision "deny" :reason "timeout" :answer nil :persisted? :pending :delivery "unknown"}
+               (select-keys res [:status :decision :reason :answer :persisted? :delivery]))
+            reason)
+        (is (= :already-decided (:status (authorize/refuse-request! owner reason))))
+        (is (= {:won? false :status :already-submitted} (authorize/expire-request! owner)))
+        (is (= [{:decision "deny" :reason "timeout" :delivery "unknown"}]
+               (subvec (auth-audits) before))))))
+
+  (testing "attributed denial expiring before ownership claim selects timeout once"
+    (let [before (count (auth-audits))
+          left (atom (.toNanos (Duration/ofSeconds 2)))
+          owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2))
+                                        {:remaining-ns #(deref left)})
+          real-check @#'authorize/check
+          res (with-redefs [authorize/check (fn [& args]
+                                              (let [r (apply real-check args)]
+                                                (reset! left 0)
+                                                r))]
+                (authorize/authorize-request! owner (auth-line {"calendarId" "cal_forgedaaaaaaaaaaaaaaaaaaaa"})))]
+      (is (= {:status :expired :decision "deny" :reason "timeout" :answer nil :persisted? :pending :delivery "unknown"}
+             (select-keys res [:status :decision :reason :answer :persisted? :delivery])))
+      (is (= [{:operation  "calendar.events.list"
+               :definition "google-calendar-casey"
+               :member     "casey"
+               :accountId  "acct_caseypersonalaaaaaaaaaaaaa"
+               :calendarId "cal_forgedaaaaaaaaaaaaaaaaaaaa"
+               :decision   "deny"
+               :reason     "timeout"
+               :delivery   "unknown"}]
+             (subvec (auth-audits) before)))))
+
+  (testing "token error expiring before ownership claim selects timeout once"
+    (let [before (count (auth-audits))
+          left (atom (.toNanos (Duration/ofSeconds 2)))
+          owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2))
+                                        {:remaining-ns #(deref left)})
+          res (with-redefs [coordinator/acquire-access-token!
+                            (fn [_ _]
+                              (reset! left 0)
+                              {:error "unavailable"})]
+                (authorize/authorize-request! owner (auth-line)))]
+      (is (= {:status :expired :decision "deny" :reason "timeout" :answer nil :persisted? :pending :delivery "unknown"}
+             (select-keys res [:status :decision :reason :answer :persisted? :delivery])))
+      (is (= [{:decision "deny" :reason "timeout" :delivery "unknown"}]
+             (mapv #(select-keys % [:decision :reason :delivery]) (subvec (auth-audits) before))))))
+
+  (testing "candidate allow expiring right before ownership claim selects attributed timeout once"
+    (is (= "allow" (get (call! (auth-line)) "decision")))
+    (let [before (count (auth-audits))
+          left (atom (.toNanos (Duration/ofSeconds 2)))
+          owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2))
+                                        {:remaining-ns #(deref left)})
+          real-acquire coordinator/acquire-access-token!
+          res (with-redefs [coordinator/acquire-access-token!
+                            (fn [& args]
+                              (let [r (apply real-acquire args)]
+                                (reset! left 0)
+                                r))]
+                (authorize/authorize-request! owner (auth-line)))]
+      (is (= {:status :expired :decision "deny" :reason "timeout" :answer nil :persisted? :pending :delivery "unknown"}
+             (select-keys res [:status :decision :reason :answer :persisted? :delivery])))
+      (is (= [{:decision "deny" :reason "timeout" :delivery "unknown"}]
+             (mapv #(select-keys % [:decision :reason :delivery]) (subvec (auth-audits) before)))))))
+
+(deftest failed-outer-commit-crossing-deadline-and-pre-interrupted-malformed-suppress-frames
+  (testing "failed outer commit crossing deadline in authorize-request! never yields writable unavailable"
+    (let [before (count (auth-audits))
+          left (atom (.toNanos (Duration/ofSeconds 2)))
+          owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2))
+                                        {:remaining-ns #(deref left)})
+          real-execute sq/execute!
+          failed? (atom false)
+          res (with-redefs [sq/execute!
+                            (fn [conn sql]
+                              (if (and (= "commit" sql) (compare-and-set! failed? false true))
+                                (do (reset! left 0)
+                                    (throw (ex-info "outer-commit-expired-secret" {:kind :outer})))
+                                (real-execute conn sql)))]
+                (authorize/authorize-request! owner (auth-line)))]
+      (is (= {:status :expired :decision "deny" :reason "unavailable" :answer nil :persisted? false :error "unavailable"}
+             (select-keys res [:status :decision :reason :answer :persisted? :error])))
+      (is (= before (count (auth-audits))))
+      (is (= {:updated? false :delivery "unknown" :error "unavailable"}
+             (authorize/record-delivery! owner :not_started)))
+      (assert-no-leaks! "expired outer commit log" (str *log*) ["outer-commit-expired-secret"])))
+
+  (testing "failed outer commit with interrupted caller suppresses frame and preserves interrupt"
+    (let [before (count (auth-audits))
+          commit-entered (latch)
+          commit-release (latch)
+          real-execute sq/execute!
+          failed? (atom false)
+          {:keys [^Thread thread result]}
+          (run-on-thread
+           #(let [owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2)))]
+              (authorize/authorize-request! owner (auth-line))))]
+      (with-redefs [sq/execute!
+                    (fn [conn sql]
+                      (if (and (= "commit" sql) (compare-and-set! failed? false true))
+                        (do (.countDown commit-entered)
+                            (await! commit-release)
+                            (throw (ex-info "outer-commit-interrupt-secret" {:kind :outer})))
+                        (real-execute conn sql)))]
+        (.start thread)
+        (is (await! commit-entered))
+        (.interrupt thread)
+        (.countDown commit-release)
+        (let [out (deref result 5000 ::hung)]
+          (.join thread 5000)
+          (is (= true (:interrupted? out)))
+          (is (= :interrupted (get-in out [:value :status])))
+          (is (nil? (get-in out [:value :answer])))))
+      (is (= before (count (auth-audits))))
+      (assert-no-leaks! "interrupted outer commit log" (str *log*) ["outer-commit-interrupt-secret"])))
+
+  (testing "failed outer commit crossing deadline in refuse-request! never yields writable denial"
+    (let [before (count (auth-audits))
+          left (atom (.toNanos (Duration/ofSeconds 2)))
+          owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2))
+                                        {:remaining-ns #(deref left)})
+          real-execute sq/execute!
+          failed? (atom false)
+          res (with-redefs [sq/execute!
+                            (fn [conn sql]
+                              (if (and (= "commit" sql) (compare-and-set! failed? false true))
+                                (do (reset! left 0)
+                                    (throw (ex-info "refuse-commit-expired-secret" {:kind :outer})))
+                                (real-execute conn sql)))]
+                (authorize/refuse-request! owner "peer" {:await? true}))]
+      (is (= {:status :expired :decision "deny" :reason "peer" :answer nil :persisted? false :error "unavailable"}
+             (select-keys res [:status :decision :reason :answer :persisted? :error])))
+      (is (= before (count (auth-audits))))
+      (assert-no-leaks! "expired refuse commit log" (str *log*) ["refuse-commit-expired-secret"])))
+
+  (testing "pre-interrupted malformed caller never yields writable malformed and preserves interrupt"
+    (let [before (count (auth-audits))
+          {:keys [^Thread thread result]}
+          (run-on-thread
+           (fn []
+             (.interrupt (Thread/currentThread))
+             (let [owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2)))]
+               (authorize/authorize-request! owner "not-json"))))]
+      (.start thread)
+      (let [out (deref result 5000 ::hung)]
+        (.join thread 5000)
+        (is (= {:interrupted? true
+                :value        {:status     :interrupted
+                               :decision   "deny"
+                               :reason     "timeout"
+                               :answer     nil
+                               :persisted? :pending
+                               :delivery   "unknown"}}
+               (update out :value #(select-keys % [:status :decision :reason :answer :persisted? :delivery])))))
+      (is (= [{:decision "deny" :reason "timeout" :delivery "unknown"}]
+             (subvec (auth-audits) before)))))
+
+  (testing "pre-interrupted direct refuse-request! suppresses writable frame and preserves interrupt"
+    (let [before (count (auth-audits))
+          {:keys [^Thread thread result]}
+          (run-on-thread
+           (fn []
+             (.interrupt (Thread/currentThread))
+             (let [owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2)))]
+               (authorize/refuse-request! owner "malformed"))))]
+      (.start thread)
+      (let [out (deref result 5000 ::hung)]
+        (.join thread 5000)
+        (is (= {:interrupted? true
+                :value        {:status     :interrupted
+                               :decision   "deny"
+                               :reason     "malformed"
+                               :answer     nil
+                               :persisted? :pending}}
+               (update out :value #(select-keys % [:status :decision :reason :answer :persisted?])))))
+      (is (= [{:decision "deny" :reason "malformed" :delivery "unknown"}]
+             (subvec (auth-audits) before))))))
+
+(deftest submission-permits-settle-and-recover-after-pre-dispatch-and-commit-failures
+  (let [limit 2
+        limited-env (assoc (env) :max-pending-submissions limit)]
+    (doseq [[label failing-sql] [["begin immediate before command" "begin immediate"]
+                                 ["initial savepoint before command" "savepoint command"]
+                                 ["outer commit after dispatch" "commit"]]]
+      (testing label
+        (let [before (count (auth-audits))
+              real-execute sq/execute!
+              failures (+ limit 2)
+              seen (atom 0)]
+          (with-redefs [sq/execute!
+                        (fn [conn sql]
+                          (if (and (= failing-sql sql) (<= (swap! seen inc) failures))
+                            (throw (ex-info (str "secret-sql-" failing-sql) {:sql failing-sql}))
+                            (real-execute conn sql)))]
+            (dotimes [_ failures]
+              (let [o (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2)))
+                    r (authorize/refuse-request! o "peer" {:await? true})]
+                (is (= {:persisted? false :error "unavailable"}
+                       (select-keys r [:persisted? :error]))))))
+          (is (= {:limit limit :available limit} (submission-pool-stats limit))
+              "zero permits leaked after more failures than pool capacity")
+          (is (= before (count (auth-audits))) "failed batches left no audit rows")
+          (let [o (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2)))
+                ok (authorize/authorize-request! o (auth-line))]
+            (is (= :decided (:status ok)))
+            (is (= "allow" (get-in ok [:answer "decision"])))
+            (is (:updated? (authorize/record-delivery! o :frame_written)))
+            (is (= {:limit limit :available limit} (submission-pool-stats limit))))
+          (assert-no-leaks! label (str *log*) [(str "secret-sql-" failing-sql)]))))
+
+    (testing "multi-command batch failing on second savepoint settles every permit exactly once"
+      (let [entered (latch)
+            release (latch)
+            boom (latch)
+            held (store/submit! *store* {:command ::hold :entered entered :release release})
+            real-execute sq/execute!
+            savepoints (atom 0)
+            o1 (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2)))
+            o2 (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2)))]
+        (is (await! entered))
+        (authorize/refuse-request! o1 "peer" {:await? false})
+        (authorize/refuse-request! o2 "peer" {:await? false})
+        (is (= {:limit limit :available 0} (submission-pool-stats limit)))
+        (with-redefs [sq/execute!
+                      (fn [conn sql]
+                        (if (and (= "savepoint command" sql) (= 2 (swap! savepoints inc)))
+                          (do (.countDown boom)
+                              (throw (ex-info "second-savepoint-secret" {})))
+                          (real-execute conn sql)))]
+          (.countDown release)
+          (deref held 5000 nil)
+          (is (await! boom)))
+        (flush-writer!)
+        (is (= {:limit limit :available limit} (submission-pool-stats limit))
+            "first and second commands each released their permit exactly once")
+        (let [o3 (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2)))
+              ok (authorize/authorize-request! o3 (auth-line))]
+          (is (= :decided (:status ok)))
+          (is (= "allow" (get-in ok [:answer "decision"]))))
+        (assert-no-leaks! "second savepoint log" (str *log*) ["second-savepoint-secret"])))))
+
+(deftest async-record-delivery-distinguishes-pending-from-confirmed-and-recovers-from-failures
+  (testing "in-flight async delivery stays unconfirmed until DB commit and never emits false already-recorded"
+    (let [owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2)))
+          res (authorize/authorize-request! owner (auth-line))
+          release (hold-writer!)
+          r1 (authorize/record-delivery! owner :frame_written {:await? false})
+          r2 (authorize/record-delivery! owner :frame_written {:await? false})
+          r3 (authorize/record-delivery! owner :not_started {:await? false})
+          joiner (future (authorize/record-delivery! owner :frame_written))]
+      (is (= {:updated? false :delivery "unknown" :pending? true} r1))
+      (is (= {:updated? false :delivery "unknown" :pending? true} r2)
+          "duplicate async call before commit does not claim frame_written or already-recorded")
+      (is (= {:updated? false :delivery "unknown" :pending? true} r3)
+          "conflicting async call before commit does not claim already_set")
+      (is (= "unknown" (:delivery (:detail (first (read store/audit {:kind "authorization"} 1))))))
+      (release)
+      (is (= {:updated? false :delivery "frame_written" :already-recorded? true}
+             (deref joiner 5000 ::hung)))
+      (is (= {:updated? false :delivery "frame_written" :already-recorded? true}
+             (authorize/record-delivery! owner :frame_written)))
+      (is (= {:updated? false :delivery "frame_written" :error "already_set"}
+             (authorize/record-delivery! owner :not_started)))
+      (is (= {:decision "allow" :reason nil :delivery "frame_written"}
+             (select-keys (:detail (first (read store/audit {:kind "authorization"} 1)))
+                          [:decision :reason :delivery])))
+      (is (= (:audit-id res) (:id (first (read store/audit {:kind "authorization"} 1)))))))
+
+  (testing "async delivery trigger rollback without waiter reverts to unknown and logs sanitized error"
+    (let [owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2)))
+          res (authorize/authorize-request! owner (auth-line))]
+      (with-trigger
+        "create trigger reject_async_delivery before update on audit begin select raise(abort, 'async-trigger-secret'); end"
+        "drop trigger if exists reject_async_delivery"
+        (fn []
+          (let [r1 (authorize/record-delivery! owner :frame_written {:await? false})]
+            (is (= {:updated? false :delivery "unknown" :pending? true} r1))
+            (flush-writer!)
+            (is (= "unknown" (:delivery (:detail (first (read store/audit {:kind "authorization"} 1))))))
+            (is (= {:updated? false :delivery "unknown" :error "unavailable"}
+                   (authorize/record-delivery! owner :frame_written))
+                "follow-up sees truthful unknown and sanitized error instead of false already-recorded"))))
+      (is (= {:updated? true :delivery "frame_written" :audit-id (:audit-id res)}
+             (authorize/record-delivery! owner :frame_written))
+          "recovers once trigger is removed")
+      (is (= "frame_written" (:delivery (:detail (first (read store/audit {:kind "authorization"} 1))))))
+      (assert-no-leaks! "async trigger log" (str *log*) ["async-trigger-secret"])))
+
+  (testing "async delivery outer commit failure without waiter reverts to unknown without false already_set"
+    (let [owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2)))
+          res (authorize/authorize-request! owner (auth-line))
+          entered (latch)
+          release (latch)
+          boom (latch)
+          held (store/submit! *store* {:command ::hold :entered entered :release release})
+          real-execute sq/execute!
+          commits (atom 0)]
+      (is (await! entered))
+      (let [r1 (authorize/record-delivery! owner :frame_written {:await? false})
+            joiner (future (authorize/record-delivery! owner :frame_written))]
+        (is (= {:updated? false :delivery "unknown" :pending? true} r1))
+        (with-redefs [sq/execute!
+                      (fn [conn sql]
+                        (if (and (= "commit" sql) (= 2 (swap! commits inc)))
+                          (do (.countDown boom)
+                              (throw (ex-info "async-delivery-commit-secret" {:kind :outer})))
+                          (real-execute conn sql)))]
+          (.countDown release)
+          (deref held 5000 nil)
+          (is (await! boom)))
+        (flush-writer!)
+        (is (= {:updated? false :delivery "unknown" :error "unavailable"}
+               (deref joiner 5000 ::hung))))
+      (is (= "unknown" (:delivery (:detail (first (read store/audit {:kind "authorization"} 1))))))
+      (is (= {:updated? true :delivery "not_started" :audit-id (:audit-id res)}
+             (authorize/record-delivery! owner :not_started))
+          "rolled-back async frame_written did not falsely lock delivery state")
+      (is (= "not_started" (:delivery (:detail (first (read store/audit {:kind "authorization"} 1))))))
+      (assert-no-leaks! "async commit failure log" (str *log*) ["async-delivery-commit-secret"])))
+
+  (testing "async delivery outer commit failure with zero waiters reverts to unknown and logs sanitized error"
+    (let [owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2)))
+          res (authorize/authorize-request! owner (auth-line))
+          entered (latch)
+          release (latch)
+          boom (latch)
+          held (store/submit! *store* {:command ::hold :entered entered :release release})
+          real-execute sq/execute!
+          commits (atom 0)]
+      (is (await! entered))
+      (is (= {:updated? false :delivery "unknown" :pending? true}
+             (authorize/record-delivery! owner :frame_written {:await? false})))
+      (with-redefs [sq/execute!
+                    (fn [conn sql]
+                      (if (and (= "commit" sql) (= 2 (swap! commits inc)))
+                        (do (.countDown boom)
+                            (throw (ex-info "async-nowait-commit-secret" {:kind :outer})))
+                        (real-execute conn sql)))]
+        (.countDown release)
+        (deref held 5000 nil)
+        (is (await! boom)))
+      (flush-writer!)
+      (is (= "unknown" (:delivery (:detail (first (read store/audit {:kind "authorization"} 1))))))
+      (is (= {:updated? true :delivery "frame_written" :audit-id (:audit-id res)}
+             (authorize/record-delivery! owner :frame_written))
+          "follow-up writes cleanly instead of reporting false already-recorded")
+      (assert-no-leaks! "async nowait commit failure log" (str *log*) ["async-nowait-commit-secret"])))
+
+  (testing "async delivery pre-dispatch begin failure without waiter reverts to unknown and releases permit"
+    (let [limit 1
+          limited-env (assoc (env) :max-pending-submissions limit)
+          owner (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2)))
+          res (authorize/authorize-request! owner (auth-line))
+          entered (latch)
+          release (latch)
+          boom (latch)
+          held (store/submit! *store* {:command ::hold :entered entered :release release})
+          real-execute sq/execute!
+          failed? (atom false)]
+      (is (await! entered))
+      (is (= {:updated? false :delivery "unknown" :pending? true}
+             (authorize/record-delivery! owner :frame_written {:await? false})))
+      (is (= {:limit limit :available 0} (submission-pool-stats limit)))
+      (with-redefs [sq/execute!
+                    (fn [conn sql]
+                      (if (and (= "begin immediate" sql) (compare-and-set! failed? false true))
+                        (do (.countDown boom)
+                            (throw (ex-info "async-delivery-begin-secret" {:kind :begin})))
+                        (real-execute conn sql)))]
+        (.countDown release)
+        (deref held 5000 nil)
+        (is (await! boom)))
+      (flush-writer!)
+      (is (= {:limit limit :available limit} (submission-pool-stats limit)))
+      (is (= "unknown" (:delivery (:detail (first (read store/audit {:kind "authorization"} 1))))))
+      (is (= {:updated? true :delivery "frame_written" :audit-id (:audit-id res)}
+             (authorize/record-delivery! owner :frame_written)))
+      (assert-no-leaks! "async begin failure log" (str *log*) ["async-delivery-begin-secret"])))
+
+  (testing "same-batch async decision and delivery outer commit failure settles permits and leaves truthful unavailable"
+    (let [limit 2
+          limited-env (assoc (env) :max-pending-submissions limit)
+          before (count (auth-audits))
+          owner (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2)))
+          entered (latch)
+          release (latch)
+          boom (latch)
+          held (store/submit! *store* {:command ::hold :entered entered :release release})
+          real-execute sq/execute!
+          commits (atom 0)]
+      (is (await! entered))
+      (let [exp (authorize/expire-request! owner)
+            del (authorize/record-delivery! owner :not_started {:await? false})]
+        (is (true? (:won? exp)))
+        (is (= {:updated? false :delivery "unknown" :pending? true} del))
+        (is (= {:limit limit :available 0} (submission-pool-stats limit)))
+        (with-redefs [sq/execute!
+                      (fn [conn sql]
+                        (if (and (= "commit" sql) (= 2 (swap! commits inc)))
+                          (do (.countDown boom)
+                              (throw (ex-info "same-batch-commit-secret" {:kind :outer})))
+                          (real-execute conn sql)))]
+          (.countDown release)
+          (deref held 5000 nil)
+          (is (await! boom)))
+        (flush-writer!)
+        (is (= {:limit limit :available limit} (submission-pool-stats limit)))
+        (is (= before (count (auth-audits))))
+        (is (= {:updated? false :delivery "unknown" :error "unavailable"}
+               (authorize/record-delivery! owner :not_started)))
+        (assert-no-leaks! "same-batch commit log" (str *log*) ["same-batch-commit-secret"])))))

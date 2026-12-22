@@ -18,8 +18,10 @@
   until positive outer SQLite commit confirmation. Local delivery is
   tracked separately on that same audit row through [[record-delivery!]]
   (`:not_started` only when proven no bytes were attempted,
-  `:frame_written` only on a complete local write; ambiguity or update
-  failure leaves `\"unknown\"`). A policy decision is never rewritten.
+  `:frame_written` only on a complete local write; pending updates stay
+  unconfirmed until outer SQLite commit confirmation, and ambiguity or
+  update failure leaves `\"unknown\"`). A policy decision is never
+  rewritten.
 
   [[authorize!]] and [[refuse!]] wrap the same owner API for callers
   without a socket. Answers, audit rows and log lines never hold a refresh
@@ -223,53 +225,41 @@
     entry))
 
 (defmethod store/command :authorization/record-deny
-  [tx {:keys [detail audit-id-atom logged-atom release-slot!]}]
-  (try
-    (let [{:keys [id]} (insert-policy-audit! tx detail audit-id-atom)]
-      {:decision "deny"
-       :reason   (:reason detail)
-       :audit-id id})
-    (catch Throwable e
-      (log-once! logged-atom log-failure! e)
-      (throw e))
-    (finally
-      (when release-slot! (release-slot!)))))
+  [tx {:keys [detail audit-id-atom]}]
+  (let [{:keys [id]} (insert-policy-audit! tx detail audit-id-atom)]
+    {:decision "deny"
+     :reason   (:reason detail)
+     :audit-id id}))
 
 (defmethod store/command :authorization/decide
-  [tx {:keys [request credential registry budget audit-id-atom logged-atom release-slot!]}]
-  (try
-    (if (expired? budget)
-      (let [{:keys [id]} (insert-policy-audit! tx (detail request "deny" "timeout") audit-id-atom)]
-        {:decision "deny" :reason "timeout" :audit-id id})
-      (let [check (try
-                    (let [f (facts (:conn tx) request)]
-                      (if (or (reason f request (setup-refusal registry request))
-                              (not (credential-matches? (:conn tx) request credential)))
-                        {:decision "deny" :reason "stale"}
-                        {:decision "allow" :resource (get-in f [:calendar :google-id])}))
-                    (catch Exception e
-                      {:decision "deny" :reason "unavailable" :recheck-error e}))]
-        (cond
-          (= "deny" (:decision check))
-          (let [{:keys [id]} (insert-policy-audit! tx (detail request "deny" (:reason check)) audit-id-atom)]
-            (cond-> {:decision "deny" :reason (:reason check) :audit-id id}
-              (:recheck-error check) (assoc :recheck-error (:recheck-error check))))
+  [tx {:keys [request credential registry budget audit-id-atom]}]
+  (if (expired? budget)
+    (let [{:keys [id]} (insert-policy-audit! tx (detail request "deny" "timeout") audit-id-atom)]
+      {:decision "deny" :reason "timeout" :audit-id id})
+    (let [check (try
+                  (let [f (facts (:conn tx) request)]
+                    (if (or (reason f request (setup-refusal registry request))
+                            (not (credential-matches? (:conn tx) request credential)))
+                      {:decision "deny" :reason "stale"}
+                      {:decision "allow" :resource (get-in f [:calendar :google-id])}))
+                  (catch Exception e
+                    {:decision "deny" :reason "unavailable" :recheck-error e}))]
+      (cond
+        (= "deny" (:decision check))
+        (let [{:keys [id]} (insert-policy-audit! tx (detail request "deny" (:reason check)) audit-id-atom)]
+          (cond-> {:decision "deny" :reason (:reason check) :audit-id id}
+            (:recheck-error check) (assoc :recheck-error (:recheck-error check))))
 
-          (expired? budget)
-          (let [{:keys [id]} (insert-policy-audit! tx (detail request "deny" "timeout") audit-id-atom)]
-            {:decision "deny" :reason "timeout" :audit-id id})
+        (expired? budget)
+        (let [{:keys [id]} (insert-policy-audit! tx (detail request "deny" "timeout") audit-id-atom)]
+          {:decision "deny" :reason "timeout" :audit-id id})
 
-          :else
-          (let [{:keys [id]} (insert-policy-audit! tx (detail request "allow" nil) audit-id-atom)]
-            {:decision "allow"
-             :reason   nil
-             :resource (:resource check)
-             :audit-id id}))))
-    (catch Throwable e
-      (log-once! logged-atom log-failure! e)
-      (throw e))
-    (finally
-      (when release-slot! (release-slot!)))))
+        :else
+        (let [{:keys [id]} (insert-policy-audit! tx (detail request "allow" nil) audit-id-atom)]
+          {:decision "allow"
+           :reason   nil
+           :resource (:resource check)
+           :audit-id id})))))
 
 (defn- resolve-audit-id [decision-promise audit-id-atom]
   (if (realized? decision-promise)
@@ -279,29 +269,23 @@
     @audit-id-atom))
 
 (defmethod store/command :authorization/delivery
-  [tx {:keys [decision-promise audit-id-atom delivery logged-atom release-slot!]}]
-  (try
-    (if-let [row-id (resolve-audit-id decision-promise audit-id-atom)]
-      (let [{:keys [rows-changed]}
-            (sq/execute! (:conn tx)
-                         ["update audit
-                           set detail = json_set(detail, '$.delivery', ?)
-                           where id = ? and kind = 'authorization'
-                             and json_extract(detail, '$.delivery') = 'unknown'"
-                          delivery row-id])]
-        (if (= 1 rows-changed)
-          {:updated? true :delivery delivery :audit-id row-id}
-          (let [current (:delivery (first (sq/query (:conn tx)
-                                                    ["select json_extract(detail, '$.delivery') as delivery
-                                                      from audit where id = ? and kind = 'authorization'"
-                                                     row-id])))]
-            {:updated? false :delivery (or current "unknown") :audit-id row-id})))
-      {:updated? false :delivery "unknown" :error "unavailable"})
-    (catch Throwable e
-      (log-once! logged-atom log-delivery-failure! e)
-      (throw e))
-    (finally
-      (when release-slot! (release-slot!)))))
+  [tx {:keys [decision-promise audit-id-atom delivery]}]
+  (if-let [row-id (resolve-audit-id decision-promise audit-id-atom)]
+    (let [{:keys [rows-changed]}
+          (sq/execute! (:conn tx)
+                       ["update audit
+                         set detail = json_set(detail, '$.delivery', ?)
+                         where id = ? and kind = 'authorization'
+                           and json_extract(detail, '$.delivery') = 'unknown'"
+                        delivery row-id])]
+      (if (= 1 rows-changed)
+        {:updated? true :delivery delivery :audit-id row-id}
+        (let [current (:delivery (first (sq/query (:conn tx)
+                                                  ["select json_extract(detail, '$.delivery') as delivery
+                                                    from audit where id = ? and kind = 'authorization'"
+                                                   row-id])))]
+          {:updated? false :delivery (or current "unknown") :audit-id row-id})))
+    {:updated? false :delivery "unknown" :error "unavailable"}))
 
 (def ^:private check-pools (WeakHashMap.))
 
@@ -344,17 +328,24 @@
 
 (defn- submit-bounded!
   "Submits `cmd` to `store` when under the pending submission limit,
-  returning the store promise, or nil when overloaded."
-  [store max-pending cmd]
+  returning the store promise, or nil when overloaded.
+
+  Settles the submission permit and runs `on-complete` at most once from
+  batch completion (including pre-dispatch transaction setup failures,
+  savepoint rollbacks, and outer commit failures), or immediately when
+  `store/submit!` throws."
+  [store max-pending cmd on-complete]
   (let [{:keys [^Semaphore slots]} (submission-pool store max-pending)]
     (when (.tryAcquire slots)
-      (let [released? (atom false)
-            release! #(when (compare-and-set! released? false true)
-                        (.release slots))]
+      (let [settled? (atom false)
+            settle! (fn [outcome]
+                      (when (compare-and-set! settled? false true)
+                        (.release slots)
+                        (when on-complete (on-complete outcome))))]
         (try
-          (store/submit! store (assoc cmd :release-slot! release!))
+          (store/submit! store (assoc cmd :on-complete settle!))
           (catch Throwable t
-            (release!)
+            (settle! {:error t})
             (throw t)))))))
 
 (defn- owner-open? [owner]
@@ -445,8 +436,8 @@
   [{:keys [store definitions] :as env} owner {:keys [definition-id definition-name member] :as request} budget]
   (cond
     (not (owner-open? owner)) "timeout"
-    (not (contains? definitions [definition-id definition-name member])) "definition"
     (expired? budget) "timeout"
+    (not (contains? definitions [definition-id definition-name member])) "definition"
     :else
     (let [{:keys [slots] :as pool} (check-pool store)]
       (case (acquire-slot! slots budget)
@@ -486,159 +477,193 @@
 (def ^:private already-decided
   (request-result {:status :already-decided}))
 
-(defn- claim-submission!
+(defn- finalize-result
+  "Applies interrupt preservation and expired-frame suppression
+  consistently across every decision return path. When interrupted or
+  expired, `:answer` is nil and `:status` is `:interrupted` or
+  `:expired`."
+  [budget interrupted? forced-expired? status m answer]
+  (let [int? (or interrupted? (Thread/interrupted))
+        exp? (or forced-expired? (expired? budget))]
+    (when int?
+      (.interrupt (Thread/currentThread)))
+    (request-result
+     (cond
+       int? (assoc m :status :interrupted :answer nil)
+       exp? (assoc m :status :expired :answer nil)
+       :else (assoc m :status status :answer answer)))))
+
+(defn- claim-decision!
   "Atomically claims the single decision submission slot on `owner`.
-  Returns the prior state map when this caller won, or nil when another
-  path already submitted a decision."
-  [owner]
-  (let [[before _] (swap-vals! (:state owner)
+  Returns nil when another path already submitted a decision; otherwise
+  returns `{:prior state-map :expired? bool}` captured at ownership
+  claim."
+  [{:keys [budget state]}]
+  (let [[before _] (swap-vals! state
                                (fn [s]
                                  (if (= :open (:phase s))
                                    (assoc s :phase :submitted)
                                    s)))]
     (when (= :open (:phase before))
-      before)))
+      {:prior    before
+       :expired? (expired? budget)})))
 
 (defn- submit-claimed!
-  "Atomically claims `owner` and submits `(cmd-fn prior-state logged?)`
-  through the bounded store queue. Returns `:already-decided`,
-  `:overloaded`, or `{:promise p :logged? atom :prior prior}`."
-  [{:keys [env max-pending] :as owner} overload-kind cmd-fn]
-  (if-let [{:keys [submit-ready] :as prior} (claim-submission! owner)]
-    (let [logged? (atom false)
+  "Atomically claims `owner` and submits `(build-fn prior expired?)`
+  through the bounded store queue. `build-fn` returns `{:cmd cmd}` plus
+  caller metadata. Returns `:already-decided`,
+  `{:overloaded true :expired? bool ...}`, or
+  `{:promise p :expired? bool ...}`."
+  [{:keys [env max-pending] :as owner} overload-kind build-fn]
+  (if-let [{:keys [prior expired?]} (claim-decision! owner)]
+    (let [{:keys [submit-ready]} prior
+          logged? (atom false)
+          built (build-fn prior expired?)
+          on-complete (fn [outcome]
+                        (if-let [err (:error outcome)]
+                          (log-once! logged? log-failure! err)
+                          (when-let [recheck-err (get-in outcome [:result :recheck-error])]
+                            (log-once! logged? log-failure! recheck-err))))
           p (try
-              (submit-bounded! (:store env) max-pending (cmd-fn prior logged?))
+              (submit-bounded! (:store env) max-pending (:cmd built) on-complete)
               (catch Throwable t
                 (deliver submit-ready {:error t})
                 (throw t)))]
       (if-not p
-        (do (log-overload! overload-kind)
+        (do (log-overload! (or (:overload-kind built) overload-kind))
             (deliver submit-ready {:overloaded true})
-            :overloaded)
+            (assoc built :overloaded true :expired? expired?))
         (do (deliver submit-ready {:promise p})
-            {:promise p :logged? logged? :prior prior})))
+            (assoc built :promise p :expired? expired?))))
     :already-decided))
 
 (defn- submit-deny-owner!
-  "Claims `owner` and submits one immutable sanitized deny audit row `d`
-  for `reason`. Never submits a second decision if `owner` was already
-  claimed."
-  [{:keys [budget] :as owner} d reason {:keys [await? expired-or-interrupted]}]
-  (let [base {:decision "deny" :reason reason}
-        sub (submit-claimed! owner "deny"
-                             (fn [{:keys [audit-id]} logged?]
-                               {:command       :authorization/record-deny
-                                :detail        d
-                                :audit-id-atom audit-id
-                                :logged-atom   logged?}))]
+  "Claims `owner` and submits one immutable sanitized deny audit row.
+  When the budget is already expired at ownership claim (or
+  `force-timeout?` is true), selects `timeout` instead of `reason`."
+  [{:keys [budget] :as owner} request reason {:keys [await? explicit-await? interrupted? force-timeout?]}]
+  (let [sub (submit-claimed! owner "deny"
+                             (fn [{:keys [audit-id] prior-req :request} claim-expired?]
+                               (let [timeout? (or claim-expired? force-timeout? (= "timeout" reason))
+                                     chosen (if timeout? "timeout" reason)
+                                     req (or request prior-req)
+                                     d (if req (detail req "deny" chosen) (refusal-detail chosen))]
+                                 {:cmd           {:command       :authorization/record-deny
+                                                  :detail        d
+                                                  :audit-id-atom audit-id}
+                                  :reason        chosen
+                                  :timeout?      timeout?
+                                  :overload-kind (if timeout? "timeout" "deny")})))]
+    (if (= :already-decided sub)
+      (do (when interrupted? (.interrupt (Thread/currentThread)))
+          already-decided)
+      (let [{:keys [promise overloaded expired? timeout?] chosen :reason} sub
+            base {:decision "deny" :reason chosen}
+            thread-int? (or interrupted? (.isInterrupted (Thread/currentThread)))
+            should-await? (if explicit-await?
+                            (boolean await?)
+                            (and (not= "busy" chosen) (not timeout?) (not thread-int?)))]
+        (cond
+          overloaded
+          (finalize-result budget interrupted? (or expired? timeout?) :decided
+                           (assoc base :persisted? false :error "busy")
+                           (deny chosen))
+
+          (not should-await?)
+          (finalize-result budget interrupted? (or expired? timeout?) :decided
+                           (assoc base :persisted? :pending)
+                           (deny chosen))
+
+          :else
+          (let [o (await-promise! promise budget)]
+            (cond
+              (= ::interrupted o)
+              (finalize-result budget true false :interrupted
+                               (assoc base :persisted? :pending)
+                               nil)
+
+              (= ::late o)
+              (finalize-result budget interrupted? true :expired
+                               (assoc base :persisted? :pending)
+                               nil)
+
+              (:error o)
+              (finalize-result budget interrupted? (or expired? timeout?) :decided
+                               (assoc base :persisted? false :error "unavailable")
+                               (deny chosen))
+
+              :else
+              (finalize-result budget interrupted? (or expired? timeout?) :decided
+                               (assoc base :audit-id (get-in o [:result :audit-id]) :persisted? true)
+                               (deny chosen)))))))))
+
+(defn- decide-and-await!
+  "Claims `owner`, submits one serialized `:authorization/decide` command
+  (or `deny`/`timeout` if already expired or interrupted at ownership
+  claim), and waits for positive outer SQLite commit before releasing
+  any bearer."
+  [{:keys [env budget] :as owner} request bearer credential]
+  (let [sub (submit-claimed! owner "decide"
+                             (fn [{:keys [audit-id]} claim-expired?]
+                               (let [int? (.isInterrupted (Thread/currentThread))]
+                                 (if (or claim-expired? int?)
+                                   {:cmd           {:command       :authorization/record-deny
+                                                    :detail        (detail request "deny" "timeout")
+                                                    :audit-id-atom audit-id}
+                                    :claimed-deny? true
+                                    :interrupted?  int?
+                                    :overload-kind "timeout"}
+                                   {:cmd {:command       :authorization/decide
+                                          :request       request
+                                          :credential    credential
+                                          :registry      (:registry env)
+                                          :budget        budget
+                                          :audit-id-atom audit-id}}))))]
     (cond
       (= :already-decided sub)
       already-decided
 
-      (= :overloaded sub)
-      (request-result (assoc base
-                             :status (or expired-or-interrupted :decided)
-                             :answer (when-not expired-or-interrupted (deny reason))
-                             :persisted? false
-                             :error "busy"))
+      (:claimed-deny? sub)
+      (let [{:keys [overloaded expired? interrupted?]} sub]
+        (finalize-result budget interrupted? (or expired? (not interrupted?)) :expired
+                         (cond-> {:decision "deny" :reason "timeout"
+                                  :persisted? (if overloaded false :pending)}
+                           overloaded (assoc :error "busy"))
+                         nil))
 
-      (not await?)
-      (request-result (assoc base
-                             :status (or expired-or-interrupted :decided)
-                             :answer (when-not expired-or-interrupted (deny reason))
-                             :persisted? :pending))
+      (:overloaded sub)
+      (finalize-result budget false (:expired? sub) :overloaded
+                       {:decision "deny" :reason "busy" :persisted? false :error "busy"}
+                       (deny "busy"))
 
       :else
-      (let [{:keys [promise logged?]} sub
+      (let [{:keys [promise]} sub
             o (await-promise! promise budget)]
         (cond
           (= ::interrupted o)
-          (do (.interrupt (Thread/currentThread))
-              (request-result (assoc base :status :interrupted :persisted? :pending)))
+          (finalize-result budget true false :interrupted
+                           {:reason "timeout" :persisted? :pending}
+                           nil)
 
           (= ::late o)
-          (request-result (assoc base :status :expired :persisted? :pending))
+          (finalize-result budget false true :expired
+                           {:reason "timeout" :persisted? :pending}
+                           nil)
 
           (:error o)
-          (do (log-once! logged? log-failure! (:error o))
-              (request-result (assoc base
-                                     :status (if (expired? budget) :expired :decided)
-                                     :answer (when-not (expired? budget) (deny reason))
-                                     :persisted? false
-                                     :error "unavailable")))
-
-          (expired? budget)
-          (request-result (assoc base :status :expired :audit-id (get-in o [:result :audit-id]) :persisted? true))
+          (finalize-result budget false false :persistence-failed
+                           {:decision "deny" :reason "unavailable" :persisted? false :error "unavailable"}
+                           (deny "unavailable"))
 
           :else
-          (request-result (assoc base
-                                 :status :decided
-                                 :answer (deny reason)
-                                 :audit-id (get-in o [:result :audit-id])
-                                 :persisted? true)))))))
-
-(defn- decide-and-await!
-  "Claims `owner`, submits one serialized `:authorization/decide` command,
-  and waits for positive outer SQLite commit before releasing any bearer."
-  [{:keys [env budget] :as owner} request bearer credential]
-  (if (expired? budget)
-    (submit-deny-owner! owner (detail request "deny" "timeout") "timeout"
-                        {:await? false :expired-or-interrupted :expired})
-    (let [sub (submit-claimed! owner "decide"
-                               (fn [{:keys [audit-id]} logged?]
-                                 {:command       :authorization/decide
-                                  :request       request
-                                  :credential    credential
-                                  :registry      (:registry env)
-                                  :budget        budget
-                                  :audit-id-atom audit-id
-                                  :logged-atom   logged?}))]
-      (cond
-        (= :already-decided sub)
-        already-decided
-
-        (= :overloaded sub)
-        (request-result {:status :overloaded :decision "deny" :reason "busy"
-                         :answer (deny "busy") :persisted? false :error "busy"})
-
-        :else
-        (let [{:keys [promise logged?]} sub
-              o (await-promise! promise budget)]
-          (cond
-            (= ::interrupted o)
-            (do (.interrupt (Thread/currentThread))
-                (request-result {:status :interrupted :reason "timeout" :persisted? :pending}))
-
-            (= ::late o)
-            (request-result {:status :expired :reason "timeout" :persisted? :pending})
-
-            (:error o)
-            (do (log-once! logged? log-failure! (:error o))
-                (request-result {:status :persistence-failed :decision "deny" :reason "unavailable"
-                                 :answer (deny "unavailable") :persisted? false :error "unavailable"}))
-
-            :else
-            (let [{:keys [decision reason resource audit-id recheck-error]} (:result o)
-                  base {:decision decision :reason reason :audit-id audit-id :persisted? true}]
-              (when recheck-error
-                (log-failure! recheck-error))
-              (cond
-                (Thread/interrupted)
-                (do (.interrupt (Thread/currentThread))
-                    (request-result (assoc base :status :interrupted)))
-
-                (expired? budget)
-                (request-result (assoc base :status :expired))
-
-                (= "allow" decision)
-                (request-result (assoc base
-                                       :status :decided
-                                       :answer {"decision" "allow"
-                                                "bearer"   (oauth/reveal bearer)
-                                                "resource" resource}))
-
-                :else
-                (request-result (assoc base :status :decided :answer (deny reason)))))))))))
+          (let [{:keys [decision reason resource audit-id]} (:result o)
+                base {:decision decision :reason reason :audit-id audit-id :persisted? true}
+                answer (if (= "allow" decision)
+                         {"decision" "allow"
+                          "bearer"   (oauth/reveal bearer)
+                          "resource" resource}
+                         (deny reason))]
+            (finalize-result budget false false :decided base answer)))))))
 
 (defn open-request
   "Creates the single decision owner for one authorization connection or
@@ -670,7 +695,7 @@
                         :request      nil
                         :submit-ready (promise)
                         :audit-id     (atom nil)
-                        :delivery     :unknown})}))
+                        :delivery     {:status :unknown}})}))
 
 (defn refuse-request!
   "Records an early pre-attribution refusal (`peer`, `busy`, `timeout` or
@@ -678,20 +703,18 @@
 
   Submits one immutable sanitized audit row with decision, reason and
   `:delivery` `\"unknown\"`. Does nothing when `owner` already submitted
-  a decision. When the budget is already expired, returns `:status :expired`
-  and `:answer nil` so no new write starts after observed expiry. By
-  default `busy` and already-expired refusals do not block waiting for the
-  store writer; pass `{:await? true}` or `{:await? false}` to override."
+  a decision. When the budget is already expired at ownership claim,
+  selects `timeout` instead of `reason` and returns `:status :expired`
+  with `:answer nil` so no new write starts after observed expiry. By
+  default `busy`, `timeout`, interrupted, and already-expired refusals do
+  not block waiting for the store writer; pass `{:await? true}` or
+  `{:await? false}` to override."
   ([owner reason]
    (refuse-request! owner reason nil))
-  ([{:keys [budget] :as owner} reason {:keys [await?] :as opts}]
-   (let [exp? (expired? budget)
-         await? (if (contains? opts :await?)
-                  (boolean await?)
-                  (and (not= "busy" reason) (not exp?)))]
-     (submit-deny-owner! owner (refusal-detail reason) reason
-                         {:await? await?
-                          :expired-or-interrupted (when exp? :expired)}))))
+  ([owner reason {:keys [await?] :as opts}]
+   (submit-deny-owner! owner nil reason
+                       {:await?          await?
+                        :explicit-await? (contains? opts :await?)})))
 
 (defn expire-request!
   "Handles monotonic deadline expiry on `owner`.
@@ -706,16 +729,15 @@
   never submits a competing denial."
   [owner]
   (let [sub (submit-claimed! owner "timeout"
-                             (fn [{:keys [request audit-id]} logged?]
-                               {:command       :authorization/record-deny
-                                :detail        (if request (detail request "deny" "timeout") (refusal-detail "timeout"))
-                                :audit-id-atom audit-id
-                                :logged-atom   logged?}))]
+                             (fn [{:keys [request audit-id]} _expired?]
+                               {:cmd {:command       :authorization/record-deny
+                                      :detail        (if request (detail request "deny" "timeout") (refusal-detail "timeout"))
+                                      :audit-id-atom audit-id}}))]
     (cond
       (= :already-decided sub)
       {:won? false :status :already-submitted}
 
-      (= :overloaded sub)
+      (:overloaded sub)
       (request-result {:won? true :status :overloaded :decision "deny" :reason "timeout"
                        :persisted? false :error "busy"})
 
@@ -734,8 +756,9 @@
 
   An allow answer carries `:bearer` and `:resource` only after positive
   outer SQLite commit confirmation and while the budget remains open.
-  Expiry or interruption after submission never rewrites policy and never
-  submits a competing denial."
+  Expiry before ownership claim selects `timeout` once; expiry or
+  interruption after submission never rewrites policy, never submits a
+  competing denial, and always suppresses `:answer`."
   [{:keys [env deadline budget state] :as owner} line]
   (let [pre-interrupted? (Thread/interrupted)
         restore! #(when % (.interrupt (Thread/currentThread)))]
@@ -745,31 +768,24 @@
           already-decided)
 
       (expired? budget)
-      (let [res (refuse-request! owner "timeout" {:await? false})]
+      (let [res (submit-deny-owner! owner nil "timeout"
+                                    {:await? false :explicit-await? true :force-timeout? true})]
         (restore! pre-interrupted?)
         res)
+
+      pre-interrupted?
+      (submit-deny-owner! owner nil "timeout"
+                          {:await? false :explicit-await? true :interrupted? true :force-timeout? true})
 
       :else
       (if-let [request (parse line)]
         (let [[before _] (swap-vals! state #(if (= :open (:phase %)) (assoc % :request request) %))
               deny! (fn [r interrupted?]
-                      (let [int? (or pre-interrupted? interrupted?)
-                            exp? (or (= "timeout" r) (expired? budget))
-                            res (submit-deny-owner! owner (detail request "deny" r) r
-                                                    {:await? (and (not int?) (not exp?))
-                                                     :expired-or-interrupted (cond int? :interrupted
-                                                                                   exp? :expired)})]
-                        (restore! int?)
-                        res))]
-          (cond
-            (not= :open (:phase before))
-            (do (restore! pre-interrupted?)
-                already-decided)
-
-            pre-interrupted?
-            (deny! "timeout" true)
-
-            :else
+                      (submit-deny-owner! owner request r
+                                          {:interrupted?   interrupted?
+                                           :force-timeout? (or interrupted? (= "timeout" r))}))]
+          (if (not= :open (:phase before))
+            already-decided
             (let [refused (check env owner request budget)]
               (cond
                 (not (owner-open? owner)) already-decided
@@ -789,9 +805,7 @@
                     error (deny! error interrupted?)
                     (Thread/interrupted) (deny! "timeout" true)
                     :else (decide-and-await! owner request bearer {:connection connection :generation generation})))))))
-        (let [res (refuse-request! owner "malformed")]
-          (restore! pre-interrupted?)
-          res)))))
+        (refuse-request! owner "malformed")))))
 
 (defn- deref-uninterruptibly! [p]
   (let [interrupted? (volatile! (Thread/interrupted))]
@@ -807,85 +821,164 @@
         (when @interrupted?
           (.interrupt (Thread/currentThread)))))))
 
-(defn- await-delivery! [state target dp logged? await-ms]
-  (let [o (try
-            (deref dp (long await-ms) ::late)
-            (catch InterruptedException _
-              (.interrupt (Thread/currentThread))
-              ::interrupted))]
-    (cond
-      (or (= ::late o) (= ::interrupted o))
-      {:updated? false :delivery "unknown" :pending? true}
+(defn- remaining-ms-until [deadline-ns]
+  (let [ns (- (long deadline-ns) (System/nanoTime))]
+    (if (pos? ns) (quot (+ ns 999999) 1000000) 0)))
 
-      (:error o)
-      (do (log-once! logged? log-delivery-failure! (:error o))
-          (swap! state #(if (= target (:delivery %)) (assoc % :delivery :unknown) %))
-          {:updated? false :delivery "unknown" :error "unavailable"})
+(defn- await-delivery-promise! [p wait-ms]
+  (try
+    (deref p (max 0 (long wait-ms)) ::late)
+    (catch InterruptedException _
+      (.interrupt (Thread/currentThread))
+      ::interrupted)))
 
-      :else
-      (let [res (:result o)]
-        (when-not (:updated? res)
-          (swap! state #(if (= target (:delivery %))
-                          (assoc % :delivery (if (= "unknown" (:delivery res))
-                                               :unknown
-                                               (:delivery res)))
-                          %)))
-        res))))
+(defn- transition-pending-delivery! [state tok next-delivery]
+  (swap! state #(if (= tok (get-in % [:delivery :token]))
+                  (assoc % :delivery next-delivery)
+                  %)))
+
+(defn- confirmed-delivery-result [target confirmed]
+  (if (= target confirmed)
+    {:updated? false :delivery confirmed :already-recorded? true}
+    {:updated? false :delivery confirmed :error "already_set"}))
+
+(defn- settle-delivery-outcome! [state target tok pending-p logged? outcome]
+  (if-let [err (:error outcome)]
+    (do
+      (log-once! logged? log-delivery-failure! err)
+      (transition-pending-delivery! state tok {:status :unknown})
+      (deliver pending-p {:updated? false :delivery "unknown" :error "unavailable"}))
+    (let [{:keys [updated? delivery audit-id error] :as res} (:result outcome)]
+      (cond
+        updated?
+        (do
+          (transition-pending-delivery! state tok {:status :confirmed :delivery delivery :audit-id audit-id})
+          (deliver pending-p res))
+
+        (#{"not_started" "frame_written"} delivery)
+        (do
+          (transition-pending-delivery! state tok {:status :confirmed :delivery delivery :audit-id audit-id})
+          (deliver pending-p (confirmed-delivery-result target delivery)))
+
+        :else
+        (do
+          (transition-pending-delivery! state tok {:status :unknown})
+          (deliver pending-p {:updated? false
+                              :delivery "unknown"
+                              :error    (or error "unavailable")}))))))
 
 (defn record-delivery!
   "Records local delivery state on the same audit row chosen by `owner`.
 
   `delivery` must be `:not_started` (only when proven no bytes were
   attempted) or `:frame_written` (only after a complete local write). Any
-  other value leaves `\"unknown\"`. Never modifies policy fields. On
-  update failure or overload, the row stays `\"unknown\"` and this
-  returns a sanitized failure map with `:updated? false`,
-  `:delivery \"unknown\"`, and `:error`.
+  other value leaves `\"unknown\"`. Never modifies policy fields.
 
-  `opts` may hold `:await?` (default true when caller thread is not
-  interrupted) and `:await-ms` (default 2000)."
+  Pending vs confirmed contract:
+
+  - With `{:await? false}` (or when awaiting times out or is interrupted),
+    at most one update is in flight and this returns
+    `{:updated? false :delivery \"unknown\" :pending? true}`. While pending,
+    follow-up async calls also see `{:updated? false :delivery \"unknown\" :pending? true}`,
+    never `:already-recorded? true` or `:error \"already_set\"`.
+  - Batch completion settles the owner's delivery state directly from the
+    outer SQLite commit outcome even with no waiter. Only a committed
+    update marks delivery confirmed; subsequent calls then see
+    `{:updated? false :delivery <state> :already-recorded? true}` for the
+    same state or `{:updated? false :delivery <state> :error \"already_set\"}`
+    for a conflicting state.
+  - Pre-dispatch SQLite failure, savepoint rollback, outer commit failure,
+    or a rolled-back policy decision logs a sanitized error once, reverts
+    pending state to `\"unknown\"`, and yields
+    `{:updated? false :delivery \"unknown\" :error \"unavailable\"}` (or
+    `\"busy\"` under submission overload).
+  - A synchronous call (`:await? true`, default when not interrupted)
+    joining an already-pending update waits up to `:await-ms` (default
+    2000) for that update to confirm or fail before answering."
   ([owner delivery]
    (record-delivery! owner delivery nil))
   ([{:keys [env max-pending state]} delivery {:keys [await? await-ms] :or {await-ms 2000} :as opts}]
    (if-let [target (delivery-states delivery)]
-     (let [{:keys [phase submit-ready audit-id]} @state]
-       (if (not= :submitted phase)
-         {:updated? false :delivery "unknown" :error "not_decided"}
-         (let [{:keys [promise overloaded error]} (deref-uninterruptibly! submit-ready)]
-           (cond
-             (or overloaded error (nil? promise))
-             {:updated? false :delivery "unknown" :error (if overloaded "busy" "unavailable")}
-
-             (and (realized? promise) (:error (deref-uninterruptibly! promise)))
-             {:updated? false :delivery "unknown" :error "unavailable"}
-
-             :else
-             (let [[before _] (swap-vals! state #(if (= :unknown (:delivery %)) (assoc % :delivery target) %))
-                   prev (:delivery before)]
+     (let [should-await? (if (contains? opts :await?)
+                           (boolean await?)
+                           (not (.isInterrupted (Thread/currentThread))))
+           deadline-ns (+ (System/nanoTime) (* (max 0 (long await-ms)) 1000000))]
+       (loop [retried? false]
+         (let [{:keys [phase submit-ready audit-id]} @state]
+           (if (not= :submitted phase)
+             {:updated? false :delivery "unknown" :error "not_decided"}
+             (let [{decision-promise :promise :keys [overloaded error]} (deref-uninterruptibly! submit-ready)]
                (cond
-                 (= target prev)
-                 {:updated? false :delivery target :already-recorded? true}
+                 (or overloaded error (nil? decision-promise))
+                 {:updated? false :delivery "unknown" :error (if overloaded "busy" "unavailable")}
 
-                 (not= :unknown prev)
-                 {:updated? false :delivery prev :error "already_set"}
+                 (and (realized? decision-promise) (:error (deref-uninterruptibly! decision-promise)))
+                 {:updated? false :delivery "unknown" :error "unavailable"}
 
                  :else
-                 (let [logged? (atom false)
-                       dp (submit-bounded! (:store env) max-pending
-                                           {:command          :authorization/delivery
-                                            :decision-promise promise
-                                            :audit-id-atom    audit-id
-                                            :delivery         target
-                                            :logged-atom      logged?})]
-                   (if-not dp
-                     (do (log-overload! "delivery")
-                         (swap! state #(if (= target (:delivery %)) (assoc % :delivery :unknown) %))
-                         {:updated? false :delivery "unknown" :error "busy"})
-                     (let [should-await? (if (contains? opts :await?)
-                                           (boolean await?)
-                                           (not (.isInterrupted (Thread/currentThread))))]
-                       (if should-await?
-                         (await-delivery! state target dp logged? await-ms)
+                 (let [tok (Object.)
+                       pending-p (promise)
+                       [before _] (swap-vals! state
+                                              (fn [s]
+                                                (if (= :unknown (get-in s [:delivery :status]))
+                                                  (assoc s :delivery {:status  :pending
+                                                                      :target  target
+                                                                      :token   tok
+                                                                      :promise pending-p})
+                                                  s)))
+                       prev (:delivery before)]
+                   (case (:status prev)
+                     :confirmed
+                     (confirmed-delivery-result target (:delivery prev))
+
+                     :pending
+                     (if-not should-await?
+                       {:updated? false :delivery "unknown" :pending? true}
+                       (let [settled (await-delivery-promise! (:promise prev) (remaining-ms-until deadline-ns))]
+                         (cond
+                           (or (= ::late settled) (= ::interrupted settled))
+                           {:updated? false :delivery "unknown" :pending? true}
+
+                           (or (:updated? settled) (#{"not_started" "frame_written"} (:delivery settled)))
+                           (confirmed-delivery-result target (:delivery settled))
+
+                           (and (not= target (:target prev)) (not retried?)
+                                (pos? (remaining-ms-until deadline-ns)))
+                           (recur true)
+
+                           :else
+                           {:updated? false :delivery "unknown" :error (or (:error settled) "unavailable")})))
+
+                     :unknown
+                     (let [logged? (atom false)
+                           on-complete #(settle-delivery-outcome! state target tok pending-p logged? %)
+                           dp (try
+                                (submit-bounded! (:store env) max-pending
+                                                 {:command          :authorization/delivery
+                                                  :decision-promise decision-promise
+                                                  :audit-id-atom    audit-id
+                                                  :delivery         target}
+                                                 on-complete)
+                                (catch Throwable t
+                                  (on-complete {:error t})
+                                  ::submit-error))]
+                       (cond
+                         (= ::submit-error dp)
+                         {:updated? false :delivery "unknown" :error "unavailable"}
+
+                         (nil? dp)
+                         (do (log-overload! "delivery")
+                             (transition-pending-delivery! state tok {:status :unknown})
+                             (deliver pending-p {:updated? false :delivery "unknown" :error "busy"})
+                             {:updated? false :delivery "unknown" :error "busy"})
+
+                         should-await?
+                         (let [settled (await-delivery-promise! pending-p (remaining-ms-until deadline-ns))]
+                           (if (or (= ::late settled) (= ::interrupted settled))
+                             {:updated? false :delivery "unknown" :pending? true}
+                             settled))
+
+                         :else
                          {:updated? false :delivery "unknown" :pending? true}))))))))))
      {:updated? false :delivery "unknown"})))
 
@@ -896,7 +989,8 @@
   delivery `\"unknown\"`."
   [env reason]
   (let [owner (open-request env nil)]
-    (:answer (refuse-request! owner reason {:await? false}))))
+    (or (:answer (refuse-request! owner reason {:await? false}))
+        (deny reason))))
 
 (defn authorize!
   "Returns the answer to request `line`, a string without its newline,
