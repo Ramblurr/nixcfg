@@ -32,19 +32,24 @@
 (defn coordinator
   "Returns a coordinator of `store` and OAuth client `oauth`.
 
-  | key         | description |
-  |-------------|-------------|
-  | `:consent?` | True to let members start consent (default false) |
-  | `:clock`    | Function that returns the current `Instant` (default `Instant/now`) |"
-  [store oauth {:keys [consent? clock] :or {consent? false clock #(Instant/now)}}]
-  {:store    store
-   :oauth    oauth
-   :consent? consent?
-   :clock    clock
-   :flows    (atom {})
-   :tokens   (atom {})
-   :inflight (atom {})
-   :subjects (atom {})})
+  | key             | description |
+  |-----------------|-------------|
+  | `:consent?`     | True to let members start consent (default false) |
+  | `:clock`        | Function that returns the current `Instant` (default `Instant/now`) |
+  | `:write-wait`   | `Duration` to wait for the store writer before a write is unconfirmed (default 10 s) |"
+  [store oauth {:keys [consent? clock write-wait]
+                :or   {consent?     false
+                       clock        #(Instant/now)
+                       write-wait   (Duration/ofSeconds 10)}}]
+  {:store        store
+   :oauth        oauth
+   :consent?     consent?
+   :clock        clock
+   :write-wait   write-wait
+   :flows        (atom {})
+   :tokens       (atom {})
+   :inflight     (atom {})
+   :subjects     (atom {})})
 
 (defn- with-subject
   "Calls `f` with the lock of Google subject `k` held, as
@@ -77,12 +82,16 @@
   (store/read store (Duration/between (clock) deadline) #(apply f % args)))
 
 (defn- write!
-  "Runs store command `cmd` and returns its result, or nil when the store
-  fails."
-  [{:keys [store]} cmd]
-  (try
-    (store/write! store cmd)
-    (catch Exception _ nil)))
+  "Runs store command `cmd`. Returns `{:result r}`, `{:error \"failed\"}`
+  when the store rolled the command back, or `{:error \"unconfirmed\"}`
+  when the writer did not answer within `:write-wait`: the command is
+  still queued and may yet commit."
+  [{:keys [store ^Duration write-wait]} cmd]
+  (let [answer (deref (store/submit! store cmd) (.toMillis write-wait) ::unconfirmed)]
+    (cond
+      (= ::unconfirmed answer) {:error "unconfirmed"}
+      (:error answer) {:error "failed"}
+      :else answer)))
 
 (defn- single-flight
   "Returns the promise of the call under `k`, starting `f` on a thread of
@@ -216,7 +225,14 @@
   so a replayed callback never exchanges twice. A revocation of the same
   Google subject that Google answered after the exchange began may have
   revoked the new grant too, so the consent then ends
-  `revocation_pending`."
+  `revocation_pending`.
+
+  When the store rolls the consent back, it ends `consent_failed` and
+  nothing changed. When the writer does not answer in time it ends
+  `consent_unconfirmed`: the consent may still commit, so the member
+  checks the accounts page and connects again only when the account is
+  missing. Neither revokes the grant, which another member's link may
+  share."
   [{:keys [clock oauth] :as coord} {:keys [member actor cookie params]}]
   (let [now (clock)
         {:strs [state code error]} params
@@ -240,17 +256,21 @@
                (fn [revoked]
                  (if (not= revoked (get before k 0))
                    {:outcome "revocation_pending"}
-                   (or (write! coord {:command       :google/consent
-                                      :actor         actor
-                                      :member        member
-                                      :intent        intent
-                                      :account-id    account-id
-                                      :issuer        issuer
-                                      :client-id     (:client-id oauth)
-                                      :subject       subject
-                                      :scopes        scopes
-                                      :refresh-token (some-> refresh-token oauth/reveal)})
-                       {:outcome "unavailable"}))))
+                   (let [{:keys [result error]}
+                         (write! coord {:command       :google/consent
+                                        :actor         actor
+                                        :member        member
+                                        :intent        intent
+                                        :account-id    account-id
+                                        :issuer        issuer
+                                        :client-id     (:client-id oauth)
+                                        :subject       subject
+                                        :scopes        scopes
+                                        :refresh-token (some-> refresh-token oauth/reveal)})]
+                     (case error
+                       nil result
+                       "failed" {:outcome "consent_failed"}
+                       "unconfirmed" {:outcome "consent_unconfirmed"})))))
              return)))))))
 
 ;; Revocation
@@ -272,12 +292,13 @@
                                             (oauth/revoke oauth (oauth/secret refresh-token))
                                             (finally
                                               (count-revocation! coord k)))]
-                             (:outcome (write! coord {:command   :google/revocation-finished
-                                                      :actor     actor
-                                                      :member    member
-                                                      :retry-ref retry-ref
-                                                      :upstream  upstream})
-                                       "revocation_pending")))))
+                             (get-in (write! coord {:command   :google/revocation-finished
+                                                    :actor     actor
+                                                    :member    member
+                                                    :retry-ref retry-ref
+                                                    :upstream  upstream})
+                                     [:result :outcome]
+                                     "revocation_pending")))))
                      "not_found"))))
 
 (defn- forget-token! [{:keys [tokens]} connection]
@@ -292,12 +313,12 @@
   member's retry, `not_found` or `confirmation_required`."
   [coord {:keys [actor member account-id confirm]}]
   (let [connection (:connection (read coord connections/link-credential member account-id))
-        {:keys [outcome retry-ref]} (or (write! coord {:command    :google/disconnect
-                                                       :actor      actor
-                                                       :member     member
-                                                       :account-id account-id
-                                                       :confirm    confirm})
-                                        {:outcome "unavailable"})]
+        {:keys [outcome retry-ref]} (:result (write! coord {:command    :google/disconnect
+                                                            :actor      actor
+                                                            :member     member
+                                                            :account-id account-id
+                                                            :confirm    confirm})
+                                             {:outcome "unavailable"})]
     (if (not= "revoking" outcome)
       {:outcome outcome}
       (do (some->> connection (forget-token! coord))
@@ -338,10 +359,10 @@
     (case outcome
       "ok"
       (let [generation (if rotated
-                         (let [w (write! coord {:command       :google/credential-rotated
-                                                :connection    connection
-                                                :generation    generation
-                                                :refresh-token (oauth/reveal rotated)})]
+                         (let [{w :result} (write! coord {:command       :google/credential-rotated
+                                                         :connection    connection
+                                                         :generation    generation
+                                                         :refresh-token (oauth/reveal rotated)})]
                            (when (= "rotated" (:outcome w)) (:generation w)))
                          generation)]
         (if generation
@@ -351,7 +372,7 @@
           {:error "stale"}))
 
       "invalid_grant"
-      (let [w (write! coord {:command :google/credential-invalid :connection connection :generation generation})]
+      (let [{w :result} (write! coord {:command :google/credential-invalid :connection connection :generation generation})]
         (forget-token! coord connection)
         {:error (case (:outcome w) "invalidated" "reconnect_required" "stale" "stale" "unavailable")})
 

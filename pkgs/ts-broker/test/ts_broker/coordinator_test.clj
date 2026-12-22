@@ -104,6 +104,30 @@
     (await! taken)
     #(do (.countDown release) (run! deref holders))))
 
+(defmethod store/command ::hold [_ {:keys [^CountDownLatch entered release]}]
+  (.countDown entered)
+  (await! release)
+  {:outcome "held"})
+
+(defn- hold-writer!
+  "Occupies the store writer and returns the function that frees it and
+  waits for every command queued meanwhile."
+  []
+  (let [entered (latch)
+        release (latch)
+        held (store/submit! *store* {:command ::hold :entered entered :release release})]
+    (await! entered)
+    #(do (.countDown release)
+         (deref held)
+         (store/write! *store* {:command ::hold :entered (latch) :release (doto (latch) .countDown)}))))
+
+(defn- refuse-links!
+  "Makes every new member link fail in the store, as a failed write would."
+  []
+  (let [db (sq/open (:path *store*))]
+    (sq/execute! db "create trigger refuse_links before insert on google_link begin select raise(abort, 'refused'); end")
+    (sq/close! db)))
+
 ;; The authorization request
 
 (defn- query [url]
@@ -402,6 +426,37 @@
         (sq/close! db)))
     (is (some? (:bearer (access! "casey" account))))
     (is (= (:readers *store*) (.size ^LinkedBlockingQueue (:pool *store*))))))
+
+(deftest a-consent-the-store-rolls-back-ends-consent-failed
+  (let [viki (:account-id (connect! "viki" "sub-1"))]
+    (refuse-links!)
+    (is (= {:outcome "consent_failed" :redirect "/accounts/google?notice=consent_failed&return=live"}
+           (let [{:keys [location cookie]} (start! "casey" :return "live")]
+             (finish! "casey" cookie (fake-google/consent! *google* location "sub-1")))))
+    (is (= {} (member-links "casey")))
+    (is (= [] (filter #(= (actor "casey") (:actor %)) @*audits*)) "nothing committed")
+    (is (= [] (fake-google/calls *google* :revoke)) "the grant viki shares is not revoked")
+    (is (some? (:bearer (access! "viki" viki))))))
+
+(deftest a-consent-the-writer-has-not-answered-is-unconfirmed
+  (binding [*coord* (coordinator/coordinator *store* (fake-google/client *google*)
+                                             {:consent? true :clock (:clock *coord*) :write-wait (Duration/ofMillis 200)})]
+    (let [unconfirmed {:outcome "consent_unconfirmed" :redirect "/accounts/google?notice=consent_unconfirmed"}]
+      (testing "a write that commits after the answer"
+        (let [release (hold-writer!)
+              started (System/nanoTime)]
+          (is (= unconfirmed (connect! "casey" "sub-1")))
+          (is (< (millis-since started) 2000))
+          (is (= {} (member-links "casey")))
+          (release)
+          (is (= 1 (count (member-links "casey"))) "the member finds the link on the accounts page")))
+      (testing "a write that fails after the answer"
+        (refuse-links!)
+        (let [release (hold-writer!)]
+          (is (= unconfirmed (connect! "viki" "sub-1")))
+          (release)
+          (is (= {} (member-links "viki")) "the member connects again"))
+        (is (= [] (fake-google/calls *google* :revoke)))))))
 
 ;; Disconnect and revocation
 

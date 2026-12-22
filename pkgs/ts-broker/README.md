@@ -160,6 +160,11 @@ enables it.
   PKCE and a nonce. The broker verifies the ID token's RS256 signature
   against Google's certificates, its issuer, audience and expiry. A code
   exchanged while Google revoked the same subject does not link.
+- A consent the store rolls back ends `consent_failed`. One the writer does
+  not answer within 10 seconds ends `consent_unconfirmed`, because it may
+  still commit: the member checks the accounts page and connects again only
+  when the account is missing. Neither revokes the grant, which another
+  member's link may share.
 - Access tokens live in memory only. One refresh runs per stored
   credential; each caller waits until its own deadline, which also bounds
   the wait for a store reader and the reads. A token is handed out only
