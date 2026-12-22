@@ -168,10 +168,6 @@
   (when-let [prev (transition! conn #{:queued :open :authorizing :encoding :refusing :writing}
                                :timed-out #(not (stopped? conn)))]
     (try
-      (when on-expire
-        (try
-          (on-expire (assoc conn :timed-out-phase prev))
-          (catch Exception _ nil)))
       (when (and on-timeout (contains? #{:queued :open :authorizing :encoding} prev))
         (try
           (when-let [response (on-timeout (assoc conn :timed-out-phase prev))]
@@ -185,6 +181,10 @@
         (when timeout-written (deliver timeout-written true))))
     (when (and (not (abort-queued-worker! conn)) interrupt-worker?)
       (interrupt-worker! conn))
+    (when on-expire
+      (try
+        (on-expire (assoc conn :timed-out-phase prev))
+        (catch Exception _ nil)))
     true))
 
 (defn expire!
@@ -576,7 +576,7 @@
   | `:on-accept`             | Optional 1-arg function of the accepted connection map returning an updated connection map |
   | `:clock`                 | Optional 0-arg function called at accept; its value is passed as `:accepted-instant` |
   | `:connection-timeout-ms` | Optional total monotonic budget from accept through write and close |
-  | `:on-expire`             | Optional 1-arg function called once on budget expiry before closing; never writes a frame |
+  | `:on-expire`             | Optional 1-arg nonblocking function called once on budget expiry after releasing the slot, closing the channel, and interrupting the worker; never writes a frame |
   | `:on-timeout`            | Optional 1-arg function called once on budget expiry before write; returns a response map or nil |
   | `:stop-timeout-ms`       | Milliseconds [[stop!]] waits for timers and workers to drain (default 5000) |"
   [path {:keys [name max-connections max-workers connection-timeout-ms stop-timeout-ms]

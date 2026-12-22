@@ -7,6 +7,7 @@
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing use-fixtures]]
    [ts-broker.authorize-socket :as authorize-socket]
+   [ts-broker.connections :as connections]
    [ts-broker.contract-world :as world]
    [ts-broker.coordinator :as coordinator]
    [ts-broker.fake-google :as fake-google]
@@ -1265,10 +1266,10 @@
           (is (= "" raw))
           (is (= 2 (.availablePermits ^Semaphore (:slots server))))
           (is (= 4 (.availablePermits ^Semaphore (:worker-slots server)))))
-        (is (= [{:decision "deny" :reason "timeout" :delivery "not_started"}]
-               (subvec (auth-audits) before)))
         (finally
-          (authorize-socket/stop! server)))))
+          (authorize-socket/stop! server)))
+      (is (= [{:decision "deny" :reason "timeout" :delivery "not_started"}]
+             (subvec (auth-audits) before)))))
 
   (testing "watchdog closes socket and releases live slot before submission while SQLite writer is held"
     (let [before (count (auth-audits))
@@ -1673,3 +1674,251 @@
                      (select-keys (latest-auth-audit) [:decision :reason :delivery]))))
             (finally
               (authorize-socket/stop! server))))))))
+
+(deftest watchdog-close-and-permit-release-independent-of-paused-submit-bookkeeping
+  (let [server (start! "paused-submit-expiry.sock" {:deadline-ms 250 :max-connections 1})
+        real-submit store/submit!
+        enqueued (latch)
+        release (latch)
+        paused-once (atom false)]
+    (try
+      (is (= "allow" (:decision (exchange server (auth-line)))) "warm token cache")
+      (let [before (count (auth-audits))]
+        (with-redefs [store/submit!
+                      (fn [st cmd]
+                        (if (and (= :authorization/decide (:command cmd))
+                                 (compare-and-set! paused-once false true))
+                          (let [p (real-submit st cmd)]
+                            (.countDown enqueued)
+                            (await-uninterruptibly! release 5000)
+                            p)
+                          (real-submit st cmd)))]
+          (let [started (System/nanoTime)
+                client (future
+                         (let [raw (exchange-raw server (auth-line))]
+                           {:raw raw :elapsed (millis-since started)}))]
+            (is (await! enqueued) "real store command enqueued before submit! returns")
+            (let [{:keys [raw elapsed]} (deref client 500 ::still-open)]
+              (is (= "" raw) "client closed at 250ms budget without waiting on paused submit!")
+              (is (not (str/includes? (str raw) "ya29.")))
+              (is (<= 200 elapsed 480) (str "closed at deadline well before 650ms; ms: " elapsed)))
+            (is (= 1 (.availablePermits ^Semaphore (:slots server)))
+                "admission permit released while submit! is still paused")
+            (is (zero? (count @(:open server))))
+            (let [healthy (exchange server (auth-line))]
+              (is (= "allow" (:decision healthy))
+                  "healthy follow-up succeeds while paused submit! is still held"))
+            (let [exp-start (System/nanoTime)
+                  exp-raw (with-open [ch (connect server)]
+                            (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+                            (read-all ch))
+                  exp-elapsed (millis-since exp-start)]
+              (is (= "" exp-raw) "watchdog timer stays unblocked for subsequent expiring connections")
+              (is (<= 200 exp-elapsed 500) (str "second expiry elapsed ms: " exp-elapsed)))
+            (.countDown release)
+            (is (eventually #(= 1 (.availablePermits ^Semaphore (:slots server)))))
+            (is (eventually #(= 2 (.availablePermits ^Semaphore (:worker-slots server)))))))
+        (authorize-socket/stop! server)
+        (let [added (subvec (auth-audits) before)]
+          (is (= 3 (count added)) "one row for paused request, one for healthy follow-up, one for second expiry")
+          (is (= [{:decision "allow" :reason nil :delivery "not_started"}
+                  {:decision "allow" :reason nil :delivery "frame_written"}
+                  {:decision "deny" :reason "timeout" :delivery "not_started"}]
+                 (mapv #(select-keys % [:decision :reason :delivery]) added))
+              "paused request settles with single immutable allow row and eventual truthful not_started delivery"))
+        (assert-no-leaks! "paused submit log" (str *log*) world-sentinels))
+      (finally
+        (.countDown release)
+        (authorize-socket/stop! server)))))
+
+(deftest stop-runtime-drains-delayed-rotating-refresh-and-background-store-users-safely
+  (testing "direct stop! preserves shared coordinator for subsequent servers"
+    (let [s1 (start! "shared-coord-1.sock")]
+      (try
+        (is (= "allow" (:decision (exchange s1 (auth-line)))))
+        (finally
+          (authorize-socket/stop! s1))))
+    (let [s2 (start! "shared-coord-2.sock")]
+      (try
+        (is (= "allow" (:decision (exchange s2 (auth-line)))))
+        (finally
+          (authorize-socket/stop! s2)))))
+
+  (testing "expired client with held fake Google returning rotating credential survives stop-runtime! with bounded retry and no late store use"
+    (let [local-dir (fs/create-temp-dir {:prefix "ts-broker-auth-rot-drain"})
+          db-path (str (fs/path local-dir "broker.db"))
+          clock #(Instant/now)
+          google (fake-google/start! :clock clock)
+          local-store (store/start! db-path {:audit-out (constantly nil) :clock clock :readers 2})
+          local-coord (coordinator/coordinator local-store (fake-google/client google) {:consent? true :clock clock})
+          local-reg (setup/registry local-store definitions {:clock clock})
+          local-env {:store local-store :coordinator local-coord :registry local-reg :definitions definitions}
+          refresh-entered (latch)
+          release-google (latch)
+          drained? (atom false)
+          late-store-ops (atom [])
+          real-read store/read
+          real-submit store/submit!]
+      (world/seed! db-path transport-world)
+      (seed-google! google)
+      (let [before-cred (store/read local-store #(connections/link-credential % "casey" "acct_caseypersonalaaaaaaaaaaaaa"))
+            server (authorize-socket/start! local-env
+                                            (str (fs/path local-dir "rot-drain.sock"))
+                                            {:peer-user       me
+                                             :deadline-ms     180
+                                             :max-connections 2
+                                             :stop-timeout-ms 80})]
+        (try
+          (fake-google/script! google :refresh
+                               (fn [_]
+                                 (.countDown refresh-entered)
+                                 (await! release-google)
+                                 :rotate))
+          (with-redefs [store/read (fn [& args]
+                                     (when @drained? (swap! late-store-ops conj :read))
+                                     (apply real-read args))
+                        store/submit! (fn [& args]
+                                        (when @drained? (swap! late-store-ops conj :submit))
+                                        (apply real-submit args))]
+            (let [client (future (exchange-raw server (auth-line)))]
+              (is (await! refresh-entered) "fake Google holds rotating refresh")
+              (is (= "" (deref client 2000 ::hung)) "client expires before Google responds")
+              (let [ex (try
+                         (authorize-socket/stop-runtime! server {:stop-timeout-ms 80})
+                         nil
+                         (catch clojure.lang.ExceptionInfo e e))]
+                (is (= ::coordinator/drain-timeout (:type (ex-data ex)))
+                    "bounded stop-runtime! refuses to declare store safe while rotating refresh runs")
+                (is (= 1 (get-in (ex-data ex) [:tasks :refresh])))
+                (is (.isAlive ^Thread (:thread local-store))
+                    "bounded failure leaves store open for rotation commit and retry")
+                (is (= {:error "unavailable"}
+                       (coordinator/access-token! local-coord
+                                                  {:member     "casey"
+                                                   :account-id "acct_caseypersonalaaaaaaaaaaaaa"
+                                                   :deadline   (.plusSeconds (clock) 2)}))
+                    "new coordinator work is refused once shutdown starts"))
+              (.countDown release-google)
+              (is (nil? (authorize-socket/stop-runtime! server {:stop-timeout-ms 2000}))
+                  "retrying stop-runtime! drains cleanly after rotation commits")
+              (reset! drained? true)
+              (is (nil? (authorize-socket/stop-runtime! server {:stop-timeout-ms 50}))
+                  "stop-runtime! is idempotent once drained")
+              (store/stop! local-store)
+              (Thread/sleep 80)
+              (is (= [] @late-store-ops)
+                  "no late store reads or writes occur after stop-runtime! declares store safe")))
+          (let [db (sq/open db-path)
+                after-cred (connections/link-credential db "casey" "acct_caseypersonalaaaaaaaaaaaaa")]
+            (sq/close! db)
+            (is (= (inc (:generation before-cred)) (:generation after-cred))
+                "delayed rotating credential committed to SQLite before store closed")
+            (is (not= (:refresh-token before-cred) (:refresh-token after-cred)))
+            (is (= 1 (count (fake-google/calls google :refresh)))))
+          (finally
+            (.countDown release-google)
+            (try (authorize-socket/stop-runtime! server {:stop-timeout-ms 2000}) (catch Exception _ nil))
+            (setup/stop! local-reg)
+            (when (.isAlive ^Thread (:thread local-store))
+              (store/stop! local-store))
+            (fake-google/stop! google)
+            (fs/delete-tree local-dir))))))
+
+  (testing "stop-runtime! drains expired acquire-access-token! background store readers and stop! drains authorize check-pool reads"
+    (let [local-dir (fs/create-temp-dir {:prefix "ts-broker-auth-bg-drain"})
+          db-path (str (fs/path local-dir "broker.db"))
+          clock #(Instant/now)
+          google (fake-google/start! :clock clock)
+          local-store (store/start! db-path {:audit-out (constantly nil) :clock clock :readers 2})
+          local-coord (coordinator/coordinator local-store (fake-google/client google) {:consent? true :clock clock})
+          local-reg (setup/registry local-store definitions {:clock clock})
+          local-env {:store local-store :coordinator local-coord :registry local-reg :definitions definitions}
+          in-acquire-read (latch)
+          release-acquire (latch)
+          blocked-once (atom false)
+          real-cred connections/link-credential]
+      (world/seed! db-path transport-world)
+      (seed-google! google)
+      (let [server (authorize-socket/start! local-env
+                                            (str (fs/path local-dir "bg-drain.sock"))
+                                            {:peer-user       me
+                                             :deadline-ms     150
+                                             :max-connections 2})]
+        (try
+          (with-redefs [connections/link-credential
+                        (fn [db member account-id]
+                          (when (compare-and-set! blocked-once false true)
+                            (.countDown in-acquire-read)
+                            (await-uninterruptibly! release-acquire 5000))
+                          (real-cred db member account-id))]
+            (let [client (future (exchange-raw server (auth-line)))]
+              (is (await! in-acquire-read))
+              (is (= "" (deref client 2000 ::hung)))
+              (let [ex (try
+                         (authorize-socket/stop-runtime! server {:stop-timeout-ms 60})
+                         nil
+                         (catch clojure.lang.ExceptionInfo e e))]
+                (is (= ::coordinator/drain-timeout (:type (ex-data ex)))
+                    "stop-runtime! catches background acquire-access-token! store reader even after handler exits")
+                (is (= 1 (get-in (ex-data ex) [:tasks :acquire]))))
+              (.countDown release-acquire)
+              (is (nil? (authorize-socket/stop-runtime! server {:stop-timeout-ms 2000})))
+              (store/stop! local-store)
+              (is (not (.isAlive ^Thread (:thread local-store))))))
+          (finally
+            (.countDown release-acquire)
+            (try (authorize-socket/stop-runtime! server {:stop-timeout-ms 2000}) (catch Exception _ nil))
+            (setup/stop! local-reg)
+            (when (.isAlive ^Thread (:thread local-store))
+              (store/stop! local-store))
+            (fake-google/stop! google)
+            (fs/delete-tree local-dir)))))
+
+    (let [local-dir (fs/create-temp-dir {:prefix "ts-broker-auth-check-drain"})
+          db-path (str (fs/path local-dir "broker.db"))
+          clock #(Instant/now)
+          google (fake-google/start! :clock clock)
+          local-store (store/start! db-path {:audit-out (constantly nil) :clock clock :readers 2})
+          local-coord (coordinator/coordinator local-store (fake-google/client google) {:consent? true :clock clock})
+          local-reg (setup/registry local-store definitions {:clock clock})
+          local-env {:store local-store :coordinator local-coord :registry local-reg :definitions definitions}
+          in-check (latch)
+          release-check (latch)
+          blocked-once (atom false)
+          real-auth connections/authorization]
+      (world/seed! db-path transport-world)
+      (seed-google! google)
+      (let [server (authorize-socket/start! local-env
+                                            (str (fs/path local-dir "check-drain.sock"))
+                                            {:peer-user       me
+                                             :deadline-ms     150
+                                             :max-connections 2})]
+        (try
+          (with-redefs [connections/authorization
+                        (fn [db member account-id calendar-id]
+                          (when (compare-and-set! blocked-once false true)
+                            (.countDown in-check)
+                            (await-uninterruptibly! release-check 5000))
+                          (real-auth db member account-id calendar-id))]
+            (let [client (future (exchange-raw server (auth-line)))]
+              (is (await! in-check))
+              (is (= "" (deref client 2000 ::hung)))
+              (let [ex (try
+                         (authorize-socket/stop! server {:stop-timeout-ms 60})
+                         nil
+                         (catch clojure.lang.ExceptionInfo e e))]
+                (is (= ::listener/drain-timeout (:type (ex-data ex)))
+                    "direct stop! drains background authorize check-pool reads")
+                (is (false? (:checks-drained? (ex-data ex)))))
+              (.countDown release-check)
+              (is (nil? (authorize-socket/stop-runtime! server {:stop-timeout-ms 2000})))
+              (store/stop! local-store)
+              (is (not (.isAlive ^Thread (:thread local-store))))))
+          (finally
+            (.countDown release-check)
+            (try (authorize-socket/stop-runtime! server {:stop-timeout-ms 2000}) (catch Exception _ nil))
+            (setup/stop! local-reg)
+            (when (.isAlive ^Thread (:thread local-store))
+              (store/stop! local-store))
+            (fake-google/stop! google)
+            (fs/delete-tree local-dir)))))))

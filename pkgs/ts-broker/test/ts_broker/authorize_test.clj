@@ -2153,3 +2153,69 @@
         (is (= {:updated? false :delivery "unknown" :error "unavailable"}
                (authorize/record-delivery! owner :not_started)))
         (assert-no-leaks! "same-batch commit log" (str *log*) ["same-batch-commit-secret"])))))
+
+(deftest async-record-delivery-never-blocks-while-decision-submit-is-in-flight
+  (testing "deferred async delivery returns immediately while store/submit! is paused and commits once submit returns"
+    (let [before (count (auth-audits))
+          owner (authorize/open-request (env) (.plus ^Instant (now) (Duration/ofSeconds 2)))
+          real-submit store/submit!
+          enqueued (latch)
+          release (latch)
+          paused? (atom false)]
+      (with-redefs [store/submit!
+                    (fn [st cmd]
+                      (if (and (= :authorization/decide (:command cmd))
+                               (compare-and-set! paused? false true))
+                        (let [p (real-submit st cmd)]
+                          (.countDown enqueued)
+                          (await! release)
+                          p)
+                        (real-submit st cmd)))]
+        (let [auth-fut (future (authorize/authorize-request! owner (auth-line)))]
+          (is (await! enqueued) "decision command is enqueued while submit! has not returned")
+          (let [t0 (System/nanoTime)
+                r1 (authorize/record-delivery! owner :not_started {:await? false})
+                r2 (authorize/record-delivery! owner :frame_written {:await? false})
+                elapsed-ms (/ (- (System/nanoTime) t0) 1e6)
+                joiner (future (authorize/record-delivery! owner :frame_written))]
+            (is (= {:updated? false :delivery "unknown" :pending? true} r1))
+            (is (= {:updated? false :delivery "unknown" :pending? true} r2))
+            (is (< elapsed-ms 150) (str "async record-delivery! must not block on paused submit!; ms: " elapsed-ms))
+            (.countDown release)
+            (is (= :decided (:status (deref auth-fut 5000 ::hung))))
+            (is (= {:updated? false :delivery "not_started" :error "already_set"}
+                   (deref joiner 5000 ::hung))))))
+      (let [added (subvec (auth-audits) before)]
+        (is (= 1 (count added)) "exactly one immutable policy row")
+        (is (= {:decision "allow" :reason nil :delivery "not_started"}
+               (select-keys (first added) [:decision :reason :delivery]))))))
+
+  (testing "deferred delivery settles cleanly as busy when paused decision submit hits overload"
+    (let [limit 1
+          limited-env (assoc (env) :max-pending-submissions limit)
+          blocker-release (hold-writer!)
+          o1 (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2)))
+          _ (authorize/refuse-request! o1 "peer" {:await? false})
+          o2 (authorize/open-request limited-env (.plus ^Instant (now) (Duration/ofSeconds 2)))
+          entered (latch)
+          release (latch)
+          real-submit-bounded @#'authorize/submit-bounded!]
+      (try
+        (with-redefs [authorize/submit-bounded!
+                      (fn [st max-p cmd on-complete]
+                        (.countDown entered)
+                        (await! release)
+                        (real-submit-bounded st max-p cmd on-complete))]
+          (let [refuse-fut (future (authorize/refuse-request! o2 "malformed" {:await? false}))]
+            (is (await! entered))
+            (let [r1 (authorize/record-delivery! o2 :not_started {:await? false})
+                  joiner (future (authorize/record-delivery! o2 :not_started))]
+              (is (= {:updated? false :delivery "unknown" :pending? true} r1))
+              (.countDown release)
+              (is (= "busy" (:error (deref refuse-fut 5000 ::hung))))
+              (is (= {:updated? false :delivery "unknown" :error "busy"}
+                     (deref joiner 5000 ::hung))))))
+        (finally
+          (.countDown release)
+          (blocker-release)))
+      (is (= {:limit limit :available limit} (submission-pool-stats limit))))))

@@ -26,11 +26,14 @@
   audit row is set to `not_started` only when no write was attempted,
   `frame_written` only on a complete on-time local write, and stays
   `unknown` otherwise. The watchdog never waits on SQLite. [[stop!]]
-  drains timers and handlers before returning and throws
-  `::listener/drain-timeout` if active work remains. Log lines name no
+  drains timers, handlers, and in-flight authorization check reads while
+  leaving a shared coordinator running; [[stop-runtime!]] also stops and
+  drains the coordinator (including background token acquisition and
+  rotating refresh commits) before closing the store. Log lines name no
   request content, bearer or Google ID."
   (:require
    [ts-broker.authorize :as authorize]
+   [ts-broker.coordinator :as coordinator]
    [ts-broker.listener :as listener])
   (:import
    [java.nio ByteBuffer]
@@ -184,10 +187,66 @@
                                  :stop-timeout-ms       stop-timeout-ms}
                           max-workers (assoc :max-workers max-workers))))
 
+(defn- remaining-ms-until ^long [^long deadline-ns]
+  (let [ns (- deadline-ns (System/nanoTime))]
+    (if (pos? ns) (quot (+ ns 999999) 1000000) 0)))
+
 (defn stop!
-  "Stops accepting, closes open connections, drains timers and handlers,
-  and removes the socket file. Throws `::listener/drain-timeout` when
-  active work remains so callers do not close the store before draining,
-  and may be retried after blocked handlers exit."
-  ([server] (listener/stop! server))
-  ([server opts] (listener/stop! server opts)))
+  "Stops accepting, closes open connections, drains timers, handlers, and
+  in-flight authorization check reads, and removes the socket file.
+  Idempotent once drained.
+
+  Throws `::listener/drain-timeout` when active listener work or check
+  reads remain, and may be retried after blocked handlers exit.
+
+  Leaves the shared `coordinator` running so other components or
+  subsequent socket servers may keep using it. Before calling
+  [[ts-broker.store/stop!]], also drain the coordinator with
+  [[ts-broker.coordinator/stop!]], or use [[stop-runtime!]] when stopping
+  the socket and coordinator together."
+  ([server] (stop! server nil))
+  ([server opts]
+   (let [wait-ms (long (or (:stop-timeout-ms opts) (:stop-timeout-ms server) 5000))
+         deadline-ns (+ (System/nanoTime) (* (max 0 wait-ms) 1000000))]
+     (listener/stop! server (assoc opts :stop-timeout-ms wait-ms))
+     (when-let [st (get-in server [:env :store])]
+       (case (authorize/drain-checks! st (remaining-ms-until deadline-ns))
+         :drained nil
+         :interrupted
+         (throw (ex-info "authorize: interrupted while draining check reads"
+                         {:type            ::listener/drain-timeout
+                          :name            (:name server)
+                          :checks-drained? false
+                          :interrupted?    true}))
+         :timeout
+         (throw (ex-info "authorize: stop timed out with active check reads remaining"
+                         {:type            ::listener/drain-timeout
+                          :name            (:name server)
+                          :checks-drained? false}))))
+     nil)))
+
+(defn stop-runtime!
+  "Stops the authorization socket and its coordinator together as a safe
+  drain boundary before [[ts-broker.store/stop!]].
+
+  Marks the coordinator stopping first so no handler starts new OAuth
+  work during teardown, drains the socket listener and check reads via
+  [[stop!]], and then drains all outstanding coordinator work (including
+  background token acquisition tasks, in-flight rotating refresh commits,
+  and revocations) via [[ts-broker.coordinator/stop!]] without cancelling
+  in-flight rotations.
+
+  Throws `::listener/drain-timeout` or `::coordinator/drain-timeout` if
+  work remains within `:stop-timeout-ms` (default 5000), leaving the
+  store open so rotations commit and callers can retry [[stop-runtime!]]."
+  ([server] (stop-runtime! server nil))
+  ([server opts]
+   (let [wait-ms (long (or (:stop-timeout-ms opts) (:stop-timeout-ms server) 5000))
+         deadline-ns (+ (System/nanoTime) (* (max 0 wait-ms) 1000000))
+         coord (get-in server [:env :coordinator])]
+     (when coord
+       (coordinator/begin-stop! coord))
+     (stop! server (assoc opts :stop-timeout-ms (remaining-ms-until deadline-ns)))
+     (when coord
+       (coordinator/stop! coord {:stop-timeout-ms (remaining-ms-until deadline-ns)}))
+     nil)))

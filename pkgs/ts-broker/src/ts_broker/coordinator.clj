@@ -25,7 +25,7 @@
   (:import
    [java.time Duration Instant]
    [java.util.concurrent TimeUnit]
-   [java.util.concurrent.locks ReentrantLock]))
+   [java.util.concurrent.locks Condition ReentrantLock]))
 
 (def ^:private flow-ttl (Duration/ofMinutes 10))
 
@@ -49,17 +49,118 @@
                        clock        #(Instant/now)
                        write-wait   (Duration/ofSeconds 10)
                        subject-wait (Duration/ofSeconds 30)}}]
-  {:store        store
-   :oauth        oauth
-   :consent?     consent?
-   :clock        clock
-   :write-wait   write-wait
-   :subject-wait subject-wait
-   :flows        (atom {})
-   :tokens       (atom {})
-   :inflight     (atom {})
-   :refreshes    (atom {})
-   :subjects     (atom {})})
+  (let [lock (ReentrantLock.)]
+    {:store        store
+     :oauth        oauth
+     :consent?     consent?
+     :clock        clock
+     :write-wait   write-wait
+     :subject-wait subject-wait
+     :lifecycle    {:lock    lock
+                    :drained (.newCondition lock)
+                    :state   (atom {:stopping? false
+                                    :active    0
+                                    :tasks     {:call 0 :acquire 0 :refresh 0 :revoke 0}})}
+     :flows        (atom {})
+     :tokens       (atom {})
+     :inflight     (atom {})
+     :refreshes    (atom {})
+     :subjects     (atom {})}))
+
+(defn- stopping? [{:keys [lifecycle]}]
+  (boolean (:stopping? @(:state lifecycle))))
+
+(defn- try-enter!
+  "Admits coordinator work of `kind` if `coord` is not stopping. Returns
+  true when admitted (caller must call [[exit!]] in a finally block),
+  else false."
+  [{:keys [lifecycle]} kind]
+  (let [{:keys [^ReentrantLock lock state]} lifecycle]
+    (.lock lock)
+    (try
+      (if (:stopping? @state)
+        false
+        (do (swap! state #(-> %
+                              (update :active inc)
+                              (update-in [:tasks kind] (fnil inc 0))))
+            true))
+      (finally
+        (.unlock lock)))))
+
+(defn- exit!
+  [{:keys [lifecycle]} kind]
+  (let [{:keys [^ReentrantLock lock ^Condition drained state]} lifecycle]
+    (.lock lock)
+    (try
+      (let [after (swap! state #(-> %
+                                    (update :active dec)
+                                    (update-in [:tasks kind] (fnil dec 1))))]
+        (when (zero? (long (:active after)))
+          (.signalAll drained)))
+      (finally
+        (.unlock lock)))))
+
+(defn- with-active [coord kind stopped-val f]
+  (if (try-enter! coord kind)
+    (try
+      (f)
+      (finally
+        (exit! coord kind)))
+    stopped-val))
+
+(defn begin-stop!
+  "Marks `coord` as stopping so no new calls, token acquisitions,
+  refreshes, or revocations start, without waiting for active work to
+  finish. Idempotent."
+  [{:keys [lifecycle]}]
+  (let [{:keys [^ReentrantLock lock state]} lifecycle]
+    (.lock lock)
+    (try
+      (swap! state assoc :stopping? true)
+      nil
+      (finally
+        (.unlock lock)))))
+
+(defn stop!
+  "Stops `coord` from accepting new work and waits up to
+  `:stop-timeout-ms` (default 5000) for all active coordinator calls and
+  background tasks (token acquisition tasks, in-flight OAuth refreshes
+  with credential rotation commits, and revocations) to finish without
+  cancelling them. Idempotent once drained.
+
+  Throws `ex-info` with `:type ::drain-timeout` when active work remains
+  or the wait is interrupted, leaving the store open so in-flight
+  rotations can commit and callers can retry [[stop!]]."
+  ([coord] (stop! coord nil))
+  ([{:keys [lifecycle]} {:keys [stop-timeout-ms] :or {stop-timeout-ms 5000}}]
+   (let [{:keys [^ReentrantLock lock ^Condition drained state]} lifecycle
+         deadline-ns (+ (System/nanoTime) (* (max 0 (long stop-timeout-ms)) 1000000))]
+     (.lock lock)
+     (try
+       (swap! state assoc :stopping? true)
+       (loop []
+         (let [{:keys [active tasks]} @state]
+           (when (pos? (long active))
+             (let [left-ns (- deadline-ns (System/nanoTime))]
+               (if (pos? left-ns)
+                 (do (.awaitNanos drained left-ns)
+                     (recur))
+                 (throw (ex-info "coordinator: stop timed out with active work remaining"
+                                 {:type   ::drain-timeout
+                                  :active active
+                                  :tasks  tasks})))))))
+       nil
+       (catch InterruptedException e
+         (.interrupt (Thread/currentThread))
+         (let [{:keys [active tasks]} @state]
+           (throw (ex-info "coordinator: interrupted while draining active work"
+                           {:type         ::drain-timeout
+                            :active       active
+                            :tasks        tasks
+                            :interrupted? true}
+                           e))))
+       (finally
+         (.unlock lock))))))
 
 (defn- with-subject
   "Calls `f` with the lock of Google subject `k` held, as
@@ -110,17 +211,29 @@
   its own when none runs. The promise receives the result of `f`, or
   `failed` when `f` throws. The call leaves `inflight` before it answers,
   so a caller that has its answer starts the next call afresh."
-  [{:keys [inflight]} k failed f]
+  [{:keys [inflight] :as coord} k failed f]
   (let [p (promise)
         [_ now-running] (swap-vals! inflight #(if (contains? % k) % (assoc % k p)))
         running (get now-running k)]
     (when (identical? p running)
-      (future
-        (let [result (try (f) (catch Throwable _ failed))]
-          (try
+      (if-not (try-enter! coord :revoke)
+        (do (swap! inflight #(if (identical? p (get % k)) (dissoc % k) %))
+            (deliver p failed))
+        (try
+          (future
+            (try
+              (let [result (try (f) (catch Throwable _ failed))]
+                (try
+                  (swap! inflight #(if (identical? p (get % k)) (dissoc % k) %))
+                  (finally
+                    (deliver p result))))
+              (finally
+                (exit! coord :revoke))))
+          (catch Throwable t
             (swap! inflight #(if (identical? p (get % k)) (dissoc % k) %))
-            (finally
-              (deliver p result))))))
+            (deliver p failed)
+            (exit! coord :revoke)
+            (throw t)))))
     running))
 
 ;; Consent
@@ -147,44 +260,45 @@
   Returns `{:location url :cookie value :max-age seconds}`: send the
   browser to `url` and set `value` as the `__Host-ward-oauth` cookie for
   `max-age` seconds. Or returns `{:error e}` with `consent_disabled`,
-  `malformed`, `not_found` (not the member's link) or `busy` (too many open
-  flows)."
+  `malformed`, `not_found` (not the member's link), `busy` (too many open
+  flows) or `unavailable` (coordinator stopping)."
   [{:keys [consent? clock flows oauth] :as coord} {:keys [member intent account-id return]}]
-  (let [now (clock)]
-    (cond
-      (not consent?) {:error "consent_disabled"}
+  (with-active coord :call {:error "unavailable"}
+    #(let [now (clock)]
+       (cond
+         (not consent?) {:error "consent_disabled"}
 
-      (not (and (string? member)
-                (or (and (= "add" intent) (nil? account-id))
-                    (and (= "reconnect" intent) (string? account-id)))
-                (contains? return-variants return)))
-      {:error "malformed"}
+         (not (and (string? member)
+                   (or (and (= "add" intent) (nil? account-id))
+                       (and (= "reconnect" intent) (string? account-id)))
+                   (contains? return-variants return)))
+         {:error "malformed"}
 
-      (and (= "reconnect" intent) (nil? (read coord connections/account member account-id)))
-      {:error "not_found"}
+         (and (= "reconnect" intent) (nil? (read coord connections/account member account-id)))
+         {:error "not_found"}
 
-      :else
-      (let [cookie (oauth/random-token)
-            flow {:state      (oauth/random-token)
-                  :nonce      (oauth/random-token)
-                  :verifier   (oauth/random-token)
-                  :member     member
-                  :binding    (oauth/digest cookie)
-                  :intent     intent
-                  :account-id account-id
-                  :return     return
-                  :expires-at (.plus now flow-ttl)
-                  :used       false}
-            [_ after] (swap-vals! flows (fn [fs]
-                                          (let [fs (prune-flows fs now)]
-                                            (if (< (open-flow-count fs member now) open-flows-per-member)
-                                              (assoc fs (:state flow) flow)
-                                              fs))))]
-        (if (contains? after (:state flow))
-          {:location (oauth/authorization-url oauth flow)
-           :cookie   cookie
-           :max-age  (.getSeconds flow-ttl)}
-          {:error "busy"})))))
+         :else
+         (let [cookie (oauth/random-token)
+               flow {:state      (oauth/random-token)
+                     :nonce      (oauth/random-token)
+                     :verifier   (oauth/random-token)
+                     :member     member
+                     :binding    (oauth/digest cookie)
+                     :intent     intent
+                     :account-id account-id
+                     :return     return
+                     :expires-at (.plus now flow-ttl)
+                     :used       false}
+               [_ after] (swap-vals! flows (fn [fs]
+                                             (let [fs (prune-flows fs now)]
+                                               (if (< (open-flow-count fs member now) open-flows-per-member)
+                                                 (assoc fs (:state flow) flow)
+                                                 fs))))]
+           (if (contains? after (:state flow))
+             {:location (oauth/authorization-url oauth flow)
+              :cookie   cookie
+              :max-age  (.getSeconds flow-ttl)}
+             {:error "busy"}))))))
 
 (defn- take-flow!
   "Consumes the flow named by `state` when `member` with `cookie` may
@@ -248,44 +362,45 @@
   missing. Neither revokes the grant, which another member's link may
   share."
   [{:keys [clock oauth] :as coord} {:keys [member actor cookie params]}]
-  (let [now (clock)
-        {:strs [state code error]} params
-        [check {:keys [nonce verifier intent account-id return]}] (take-flow! coord state member cookie now)]
-    (case check
-      ("unknown" "foreign") (notice (str "flow_" check) nil)
-      ("used" "expired") (notice (str "flow_" check) return)
-      "ok"
-      (cond
-        (= "access_denied" error) (notice "consent_denied" return)
-        (or error (not (string? code))) (notice "consent_failed" return)
-        :else
-        (let [before (revocations coord)
-              {:keys [outcome issuer subject scopes refresh-token]}
-              (oauth/exchange oauth {:code code :verifier verifier :nonce nonce :now now})
-              k [issuer (:client-id oauth) subject]]
-          (if (not= "exchanged" outcome)
-            (notice outcome return)
-            (consent-answer
-             (with-subject coord k {:outcome "consent_failed"}
-               (fn [revoked]
-                 (if (not= revoked (get before k 0))
-                   {:outcome "revocation_pending"}
-                   (let [{:keys [result error]}
-                         (write! coord {:command       :google/consent
-                                        :actor         actor
-                                        :member        member
-                                        :intent        intent
-                                        :account-id    account-id
-                                        :issuer        issuer
-                                        :client-id     (:client-id oauth)
-                                        :subject       subject
-                                        :scopes        scopes
-                                        :refresh-token (some-> refresh-token oauth/reveal)})]
-                     (case error
-                       nil result
-                       "failed" {:outcome "consent_failed"}
-                       "unconfirmed" {:outcome "consent_unconfirmed"})))))
-             return)))))))
+  (with-active coord :call (notice "consent_failed" nil)
+    #(let [now (clock)
+           {:strs [state code error]} params
+           [check {:keys [nonce verifier intent account-id return]}] (take-flow! coord state member cookie now)]
+       (case check
+         ("unknown" "foreign") (notice (str "flow_" check) nil)
+         ("used" "expired") (notice (str "flow_" check) return)
+         "ok"
+         (cond
+           (= "access_denied" error) (notice "consent_denied" return)
+           (or error (not (string? code))) (notice "consent_failed" return)
+           :else
+           (let [before (revocations coord)
+                 {:keys [outcome issuer subject scopes refresh-token]}
+                 (oauth/exchange oauth {:code code :verifier verifier :nonce nonce :now now})
+                 k [issuer (:client-id oauth) subject]]
+             (if (not= "exchanged" outcome)
+               (notice outcome return)
+               (consent-answer
+                (with-subject coord k {:outcome "consent_failed"}
+                  (fn [revoked]
+                    (if (not= revoked (get before k 0))
+                      {:outcome "revocation_pending"}
+                      (let [{:keys [result error]}
+                            (write! coord {:command       :google/consent
+                                           :actor         actor
+                                           :member        member
+                                           :intent        intent
+                                           :account-id    account-id
+                                           :issuer        issuer
+                                           :client-id     (:client-id oauth)
+                                           :subject       subject
+                                           :scopes        scopes
+                                           :refresh-token (some-> refresh-token oauth/reveal)})]
+                        (case error
+                          nil result
+                          "failed" {:outcome "consent_failed"}
+                          "unconfirmed" {:outcome "consent_unconfirmed"})))))
+                return))))))))
 
 ;; Revocation
 
@@ -328,28 +443,30 @@
 
   Returns `{:outcome o}`: `kept_for_others` (other links keep Google
   access), `revoked`, `revocation_pending` with `:retry-ref` for the
-  member's retry, `not_found` or `confirmation_required`."
+  member's retry, `not_found`, `confirmation_required` or `unavailable`."
   [coord {:keys [actor member account-id confirm]}]
-  (let [connection (:connection (read coord connections/link-credential member account-id))
-        {:keys [outcome retry-ref]} (:result (write! coord {:command    :google/disconnect
-                                                            :actor      actor
-                                                            :member     member
-                                                            :account-id account-id
-                                                            :confirm    confirm})
-                                             {:outcome "unavailable"})]
-    (if (not= "revoking" outcome)
-      {:outcome outcome}
-      (do (some->> connection (forget-token! coord))
-          (let [revoked (revoke! coord actor member retry-ref)]
-            (cond-> {:outcome revoked}
-              (= "revocation_pending" revoked) (assoc :retry-ref retry-ref)))))))
+  (with-active coord :call {:outcome "unavailable"}
+    #(let [connection (:connection (read coord connections/link-credential member account-id))
+           {:keys [outcome retry-ref]} (:result (write! coord {:command    :google/disconnect
+                                                               :actor      actor
+                                                               :member     member
+                                                               :account-id account-id
+                                                               :confirm    confirm})
+                                                {:outcome "unavailable"})]
+       (if (not= "revoking" outcome)
+         {:outcome outcome}
+         (do (some->> connection (forget-token! coord))
+             (let [revoked (revoke! coord actor member retry-ref)]
+               (cond-> {:outcome revoked}
+                 (= "revocation_pending" revoked) (assoc :retry-ref retry-ref))))))))
 
 (defn retry-revocation!
   "Retries `member`'s pending revocation `retry-ref`. Google is called only
   for the member's own record. Returns `{:outcome o}`: `revoked`,
   `revocation_pending` or `not_found`."
   [coord {:keys [actor member retry-ref]}]
-  {:outcome (revoke! coord actor member retry-ref)})
+  (with-active coord :call {:outcome "revocation_pending"}
+    (fn [] {:outcome (revoke! coord actor member retry-ref)})))
 
 ;; Access tokens
 
@@ -379,7 +496,7 @@
   (with-subject coord [issuer client-id subject] {:error "unavailable"}
     (fn [_]
       (if-not (go?)
-        {:error "timeout"}
+        {:error (if (stopping? coord) "unavailable" "timeout")}
         (let [{:keys [outcome access-token expires-at] rotated :refresh-token}
               (oauth/refresh oauth (oauth/secret refresh-token) (clock))]
           (case outcome
@@ -407,22 +524,23 @@
             {:error "unavailable"}))))))
 
 (defn- claim-refresh!
-  "Returns true when a caller waiting for refresh `p` under `k` still has
-  time left on the clock. Otherwise drops the refresh, so the next caller
-  starts a new one."
-  [{:keys [refreshes clock]} k p]
+  "Returns true when `coord` is not stopping and a caller waiting for
+  refresh `p` under `k` still has time left on the clock. Otherwise drops
+  the refresh, so the next caller starts a new one."
+  [{:keys [refreshes clock] :as coord} k p]
   (let [now (clock)
         live? (fn [rs]
-                (and (identical? p (get-in rs [k :promise]))
+                (and (not (stopping? coord))
+                     (identical? p (get-in rs [k :promise]))
                      (some #(.isBefore now ^Instant %) (vals (get-in rs [k :deadlines])))))
         [before] (swap-vals! refreshes #(cond-> % (and (identical? p (get-in % [k :promise])) (not (live? %))) (dissoc k)))]
     (boolean (live? before))))
 
 (defn- join-refresh!
   "Joins the refresh of stored credential `cred` as a caller waiting until
-  `deadline`, starting it when none runs. Returns `[k p caller]`, the
-  refresh's key and promise and the caller's place; leave it with
-  [[leave-refresh!]]."
+  `deadline`, starting it when none runs and `coord` is not stopping.
+  Returns `[k p caller]`, the refresh's key and promise and the caller's
+  place; leave it with [[leave-refresh!]]."
   [{:keys [refreshes] :as coord} {:keys [connection generation] :as cred} deadline]
   (let [k [connection generation]
         p (promise)
@@ -430,12 +548,22 @@
         running (get-in (swap! refreshes update k #(assoc-in (or % {:promise p}) [:deadlines caller] deadline))
                         [k :promise])]
     (when (identical? p running)
-      (future
+      (if-not (try-enter! coord :refresh)
+        (do (swap! refreshes #(cond-> % (identical? p (get-in % [k :promise])) (dissoc k)))
+            (deliver p {:error "unavailable"}))
         (try
-          (deliver p (try (refresh! coord cred #(claim-refresh! coord k p))
-                          (catch Throwable _ {:error "unavailable"})))
-          (finally
-            (swap! refreshes #(cond-> % (identical? p (get-in % [k :promise])) (dissoc k)))))))
+          (future
+            (try
+              (deliver p (try (refresh! coord cred #(claim-refresh! coord k p))
+                              (catch Throwable _ {:error "unavailable"})))
+              (finally
+                (swap! refreshes #(cond-> % (identical? p (get-in % [k :promise])) (dissoc k)))
+                (exit! coord :refresh))))
+          (catch Throwable t
+            (swap! refreshes #(cond-> % (identical? p (get-in % [k :promise])) (dissoc k)))
+            (deliver p {:error "unavailable"})
+            (exit! coord :refresh)
+            (throw t)))))
     [k running caller]))
 
 (defn- leave-refresh! [{:keys [refreshes]} k p caller]
@@ -457,6 +585,7 @@
         cred (credential)
         cached (when cred (get @tokens (:connection cred)))]
     (cond
+      (stopping? coord) {:error "unavailable"}
       (nil? cred) {:error "reconnect_required"}
       (usable? cached cred (clock)) (answer cached)
       (not (pos? (remaining-ms coord deadline))) {:error "timeout"}
@@ -468,6 +597,7 @@
                        (leave-refresh! coord k p caller)))]
         (cond
           (:error result) result
+          (stopping? coord) {:error "unavailable"}
           (not= (select-keys (credential) [:connection :generation])
                 (select-keys result [:connection :generation]))
           {:error "stale"}
@@ -480,13 +610,22 @@
   bearer, or `{:error e}`. Callers must not expose or log `:connection`
   or `:generation`."
   [coord {:keys [member account-id deadline]}]
-  (if-not (pos? (remaining-ms coord deadline))
-    {:error "timeout"}
-    (let [work (future
-                 (try
-                   (authorize coord member account-id deadline)
-                   (catch Exception e
-                     {:error (if (= ::store/busy (:type (ex-data e))) "timeout" "unavailable")})))
+  (cond
+    (stopping? coord) {:error "unavailable"}
+    (not (pos? (remaining-ms coord deadline))) {:error "timeout"}
+    (not (try-enter! coord :acquire)) {:error "unavailable"}
+    :else
+    (let [work (try
+                 (future
+                   (try
+                     (authorize coord member account-id deadline)
+                     (catch Exception e
+                       {:error (if (= ::store/busy (:type (ex-data e))) "timeout" "unavailable")})
+                     (finally
+                       (exit! coord :acquire))))
+                 (catch Throwable t
+                   (exit! coord :acquire)
+                   (throw t)))
           answer (deref work (remaining-ms coord deadline) {:error "timeout"})]
       (if (and (:bearer answer) (not (pos? (remaining-ms coord deadline))))
         {:error "timeout"}

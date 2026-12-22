@@ -42,7 +42,8 @@
    [java.nio.charset StandardCharsets]
    [java.time Duration Instant]
    [java.util WeakHashMap]
-   [java.util.concurrent Callable CancellationException ExecutionException LinkedBlockingQueue Semaphore ThreadFactory ThreadPoolExecutor TimeUnit TimeoutException]))
+   [java.util.concurrent Callable CancellationException ExecutionException LinkedBlockingQueue Semaphore ThreadFactory ThreadPoolExecutor TimeUnit TimeoutException]
+   [java.util.concurrent.locks Condition ReentrantLock]))
 
 (def ^:private max-line
   "Longest request line in bytes, without its newline."
@@ -203,7 +204,11 @@
   [env ^Instant deadline remaining-ns]
   (let [clock-left (clock-remaining-ns env deadline)]
     (if remaining-ns
-      (fn [] (min (long (remaining-ns)) (long (clock-left))))
+      (fn []
+        (let [rem (long (remaining-ns))]
+          (if (pos? rem)
+            (min rem (long (clock-left)))
+            rem)))
       clock-left)))
 
 (defn- remaining-duration [budget]
@@ -308,9 +313,56 @@
                 executor (doto (ThreadPoolExecutor. limit limit 2 TimeUnit/SECONDS
                                                     (LinkedBlockingQueue.) (daemon-factory))
                            (.allowCoreThreadTimeOut true))
-                pool {:limit limit :slots (Semaphore. limit) :executor executor}]
+                lock (ReentrantLock.)
+                pool {:limit    limit
+                      :slots    (Semaphore. limit)
+                      :executor executor
+                      :lock     lock
+                      :drained  (.newCondition lock)
+                      :active   (atom 0)}]
             (.put check-pools k pool)
             pool)))))
+
+(defn- mark-check-active! [{:keys [^ReentrantLock lock active]}]
+  (.lock lock)
+  (try
+    (swap! active inc)
+    (finally
+      (.unlock lock))))
+
+(defn- release-check-slot! [{:keys [^Semaphore slots ^ReentrantLock lock ^Condition drained active]}]
+  (.lock lock)
+  (try
+    (when (zero? (long (swap! active dec)))
+      (.signalAll drained))
+    (finally
+      (.unlock lock)))
+  (.release slots))
+
+(defn ^:no-doc drain-checks!
+  "Waits up to `timeout-ms` for in-flight authorization check-pool reads
+  on `store` to finish. Returns `:drained`, `:timeout`, or `:interrupted`
+  (restoring the interrupt flag)."
+  [store timeout-ms]
+  (if-let [{:keys [^ReentrantLock lock ^Condition drained active]}
+           (locking check-pools (.get check-pools (:pool store)))]
+    (let [deadline-ns (+ (System/nanoTime) (* (max 0 (long timeout-ms)) 1000000))]
+      (.lock lock)
+      (try
+        (loop []
+          (if (zero? (long @active))
+            :drained
+            (let [left-ns (- deadline-ns (System/nanoTime))]
+              (if (pos? left-ns)
+                (do (.awaitNanos drained left-ns)
+                    (recur))
+                :timeout))))
+        (catch InterruptedException _
+          (.interrupt (Thread/currentThread))
+          :interrupted)
+        (finally
+          (.unlock lock))))
+    :drained))
 
 (def ^:private submission-pools (WeakHashMap.))
 
@@ -380,11 +432,11 @@
             :else (do (log-failure! e) {:reason "unavailable"})))))))
 
 (defn- await-check!
-  [{:keys [^Semaphore slots ^ThreadPoolExecutor executor]} env owner request budget]
+  [{:keys [^ThreadPoolExecutor executor] :as pool} env owner request budget]
   (let [state (atom :queued)
         cancelled? (atom false)
         release-queued! #(when (compare-and-set! state :queued :cancelled)
-                           (.release slots))]
+                           (release-check-slot! pool))]
     (if (or (expired? budget) (not (owner-open? owner)))
       (do (release-queued!) "timeout")
       (let [task ^Callable (bound-fn []
@@ -395,7 +447,7 @@
                                  (finally
                                    (Thread/interrupted)
                                    (reset! state :done)
-                                   (.release slots)))))
+                                   (release-check-slot! pool)))))
             fut (try
                   (.submit executor task)
                   (catch Throwable t
@@ -441,7 +493,8 @@
     :else
     (let [{:keys [slots] :as pool} (check-pool store)]
       (case (acquire-slot! slots budget)
-        :acquired (await-check! pool env owner request budget)
+        :acquired (do (mark-check-active! pool)
+                      (await-check! pool env owner request budget))
         :interrupted ::interrupted
         :timeout "timeout"))))
 
@@ -508,6 +561,90 @@
       {:prior    before
        :expired? (expired? budget)})))
 
+(defn- transition-pending-delivery! [state tok next-delivery]
+  (swap! state #(if (= tok (get-in % [:delivery :token]))
+                  (assoc % :delivery next-delivery)
+                  %)))
+
+(defn- confirmed-delivery-result [target confirmed]
+  (if (= target confirmed)
+    {:updated? false :delivery confirmed :already-recorded? true}
+    {:updated? false :delivery confirmed :error "already_set"}))
+
+(defn- settle-delivery-outcome! [state target tok pending-p logged? outcome]
+  (if-let [err (:error outcome)]
+    (do
+      (log-once! logged? log-delivery-failure! err)
+      (transition-pending-delivery! state tok {:status :unknown})
+      (deliver pending-p {:updated? false :delivery "unknown" :error "unavailable"}))
+    (let [{:keys [updated? delivery audit-id error] :as res} (:result outcome)]
+      (cond
+        updated?
+        (do
+          (transition-pending-delivery! state tok {:status :confirmed :delivery delivery :audit-id audit-id})
+          (deliver pending-p res))
+
+        (#{"not_started" "frame_written"} delivery)
+        (do
+          (transition-pending-delivery! state tok {:status :confirmed :delivery delivery :audit-id audit-id})
+          (deliver pending-p (confirmed-delivery-result target delivery)))
+
+        :else
+        (do
+          (transition-pending-delivery! state tok {:status :unknown})
+          (deliver pending-p {:updated? false
+                              :delivery "unknown"
+                              :error    (or error "unavailable")}))))))
+
+(defn- dispatch-delivery!
+  [{:keys [env max-pending state]} decision-promise audit-id target tok pending-p]
+  (let [logged? (atom false)
+        on-complete #(settle-delivery-outcome! state target tok pending-p logged? %)
+        dp (try
+             (submit-bounded! (:store env) max-pending
+                              {:command          :authorization/delivery
+                               :decision-promise decision-promise
+                               :audit-id-atom    audit-id
+                               :delivery         target}
+                              on-complete)
+             (catch Throwable t
+               (on-complete {:error t})
+               ::submit-error))]
+    (cond
+      (= ::submit-error dp)
+      {:updated? false :delivery "unknown" :error "unavailable"}
+
+      (nil? dp)
+      (do (log-overload! "delivery")
+          (transition-pending-delivery! state tok {:status :unknown})
+          (deliver pending-p {:updated? false :delivery "unknown" :error "busy"})
+          {:updated? false :delivery "unknown" :error "busy"})
+
+      :else
+      :dispatched)))
+
+(defn- publish-submission!
+  [{:keys [state] :as owner} submission]
+  (let [dispatchable? (and (= :queued (:status submission))
+                           (not @(:failed? submission)))
+        [before _]
+        (swap-vals! state
+                    (fn [{:keys [delivery] :as s}]
+                      (let [s (assoc s :submission submission)]
+                        (if (= :deferred (:status delivery))
+                          (if dispatchable?
+                            (assoc-in s [:delivery :status] :pending)
+                            (assoc s :delivery {:status :unknown}))
+                          s))))
+        deferred (:delivery before)]
+    (when (= :deferred (:status deferred))
+      (let [{:keys [target token promise]} deferred]
+        (if dispatchable?
+          (dispatch-delivery! owner (:promise submission) (:audit-id before) target token promise)
+          (deliver promise {:updated? false
+                            :delivery "unknown"
+                            :error    (if (= :overloaded (:status submission)) "busy" "unavailable")}))))))
+
 (defn- submit-claimed!
   "Atomically claims `owner` and submits `(build-fn prior expired?)`
   through the bounded store queue. `build-fn` returns `{:cmd cmd}` plus
@@ -516,24 +653,29 @@
   `{:promise p :expired? bool ...}`."
   [{:keys [env max-pending] :as owner} overload-kind build-fn]
   (if-let [{:keys [prior expired?]} (claim-decision! owner)]
-    (let [{:keys [submit-ready]} prior
-          logged? (atom false)
-          built (build-fn prior expired?)
+    (let [logged? (atom false)
+          failed? (atom false)
+          built (try
+                  (build-fn prior expired?)
+                  (catch Throwable t
+                    (publish-submission! owner {:status :error :error t})
+                    (throw t)))
           on-complete (fn [outcome]
                         (if-let [err (:error outcome)]
-                          (log-once! logged? log-failure! err)
+                          (do (reset! failed? true)
+                              (log-once! logged? log-failure! err))
                           (when-let [recheck-err (get-in outcome [:result :recheck-error])]
                             (log-once! logged? log-failure! recheck-err))))
           p (try
               (submit-bounded! (:store env) max-pending (:cmd built) on-complete)
               (catch Throwable t
-                (deliver submit-ready {:error t})
+                (publish-submission! owner {:status :error :error t})
                 (throw t)))]
       (if-not p
         (do (log-overload! (or (:overload-kind built) overload-kind))
-            (deliver submit-ready {:overloaded true})
+            (publish-submission! owner {:status :overloaded})
             (assoc built :overloaded true :expired? expired?))
-        (do (deliver submit-ready {:promise p})
+        (do (publish-submission! owner {:status :queued :promise p :failed? failed?})
             (assoc built :promise p :expired? expired?))))
     :already-decided))
 
@@ -691,11 +833,11 @@
     :max-pending (or max-pending-submissions
                      (:max-pending-submissions env)
                      default-max-pending-submissions)
-    :state       (atom {:phase        :open
-                        :request      nil
-                        :submit-ready (promise)
-                        :audit-id     (atom nil)
-                        :delivery     {:status :unknown}})}))
+    :state       (atom {:phase      :open
+                        :request    nil
+                        :submission nil
+                        :audit-id   (atom nil)
+                        :delivery   {:status :unknown}})}))
 
 (defn refuse-request!
   "Records an early pre-attribution refusal (`peer`, `busy`, `timeout` or
@@ -807,20 +949,6 @@
                     :else (decide-and-await! owner request bearer {:connection connection :generation generation})))))))
         (refuse-request! owner "malformed")))))
 
-(defn- deref-uninterruptibly! [p]
-  (let [interrupted? (volatile! (Thread/interrupted))]
-    (try
-      (loop []
-        (let [v (try
-                  @p
-                  (catch InterruptedException _
-                    (vreset! interrupted? true)
-                    ::retry))]
-          (if (= ::retry v) (recur) v)))
-      (finally
-        (when @interrupted?
-          (.interrupt (Thread/currentThread)))))))
-
 (defn- remaining-ms-until [deadline-ns]
   (let [ns (- (long deadline-ns) (System/nanoTime))]
     (if (pos? ns) (quot (+ ns 999999) 1000000) 0)))
@@ -832,41 +960,6 @@
       (.interrupt (Thread/currentThread))
       ::interrupted)))
 
-(defn- transition-pending-delivery! [state tok next-delivery]
-  (swap! state #(if (= tok (get-in % [:delivery :token]))
-                  (assoc % :delivery next-delivery)
-                  %)))
-
-(defn- confirmed-delivery-result [target confirmed]
-  (if (= target confirmed)
-    {:updated? false :delivery confirmed :already-recorded? true}
-    {:updated? false :delivery confirmed :error "already_set"}))
-
-(defn- settle-delivery-outcome! [state target tok pending-p logged? outcome]
-  (if-let [err (:error outcome)]
-    (do
-      (log-once! logged? log-delivery-failure! err)
-      (transition-pending-delivery! state tok {:status :unknown})
-      (deliver pending-p {:updated? false :delivery "unknown" :error "unavailable"}))
-    (let [{:keys [updated? delivery audit-id error] :as res} (:result outcome)]
-      (cond
-        updated?
-        (do
-          (transition-pending-delivery! state tok {:status :confirmed :delivery delivery :audit-id audit-id})
-          (deliver pending-p res))
-
-        (#{"not_started" "frame_written"} delivery)
-        (do
-          (transition-pending-delivery! state tok {:status :confirmed :delivery delivery :audit-id audit-id})
-          (deliver pending-p (confirmed-delivery-result target delivery)))
-
-        :else
-        (do
-          (transition-pending-delivery! state tok {:status :unknown})
-          (deliver pending-p {:updated? false
-                              :delivery "unknown"
-                              :error    (or error "unavailable")}))))))
-
 (defn record-delivery!
   "Records local delivery state on the same audit row chosen by `owner`.
 
@@ -877,10 +970,14 @@
   Pending vs confirmed contract:
 
   - With `{:await? false}` (or when awaiting times out or is interrupted),
-    at most one update is in flight and this returns
-    `{:updated? false :delivery \"unknown\" :pending? true}`. While pending,
-    follow-up async calls also see `{:updated? false :delivery \"unknown\" :pending? true}`,
-    never `:already-recorded? true` or `:error \"already_set\"`.
+    never blocks on decision submission or SQLite, spawns no worker, keeps
+    at most one update in flight, and returns
+    `{:updated? false :delivery \"unknown\" :pending? true}`. If called
+    while decision submission is still publishing, hands off to the
+    submitting thread to dispatch the delivery command once queued. While
+    deferred or pending, follow-up async calls also see
+    `{:updated? false :delivery \"unknown\" :pending? true}`, never
+    `:already-recorded? true` or `:error \"already_set\"`.
   - Batch completion settles the owner's delivery state directly from the
     outer SQLite commit outcome even with no waiter. Only a committed
     update marks delivery confirmed; subsequent calls then see
@@ -897,89 +994,91 @@
     2000) for that update to confirm or fail before answering."
   ([owner delivery]
    (record-delivery! owner delivery nil))
-  ([{:keys [env max-pending state]} delivery {:keys [await? await-ms] :or {await-ms 2000} :as opts}]
+  ([{:keys [state] :as owner} delivery {:keys [await? await-ms] :or {await-ms 2000} :as opts}]
    (if-let [target (delivery-states delivery)]
      (let [should-await? (if (contains? opts :await?)
                            (boolean await?)
                            (not (.isInterrupted (Thread/currentThread))))
            deadline-ns (+ (System/nanoTime) (* (max 0 (long await-ms)) 1000000))]
        (loop [retried? false]
-         (let [{:keys [phase submit-ready audit-id]} @state]
-           (if (not= :submitted phase)
-             {:updated? false :delivery "unknown" :error "not_decided"}
-             (let [{decision-promise :promise :keys [overloaded error]} (deref-uninterruptibly! submit-ready)]
-               (cond
-                 (or overloaded error (nil? decision-promise))
-                 {:updated? false :delivery "unknown" :error (if overloaded "busy" "unavailable")}
+         (let [tok (Object.)
+               pending-p (promise)
+               [before after]
+               (swap-vals! state
+                           (fn [{:keys [phase submission delivery] :as s}]
+                             (if (and (= :submitted phase) (= :unknown (:status delivery)))
+                               (cond
+                                 (nil? submission)
+                                 (assoc s :delivery {:status  :deferred
+                                                     :target  target
+                                                     :token   tok
+                                                     :promise pending-p})
 
-                 (and (realized? decision-promise) (:error (deref-uninterruptibly! decision-promise)))
-                 {:updated? false :delivery "unknown" :error "unavailable"}
+                                 (and (= :queued (:status submission))
+                                      (not @(:failed? submission)))
+                                 (assoc s :delivery {:status  :pending
+                                                     :target  target
+                                                     :token   tok
+                                                     :promise pending-p})
+
+                                 :else s)
+                               s)))
+               {:keys [phase submission audit-id]} before
+               prev (:delivery before)
+               next-status (get-in after [:delivery :status])]
+           (cond
+             (not= :submitted phase)
+             {:updated? false :delivery "unknown" :error "not_decided"}
+
+             (= :confirmed (:status prev))
+             (confirmed-delivery-result target (:delivery prev))
+
+             (#{:pending :deferred} (:status prev))
+             (if-not should-await?
+               {:updated? false :delivery "unknown" :pending? true}
+               (let [settled (await-delivery-promise! (:promise prev) (remaining-ms-until deadline-ns))]
+                 (cond
+                   (or (= ::late settled) (= ::interrupted settled))
+                   {:updated? false :delivery "unknown" :pending? true}
+
+                   (or (:updated? settled) (#{"not_started" "frame_written"} (:delivery settled)))
+                   (confirmed-delivery-result target (:delivery settled))
+
+                   (and (not= target (:target prev)) (not retried?)
+                        (pos? (remaining-ms-until deadline-ns)))
+                   (recur true)
+
+                   :else
+                   {:updated? false :delivery "unknown" :error (or (:error settled) "unavailable")})))
+
+             (= :deferred next-status)
+             (if-not should-await?
+               {:updated? false :delivery "unknown" :pending? true}
+               (let [settled (await-delivery-promise! pending-p (remaining-ms-until deadline-ns))]
+                 (if (or (= ::late settled) (= ::interrupted settled))
+                   {:updated? false :delivery "unknown" :pending? true}
+                   settled)))
+
+             (= :pending next-status)
+             (let [dispatched (dispatch-delivery! owner (:promise submission) audit-id target tok pending-p)]
+               (cond
+                 (not= :dispatched dispatched)
+                 dispatched
+
+                 should-await?
+                 (let [settled (await-delivery-promise! pending-p (remaining-ms-until deadline-ns))]
+                   (if (or (= ::late settled) (= ::interrupted settled))
+                     {:updated? false :delivery "unknown" :pending? true}
+                     settled))
 
                  :else
-                 (let [tok (Object.)
-                       pending-p (promise)
-                       [before _] (swap-vals! state
-                                              (fn [s]
-                                                (if (= :unknown (get-in s [:delivery :status]))
-                                                  (assoc s :delivery {:status  :pending
-                                                                      :target  target
-                                                                      :token   tok
-                                                                      :promise pending-p})
-                                                  s)))
-                       prev (:delivery before)]
-                   (case (:status prev)
-                     :confirmed
-                     (confirmed-delivery-result target (:delivery prev))
+                 {:updated? false :delivery "unknown" :pending? true}))
 
-                     :pending
-                     (if-not should-await?
-                       {:updated? false :delivery "unknown" :pending? true}
-                       (let [settled (await-delivery-promise! (:promise prev) (remaining-ms-until deadline-ns))]
-                         (cond
-                           (or (= ::late settled) (= ::interrupted settled))
-                           {:updated? false :delivery "unknown" :pending? true}
+             (= :overloaded (:status submission))
+             {:updated? false :delivery "unknown" :error "busy"}
 
-                           (or (:updated? settled) (#{"not_started" "frame_written"} (:delivery settled)))
-                           (confirmed-delivery-result target (:delivery settled))
-
-                           (and (not= target (:target prev)) (not retried?)
-                                (pos? (remaining-ms-until deadline-ns)))
-                           (recur true)
-
-                           :else
-                           {:updated? false :delivery "unknown" :error (or (:error settled) "unavailable")})))
-
-                     :unknown
-                     (let [logged? (atom false)
-                           on-complete #(settle-delivery-outcome! state target tok pending-p logged? %)
-                           dp (try
-                                (submit-bounded! (:store env) max-pending
-                                                 {:command          :authorization/delivery
-                                                  :decision-promise decision-promise
-                                                  :audit-id-atom    audit-id
-                                                  :delivery         target}
-                                                 on-complete)
-                                (catch Throwable t
-                                  (on-complete {:error t})
-                                  ::submit-error))]
-                       (cond
-                         (= ::submit-error dp)
-                         {:updated? false :delivery "unknown" :error "unavailable"}
-
-                         (nil? dp)
-                         (do (log-overload! "delivery")
-                             (transition-pending-delivery! state tok {:status :unknown})
-                             (deliver pending-p {:updated? false :delivery "unknown" :error "busy"})
-                             {:updated? false :delivery "unknown" :error "busy"})
-
-                         should-await?
-                         (let [settled (await-delivery-promise! pending-p (remaining-ms-until deadline-ns))]
-                           (if (or (= ::late settled) (= ::interrupted settled))
-                             {:updated? false :delivery "unknown" :pending? true}
-                             settled))
-
-                         :else
-                         {:updated? false :delivery "unknown" :pending? true}))))))))))
+             :else
+             {:updated? false :delivery "unknown" :error "unavailable"}))))
      {:updated? false :delivery "unknown"})))
 
 (defn refuse!

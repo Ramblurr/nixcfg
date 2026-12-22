@@ -1044,3 +1044,132 @@
           (sq/close! db))
         (let [text (String. ^bytes (fs/read-all-bytes (:path *store*)) "ISO-8859-1")]
           (is (= [] (filterv #(str/includes? text %) stored-tokens))))))))
+
+(deftest stop-drains-rotating-refresh-acquire-tasks-and-revocations-without-losing-credentials
+  (testing "bounded stop! refuses new work, waits for delayed rotating refresh without cancelling it, and prevents late store use"
+    (let [casey (:account-id (connect! "casey" "sub-stop-rot"))
+          before-cred (read connections/link-credential "casey" casey)
+          _ (advance! (Duration/ofHours 1))
+          coord (coordinator-with {})
+          at-google (latch)
+          release-google (latch)
+          stopped? (atom false)
+          late-store-ops (atom [])
+          real-read store/read
+          real-submit store/submit!]
+      (fake-google/script! *google* :refresh
+                           (fn [_]
+                             (.countDown at-google)
+                             (await! release-google)
+                             :rotate))
+      (with-redefs [store/read (fn [& args]
+                                 (when @stopped? (swap! late-store-ops conj :read))
+                                 (apply real-read args))
+                    store/submit! (fn [& args]
+                                    (when @stopped? (swap! late-store-ops conj :submit))
+                                    (apply real-submit args))]
+        (let [caller (future (coordinator/access-token! coord {:member     "casey"
+                                                               :account-id casey
+                                                               :deadline   (.plus ^Instant ((:clock coord))
+                                                                                  (Duration/ofMillis 120))}))]
+          (is (await! at-google))
+          (is (= {:error "timeout"} (deref caller 2000 ::hung)))
+          (let [ex (try
+                     (coordinator/stop! coord {:stop-timeout-ms 60})
+                     nil
+                     (catch clojure.lang.ExceptionInfo e e))]
+            (is (= ::coordinator/drain-timeout (:type (ex-data ex))))
+            (is (pos? (:active (ex-data ex))))
+            (is (= 1 (get-in (ex-data ex) [:tasks :refresh])))
+            (is (= {:error "unavailable"}
+                   (coordinator/access-token! coord {:member     "casey"
+                                                     :account-id casey
+                                                     :deadline   (.plus ^Instant ((:clock coord))
+                                                                        (Duration/ofSeconds 2))})))
+            (is (= {:error "unavailable"}
+                   (coordinator/start-consent! coord {:member "casey" :intent "add"})))
+            (is (= "consent_failed"
+                   (:outcome (coordinator/finish-consent! coord {:member "casey"
+                                                                 :actor  (actor "casey")
+                                                                 :cookie "c"
+                                                                 :params {}}))))
+            (is (= {:outcome "unavailable"}
+                   (coordinator/disconnect! coord {:actor (actor "casey") :member "casey"
+                                                   :account-id casey :confirm casey})))
+            (is (= {:outcome "revocation_pending"}
+                   (coordinator/retry-revocation! coord {:actor (actor "casey") :member "casey"
+                                                         :retry-ref "rev_missing"}))))
+          (.countDown release-google)
+          (is (nil? (coordinator/stop! coord {:stop-timeout-ms 2000}))
+              "retry drains once rotating refresh commits")
+          (reset! stopped? true)
+          (is (nil? (coordinator/stop! coord {:stop-timeout-ms 50})) "stop! is idempotent")
+          (Thread/sleep 80)
+          (is (= [] @late-store-ops) "no late store reads or writes occur after stop! returns")))
+      (let [after-cred (read connections/link-credential "casey" casey)]
+        (is (= (inc (:generation before-cred)) (:generation after-cred)))
+        (is (not= (:refresh-token before-cred) (:refresh-token after-cred)))
+        (is (= 1 (count (fake-google/calls *google* :refresh)))))))
+
+  (testing "stop! drains background acquire-access-token! tasks blocked in store/read even without a refresh"
+    (let [casey (:account-id (connect! "casey" "sub-stop-acq"))
+          _ (advance! (Duration/ofHours 1))
+          before-refreshes (count (fake-google/calls *google* :refresh))
+          coord (coordinator-with {})
+          in-read (latch)
+          release-read (latch)
+          stopped? (atom false)
+          late-store-ops (atom [])
+          real-read store/read]
+      (with-redefs [store/read (fn [st wait f]
+                                 (when @stopped? (swap! late-store-ops conj :read))
+                                 (real-read st wait
+                                            (fn [db]
+                                              (.countDown in-read)
+                                              (await! release-read)
+                                              (f db))))]
+        (let [caller (future (coordinator/access-token! coord {:member     "casey"
+                                                               :account-id casey
+                                                               :deadline   (.plus ^Instant ((:clock coord))
+                                                                                  (Duration/ofMillis 100))}))]
+          (is (await! in-read))
+          (is (= {:error "timeout"} (deref caller 2000 ::hung)))
+          (let [ex (try
+                     (coordinator/stop! coord {:stop-timeout-ms 60})
+                     nil
+                     (catch clojure.lang.ExceptionInfo e e))]
+            (is (= ::coordinator/drain-timeout (:type (ex-data ex))))
+            (is (= 1 (get-in (ex-data ex) [:tasks :acquire]))))
+          (.countDown release-read)
+          (is (nil? (coordinator/stop! coord {:stop-timeout-ms 2000})))
+          (reset! stopped? true)
+          (Thread/sleep 80)
+          (is (= [] @late-store-ops) "no late store reads after acquire task drained")))
+      (is (= before-refreshes (count (fake-google/calls *google* :refresh)))
+          "stopping prevented the drained acquire task from starting a new refresh")))
+
+  (testing "stop! drains in-flight revocation future before returning"
+    (let [casey (:account-id (connect! "casey" "sub-stop-rev"))
+          coord (coordinator-with {})
+          at-revoke (latch)
+          release-revoke (latch)]
+      (fake-google/script! *google* :revoke
+                           (fn [_]
+                             (.countDown at-revoke)
+                             (await! release-revoke)
+                             :ok))
+      (let [disc (future (coordinator/disconnect! coord {:actor      (actor "casey")
+                                                         :member     "casey"
+                                                         :account-id casey
+                                                         :confirm    casey}))]
+        (is (await! at-revoke))
+        (let [ex (try
+                   (coordinator/stop! coord {:stop-timeout-ms 60})
+                   nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+          (is (= ::coordinator/drain-timeout (:type (ex-data ex))))
+          (is (= 1 (get-in (ex-data ex) [:tasks :revoke]))))
+        (.countDown release-revoke)
+        (is (= {:outcome "revoked"} (deref disc 5000 ::hung)))
+        (is (nil? (coordinator/stop! coord {:stop-timeout-ms 2000})))
+        (is (= [] (read connections/pending-revocations "casey")))))))

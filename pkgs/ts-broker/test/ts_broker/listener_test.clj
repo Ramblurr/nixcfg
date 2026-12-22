@@ -646,3 +646,32 @@
         (finally
           (.countDown proceed)
           (listener/stop! s))))))
+
+(deftest expire-releases-slot-and-closes-independently-of-on-expire
+  (let [p (str (fs/path *dir* "expire-order.sock"))
+        on-expire-entered (CountDownLatch. 1)
+        on-expire-release (CountDownLatch. 1)
+        s (listener/start! p {:name                  "expire-order"
+                              :serve                 (fn [conn] (listener/next-frame! conn))
+                              :on-expire             (fn [_]
+                                                       (.countDown on-expire-entered)
+                                                       (await-uninterruptibly! on-expire-release 5000))
+                              :read-timeout-ms       120
+                              :connection-timeout-ms 120
+                              :max-line              4096
+                              :max-connections       1})]
+    (try
+      (let [started (System/nanoTime)
+            raw (with-open [ch (connect s)]
+                  (.write ch (ByteBuffer/wrap (.getBytes "{\"op\":" "UTF-8")))
+                  (read-all ch))
+            elapsed (/ (- (System/nanoTime) started) 1e6)]
+        (is (= "" raw))
+        (is (<= 90 elapsed 450) (str "client closed at budget even while on-expire is blocked; ms: " elapsed))
+        (is (.await on-expire-entered 1 TimeUnit/SECONDS))
+        (is (= 1 (.availablePermits ^java.util.concurrent.Semaphore (:slots s)))
+            "live admission permit is already released before on-expire returns")
+        (is (empty? @(:open s))))
+      (finally
+        (.countDown on-expire-release)
+        (listener/stop! s)))))
