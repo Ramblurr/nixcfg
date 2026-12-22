@@ -79,17 +79,21 @@ in
       "--operator=${username}"
     ];
     users.users.${username}.linger = lib.mkIf cfg.startAtBoot true;
-    systemd.services."user@${toString uid}" =
-      lib.mkIf (cfg.startAtBoot && cfg.tailscaleServePort != null)
-        rec {
-          overrideStrategy = "asDropin";
-          restartIfChanged = false;
-          wants = [
-            "tailscaled.service"
-            "tailscaled-set.service"
-          ];
-          after = wants;
-        };
+    systemd.services."user@${toString uid}" = lib.mkIf cfg.enable (
+      let
+        tailscaleUnits = lib.optionals (cfg.startAtBoot && cfg.tailscaleServePort != null) [
+          "tailscaled.service"
+          "tailscaled-set.service"
+        ];
+      in
+      {
+        overrideStrategy = "asDropin";
+        restartIfChanged = false;
+        enableDefaultPath = false;
+        wants = tailscaleUnits;
+        after = tailscaleUnits ++ [ "home-manager-${username}.service" ];
+      }
+    );
 
     assertions = [
       {
