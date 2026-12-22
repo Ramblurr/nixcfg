@@ -14,11 +14,16 @@ let
   browsers = {
     homestead = [ ];
   };
+  browserViewers = {
+    homestead = [ ];
+  };
   member =
     stead: id: slot:
     let
       phone = builtins.elem id (phones.${stead} or [ ]);
       browser = builtins.elem id (browsers.${stead} or [ ]);
+      browserViewer = builtins.elem id (browserViewers.${stead} or [ ]);
+      splitterPort = 3881 + slot;
     in
     {
       inherit id;
@@ -27,9 +32,10 @@ let
       uid = 2101 + slot;
       proxyPort = 1057 + slot;
       t3Port = 3781 + slot;
-      splitterPort = 3881 + slot;
+      inherit splitterPort;
+      viewerPort = splitterPort + 100;
       phoneMcpPort = 8881 + slot;
-      inherit phone browser;
+      inherit phone browser browserViewer;
       phoneBootstrap = phone;
       backgroundPromptsSha256 =
         if phone then "497a389c27f97b5179141e6d551eeb539cf9fa6030e62895a6f8a473dcc05d7d" else null;
@@ -55,6 +61,14 @@ let
       throw "config/moot-members.nix: phones.${stead} names a member ${stead} does not have."
     else if builtins.any (id: !(bySlot ? ${id})) (browsers.${stead} or [ ]) then
       throw "config/moot-members.nix: browsers.${stead} names a member ${stead} does not have."
+    else if builtins.any (id: !(bySlot ? ${id})) (browserViewers.${stead} or [ ]) then
+      throw "config/moot-members.nix: browserViewers.${stead} names a member ${stead} does not have."
+    else if
+      builtins.any (
+        id: !(builtins.elem id (browsers.${stead} or [ ])) || !(builtins.elem id (phones.${stead} or [ ]))
+      ) (browserViewers.${stead} or [ ])
+    then
+      throw "config/moot-members.nix: browserViewers.${stead} requires both browser and phone on the same member."
     else
       builtins.attrValues (builtins.mapAttrs (member stead) bySlot);
 in

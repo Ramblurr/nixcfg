@@ -219,6 +219,7 @@ let
     mailbox = null;
     phone = false;
     browser = false;
+    browserViewer = false;
   };
   members = map (member: {
     inherit (member)
@@ -230,9 +231,11 @@ let
       bank
       phone
       browser
+      browserViewer
       phoneBootstrap
       backgroundPromptsSha256
       splitterPort
+      viewerPort
       phoneMcpPort
       ;
     matrixId = "@${member.name}:moot.land";
@@ -245,6 +248,12 @@ let
   mailMembers = lib.filter (user: user.mailbox != null) members;
   phoneMembers = lib.filter (user: user.phone) members;
   browserMembers = lib.filter (user: user.browser) members;
+  viewerMembers = lib.filter (user: user.browserViewer) members;
+  viewerEnabled = user: user.browserViewer && user.browser && user.phone;
+  activeViewerMembers = lib.filter viewerEnabled members;
+  ownerLoginsFor =
+    id: lib.attrNames (lib.filterAttrs (_: memberId: memberId == id) cfg.browser.viewerOwnerLogins);
+  viewerGate = config.modules.microvm-guest.mootViewerGate;
   hasBackgroundTasks = lib.any (user: user.backgroundPromptsSha256 != null) members;
   ingressPort = user: if user.phone then user.splitterPort else user.t3Port;
   memberPorts = [
@@ -253,6 +262,7 @@ let
   ++ lib.concatMap (user: [
     user.t3Port
     user.splitterPort
+    user.viewerPort
     user.phoneMcpPort
   ]) members;
   clashingPorts = lib.filter (port: lib.count (p: p == port) memberPorts > 1) (
@@ -1101,77 +1111,95 @@ in
         uids, outside the members' firewall rules.
       '';
       type = lib.types.listOf (
-        lib.types.submodule {
-          options = {
-            id = lib.mkOption {
-              type = lib.types.strMatching "[a-z][a-z0-9-]*";
-              description = "Member id, the key of its member node on the host.";
+        lib.types.submodule (
+          { config, ... }:
+          {
+            options = {
+              id = lib.mkOption {
+                type = lib.types.strMatching "[a-z][a-z0-9-]*";
+                description = "Member id, the key of its member node on the host.";
+              };
+              name = lib.mkOption {
+                type = lib.types.strMatching "[a-z][a-z0-9-]{0,31}";
+                description = "Unix user and group, and the member node's tailnet hostname.";
+              };
+              uid = lib.mkOption {
+                type = lib.types.ints.between 1000 59999;
+                description = "Unix uid and gid.";
+              };
+              proxyPort = lib.mkOption {
+                type = lib.types.port;
+                description = "Port of the member node's HTTP proxy on the tap host; the member's only way out.";
+              };
+              t3Port = lib.mkOption {
+                type = lib.types.port;
+                description = "Port the member's T3 listens on at the guest address.";
+              };
+              phone = lib.mkOption {
+                type = lib.types.bool;
+                default = false;
+                description = ''
+                  Whether to run mycroft-server for the member's phone and register
+                  mycroft-mcp as `mycroft` in the member's harnesses. The splitter
+                  sends `/mycroft/` to mycroft-server and the rest to T3.
+                '';
+              };
+              browser = lib.mkOption {
+                type = lib.types.bool;
+                default = false;
+                description = ''
+                  Whether to run a persistent Camoucat browser daemon and private
+                  CPU-only Selkies Wayland display service for the member under
+                  their own wright UID, and expose the `browser` CLI and session
+                  environment in their shells and T3 server.
+                '';
+              };
+              browserViewer = lib.mkOption {
+                type = lib.types.bool;
+                default = false;
+                description = ''
+                  Whether to expose the member's private Selkies display through an
+                  authenticated per-member viewer gate and advertise its origin to
+                  the member's Mycroft phone server. Requires both `browser` and `phone`.
+                '';
+              };
+              phoneBootstrap = lib.mkEnableOption "letting Mycroft create the member's main thread";
+              backgroundPromptsSha256 = lib.mkOption {
+                type = lib.types.nullOr (lib.types.strMatching "[0-9a-f]{64}");
+                default = null;
+                description = ''
+                  SHA-256 of the reviewed server/background-prompts.json in ~/mycroft/src.
+                  Set only on a fresh project to prepare idle threads and disabled schedules
+                  before pairing. Null keeps the existing phone bootstrap behavior.
+                '';
+              };
+              splitterPort = lib.mkOption {
+                type = lib.types.port;
+                description = "Port the member's splitter listens on at the guest address, the member node's target when `phone` is on.";
+              };
+              viewerPort = lib.mkOption {
+                type = lib.types.port;
+                default = config.splitterPort + 100;
+                defaultText = lib.literalExpression "splitterPort + 100";
+                description = "Port the member's browser viewer gate listens on at the guest address when `browserViewer` is on.";
+              };
+              phoneMcpPort = lib.mkOption {
+                type = lib.types.port;
+                description = "Loopback port of the phone backend's agent MCP server, registered as `mycroft` in the member's harnesses.";
+              };
+              bank = lib.mkOption {
+                type = lib.types.strMatching "[a-z][a-z0-9-]*";
+                description = ''
+                  Hindsight bank that the member's main Mycroft thread in Claude Code or Pi
+                  retains into and recalls from, through the moot-hindsight front.
+                  Claude checks ~/mycroft/<id>/main-thread on each hook. Pi
+                  checks it at launch and skips forks. Restart the Pi provider
+                  after changing the binding. Delegated threads are excluded.
+                '';
+              };
             };
-            name = lib.mkOption {
-              type = lib.types.strMatching "[a-z][a-z0-9-]{0,31}";
-              description = "Unix user and group, and the member node's tailnet hostname.";
-            };
-            uid = lib.mkOption {
-              type = lib.types.ints.between 1000 59999;
-              description = "Unix uid and gid.";
-            };
-            proxyPort = lib.mkOption {
-              type = lib.types.port;
-              description = "Port of the member node's HTTP proxy on the tap host; the member's only way out.";
-            };
-            t3Port = lib.mkOption {
-              type = lib.types.port;
-              description = "Port the member's T3 listens on at the guest address.";
-            };
-            phone = lib.mkOption {
-              type = lib.types.bool;
-              default = false;
-              description = ''
-                Whether to run mycroft-server for the member's phone and register
-                mycroft-mcp as `mycroft` in the member's harnesses. The splitter
-                sends `/mycroft/` to mycroft-server and the rest to T3.
-              '';
-            };
-            browser = lib.mkOption {
-              type = lib.types.bool;
-              default = false;
-              description = ''
-                Whether to run a persistent Camoucat browser daemon and private
-                CPU-only Selkies Wayland display service for the member under
-                their own wright UID, and expose the `browser` CLI and session
-                environment in their shells and T3 server.
-              '';
-            };
-            phoneBootstrap = lib.mkEnableOption "letting Mycroft create the member's main thread";
-            backgroundPromptsSha256 = lib.mkOption {
-              type = lib.types.nullOr (lib.types.strMatching "[0-9a-f]{64}");
-              default = null;
-              description = ''
-                SHA-256 of the reviewed server/background-prompts.json in ~/mycroft/src.
-                Set only on a fresh project to prepare idle threads and disabled schedules
-                before pairing. Null keeps the existing phone bootstrap behavior.
-              '';
-            };
-            splitterPort = lib.mkOption {
-              type = lib.types.port;
-              description = "Port the member's splitter listens on at the guest address, the member node's target when `phone` is on.";
-            };
-            phoneMcpPort = lib.mkOption {
-              type = lib.types.port;
-              description = "Loopback port of the phone backend's agent MCP server, registered as `mycroft` in the member's harnesses.";
-            };
-            bank = lib.mkOption {
-              type = lib.types.strMatching "[a-z][a-z0-9-]*";
-              description = ''
-                Hindsight bank that the member's main Mycroft thread in Claude Code or Pi
-                retains into and recalls from, through the moot-hindsight front.
-                Claude checks ~/mycroft/<id>/main-thread on each hook. Pi
-                checks it at launch and skips forks. Restart the Pi provider
-                after changing the binding. Delegated threads are excluded.
-              '';
-            };
-          };
-        }
+          }
+        )
       );
     };
 
@@ -1230,6 +1258,12 @@ in
         default = pkgs.selkies or null;
         defaultText = lib.literalExpression "pkgs.selkies or null";
         description = "The Selkies package providing the private CPU-only Wayland display service for members with `browser` enabled.";
+      };
+      viewerOwnerLogins = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = (import ../../config/moot-broker-members.nix).members;
+        defaultText = lib.literalExpression "(import ../../config/moot-broker-members.nix).members";
+        description = "Mapping from untagged Tailscale user login to member id used to authorize per-member browser viewer gates.";
       };
     };
 
@@ -1479,6 +1513,22 @@ in
             } have the browser on, but mootWright.browser.selkiesPackage is null.";
           }
           {
+            assertion = lib.all (user: !user.browserViewer || (user.browser && user.phone)) members;
+            message = "modules.microvm-guest.mootWright: browserViewer requires both browser and phone on the same member: ${
+              lib.concatMapStringsSep ", " (user: user.name) (
+                lib.filter (user: user.browserViewer && !(user.browser && user.phone)) members
+              )
+            }";
+          }
+          {
+            assertion = lib.all (user: lib.length (ownerLoginsFor user.id) == 1) viewerMembers;
+            message = "modules.microvm-guest.mootWright: browserViewer requires a unique owner login mapping in browser.viewerOwnerLogins for: ${
+              lib.concatMapStringsSep ", " (user: user.name) (
+                lib.filter (user: lib.length (ownerLoginsFor user.id) != 1) viewerMembers
+              )
+            }";
+          }
+          {
             assertion = clashingPorts == [ ];
             message = "modules.microvm-guest.mootWright: the wright and its members share ports: ${
               lib.concatMapStringsSep ", " toString clashingPorts
@@ -1503,9 +1553,34 @@ in
               description = "Inspect and control Home Assistant.";
             };
           };
+          mootViewerGate = lib.mkIf (activeViewerMembers != [ ]) {
+            enable = true;
+            tapHostAddress = vm.network.hostAddress;
+            guestAddress = vm.network.guestAddress;
+            inherit tailnet;
+            manageNftables = true;
+            members = lib.listToAttrs (
+              map (
+                user:
+                let
+                  logins = ownerLoginsFor user.id;
+                in
+                lib.nameValuePair user.id {
+                  enable = true;
+                  inherit (user)
+                    id
+                    name
+                    uid
+                    viewerPort
+                    ;
+                  ownerLogin = if lib.length logins == 1 then lib.head logins else "";
+                }
+              ) activeViewerMembers
+            );
+          };
           mootVm = {
             enable = true;
-            network.ingressPorts = map ingressPort wrights;
+            network.ingressPorts = map ingressPort wrights ++ viewerGate.ingressPorts;
           };
           mounts = [
             "var/lib"
@@ -1723,29 +1798,34 @@ in
               unitConfig.RequiresMountsFor = [ "/home/${user.name}" ];
               restartTriggers = [ config.environment.etc.${envFile user.name}.source ];
               path = [ pkgs.coreutils ];
-              environment = bootstrapEnv user // {
-                MYCROFT_SOCKET = mycroftSocket user;
-                MYCROFT_STATE_DIR = mycroftState user;
-                MYCROFT_PHONE_TOKEN_FILE = mycroftToken user;
-                MYCROFT_MAIN_THREAD_FILE = mainThread user;
-                MYCROFT_AGENT_MCP_PORT = toString user.phoneMcpPort;
-                MYCROFT_AGENT_NAME = "Mycroft";
-                MYCROFT_PUBLIC_URL = mycroftPublicUrl user;
-                MYCROFT_PUSH_SUBJECT = mycroftPublicUrl user;
-                MYCROFT_T3_URL = "http://${vm.network.guestAddress}:${toString user.t3Port}";
-                MYCROFT_T3_BIN = lib.getExe' t3 "t3";
-                MYCROFT_TITLES_URL = cfg.cliproxy.url;
-                MISTRAL_API_KEY = "TS_EGRESS_PLACEHOLDER_MISTRAL_API_KEY";
-                MYCROFT_STT_PROVIDERS = "mistral";
-                MYCROFT_STT_CA_BUNDLE_FILE = caEnv.SSL_CERT_FILE;
-                JAVA_TOOL_OPTIONS = lib.concatStringsSep " " [
-                  "-Dhttps.proxyHost=${vm.network.hostAddress}"
-                  "-Dhttps.proxyPort=${toString user.proxyPort}"
-                  "-Dhttp.proxyHost=${vm.network.hostAddress}"
-                  "-Dhttp.proxyPort=${toString user.proxyPort}"
-                  "-Dhttp.nonProxyHosts=localhost|127.0.0.1|::1|${vm.network.guestAddress}"
-                ];
-              };
+              environment =
+                bootstrapEnv user
+                // lib.optionalAttrs (viewerEnabled user) {
+                  MYCROFT_BROWSER_VIEWER_URL = viewerGate.memberViewerUrls.${user.id};
+                }
+                // {
+                  MYCROFT_SOCKET = mycroftSocket user;
+                  MYCROFT_STATE_DIR = mycroftState user;
+                  MYCROFT_PHONE_TOKEN_FILE = mycroftToken user;
+                  MYCROFT_MAIN_THREAD_FILE = mainThread user;
+                  MYCROFT_AGENT_MCP_PORT = toString user.phoneMcpPort;
+                  MYCROFT_AGENT_NAME = "Mycroft";
+                  MYCROFT_PUBLIC_URL = mycroftPublicUrl user;
+                  MYCROFT_PUSH_SUBJECT = mycroftPublicUrl user;
+                  MYCROFT_T3_URL = "http://${vm.network.guestAddress}:${toString user.t3Port}";
+                  MYCROFT_T3_BIN = lib.getExe' t3 "t3";
+                  MYCROFT_TITLES_URL = cfg.cliproxy.url;
+                  MISTRAL_API_KEY = "TS_EGRESS_PLACEHOLDER_MISTRAL_API_KEY";
+                  MYCROFT_STT_PROVIDERS = "mistral";
+                  MYCROFT_STT_CA_BUNDLE_FILE = caEnv.SSL_CERT_FILE;
+                  JAVA_TOOL_OPTIONS = lib.concatStringsSep " " [
+                    "-Dhttps.proxyHost=${vm.network.hostAddress}"
+                    "-Dhttps.proxyPort=${toString user.proxyPort}"
+                    "-Dhttp.proxyHost=${vm.network.hostAddress}"
+                    "-Dhttp.proxyPort=${toString user.proxyPort}"
+                    "-Dhttp.nonProxyHosts=localhost|127.0.0.1|::1|${vm.network.guestAddress}"
+                  ];
+                };
               serviceConfig = {
                 User = user.name;
                 Group = user.name;
@@ -1806,6 +1886,9 @@ in
                 };
                 environment = {
                   XDG_RUNTIME_DIR = waylandRuntime;
+                }
+                // lib.optionalAttrs (viewerEnabled user) {
+                  SELKIES_ALLOWED_ORIGINS = viewerGate.memberViewerOrigins.${user.id};
                 };
                 serviceConfig = {
                   Type = "exec";

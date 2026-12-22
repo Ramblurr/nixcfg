@@ -14,6 +14,7 @@
     ./dev-sandbox.nix
     ./vsock-only-ssh.nix
     ./moot-vm.nix
+    ./moot-viewer-gate.nix
     ./moot-wright.nix
     ./moot-builder.nix
   ];

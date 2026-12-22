@@ -4,17 +4,22 @@ let
   hostAddress = "10.77.0.1";
   guestAddress = "10.77.0.2";
   homesteadMembers = (import ../config/moot-members.nix).homestead;
+  brokerMembers = (import ../config/moot-broker-members.nix).members;
+  ownerLoginFor =
+    id: lib.head (lib.attrNames (lib.filterAttrs (_: memberId: memberId == id) brokerMembers));
   casey = (lib.head homesteadMembers) // {
     phone = true;
     phoneBootstrap = false;
     backgroundPromptsSha256 = null;
     browser = true;
+    browserViewer = true;
   };
   viki = (lib.last homesteadMembers) // {
-    phone = false;
+    phone = true;
     phoneBootstrap = false;
     backgroundPromptsSha256 = null;
     browser = true;
+    browserViewer = true;
   };
   alex = {
     id = "alex";
@@ -24,12 +29,16 @@ let
     proxyPort = 1059;
     t3Port = 3783;
     splitterPort = 3883;
+    viewerPort = 3983;
     phoneMcpPort = 8883;
     phone = false;
     phoneBootstrap = false;
     backgroundPromptsSha256 = null;
     browser = false;
+    browserViewer = false;
   };
+  caseyOwnerLogin = ownerLoginFor casey.id;
+  vikiOwnerLogin = ownerLoginFor viki.id;
   members = [
     casey
     viki
@@ -305,6 +314,366 @@ let
     ThreadingHTTPServer((address, port), Handler).serve_forever()
   '';
 
+  viewerProbeScript = pkgs.writeText "moot-wright-viewer-probes.py" ''
+    import base64
+    import json
+    import os
+    import socket
+    import struct
+    import sys
+
+
+    def raw_http(host, port, method, path, headers, source_ip=None, timeout=5):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        if source_ip:
+            s.bind((source_ip, 0))
+        s.connect((host, port))
+        lines = [f"{method} {path} HTTP/1.1"]
+        for k, v in headers:
+            lines.append(f"{k}: {v}")
+        lines.append("Connection: close")
+        s.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1"))
+        chunks = []
+        while True:
+            data = s.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+        s.close()
+        raw = b"".join(chunks)
+        head, _, body = raw.partition(b"\r\n\r\n")
+        head_lines = head.decode("iso-8859-1").split("\r\n")
+        status = int(head_lines[0].split(" ", 2)[1])
+        resp_headers = {}
+        for line in head_lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_headers.setdefault(k.strip().lower(), []).append(v.strip())
+        return status, resp_headers, body
+
+
+    def raw_ws(host, port, path, headers, expect_frames=1, source_ip=None, timeout=5):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        if source_ip:
+            s.bind((source_ip, 0))
+        s.connect((host, port))
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        lines = [f"GET {path} HTTP/1.1"]
+        for k, v in headers:
+            lines.append(f"{k}: {v}")
+        lines.append(f"Sec-WebSocket-Key: {key}")
+        lines.append("Sec-WebSocket-Version: 13")
+        s.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        head_lines = head.decode("iso-8859-1").split("\r\n")
+        status = int(head_lines[0].split(" ", 2)[1])
+        resp_headers = {}
+        for line in head_lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_headers.setdefault(k.strip().lower(), []).append(v.strip())
+        frames = []
+        if status == 101:
+            def read_exact(n):
+                nonlocal rest
+                while len(rest) < n:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        raise EOFError("ws EOF")
+                    rest += chunk
+                out, rest = rest[:n], rest[n:]
+                return out
+
+            def recv_frame():
+                hdr = read_exact(2)
+                opcode = hdr[0] & 0x0F
+                masked = bool(hdr[1] & 0x80)
+                length = hdr[1] & 0x7F
+                if length == 126:
+                    length = struct.unpack("!H", read_exact(2))[0]
+                elif length == 127:
+                    length = struct.unpack("!Q", read_exact(8))[0]
+                mask = read_exact(4) if masked else b""
+                payload = read_exact(length)
+                if masked:
+                    payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+                return opcode, payload
+
+            for _ in range(expect_frames):
+                frames.append(recv_frame())
+        s.close()
+        return status, resp_headers, frames
+
+
+    def check_security_headers(resp_headers, context):
+        assert resp_headers.get("content-security-policy") == ["frame-ancestors 'none'"], f"{context}: {resp_headers}"
+        assert resp_headers.get("x-frame-options") == ["DENY"], f"{context}: {resp_headers}"
+        assert resp_headers.get("referrer-policy") == ["no-referrer"], f"{context}: {resp_headers}"
+        assert resp_headers.get("x-content-type-options") == ["nosniff"], f"{context}: {resp_headers}"
+        assert resp_headers.get("cross-origin-resource-policy") == ["same-origin"], f"{context}: {resp_headers}"
+        assert resp_headers.get("cross-origin-opener-policy") == ["same-origin"], f"{context}: {resp_headers}"
+        assert "set-cookie" not in resp_headers, f"{context}: {resp_headers}"
+        assert "www-authenticate" not in resp_headers, f"{context}: {resp_headers}"
+
+
+    def verify_member(guest_ip, host_ip, port, viewer_host, owner_login):
+        origin = f"https://{viewer_host}"
+        st, hdrs, body = raw_http(
+            guest_ip, port, "GET", "/",
+            [
+                ("Host", viewer_host),
+                ("Tailscale-User-Login", owner_login),
+                ("Tailscale-Node-Tags", ""),
+                ("Sec-Fetch-Site", "none"),
+                ("Sec-Fetch-Mode", "navigate"),
+                ("Sec-Fetch-Dest", "document"),
+            ],
+            source_ip=host_ip,
+        )
+        assert st == 200, f"{viewer_host} GET / expected 200, got {st}"
+        assert b"selkies-core.js" in body, f"{viewer_host} HTML missing selkies-core.js"
+        check_security_headers(hdrs, f"{viewer_host} GET /")
+
+        st, hdrs, body = raw_http(
+            guest_ip, port, "GET", "/api/status",
+            [
+                ("Host", viewer_host),
+                ("Tailscale-User-Login", owner_login),
+                ("Tailscale-Node-Tags", ""),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+            source_ip=host_ip,
+        )
+        assert st == 200, f"{viewer_host} GET /api/status expected 200, got {st}"
+        status_json = json.loads(body.decode("utf-8"))
+        assert status_json["current_mode"] == "websockets", status_json
+        assert status_json["enable_dual_mode"] is False, status_json
+        assert status_json["pelorus"] is False, status_json
+        check_security_headers(hdrs, f"{viewer_host} GET /api/status")
+
+        st, hdrs, _ = raw_http(
+            guest_ip, port, "GET", "/api/websockets",
+            [
+                ("Host", viewer_host),
+                ("Tailscale-User-Login", owner_login),
+                ("Tailscale-Node-Tags", ""),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+            source_ip=host_ip,
+        )
+        assert st == 204, f"{viewer_host} GET /api/websockets probe expected 204, got {st}"
+        check_security_headers(hdrs, f"{viewer_host} reconnect probe")
+
+        st, hdrs, frames1 = raw_ws(
+            guest_ip, port, "/api/websockets",
+            [
+                ("Host", viewer_host),
+                ("Tailscale-User-Login", owner_login),
+                ("Tailscale-Node-Tags", ""),
+                ("Connection", "Upgrade"),
+                ("Upgrade", "websocket"),
+                ("Origin", origin),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+            expect_frames=1,
+            source_ip=host_ip,
+        )
+        assert st == 101, f"{viewer_host} WS upgrade expected 101, got {st}"
+        assert len(frames1) == 1 and len(frames1[0][1]) > 0, frames1
+        assert "set-cookie" not in hdrs, hdrs
+
+        st, _, _ = raw_http(
+            guest_ip, port, "HEAD", "/",
+            [
+                ("Host", viewer_host),
+                ("Tailscale-User-Login", owner_login),
+                ("Tailscale-Node-Tags", ""),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+            source_ip=host_ip,
+        )
+        assert st == 200, f"{viewer_host} reconnect HEAD / expected 200, got {st}"
+        st, _, _ = raw_http(
+            guest_ip, port, "GET", "/api/websockets",
+            [
+                ("Host", viewer_host),
+                ("Tailscale-User-Login", owner_login),
+                ("Tailscale-Node-Tags", ""),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+            source_ip=host_ip,
+        )
+        assert st == 204, f"{viewer_host} reconnect GET /api/websockets expected 204, got {st}"
+        st, _, frames2 = raw_ws(
+            guest_ip, port, "/api/websockets",
+            [
+                ("Host", viewer_host),
+                ("Tailscale-User-Login", owner_login),
+                ("Tailscale-Node-Tags", ""),
+                ("Connection", "keep-alive, Upgrade"),
+                ("Upgrade", "websocket"),
+                ("Origin", origin),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+            expect_frames=1,
+            source_ip=host_ip,
+        )
+        assert st == 101, f"{viewer_host} WS reconnect expected 101, got {st}"
+        assert len(frames2) == 1 and len(frames2[0][1]) > 0, frames2
+        print(json.dumps({
+            "member": viewer_host,
+            "port": port,
+            "http_root": 200,
+            "http_status": 200,
+            "ws_probe": 204,
+            "ws_upgrade": 101,
+            "ws_reconnect": 101,
+            "frame1_bytes": len(frames1[0][1]),
+            "frame2_bytes": len(frames2[0][1]),
+        }))
+
+
+    def verify_denials(guest_ip, host_ip, casey_port, viki_port, casey_host, viki_host, casey_login, viki_login):
+        casey_origin = f"https://{casey_host}"
+        viki_origin = f"https://{viki_host}"
+
+        http_denials = [
+            ("viki-login-on-casey", casey_port, "GET", "/", [("Host", casey_host), ("Tailscale-User-Login", viki_login)]),
+            ("casey-login-on-viki", viki_port, "GET", "/", [("Host", viki_host), ("Tailscale-User-Login", casey_login)]),
+            ("missing-login", casey_port, "GET", "/", [("Host", casey_host)]),
+            ("empty-login", casey_port, "GET", "/", [("Host", casey_host), ("Tailscale-User-Login", "")]),
+            ("tagged-node", casey_port, "GET", "/", [("Host", casey_host), ("Tailscale-User-Login", casey_login), ("Tailscale-Node-Tags", "tag:moot-homestead")]),
+            ("wrong-host-phone", casey_port, "GET", "/", [("Host", "wright-casey.example.ts.net"), ("Tailscale-User-Login", casey_login)]),
+            ("wrong-host-port", casey_port, "GET", "/", [("Host", f"{casey_host}:443"), ("Tailscale-User-Login", casey_login)]),
+            ("wrong-origin-evil", casey_port, "GET", "/api/status", [("Host", casey_host), ("Tailscale-User-Login", casey_login), ("Origin", "https://evil.example"), ("Sec-Fetch-Site", "same-origin")]),
+            ("wrong-origin-phone", casey_port, "GET", "/api/status", [("Host", casey_host), ("Tailscale-User-Login", casey_login), ("Origin", "https://wright-casey.example.ts.net"), ("Sec-Fetch-Site", "same-origin")]),
+            ("wrong-origin-viki", casey_port, "GET", "/api/status", [("Host", casey_host), ("Tailscale-User-Login", casey_login), ("Origin", viki_origin), ("Sec-Fetch-Site", "same-origin")]),
+            ("wrong-origin-slash", casey_port, "GET", "/api/status", [("Host", casey_host), ("Tailscale-User-Login", casey_login), ("Origin", f"{casey_origin}/"), ("Sec-Fetch-Site", "same-origin")]),
+            ("wrong-origin-http", casey_port, "GET", "/api/status", [("Host", casey_host), ("Tailscale-User-Login", casey_login), ("Origin", f"http://{casey_host}"), ("Sec-Fetch-Site", "same-origin")]),
+        ]
+        for label, port, method, path, hdrs in http_denials:
+            st, resp_hdrs, _ = raw_http(guest_ip, port, method, path, hdrs, source_ip=host_ip)
+            assert st == 403, f"HTTP denial {label} expected 403, got {st}"
+            check_security_headers(resp_hdrs, f"HTTP denial {label}")
+
+        ws_denials = [
+            ("ws-viki-on-casey", casey_port, [("Host", casey_host), ("Tailscale-User-Login", viki_login), ("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Origin", casey_origin), ("Sec-Fetch-Site", "same-origin")]),
+            ("ws-casey-on-viki", viki_port, [("Host", viki_host), ("Tailscale-User-Login", casey_login), ("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Origin", viki_origin), ("Sec-Fetch-Site", "same-origin")]),
+            ("ws-missing-login", casey_port, [("Host", casey_host), ("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Origin", casey_origin), ("Sec-Fetch-Site", "same-origin")]),
+            ("ws-tagged-node", casey_port, [("Host", casey_host), ("Tailscale-User-Login", casey_login), ("Tailscale-Node-Tags", "tag:moot-homestead"), ("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Origin", casey_origin), ("Sec-Fetch-Site", "same-origin")]),
+            ("ws-missing-origin", casey_port, [("Host", casey_host), ("Tailscale-User-Login", casey_login), ("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Sec-Fetch-Site", "same-origin")]),
+            ("ws-evil-origin", casey_port, [("Host", casey_host), ("Tailscale-User-Login", casey_login), ("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Origin", "https://evil.example"), ("Sec-Fetch-Site", "same-origin")]),
+            ("ws-phone-origin", casey_port, [("Host", casey_host), ("Tailscale-User-Login", casey_login), ("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Origin", "https://wright-casey.example.ts.net"), ("Sec-Fetch-Site", "same-origin")]),
+            ("ws-viki-origin-on-casey", casey_port, [("Host", casey_host), ("Tailscale-User-Login", casey_login), ("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Origin", viki_origin), ("Sec-Fetch-Site", "same-origin")]),
+            ("ws-slash-origin", casey_port, [("Host", casey_host), ("Tailscale-User-Login", casey_login), ("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Origin", f"{casey_origin}/"), ("Sec-Fetch-Site", "same-origin")]),
+            ("ws-http-origin", casey_port, [("Host", casey_host), ("Tailscale-User-Login", casey_login), ("Connection", "Upgrade"), ("Upgrade", "websocket"), ("Origin", f"http://{casey_host}"), ("Sec-Fetch-Site", "same-origin")]),
+        ]
+        for label, port, hdrs in ws_denials:
+            st, resp_hdrs, _ = raw_ws(guest_ip, port, "/api/websockets", hdrs, source_ip=host_ip)
+            assert st == 403, f"WS denial {label} expected 403, got {st}"
+            check_security_headers(resp_hdrs, f"WS denial {label}")
+
+        print(json.dumps({"http_denials": len(http_denials), "ws_denials": len(ws_denials)}))
+
+
+    def direct_unix_ws(sock_path, origin):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5)
+        s.connect(sock_path)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            "GET /api/websockets HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Connection: Upgrade\r\n"
+            "Upgrade: websocket\r\n"
+            f"Origin: {origin}\r\n"
+            "Sec-Fetch-Site: same-origin\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "\r\n"
+        ).encode("iso-8859-1")
+        s.sendall(req)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        s.close()
+        head = buf.partition(b"\r\n\r\n")[0].decode("iso-8859-1").split("\r\n")
+        print(int(head[0].split(" ", 2)[1]))
+
+
+    def guest_blocked(guest_ip, port):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(3)
+        try:
+            s.connect((guest_ip, int(port)))
+        except ConnectionRefusedError:
+            print(f"blocked_{port}=ECONNREFUSED")
+            return
+        finally:
+            s.close()
+        raise AssertionError(f"expected ECONNREFUSED connecting to {guest_ip}:{port}")
+
+
+    def guest_self(guest_ip, host_ip, port, viewer_host, owner_login):
+        st, hdrs, _ = raw_http(
+            guest_ip, int(port), "GET", "/",
+            [
+                ("Host", viewer_host),
+                ("Tailscale-User-Login", owner_login),
+                ("Tailscale-Node-Tags", ""),
+                ("X-Forwarded-For", host_ip),
+            ],
+        )
+        assert st == 403, f"guest loopback self probe expected 403, got {st}"
+        check_security_headers(hdrs, "guest loopback self probe")
+        print(f"guest_self_{port}=403")
+
+
+    def port_unreachable(guest_ip, host_ip, port):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(2)
+        s.bind((host_ip, 0))
+        try:
+            s.connect((guest_ip, int(port)))
+        except (ConnectionRefusedError, TimeoutError, OSError):
+            print(f"unreachable_{port}=closed")
+            return
+        finally:
+            s.close()
+        raise AssertionError(f"expected disabled viewer port {guest_ip}:{port} to reject or drop")
+
+
+    cmd = sys.argv[1]
+    if cmd == "verify-member":
+        verify_member(sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], sys.argv[6])
+    elif cmd == "verify-denials":
+        verify_denials(
+            sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]),
+            sys.argv[6], sys.argv[7], sys.argv[8], sys.argv[9],
+        )
+    elif cmd == "direct-unix-ws":
+        direct_unix_ws(sys.argv[2], sys.argv[3])
+    elif cmd == "guest-blocked":
+        guest_blocked(sys.argv[2], sys.argv[3])
+    elif cmd == "guest-self":
+        guest_self(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6])
+    elif cmd == "port-unreachable":
+        port_unreachable(sys.argv[2], sys.argv[3], sys.argv[4])
+    else:
+        raise SystemExit(f"unknown command {cmd}")
+  '';
+
   mootGuestShim =
     { config, lib, ... }:
     let
@@ -422,44 +791,63 @@ pkgs.testers.runNixOSTest {
     };
   };
 
-  nodes.guest = {
-    imports = [
-      mootGuestShim
-      ../modules/microvm-guest/moot-wright.nix
-    ];
-    networking.interfaces.eth1.ipv4.addresses = [
-      {
-        address = guestAddress;
-        prefixLength = 30;
-      }
-    ];
-    networking.firewall.interfaces.eth1.allowedTCPPorts = [ casey.splitterPort ];
-    environment.systemPackages = [
-      pkgs.curl
-      pkgs.socat
-    ];
-    modules.microvm-guest.mootWright = {
-      enable = true;
-      enableBaseWright = false;
-      name = "homestead";
-      inherit members;
-      phone.mycroft = {
-        serverPackage = mycroftServerStub;
-        mcpPackage = mycroftMcpStub;
+  nodes.guest =
+    { config, ... }:
+    {
+      imports = [
+        mootGuestShim
+        ../modules/microvm-guest/moot-viewer-gate.nix
+        ../modules/microvm-guest/moot-wright.nix
+      ];
+      networking.interfaces.eth1.ipv4.addresses = [
+        {
+          address = guestAddress;
+          prefixLength = 30;
+        }
+      ];
+      networking.firewall.interfaces.eth1.allowedTCPPorts =
+        config.modules.microvm-guest.mootVm.network.ingressPorts;
+      environment.systemPackages = [
+        pkgs.curl
+        pkgs.socat
+      ];
+      modules.microvm-guest.mootWright = {
+        enable = true;
+        enableBaseWright = false;
+        name = "homestead";
+        inherit members;
+        phone.mycroft = {
+          serverPackage = mycroftServerStub;
+          mcpPackage = mycroftMcpStub;
+        };
+      };
+      specialisation = {
+        casey-viewer-disabled.configuration = {
+          modules.microvm-guest.mootWright.members = lib.mkForce [
+            (casey // { browserViewer = false; })
+            viki
+            alex
+          ];
+        };
+        casey-browser-disabled.configuration = {
+          modules.microvm-guest.mootWright.members = lib.mkForce [
+            (
+              casey
+              // {
+                browser = false;
+                browserViewer = false;
+              }
+            )
+            viki
+            alex
+          ];
+        };
+      };
+      virtualisation = {
+        cores = 4;
+        memorySize = 4096;
       };
     };
-    specialisation.casey-browser-disabled.configuration = {
-      modules.microvm-guest.mootWright.members = lib.mkForce [
-        (casey // { browser = false; })
-        viki
-        alex
-      ];
-    };
-    virtualisation = {
-      cores = 4;
-      memorySize = 4096;
-    };
-  };
 
   testScript = ''
     import base64
@@ -473,6 +861,22 @@ pkgs.testers.runNixOSTest {
     viki = json.loads('${builtins.toJSON viki}')
     alex = json.loads('${builtins.toJSON alex}')
     enabled = [casey, viki]
+    owner_logins = {
+        casey["id"]: "${caseyOwnerLogin}",
+        viki["id"]: "${vikiOwnerLogin}",
+    }
+    viewer_hosts = {
+        m["id"]: f"{m['name']}-browser.example.ts.net"
+        for m in enabled
+    }
+    viewer_origins = {
+        m["id"]: f"https://{viewer_hosts[m['id']]}"
+        for m in enabled
+    }
+    viewer_urls = {
+        m["id"]: f"{viewer_origins[m['id']]}/"
+        for m in enabled
+    }
 
 
     def as_login(user, cmd):
@@ -485,6 +889,18 @@ pkgs.testers.runNixOSTest {
 
     def daemon_unit(m):
         return f"mycroft-browser-{m['id']}.service"
+
+
+    def gate_unit(m):
+        return f"viewer-gate-{m['id']}"
+
+
+    def direct_unix_ws(m, origin):
+        sock = f"/run/user/{m['uid']}/mycroft-browser/selkies.sock"
+        return guest.succeed(as_login(
+            m["name"],
+            f"${lib.getExe pkgs.python3} -I ${viewerProbeScript} direct-unix-ws {shlex.quote(sock)} {shlex.quote(origin)}",
+        )).strip()
 
 
     def proxy_log(tag):
@@ -547,6 +963,8 @@ pkgs.testers.runNixOSTest {
 
             display_env = guest.succeed(f"tr '\\0' '\\n' < /proc/{display_pid}/environ").splitlines()
             assert f"XDG_RUNTIME_DIR=/run/user/{uid}/mycroft-browser/wayland" in display_env, display_env
+            assert f"SELKIES_ALLOWED_ORIGINS={viewer_origins[m['id']]}" in display_env, display_env
+            assert not any(e.startswith("MYCROFT_BROWSER_VIEWER_URL=") for e in display_env), display_env
 
             daemon_env = guest.succeed(f"tr '\\0' '\\n' < /proc/{daemon_pid}/environ").splitlines()
             for want in [
@@ -563,15 +981,23 @@ pkgs.testers.runNixOSTest {
                 f"MYCROFT_BROWSER_WORKSPACE_DIR=/home/{user}/mycroft/{m['id']}/workspace",
             ]:
                 assert want in daemon_env, f"{want} missing from {daemon_env}"
-            for forbidden in ["SWAMP_API_KEY", "MYCROFT_PHONE_TOKEN_FILE", "MISTRAL_API_KEY"]:
+            for forbidden in ["SWAMP_API_KEY", "MYCROFT_PHONE_TOKEN_FILE", "MISTRAL_API_KEY", "SELKIES_ALLOWED_ORIGINS", "MYCROFT_BROWSER_VIEWER_URL"]:
                 assert not any(e.startswith(f"{forbidden}=") for e in daemon_env), f"{forbidden} leaked to browser-daemon"
+
+            guest.wait_for_unit(f"mycroft-server-{m['id']}.service")
+            mycroft_pid = guest.succeed(f"systemctl show -P MainPID mycroft-server-{m['id']}.service").strip()
+            mycroft_env = guest.succeed(f"tr '\\0' '\\n' < /proc/{mycroft_pid}/environ").splitlines()
+            assert f"MYCROFT_BROWSER_VIEWER_URL={viewer_urls[m['id']]}" in mycroft_env, mycroft_env
+            assert not any(e.startswith("SELKIES_ALLOWED_ORIGINS=") for e in mycroft_env), mycroft_env
 
             guest.succeed(as_login(user, "command -v browser"))
             login_env = guest.succeed(as_login(user, "env")).splitlines()
             assert f"MYCROFT_BROWSER_WORKSPACE_DIR=/home/{user}/mycroft/{m['id']}/workspace" in login_env
+            assert not any(e.startswith(("SELKIES_ALLOWED_ORIGINS=", "MYCROFT_BROWSER_VIEWER_URL=")) for e in login_env), login_env
             t3_pid = guest.succeed(f"systemctl show -P MainPID t3-{user}.service").strip()
             t3_env = guest.succeed(f"tr '\\0' '\\n' < /proc/{t3_pid}/environ").splitlines()
             assert f"MYCROFT_BROWSER_RUNTIME_DIR=/run/user/{uid}/mycroft-browser" in t3_env
+            assert not any(e.startswith(("SELKIES_ALLOWED_ORIGINS=", "MYCROFT_BROWSER_VIEWER_URL=")) for e in t3_env), t3_env
             t3_path = next(e.split("=", 1)[1] for e in t3_env if e.startswith("PATH="))
             assert "mycroft-browser" in t3_path, t3_path
 
@@ -637,6 +1063,10 @@ pkgs.testers.runNixOSTest {
                 "http://localhost/websockets"
             ))).strip()
             assert ws_cross == "403", f"expected 403 for cross-origin websocket, got {ws_cross}"
+            assert direct_unix_ws(m, viewer_origins[m["id"]]) == "101", f"real Selkies rejected exact SELKIES_ALLOWED_ORIGINS for {user}"
+            assert direct_unix_ws(m, viewer_urls[m["id"]]) == "403", f"real Selkies accepted trailing-slash origin for {user}"
+            other_origin = viewer_origins[viki["id"] if m["id"] == casey["id"] else casey["id"]]
+            assert direct_unix_ws(m, other_origin) == "403", f"real Selkies accepted sibling member origin for {user}"
 
         for attacker in [casey, viki, alex]:
             for victim in enabled:
@@ -688,6 +1118,39 @@ pkgs.testers.runNixOSTest {
         caddy_text = guest.succeed(f"cat {shlex.quote(caddyfile)}")
         assert "selkies" not in caddy_text and "/mycroft/*" in caddy_text, caddy_text
 
+    with subtest("real display user units, default selkies.sock and viewer gates serve owner HTTP 200, WS 101 + reconnect and deny wrong identity, Origin and cross-member access"):
+        for m in enabled:
+            guest.wait_for_unit(f"{gate_unit(m)}.socket")
+            out = proxy.succeed(
+                f"${lib.getExe pkgs.python3} -I ${viewerProbeScript} verify-member "
+                f"{guest_addr} {host_addr} {m['viewerPort']} {viewer_hosts[m['id']]} {shlex.quote(owner_logins[m['id']])}"
+            )
+            guest.log(f"viewer gate positive ({m['id']}): {out.strip()}")
+            assert guest.succeed(f"systemctl show -P User {gate_unit(m)}.service").strip() == m["name"]
+            gate_pid = guest.succeed(f"systemctl show -P MainPID {gate_unit(m)}.service").strip()
+            assert int(gate_pid) > 0 and guest.succeed(f"stat -c %u /proc/{gate_pid}").strip() == str(m["uid"])
+
+        denials_out = proxy.succeed(
+            f"${lib.getExe pkgs.python3} -I ${viewerProbeScript} verify-denials "
+            f"{guest_addr} {host_addr} {casey['viewerPort']} {viki['viewerPort']} "
+            f"{viewer_hosts[casey['id']]} {viewer_hosts[viki['id']]} "
+            f"{shlex.quote(owner_logins[casey['id']])} {shlex.quote(owner_logins[viki['id']])}"
+        )
+        guest.log(f"viewer gate denials: {denials_out.strip()}")
+
+        guest.succeed(as_login(viki["name"], f"${lib.getExe pkgs.python3} -I ${viewerProbeScript} guest-blocked {guest_addr} {casey['viewerPort']}"))
+        guest.succeed(as_login(casey["name"], f"${lib.getExe pkgs.python3} -I ${viewerProbeScript} guest-blocked {guest_addr} {viki['viewerPort']}"))
+        guest.succeed(as_login(alex["name"], f"${lib.getExe pkgs.python3} -I ${viewerProbeScript} guest-blocked {guest_addr} {casey['viewerPort']}"))
+        guest.succeed(as_login(alex["name"], f"${lib.getExe pkgs.python3} -I ${viewerProbeScript} guest-blocked {guest_addr} {viki['viewerPort']}"))
+        guest.succeed(as_login(
+            casey["name"],
+            f"${lib.getExe pkgs.python3} -I ${viewerProbeScript} guest-self {guest_addr} {host_addr} {casey['viewerPort']} {viewer_hosts[casey['id']]} {shlex.quote(owner_logins[casey['id']])}",
+        ))
+        guest.succeed(as_login(
+            viki["name"],
+            f"${lib.getExe pkgs.python3} -I ${viewerProbeScript} guest-self {guest_addr} {host_addr} {viki['viewerPort']} {viewer_hosts[viki['id']]} {shlex.quote(owner_logins[viki['id']])}",
+        ))
+
     with subtest("T3 thread sessions isolate tab selections and member workspace transfers stay confined"):
         c_user = casey["name"]
         guest.succeed(as_login(c_user, "T3CODE_THREAD_ID=thread-a browser open http://casey-app.invalid/tab/alpha"))
@@ -715,23 +1178,53 @@ pkgs.testers.runNixOSTest {
         uploads = [entry for entry in proxy_log("casey") if entry["method"] == "POST" and entry["path"] == "/upload"]
         assert len(uploads) == 1 and "workspace-upload-payload" in uploads[0]["body"], uploads
 
-    with subtest("disabling Casey via NixOS generation switch stops Casey cleanly without disturbing Viki and re-enabling retains Casey's profile"):
+    with subtest("disabling Casey viewer or browser via NixOS generation switch stops Casey cleanly without disturbing Viki and re-enabling retains Casey's profile"):
         c_user, c_uid = casey["name"], casey["uid"]
         v_user, v_uid = viki["name"], viki["uid"]
         c_disp, c_daem = display_unit(casey), daemon_unit(casey)
         v_disp, v_daem = display_unit(viki), daemon_unit(viki)
 
         enabled_gen = guest.succeed("readlink -f /run/booted-system").strip()
+        viewer_disabled_gen = guest.succeed(f"readlink -f {shlex.quote(enabled_gen)}/specialisation/casey-viewer-disabled").strip()
         disabled_gen = guest.succeed(f"readlink -f {shlex.quote(enabled_gen)}/specialisation/casey-browser-disabled").strip()
-        assert enabled_gen != disabled_gen
+        assert len({enabled_gen, viewer_disabled_gen, disabled_gen}) == 3
 
         identity_before = guest.succeed(f"cat /home/{c_user}/.local/state/mycroft-browser/identity.json")
+        casey_display_pid_before = guest.succeed(as_login(c_user, f"systemctl --user show -P MainPID {c_disp}")).strip()
+        casey_mycroft_pid_before = guest.succeed("systemctl show -P MainPID mycroft-server-casey.service").strip()
         viki_display_pid = guest.succeed(as_login(v_user, f"systemctl --user show -P MainPID {v_disp}")).strip()
         viki_daemon_pid = guest.succeed(as_login(v_user, f"systemctl --user show -P MainPID {v_daem}")).strip()
+        viki_mycroft_pid = guest.succeed("systemctl show -P MainPID mycroft-server-viki.service").strip()
+        viki_gate_pid = guest.succeed(f"systemctl show -P MainPID {gate_unit(viki)}.service").strip()
         viki_firefox_pids_before = audit_loaded_cgroups()["units"][f"{v_user}/{v_daem}"]["firefox_pids"]
         viki_socket_inodes = guest.succeed(
             f"stat -c '%i' /run/user/{v_uid}/mycroft-browser/selkies.sock /run/user/{v_uid}/mycroft-browser/browser.sock /run/user/{v_uid}/mycroft-browser/wayland/wayland-1"
         ).splitlines()
+
+        guest.succeed(f"{shlex.quote(viewer_disabled_gen)}/bin/switch-to-configuration test", timeout=180)
+        assert guest.succeed("readlink -f /run/current-system").strip() == viewer_disabled_gen
+        guest.fail(f"systemctl is-active {gate_unit(casey)}.socket")
+        guest.fail(f"systemctl is-active {gate_unit(casey)}.service")
+        proxy.succeed(f"${lib.getExe pkgs.python3} -I ${viewerProbeScript} port-unreachable {guest_addr} {host_addr} {casey['viewerPort']}")
+        guest.wait_until_succeeds(as_login(c_user, f"systemctl --user is-active {c_disp}"), timeout=120)
+        guest.wait_until_succeeds(as_login(c_user, f"systemctl --user is-active {c_daem}"), timeout=120)
+        casey_display_pid_noviewer = guest.succeed(as_login(c_user, f"systemctl --user show -P MainPID {c_disp}")).strip()
+        assert casey_display_pid_noviewer != casey_display_pid_before, "disabling browserViewer did not restart Casey display unit"
+        casey_display_env_noviewer = guest.succeed(f"tr '\\0' '\\n' < /proc/{casey_display_pid_noviewer}/environ").splitlines()
+        assert not any(e.startswith("SELKIES_ALLOWED_ORIGINS=") for e in casey_display_env_noviewer), casey_display_env_noviewer
+        assert direct_unix_ws(casey, viewer_origins[casey["id"]]) == "403", "Selkies still allowed viewer origin after browserViewer disable"
+        casey_mycroft_pid_noviewer = guest.succeed("systemctl show -P MainPID mycroft-server-casey.service").strip()
+        assert casey_mycroft_pid_noviewer != casey_mycroft_pid_before, "disabling browserViewer did not restart mycroft-server-casey"
+        casey_mycroft_env_noviewer = guest.succeed(f"tr '\\0' '\\n' < /proc/{casey_mycroft_pid_noviewer}/environ").splitlines()
+        assert not any(e.startswith("MYCROFT_BROWSER_VIEWER_URL=") for e in casey_mycroft_env_noviewer), casey_mycroft_env_noviewer
+        assert guest.succeed(as_login(v_user, f"systemctl --user show -P MainPID {v_disp}")).strip() == viki_display_pid
+        assert guest.succeed(as_login(v_user, f"systemctl --user show -P MainPID {v_daem}")).strip() == viki_daemon_pid
+        assert guest.succeed("systemctl show -P MainPID mycroft-server-viki.service").strip() == viki_mycroft_pid
+        assert guest.succeed(f"systemctl show -P MainPID {gate_unit(viki)}.service").strip() == viki_gate_pid
+        proxy.succeed(
+            f"${lib.getExe pkgs.python3} -I ${viewerProbeScript} verify-member "
+            f"{guest_addr} {host_addr} {viki['viewerPort']} {viewer_hosts[viki['id']]} {shlex.quote(owner_logins[viki['id']])}"
+        )
 
         guest.succeed(f"{shlex.quote(disabled_gen)}/bin/switch-to-configuration test", timeout=180)
         assert guest.succeed("readlink -f /run/current-system").strip() == disabled_gen
@@ -739,6 +1232,8 @@ pkgs.testers.runNixOSTest {
         for unit in [c_disp, c_daem]:
             guest.fail(as_login(c_user, f"systemctl --user is-active {unit}"))
             guest.fail(as_login(c_user, f"systemctl --user cat {unit}"))
+        guest.fail(f"systemctl is-active {gate_unit(casey)}.socket")
+        guest.fail(f"systemctl is-active {gate_unit(casey)}.service")
         guest.fail(f"pgrep -u {c_uid} -f 'selkies|browser-daemon|camoucat|camoufox|firefox'")
         guest.succeed(f"! test -e /run/user/{c_uid}/mycroft-browser/selkies.sock")
         guest.succeed(f"! test -e /run/user/{c_uid}/mycroft-browser/browser.sock")
@@ -755,6 +1250,8 @@ pkgs.testers.runNixOSTest {
 
         assert guest.succeed(as_login(v_user, f"systemctl --user show -P MainPID {v_disp}")).strip() == viki_display_pid
         assert guest.succeed(as_login(v_user, f"systemctl --user show -P MainPID {v_daem}")).strip() == viki_daemon_pid
+        assert guest.succeed("systemctl show -P MainPID mycroft-server-viki.service").strip() == viki_mycroft_pid
+        assert guest.succeed(f"systemctl show -P MainPID {gate_unit(viki)}.service").strip() == viki_gate_pid
         viki_sockets_during = guest.succeed(
             f"stat -c '%i' /run/user/{v_uid}/mycroft-browser/selkies.sock /run/user/{v_uid}/mycroft-browser/browser.sock /run/user/{v_uid}/mycroft-browser/wayland/wayland-1"
         ).splitlines()
@@ -762,16 +1259,28 @@ pkgs.testers.runNixOSTest {
         guest.succeed(as_login(v_user, "browser open http://viki-app.invalid/check"))
         v_check = guest.succeed(as_login(v_user, "browser snapshot"))
         assert "cookie=session=viki-99" in v_check and "storage=viki-99" in v_check, v_check
+        proxy.succeed(
+            f"${lib.getExe pkgs.python3} -I ${viewerProbeScript} verify-member "
+            f"{guest_addr} {host_addr} {viki['viewerPort']} {viewer_hosts[viki['id']]} {shlex.quote(owner_logins[viki['id']])}"
+        )
 
         guest.succeed(f"{shlex.quote(enabled_gen)}/bin/switch-to-configuration test", timeout=180)
         assert guest.succeed("readlink -f /run/current-system").strip() == enabled_gen
         guest.wait_until_succeeds(as_login(c_user, f"systemctl --user is-active {c_disp}"), timeout=120)
         guest.wait_until_succeeds(as_login(c_user, f"systemctl --user is-active {c_daem}"), timeout=120)
+        guest.wait_for_unit(f"{gate_unit(casey)}.socket")
         assert guest.succeed(f"stat -c '%U %a %F' /run/user/{c_uid}/mycroft-browser/selkies.sock").strip() == f"{c_user} 600 socket"
         assert guest.succeed(f"stat -c '%U %a %F' /run/user/{c_uid}/mycroft-browser/browser.sock").strip() == f"{c_user} 600 socket"
         assert guest.succeed(f"stat -c '%U %a %F' /run/user/{c_uid}/mycroft-browser/wayland/wayland-1").strip() == f"{c_user} 600 socket"
         assert probe_shared_wayland(casey) == shared_wayland_inode, "re-enable generation broke shared wayland-1"
         assert guest.succeed(f"cat /home/{c_user}/.local/state/mycroft-browser/identity.json") == identity_before
+        casey_mycroft_pid_after = guest.succeed("systemctl show -P MainPID mycroft-server-casey.service").strip()
+        casey_mycroft_env_after = guest.succeed(f"tr '\\0' '\\n' < /proc/{casey_mycroft_pid_after}/environ").splitlines()
+        assert f"MYCROFT_BROWSER_VIEWER_URL={viewer_urls[casey['id']]}" in casey_mycroft_env_after, casey_mycroft_env_after
+        proxy.succeed(
+            f"${lib.getExe pkgs.python3} -I ${viewerProbeScript} verify-member "
+            f"{guest_addr} {host_addr} {casey['viewerPort']} {viewer_hosts[casey['id']]} {shlex.quote(owner_logins[casey['id']])}"
+        )
 
         guest.succeed(as_login(c_user, "browser open http://casey-app.invalid/check"))
         c_snap = guest.succeed(as_login(c_user, "browser snapshot"))
@@ -788,6 +1297,8 @@ pkgs.testers.runNixOSTest {
 
         assert guest.succeed(as_login(v_user, f"systemctl --user show -P MainPID {v_disp}")).strip() == viki_display_pid
         assert guest.succeed(as_login(v_user, f"systemctl --user show -P MainPID {v_daem}")).strip() == viki_daemon_pid
+        assert guest.succeed("systemctl show -P MainPID mycroft-server-viki.service").strip() == viki_mycroft_pid
+        assert guest.succeed(f"systemctl show -P MainPID {gate_unit(viki)}.service").strip() == viki_gate_pid
         audit_after = audit_loaded_cgroups()
         assert audit_after["units"][f"{v_user}/{v_daem}"]["firefox_pids"] == viki_firefox_pids_before, (
             audit_after["units"][f"{v_user}/{v_daem}"]["firefox_pids"],
