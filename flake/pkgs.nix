@@ -30,6 +30,7 @@
         overlays = [
           (final: prev: {
             camoucat = prev.callPackage ../pkgs/camoucat/package.nix { };
+            camoucat-launcher = prev.callPackage ../pkgs/camoucat/launcher.nix { inherit (final) camoucat; };
             inherit ((import ../overlays/last-known-good.nix) final prev) nix-update;
           })
         ]
