@@ -218,6 +218,7 @@ let
     bank = null;
     mailbox = null;
     phone = false;
+    browser = false;
   };
   members = map (member: {
     inherit (member)
@@ -228,6 +229,7 @@ let
       t3Port
       bank
       phone
+      browser
       phoneBootstrap
       backgroundPromptsSha256
       splitterPort
@@ -242,6 +244,7 @@ let
   wrights = lib.optional cfg.enableBaseWright base ++ members;
   mailMembers = lib.filter (user: user.mailbox != null) members;
   phoneMembers = lib.filter (user: user.phone) members;
+  browserMembers = lib.filter (user: user.browser) members;
   hasBackgroundTasks = lib.any (user: user.backgroundPromptsSha256 != null) members;
   ingressPort = user: if user.phone then user.splitterPort else user.t3Port;
   memberPorts = [
@@ -439,6 +442,117 @@ let
     };
 
   envFile = user: "moot-wright/${user}.env";
+  browserEnvFile = user: "moot-wright/${user}-browser.env";
+  browserState = user: "/home/${user.name}/.local/state/mycroft-browser";
+  browserRuntime = user: "/run/user/${toString user.uid}/mycroft-browser";
+  browserWorkspace = user: "/home/${user.name}/mycroft/${user.id}/workspace";
+  browserWaylandIndex = 1;
+  browserWaylandDisplay = "wayland-${toString browserWaylandIndex}";
+  browserDaemonEnv =
+    user:
+    vm.proxyEnvFor user.proxyPort
+    // {
+      inherit (caEnv) SSL_CERT_FILE;
+      MYCROFT_BROWSER_STATE_DIR = browserState user;
+      MYCROFT_BROWSER_RUNTIME_DIR = browserRuntime user;
+      MYCROFT_BROWSER_WORKSPACE_DIR = browserWorkspace user;
+      WAYLAND_DISPLAY = browserWaylandDisplay;
+      MOZ_ENABLE_WAYLAND = "1";
+      GDK_BACKEND = "wayland";
+      XDG_SESSION_TYPE = "wayland";
+      CAMOUCAT_TELEMETRY = "0";
+    };
+  browserDisplayPrepare = pkgs.writeShellScript "mycroft-browser-display-prepare" ''
+    set -euo pipefail
+    umask 077
+    runtime="$XDG_RUNTIME_DIR/mycroft-browser"
+    ${lib.getExe' pkgs.coreutils "install"} -d -m 0700 "$runtime"
+    for sock in "$runtime/selkies.sock" "$XDG_RUNTIME_DIR/${browserWaylandDisplay}"; do
+      if [ -e "$sock" ] || [ -L "$sock" ]; then
+        if [ ! -S "$sock" ]; then
+          echo "mycroft-browser-display: $sock exists and is not a socket" >&2
+          exit 1
+        fi
+        ${lib.getExe' pkgs.coreutils "rm"} -f "$sock"
+      fi
+    done
+  '';
+  browserDisplayWait = pkgs.writeShellScript "mycroft-browser-display-wait" ''
+    set -euo pipefail
+    wayland="$XDG_RUNTIME_DIR/${browserWaylandDisplay}"
+    sock="$XDG_RUNTIME_DIR/mycroft-browser/selkies.sock"
+    for _ in $(${lib.getExe' pkgs.coreutils "seq"} 150); do
+      if [ -S "$wayland" ] && [ -S "$sock" ]; then
+        ${lib.getExe' pkgs.coreutils "chmod"} 0600 "$wayland" "$sock"
+        exit 0
+      fi
+      if [ -n "''${MAINPID:-}" ] && ! kill -0 "$MAINPID" 2>/dev/null; then
+        echo "mycroft-browser-display: selkies exited before sockets became ready" >&2
+        exit 1
+      fi
+      ${lib.getExe' pkgs.coreutils "sleep"} 0.2
+    done
+    echo "mycroft-browser-display: timed out waiting for $wayland and $sock" >&2
+    exit 1
+  '';
+  browserDisplayCleanup = pkgs.writeShellScript "mycroft-browser-display-cleanup" ''
+    set -euo pipefail
+    for sock in "$XDG_RUNTIME_DIR/mycroft-browser/selkies.sock" "$XDG_RUNTIME_DIR/${browserWaylandDisplay}"; do
+      if [ -S "$sock" ]; then
+        ${lib.getExe' pkgs.coreutils "rm"} -f "$sock"
+      fi
+    done
+  '';
+  browserDaemonWait = pkgs.writeShellScript "mycroft-browser-daemon-wait" ''
+    set -euo pipefail
+    sock="$MYCROFT_BROWSER_RUNTIME_DIR/browser.sock"
+    for _ in $(${lib.getExe' pkgs.coreutils "seq"} 150); do
+      if [ -S "$sock" ] && ${lib.getExe' pkgs.iproute2 "ss"} -Hxl | ${lib.getExe pkgs.gnugrep} -Fq "$sock"; then
+        exit 0
+      fi
+      if [ -n "''${MAINPID:-}" ] && ! kill -0 "$MAINPID" 2>/dev/null; then
+        echo "mycroft-browser: browser-daemon exited before $sock became ready" >&2
+        exit 1
+      fi
+      ${lib.getExe' pkgs.coreutils "sleep"} 0.2
+    done
+    echo "mycroft-browser: timed out waiting for $sock" >&2
+    exit 1
+  '';
+  browserDisplayExecStart = lib.concatStringsSep " " [
+    (lib.getExe cfg.browser.selkiesPackage)
+    "--unix-socket %t/mycroft-browser/selkies.sock"
+    "--enable-basic-auth=false"
+    "--mode websockets"
+    "--enable-dual-mode=false"
+    "--wayland=true"
+    "--wayland-socket-index=${toString browserWaylandIndex}"
+    "--auto-gpu=false"
+    "--use-cpu=true"
+    "--encoder h264enc"
+    "--wm=true"
+    "--desktop=false|locked"
+    "--wm-maximize=true|locked"
+    "--wm-decorations=false"
+    "--wm-menus=false"
+    "--wm-keybinds=false"
+    "--session-switch=false"
+    "--enable-resize=true"
+    "--resize-min-short-side=560"
+    "--audio-enabled=false"
+    "--microphone-enabled=false"
+    "--webcam-enabled=false"
+    "--gamepad-enabled=false"
+    "--enable-clipboard=false"
+    "--command-enabled=false"
+    "--file-transfers none"
+    "--file-dialogs=false"
+    "--printing-enabled=false"
+    "--enable-sharing=false"
+    "--pelorus=false"
+    "--enable-metrics-http=false"
+    "--frame-ancestors \"'none'\""
+  ];
 
   instructionParts =
     { extraText, extraFiles, ... }:
@@ -548,6 +662,11 @@ let
           MYCROFT_PHONE_TOKEN_FILE = mycroftToken user;
           MYCROFT_PUBLIC_URL = mycroftPublicUrl user;
           MYCROFT_STATE_DIR = mycroftState user;
+        }
+        // lib.optionalAttrs user.browser {
+          MYCROFT_BROWSER_STATE_DIR = browserState user;
+          MYCROFT_BROWSER_RUNTIME_DIR = browserRuntime user;
+          MYCROFT_BROWSER_WORKSPACE_DIR = browserWorkspace user;
         }
         // {
           NODE_USE_ENV_PROXY = "1";
@@ -870,6 +989,9 @@ let
             ++ lib.optionals (user.scope == "members") [
               agents.swamp
               pkgs.shop-cli
+            ]
+            ++ lib.optionals user.browser [
+              cfg.browser.package
             ];
           environment = env // {
             HOME = home;
@@ -985,6 +1107,16 @@ in
                 sends `/mycroft/` to mycroft-server and the rest to T3.
               '';
             };
+            browser = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Whether to run a persistent Camoucat browser daemon and private
+                CPU-only Selkies Wayland display service for the member under
+                their own wright UID, and expose the `browser` CLI and session
+                environment in their shells and T3 server.
+              '';
+            };
             phoneBootstrap = lib.mkEnableOption "letting Mycroft create the member's main thread";
             backgroundPromptsSha256 = lib.mkOption {
               type = lib.types.nullOr (lib.types.strMatching "[0-9a-f]{64}");
@@ -1058,6 +1190,21 @@ in
         default = pkgs.mycroft-mcp or null;
         defaultText = lib.literalExpression "pkgs.mycroft-mcp or null";
         description = "The stdio MCP shim that members with `phone` register as `mycroft`, mycroft-mcp.";
+      };
+    };
+
+    browser = {
+      package = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = pkgs.mycroft-browser or null;
+        defaultText = lib.literalExpression "pkgs.mycroft-browser or null";
+        description = "The Mycroft browser package providing `browser` and `browser-daemon` for members with `browser` enabled.";
+      };
+      selkiesPackage = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = pkgs.selkies or null;
+        defaultText = lib.literalExpression "pkgs.selkies or null";
+        description = "The Selkies package providing the private CPU-only Wayland display service for members with `browser` enabled.";
       };
     };
 
@@ -1293,6 +1440,18 @@ in
             message = "modules.microvm-guest.mootWright: ${
               lib.concatMapStringsSep ", " (user: user.name) phoneMembers
             } have the Mycroft server on, but mootWright.phone.mycroft.mcpPackage is null.";
+          }
+          {
+            assertion = browserMembers == [ ] || cfg.browser.package != null;
+            message = "modules.microvm-guest.mootWright: ${
+              lib.concatMapStringsSep ", " (user: user.name) browserMembers
+            } have the browser on, but mootWright.browser.package is null.";
+          }
+          {
+            assertion = browserMembers == [ ] || cfg.browser.selkiesPackage != null;
+            message = "modules.microvm-guest.mootWright: ${
+              lib.concatMapStringsSep ", " (user: user.name) browserMembers
+            } have the browser on, but mootWright.browser.selkiesPackage is null.";
           }
           {
             assertion = clashingPorts == [ ];
@@ -1577,6 +1736,85 @@ in
             };
           }) phoneMembers
         );
+      })
+
+      (lib.mkIf (browserMembers != [ ]) {
+        fonts.packages = [
+          pkgs.dejavu_fonts
+          pkgs.liberation_ttf
+        ];
+        users.users = lib.listToAttrs (
+          map (
+            user:
+            lib.nameValuePair user.name {
+              packages = [ cfg.browser.package ];
+            }
+          ) browserMembers
+        );
+        environment.etc = lib.listToAttrs (
+          map (
+            user:
+            lib.nameValuePair (browserEnvFile user.name) {
+              text = lib.concatStrings (
+                lib.mapAttrsToList (k: v: "${k}=${lib.escapeShellArg v}\n") (browserDaemonEnv user)
+              );
+            }
+          ) browserMembers
+        );
+        systemd.user.services = {
+          mycroft-browser-display = {
+            description = "Private CPU-only Selkies Wayland display for the Mycroft browser";
+            wantedBy = [ "default.target" ];
+            wants = [ "mycroft-browser.service" ];
+            unitConfig = {
+              ConditionUser = map (user: "|${user.name}") browserMembers;
+              ConditionPathExists = "/etc/${browserEnvFile "%u"}";
+            };
+            serviceConfig = {
+              Type = "exec";
+              UMask = "0077";
+              UnsetEnvironment = [
+                "DISPLAY"
+                "XAUTHORITY"
+                "WAYLAND_DISPLAY"
+              ];
+              ExecStartPre = browserDisplayPrepare;
+              ExecStart = browserDisplayExecStart;
+              ExecStartPost = browserDisplayWait;
+              ExecStopPost = browserDisplayCleanup;
+              TimeoutStopSec = 15;
+              Restart = "on-failure";
+              RestartSec = 5;
+            };
+          };
+          mycroft-browser = {
+            description = "Persistent Mycroft browser daemon";
+            wantedBy = [ "default.target" ];
+            bindsTo = [ "mycroft-browser-display.service" ];
+            after = [ "mycroft-browser-display.service" ];
+            unitConfig = {
+              ConditionUser = map (user: "|${user.name}") browserMembers;
+              ConditionPathExists = "/etc/${browserEnvFile "%u"}";
+            };
+            restartTriggers = map (
+              user: config.environment.etc.${browserEnvFile user.name}.source
+            ) browserMembers;
+            serviceConfig = {
+              Type = "exec";
+              UMask = "0077";
+              EnvironmentFile = "/etc/${browserEnvFile "%u"}";
+              UnsetEnvironment = [
+                "DISPLAY"
+                "XAUTHORITY"
+              ];
+              ExecStart = lib.getExe' cfg.browser.package "browser-daemon";
+              ExecStartPost = browserDaemonWait;
+              TimeoutStopSec = 30;
+              Restart = "on-failure";
+              RestartSec = 5;
+            };
+          };
+        };
       })
 
       (lib.mkIf (mailMembers != [ ]) {

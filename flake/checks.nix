@@ -47,6 +47,7 @@ let
       inherit inputs pkgs;
     };
     moot-wright = import ../tests/moot-wright.nix { inherit inputs pkgs; };
+    moot-wright-browser = import ../tests/moot-wright-browser.nix { inherit inputs pkgs; };
     moot-builder = import ../tests/moot-builder.nix { inherit inputs pkgs; };
     moot-git-fronts-vm = import ../tests/moot-git-fronts-vm.nix { inherit pkgs; };
     moot-fronts-vm = import ../tests/moot-fronts-vm.nix { inherit inputs pkgs; };

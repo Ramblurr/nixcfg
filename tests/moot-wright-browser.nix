@@ -1,0 +1,513 @@
+{ inputs, pkgs }:
+let
+  inherit (pkgs) lib;
+  hostAddress = "10.77.0.1";
+  guestAddress = "10.77.0.2";
+  homesteadMembers = (import ../config/moot-members.nix).homestead;
+  casey = (lib.head homesteadMembers) // {
+    phone = true;
+    phoneBootstrap = false;
+    backgroundPromptsSha256 = null;
+    browser = true;
+  };
+  viki = (lib.last homesteadMembers) // {
+    phone = false;
+    phoneBootstrap = false;
+    backgroundPromptsSha256 = null;
+    browser = true;
+  };
+  alex = {
+    id = "alex";
+    name = "wright-alex";
+    bank = "mycroft-alex";
+    uid = 2103;
+    proxyPort = 1059;
+    t3Port = 3783;
+    splitterPort = 3883;
+    phoneMcpPort = 8883;
+    phone = false;
+    phoneBootstrap = false;
+    backgroundPromptsSha256 = null;
+    browser = false;
+  };
+  members = [
+    casey
+    viki
+    alex
+  ];
+
+  mycroftServerStub = pkgs.writeShellScriptBin "mycroft-server" ''
+        exec ${lib.getExe pkgs.python3} -c '
+    import os, socket, time
+    sock = os.environ["MYCROFT_SOCKET"]
+    if os.path.exists(sock):
+        os.unlink(sock)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    os.umask(0o177)
+    s.bind(sock)
+    os.chmod(sock, 0o600)
+    s.listen(4)
+    while True:
+        time.sleep(60)
+    '
+  '';
+  mycroftMcpStub = pkgs.writeShellScriptBin "mycroft-mcp" "exec true";
+
+  proxyScript = pkgs.writeText "member-browser-proxy.py" ''
+    import json
+    import sys
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlsplit
+
+    address, port, log_path, tag = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+    lock = threading.Lock()
+
+
+    def record(entry):
+        with lock, open(log_path, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def reply(self, status, body, content_type="text/html; charset=utf-8", extra_headers=None):
+            data = body.encode() if isinstance(body, str) else body
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            for k, v in (extra_headers or []):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            parts = urlsplit(self.path)
+            host = parts.hostname or self.headers.get("Host", "")
+            path = parts.path
+            qs = parse_qs(parts.query)
+            cookie = self.headers.get("Cookie", "")
+            record({"proxy": tag, "method": "GET", "host": host, "path": path, "cookie": cookie})
+
+            if path == "/cookie":
+                val = qs.get("val", ["empty"])[0]
+                self.reply(
+                    200,
+                    f"<html><head><title>set-{val}</title></head>"
+                    f"<body><h1>Set {val}</h1>"
+                    f"<script>localStorage.setItem('member_val', {json.dumps(val)});</script></body></html>",
+                    extra_headers=[("Set-Cookie", f"session={val}; Path=/; Max-Age=86400")],
+                )
+            elif path == "/check":
+                self.reply(
+                    200,
+                    f"<html><head><title>check</title></head>"
+                    f"<body><p id='cookie'>cookie={cookie}</p>"
+                    f"<p id='storage'></p>"
+                    f"<script>document.getElementById('storage').textContent = 'storage=' + (localStorage.getItem('member_val') || 'none');</script></body></html>",
+                )
+            elif path.startswith("/tab/"):
+                label = path.split("/", 2)[2]
+                self.reply(200, f"<html><head><title>tab-{label}</title></head><body><h1>Tab {label}</h1></body></html>")
+            elif path == "/transfer":
+                self.reply(
+                    200,
+                    "<html><head><title>transfer</title></head><body>"
+                    "<a href='/download.csv' download='report.csv'>Download report</a>"
+                    "<form method='POST' action='/upload' enctype='multipart/form-data'>"
+                    "<input type='file' name='doc' aria-label='Upload file'>"
+                    "<button type='submit'>Send</button>"
+                    "</form></body></html>",
+                )
+            elif path == "/download.csv":
+                self.reply(
+                    200,
+                    f"member,status\n{tag},ok\n",
+                    content_type="text/csv",
+                    extra_headers=[("Content-Disposition", 'attachment; filename="report.csv"')],
+                )
+            else:
+                self.reply(200, f"<html><head><title>{tag}</title></head><body>ok</body></html>")
+
+        def do_POST(self):
+            parts = urlsplit(self.path)
+            host = parts.hostname or self.headers.get("Host", "")
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length).decode("utf-8", errors="replace")
+            record({"proxy": tag, "method": "POST", "host": host, "path": parts.path, "body": body})
+            self.reply(200, "<html><head><title>uploaded</title></head><body><h1>Uploaded</h1></body></html>")
+
+        def log_message(self, *args):
+            pass
+
+
+    ThreadingHTTPServer((address, port), Handler).serve_forever()
+  '';
+
+  mootGuestShim =
+    { config, lib, ... }:
+    let
+      vm = config.modules.microvm-guest.mootVm;
+      noProxy = "localhost,127.0.0.1,::1,${vm.network.guestAddress}";
+      proxyEnvFor =
+        port:
+        let
+          proxy = "http://${vm.network.hostAddress}:${toString port}";
+        in
+        {
+          HTTPS_PROXY = proxy;
+          HTTP_PROXY = proxy;
+          https_proxy = proxy;
+          http_proxy = proxy;
+          NO_PROXY = noProxy;
+          no_proxy = noProxy;
+        };
+    in
+    {
+      options = {
+        modules.microvm-guest = {
+          mounts = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+          };
+          mootVm = {
+            enable = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+            };
+            network = {
+              hostAddress = lib.mkOption {
+                type = lib.types.str;
+                default = hostAddress;
+              };
+              guestAddress = lib.mkOption {
+                type = lib.types.str;
+                default = guestAddress;
+              };
+              proxyPort = lib.mkOption {
+                type = lib.types.port;
+                default = 1056;
+              };
+              ingressPorts = lib.mkOption {
+                type = lib.types.listOf lib.types.port;
+                default = [ ];
+              };
+            };
+            proxyEnvFor = lib.mkOption {
+              type = lib.types.functionTo (lib.types.attrsOf lib.types.str);
+              default = proxyEnvFor;
+            };
+          };
+        };
+        modules.motd.units = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+        };
+        modules.users.primaryUser = lib.mkOption {
+          type = lib.types.attrsOf lib.types.str;
+          default = {
+            name = "Test Operator";
+            email = "operator@example.test";
+          };
+        };
+        microvm.vcpu = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = 4;
+        };
+        repo.secrets.global = lib.mkOption {
+          type = lib.types.attrs;
+          default = {
+            domain = {
+              tailnet = "example.ts.net";
+              work = "work.test";
+              home = "example.test";
+            };
+          };
+        };
+      };
+    };
+in
+pkgs.testers.runNixOSTest {
+  name = "moot-wright-browser";
+  node.specialArgs = { inherit inputs; };
+
+  nodes.proxy = {
+    networking.firewall.enable = false;
+    networking.interfaces.eth1.ipv4.addresses = [
+      {
+        address = hostAddress;
+        prefixLength = 30;
+      }
+    ];
+    systemd.services = {
+      proxy-casey = {
+        wantedBy = [ "multi-user.target" ];
+        wants = [ "network-online.target" ];
+        after = [ "network-online.target" ];
+        script = "exec ${lib.getExe pkgs.python3} ${proxyScript} ${hostAddress} ${toString casey.proxyPort} /run/proxy-casey.jsonl casey";
+      };
+      proxy-viki = {
+        wantedBy = [ "multi-user.target" ];
+        wants = [ "network-online.target" ];
+        after = [ "network-online.target" ];
+        script = "exec ${lib.getExe pkgs.python3} ${proxyScript} ${hostAddress} ${toString viki.proxyPort} /run/proxy-viki.jsonl viki";
+      };
+      direct-echo = {
+        wantedBy = [ "multi-user.target" ];
+        wants = [ "network-online.target" ];
+        after = [ "network-online.target" ];
+        script = "exec ${lib.getExe pkgs.socat} TCP-LISTEN:8080,bind=${hostAddress},fork,reuseaddr SYSTEM:'echo direct'";
+      };
+    };
+  };
+
+  nodes.guest = {
+    imports = [
+      mootGuestShim
+      ../modules/microvm-guest/moot-wright.nix
+    ];
+    networking.interfaces.eth1.ipv4.addresses = [
+      {
+        address = guestAddress;
+        prefixLength = 30;
+      }
+    ];
+    networking.firewall.interfaces.eth1.allowedTCPPorts = [ casey.splitterPort ];
+    environment.systemPackages = [
+      pkgs.curl
+      pkgs.socat
+    ];
+    modules.microvm-guest.mootWright = {
+      enable = true;
+      enableBaseWright = false;
+      name = "homestead";
+      inherit members;
+      phone.mycroft = {
+        serverPackage = mycroftServerStub;
+        mcpPackage = mycroftMcpStub;
+      };
+    };
+    virtualisation = {
+      cores = 4;
+      memorySize = 4096;
+    };
+  };
+
+  testScript = ''
+    import base64
+    import json
+    import re
+    import shlex
+
+    host_addr = "${hostAddress}"
+    guest_addr = "${guestAddress}"
+    casey = json.loads('${builtins.toJSON casey}')
+    viki = json.loads('${builtins.toJSON viki}')
+    alex = json.loads('${builtins.toJSON alex}')
+    enabled = [casey, viki]
+
+
+    def as_login(user, cmd):
+        return f"runuser -l {user} -c {shlex.quote(cmd)}"
+
+
+    def proxy_log(tag):
+        raw = proxy.succeed(f"cat /run/proxy-{tag}.jsonl 2>/dev/null || true")
+        return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+
+    def ref_for(snap, role, name):
+        m = re.search(rf'- {role} "{re.escape(name)}"[^\n]*\[ref=((?:f\d+)?e\d+)\]', snap)
+        assert m, f'missing {role} "{name}" in:\n{snap}'
+        return "@" + m[1]
+
+
+    proxy.start()
+    guest.start()
+    proxy.wait_for_unit("proxy-casey.service")
+    proxy.wait_for_unit("proxy-viki.service")
+    proxy.wait_for_unit("direct-echo.service")
+    guest.wait_for_unit("multi-user.target")
+
+    with subtest("enabled members run CPU-only Wayland Selkies and browser-daemon under their own UID; disabled member gets none"):
+        for m in enabled:
+            user = m["name"]
+            uid = m["uid"]
+            guest.wait_until_succeeds(as_login(user, "systemctl --user is-active mycroft-browser-display.service"), timeout=120)
+            guest.wait_until_succeeds(as_login(user, "systemctl --user is-active mycroft-browser.service"), timeout=120)
+            display_pid = guest.succeed(as_login(user, "systemctl --user show -P MainPID mycroft-browser-display.service")).strip()
+            daemon_pid = guest.succeed(as_login(user, "systemctl --user show -P MainPID mycroft-browser.service")).strip()
+            assert int(display_pid) > 0 and int(daemon_pid) > 0, (display_pid, daemon_pid)
+            assert guest.succeed(f"stat -c %u /proc/{display_pid}").strip() == str(uid)
+            assert guest.succeed(f"stat -c %u /proc/{daemon_pid}").strip() == str(uid)
+            display_log = guest.succeed(as_login(user, "journalctl --user -u mycroft-browser-display.service --no-pager"))
+            assert "Renderer: software (Pixman)" in display_log, display_log
+            assert f"unix:///run/user/{uid}/mycroft-browser/selkies.sock" in display_log, display_log
+            guest.fail(f"ls -l /proc/{display_pid}/fd | grep -q /dev/dri")
+
+            daemon_env = guest.succeed(f"tr '\\0' '\\n' < /proc/{daemon_pid}/environ").splitlines()
+            for want in [
+                f"HTTPS_PROXY=http://{host_addr}:{m['proxyPort']}",
+                f"HTTP_PROXY=http://{host_addr}:{m['proxyPort']}",
+                "WAYLAND_DISPLAY=wayland-1",
+                "MOZ_ENABLE_WAYLAND=1",
+                "GDK_BACKEND=wayland",
+                "XDG_SESSION_TYPE=wayland",
+                "CAMOUCAT_TELEMETRY=0",
+                f"MYCROFT_BROWSER_STATE_DIR=/home/{user}/.local/state/mycroft-browser",
+                f"MYCROFT_BROWSER_RUNTIME_DIR=/run/user/{uid}/mycroft-browser",
+                f"MYCROFT_BROWSER_WORKSPACE_DIR=/home/{user}/mycroft/{m['id']}/workspace",
+            ]:
+                assert want in daemon_env, f"{want} missing from {daemon_env}"
+            for forbidden in ["SWAMP_API_KEY", "MYCROFT_PHONE_TOKEN_FILE", "MISTRAL_API_KEY"]:
+                assert not any(e.startswith(f"{forbidden}=") for e in daemon_env), f"{forbidden} leaked to browser-daemon"
+
+            guest.succeed(as_login(user, "command -v browser"))
+            login_env = guest.succeed(as_login(user, "env")).splitlines()
+            assert f"MYCROFT_BROWSER_WORKSPACE_DIR=/home/{user}/mycroft/{m['id']}/workspace" in login_env
+            t3_pid = guest.succeed(f"systemctl show -P MainPID t3-{user}.service").strip()
+            t3_env = guest.succeed(f"tr '\\0' '\\n' < /proc/{t3_pid}/environ").splitlines()
+            assert f"MYCROFT_BROWSER_RUNTIME_DIR=/run/user/{uid}/mycroft-browser" in t3_env
+            t3_path = next(e.split("=", 1)[1] for e in t3_env if e.startswith("PATH="))
+            assert "mycroft-browser" in t3_path, t3_path
+
+        alex_user = alex["name"]
+        alex_uid = alex["uid"]
+        guest.wait_for_unit(f"user@{alex_uid}.service")
+        for unit in ["mycroft-browser-display.service", "mycroft-browser.service"]:
+            guest.fail(as_login(alex_user, f"systemctl --user is-active {unit}"))
+            assert "ConditionResult=no" in guest.succeed(as_login(alex_user, f"systemctl --user show -p ConditionResult {unit}"))
+        guest.fail(as_login(alex_user, "command -v browser"))
+        assert "MYCROFT_BROWSER_" not in guest.succeed(as_login(alex_user, "env"))
+        guest.succeed(f"! test -e /etc/moot-wright/{alex_user}-browser.env")
+        guest.succeed(f"! test -e /home/{alex_user}/.local/state/mycroft-browser")
+        guest.succeed(f"! test -e /run/user/{alex_uid}/mycroft-browser")
+
+    with subtest("no external or loopback TCP listener is exposed and phone splitter is untouched"):
+        listeners = guest.succeed("ss -Htlunp")
+        assert "selkies" not in listeners, f"selkies opened a TCP/UDP socket:\n{listeners}"
+        assert "browser-daemon" not in listeners, f"browser-daemon opened a TCP/UDP socket:\n{listeners}"
+        guest.wait_for_unit("phone-splitter-casey.socket")
+        guest.wait_for_unit("mycroft-server-casey.service")
+        splitter_exec = guest.succeed("systemctl show -P ExecStart phone-splitter-casey.service")
+        assert "selkies" not in splitter_exec, splitter_exec
+        match = re.search(r"--config\s+(\S+)", splitter_exec)
+        assert match is not None, splitter_exec
+        caddyfile = match.group(1)
+        caddy_text = guest.succeed(f"cat {shlex.quote(caddyfile)}")
+        assert "selkies" not in caddy_text and "/mycroft/*" in caddy_text, caddy_text
+
+    with subtest("socket and profile permissions isolate members from each other"):
+        for m in enabled:
+            user, uid = m["name"], m["uid"]
+            assert guest.succeed(f"stat -c '%U %a' /home/{user}").strip() == f"{user} 700"
+            assert guest.succeed(f"stat -c '%U %a' /home/{user}/.local/state/mycroft-browser").strip() == f"{user} 700"
+            assert guest.succeed(f"stat -c '%U %a' /home/{user}/.local/state/mycroft-browser/identity.json").strip() == f"{user} 600"
+            assert guest.succeed(f"stat -c '%U %a' /run/user/{uid}/mycroft-browser").strip() == f"{user} 700"
+            assert guest.succeed(f"stat -c '%U %a %F' /run/user/{uid}/mycroft-browser/browser.sock").strip() == f"{user} 600 socket"
+            assert guest.succeed(f"stat -c '%U %a %F' /run/user/{uid}/mycroft-browser/selkies.sock").strip() == f"{user} 600 socket"
+            assert guest.succeed(f"stat -c '%U %a %F' /run/user/{uid}/wayland-1").strip() == f"{user} 600 socket"
+
+            headers = guest.succeed(as_login(user, f"curl -s -D - -o /dev/null --unix-socket /run/user/{uid}/mycroft-browser/selkies.sock http://localhost/"))
+            assert "HTTP/1.1 200 OK" in headers, headers
+            assert "content-security-policy: frame-ancestors 'none'" in headers.lower(), headers
+            ws_key = base64.b64encode(b"0123456789abcdef").decode()
+            ws_cross = guest.succeed(as_login(user, (
+                f"curl -s -o /dev/null -w '%{{http_code}}' --unix-socket /run/user/{uid}/mycroft-browser/selkies.sock "
+                "-H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' "
+                f"-H 'Sec-WebSocket-Key: {ws_key}' -H 'Origin: https://evil.example' "
+                "http://localhost/websockets"
+            ))).strip()
+            assert ws_cross == "403", f"expected 403 for cross-origin websocket, got {ws_cross}"
+
+        for attacker in [casey, viki, alex]:
+            for victim in enabled:
+                if attacker["id"] == victim["id"]:
+                    continue
+                v_user, v_uid = victim["name"], victim["uid"]
+                a_user = attacker["name"]
+                guest.fail(as_login(a_user, f"ls /home/{v_user}/.local/state/mycroft-browser"))
+                guest.fail(as_login(a_user, f"ls /run/user/{v_uid}/mycroft-browser"))
+                guest.fail(as_login(a_user, f"curl -sf --unix-socket /run/user/{v_uid}/mycroft-browser/selkies.sock http://localhost/"))
+                guest.fail(as_login(a_user, f"socat -T2 - UNIX-CONNECT:/run/user/{v_uid}/mycroft-browser/browser.sock </dev/null"))
+                if attacker["browser"]:
+                    guest.fail(as_login(a_user, f"MYCROFT_BROWSER_RUNTIME_DIR=/run/user/{v_uid}/mycroft-browser browser tab list"))
+
+    with subtest("both enabled members browse simultaneously through their own member proxy only"):
+        for m in enabled:
+            guest.fail(as_login(m["name"], f"socat -T1 - TCP:{host_addr}:8080,connect-timeout=1 </dev/null"))
+
+        out_c = guest.succeed(as_login(casey["name"], "browser open http://casey-app.invalid/cookie?val=casey-42"))
+        assert "set-casey-42" in out_c, out_c
+        out_v = guest.succeed(as_login(viki["name"], "browser open http://viki-app.invalid/cookie?val=viki-99"))
+        assert "set-viki-99" in out_v, out_v
+
+        casey_hosts = {entry["host"] for entry in proxy_log("casey")}
+        viki_hosts = {entry["host"] for entry in proxy_log("viki")}
+        assert "casey-app.invalid" in casey_hosts and "viki-app.invalid" not in casey_hosts, casey_hosts
+        assert "viki-app.invalid" in viki_hosts and "casey-app.invalid" not in viki_hosts, viki_hosts
+
+    with subtest("T3 thread sessions isolate tab selections and member workspace transfers stay confined"):
+        c_user = casey["name"]
+        guest.succeed(as_login(c_user, "T3CODE_THREAD_ID=thread-a browser open http://casey-app.invalid/tab/alpha"))
+        guest.succeed(as_login(c_user, "T3CODE_THREAD_ID=thread-b browser open http://casey-app.invalid/tab/beta"))
+        assert guest.succeed(as_login(c_user, "T3CODE_THREAD_ID=thread-a browser get title")).strip() == "tab-alpha"
+        assert guest.succeed(as_login(c_user, "T3CODE_THREAD_ID=thread-b browser get title")).strip() == "tab-beta"
+
+        ws = f"/home/{c_user}/mycroft/{casey['id']}/workspace"
+        guest.succeed(as_login(c_user, f"mkdir -p {ws} && printf 'workspace-upload-payload' > {ws}/upload.txt"))
+        guest.succeed(as_login(c_user, f"cd {ws} && browser open http://casey-app.invalid/transfer"))
+        snap = guest.succeed(as_login(c_user, f"cd {ws} && browser snapshot"))
+        dl_ref = ref_for(snap, "link", "Download report")
+        up_ref = ref_for(snap, "button", "Upload file")
+        send_ref = ref_for(snap, "button", "Send")
+
+        dl = json.loads(guest.succeed(as_login(c_user, f"cd {ws} && browser --json download {dl_ref} report.csv")))
+        assert dl["success"], dl
+        assert guest.succeed(f"stat -c '%U %a' {ws}/report.csv").strip() == f"{c_user} 600"
+        assert guest.succeed(f"cat {ws}/report.csv") == "member,status\ncasey,ok\n"
+        guest.fail(as_login(c_user, f"cd {ws} && browser download {dl_ref} ../escape.csv"))
+
+        guest.succeed(as_login(c_user, f"cd {ws} && browser upload {up_ref} upload.txt"))
+        guest.succeed(as_login(c_user, f"cd {ws} && browser click {send_ref}"))
+        guest.succeed(as_login(c_user, f"cd {ws} && browser wait --url '**/upload'"))
+        uploads = [entry for entry in proxy_log("casey") if entry["method"] == "POST" and entry["path"] == "/upload"]
+        assert len(uploads) == 1 and "workspace-upload-payload" in uploads[0]["body"], uploads
+
+    with subtest("profile and identity persist across display/daemon restart without disturbing the other member"):
+        c_user, c_uid = casey["name"], casey["uid"]
+        v_user = viki["name"]
+        identity_before = guest.succeed(f"cat /home/{c_user}/.local/state/mycroft-browser/identity.json")
+        viki_display_pid = guest.succeed(as_login(v_user, "systemctl --user show -P MainPID mycroft-browser-display.service")).strip()
+        viki_daemon_pid = guest.succeed(as_login(v_user, "systemctl --user show -P MainPID mycroft-browser.service")).strip()
+
+        guest.succeed(as_login(c_user, "systemctl --user stop mycroft-browser-display.service"))
+        guest.fail(as_login(c_user, "systemctl --user is-active mycroft-browser.service"))
+        guest.succeed(f"! test -e /run/user/{c_uid}/mycroft-browser/selkies.sock")
+        guest.succeed(f"! test -e /run/user/{c_uid}/wayland-1")
+        assert guest.succeed(as_login(v_user, "systemctl --user show -P MainPID mycroft-browser-display.service")).strip() == viki_display_pid
+        assert guest.succeed(as_login(v_user, "systemctl --user show -P MainPID mycroft-browser.service")).strip() == viki_daemon_pid
+
+        guest.succeed(as_login(c_user, "systemctl --user start mycroft-browser-display.service"))
+        guest.wait_until_succeeds(as_login(c_user, "systemctl --user is-active mycroft-browser.service"), timeout=120)
+        assert guest.succeed(f"cat /home/{c_user}/.local/state/mycroft-browser/identity.json") == identity_before
+
+        guest.succeed(as_login(c_user, "browser open http://casey-app.invalid/check"))
+        c_snap = guest.succeed(as_login(c_user, "browser snapshot"))
+        assert "cookie=session=casey-42" in c_snap and "storage=casey-42" in c_snap, c_snap
+
+        casey_display_pid = guest.succeed(as_login(c_user, "systemctl --user show -P MainPID mycroft-browser-display.service")).strip()
+        casey_daemon_pid = guest.succeed(as_login(c_user, "systemctl --user show -P MainPID mycroft-browser.service")).strip()
+        guest.succeed(as_login(c_user, "systemctl --user restart mycroft-browser.service"))
+        assert guest.succeed(as_login(c_user, "systemctl --user show -P MainPID mycroft-browser-display.service")).strip() == casey_display_pid
+        assert guest.succeed(as_login(c_user, "systemctl --user show -P MainPID mycroft-browser.service")).strip() != casey_daemon_pid
+        guest.succeed(as_login(c_user, "browser open http://casey-app.invalid/check"))
+        c_snap2 = guest.succeed(as_login(c_user, "browser snapshot"))
+        assert "cookie=session=casey-42" in c_snap2 and "storage=casey-42" in c_snap2, c_snap2
+
+        guest.succeed(as_login(v_user, "browser open http://casey-app.invalid/check"))
+        v_snap = guest.succeed(as_login(v_user, "browser snapshot"))
+        assert "casey-42" not in v_snap and "storage=none" in v_snap, v_snap
+  '';
+}

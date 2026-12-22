@@ -519,6 +519,30 @@ assert lib.assertMsg (
         };
       };
     };
+    browserMissingPkgs = guestFailures {
+      modules.microvm-guest.mootWright = {
+        members = lib.mkForce [
+          (casey // { browser = true; })
+          viki
+        ];
+        browser = {
+          package = lib.mkForce null;
+          selkiesPackage = lib.mkForce null;
+        };
+      };
+    };
+    noBrowserWithoutPkgs = guestFailures {
+      modules.microvm-guest.mootWright = {
+        members = lib.mkForce [
+          (casey // { browser = false; })
+          (viki // { browser = false; })
+        ];
+        browser = {
+          package = lib.mkForce null;
+          selkiesPackage = lib.mkForce null;
+        };
+      };
+    };
   in
   lib.any (lib.hasInfix "share ports: ${toString casey.t3Port}") failures
   && lib.any (lib.hasInfix "mootWright.phone.mycroft.serverPackage is null") failures
@@ -527,7 +551,76 @@ assert lib.assertMsg (
   && lib.any (lib.hasInfix "require a configured time.timeZone") badBackground
   && lib.any (lib.hasInfix "require a server with pair --check-ready") badBackground
   && noPhoneWithoutPkgs == [ ]
-) "phone members need the Mycroft server and MCP packages, and no two of a stead's ports clash";
+  && lib.any (lib.hasInfix "mootWright.browser.package is null") browserMissingPkgs
+  && lib.any (lib.hasInfix "mootWright.browser.selkiesPackage is null") browserMissingPkgs
+  && noBrowserWithoutPkgs == [ ]
+) "phone and browser members need their packages, and no two of a stead's ports clash";
+assert lib.assertMsg
+  (
+    let
+      c = homestead.config;
+      browserGuest =
+        (mkGuest "casey@example.org" {
+          modules.microvm-guest.mootWright.members = lib.mkForce [
+            (casey // { browser = true; })
+            viki
+          ];
+        }).config;
+      browserPkgs = browserGuest.nixpkgs.pkgs;
+      displayUnit = browserGuest.systemd.user.services.mycroft-browser-display;
+      daemonUnit = browserGuest.systemd.user.services.mycroft-browser;
+      caseyBrowserEnv = browserGuest.environment.etc."moot-wright/${casey.name}-browser.env".text;
+      caseyEnv = browserGuest.environment.etc."moot-wright/${casey.name}.env".text;
+      vikiEnv = browserGuest.environment.etc."moot-wright/${viki.name}.env".text;
+    in
+    lib.all (m: !m.browser) homesteadMembers
+    && !(c.systemd.user.services ? mycroft-browser)
+    && !(c.systemd.user.services ? mycroft-browser-display)
+    && !(lib.any (m: c.environment.etc ? "moot-wright/${m.name}-browser.env") homesteadMembers)
+    && !(lib.hasInfix "MYCROFT_BROWSER_" c.environment.extraInit)
+    && lib.all (
+      m: !(lib.elem c.nixpkgs.pkgs.mycroft-browser c.users.users.${m.name}.packages)
+    ) homesteadMembers
+    && displayUnit.unitConfig.ConditionUser == [ "|${casey.name}" ]
+    && daemonUnit.unitConfig.ConditionUser == [ "|${casey.name}" ]
+    && daemonUnit.bindsTo == [ "mycroft-browser-display.service" ]
+    && daemonUnit.after == [ "mycroft-browser-display.service" ]
+    && displayUnit.wants == [ "mycroft-browser.service" ]
+    && lib.hasInfix "--unix-socket %t/mycroft-browser/selkies.sock" displayUnit.serviceConfig.ExecStart
+    && lib.hasInfix "--wayland=true" displayUnit.serviceConfig.ExecStart
+    && lib.hasInfix "--auto-gpu=false" displayUnit.serviceConfig.ExecStart
+    && lib.hasInfix "--use-cpu=true" displayUnit.serviceConfig.ExecStart
+    && lib.hasInfix "--encoder h264enc" displayUnit.serviceConfig.ExecStart
+    && lib.hasInfix "--frame-ancestors \"'none'\"" displayUnit.serviceConfig.ExecStart
+    && !(lib.hasInfix "--port" displayUnit.serviceConfig.ExecStart)
+    && !(lib.hasInfix "--https-port" displayUnit.serviceConfig.ExecStart)
+    && !(lib.hasInfix "--public" displayUnit.serviceConfig.ExecStart)
+    && daemonUnit.serviceConfig.ExecStart == lib.getExe' browserPkgs.mycroft-browser "browser-daemon"
+    && browserGuest.environment.etc ? "moot-wright/${casey.name}-browser.env"
+    && !(browserGuest.environment.etc ? "moot-wright/${viki.name}-browser.env")
+    && lib.hasInfix "HTTPS_PROXY=http://${network.hostAddress}:${toString casey.proxyPort}\n" caseyBrowserEnv
+    && lib.hasInfix "WAYLAND_DISPLAY=wayland-1\n" caseyBrowserEnv
+    && lib.hasInfix "MOZ_ENABLE_WAYLAND=1\n" caseyBrowserEnv
+    && lib.hasInfix "MYCROFT_BROWSER_STATE_DIR=/home/${casey.name}/.local/state/mycroft-browser\n" caseyBrowserEnv
+    && lib.hasInfix "MYCROFT_BROWSER_RUNTIME_DIR=/run/user/${toString casey.uid}/mycroft-browser\n" caseyBrowserEnv
+    && lib.hasInfix "MYCROFT_BROWSER_WORKSPACE_DIR=/home/${casey.name}/mycroft/${casey.id}/workspace\n" caseyBrowserEnv
+    && !(lib.hasInfix "SWAMP_API_KEY" caseyBrowserEnv)
+    && !(lib.hasInfix "MYCROFT_PHONE_TOKEN_FILE" caseyBrowserEnv)
+    && !(lib.hasInfix "MISTRAL_API_KEY" caseyBrowserEnv)
+    && lib.hasInfix "MYCROFT_BROWSER_WORKSPACE_DIR=/home/${casey.name}/mycroft/${casey.id}/workspace\n" caseyEnv
+    && !(lib.hasInfix "MYCROFT_BROWSER_" vikiEnv)
+    && lib.elem browserPkgs.mycroft-browser browserGuest.users.users.${casey.name}.packages
+    && !(lib.elem browserPkgs.mycroft-browser browserGuest.users.users.${viki.name}.packages)
+    && lib.elem browserPkgs.mycroft-browser browserGuest.systemd.services."t3-${casey.name}".path
+    && !(lib.elem browserPkgs.mycroft-browser browserGuest.systemd.services."t3-${viki.name}".path)
+    &&
+      browserGuest.modules.microvm-guest.mootVm.network.ingressPorts
+      == mycroftCfg.modules.microvm-guest.mootVm.network.ingressPorts
+    &&
+      browserGuest.systemd.services."phone-splitter-${casey.id}".serviceConfig.ExecStart
+      == mycroftCfg.systemd.services."phone-splitter-${casey.id}".serviceConfig.ExecStart
+  )
+  "browser and Selkies services stay disabled by default and isolate enabled members without exposing viewer ingress";
 assert lib.assertMsg (
   let
     c = homestead.config;
