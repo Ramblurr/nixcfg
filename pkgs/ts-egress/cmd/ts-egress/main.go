@@ -119,8 +119,16 @@ func run(ctx context.Context, c config, credDir string) error {
 		return fmt.Errorf("tailnet: %w", err)
 	}
 
+	runCtx, cancelRun := context.WithCancel(ctx)
 	errc := make(chan error, 1)
 	var closers []func() error
+	defer func() {
+		cancelRun()
+		for _, cl := range closers {
+			_ = cl()
+		}
+	}()
+
 	if c.helper != "" {
 		hs := &http.Server{
 			Addr:              c.helper,
@@ -134,17 +142,25 @@ func run(ctx context.Context, c config, credDir string) error {
 			}
 		}()
 	}
-	slog.Info("ts-egress started", "hostname", c.hostname, "helper", c.helper, "dns_upstream", c.resolver, "decrypt", srv.Decrypter != nil, "broker", c.brokerSocket)
+
+	var connectorSocket string
+	if c.connector != nil {
+		cr, err := startConnector(runCtx, *c.connector, srv.FloorDialer(), nil, audit)
+		if err != nil {
+			return fmt.Errorf("connector: %w", err)
+		}
+		closers = append(closers, cr.Close)
+		connectorSocket = c.connector.socket
+	}
+
+	slog.Info("ts-egress started", "hostname", c.hostname, "helper", c.helper, "dns_upstream", c.resolver, "decrypt", srv.Decrypter != nil, "broker", c.brokerSocket, "connector", connectorSocket)
 
 	select {
 	case <-ctx.Done():
-		err = nil
+		return nil
 	case err = <-errc:
+		return err
 	}
-	for _, cl := range closers {
-		_ = cl()
-	}
-	return err
 }
 
 func tsnetLog(level slog.Level) func(string, ...any) {

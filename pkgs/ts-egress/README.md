@@ -267,6 +267,7 @@ systemd did not provide stops startup.
 | `ca` | off | `certCredential`, `keyCredential`: names of the CA credentials. Enables `http` and `mail` rules. |
 | `onepassword` | off | `url`, `tokenCredential`, `secretTTL`: Connect API for `op://` secrets. |
 | `brokerSocket` | off | Absolute path of the credential broker's unix socket. Needs `onepassword`. |
+| `connector` | off | Local unix socket listener for household Swamp Calendar calls: `socket`, `authorizeSocket`, `peerUser`, optional `authorizeTimeout` (`2s`) and `maxConnections` (`16`). |
 
 Unknown keys are an error.
 
@@ -274,6 +275,43 @@ The helper is an allow-only CONNECT proxy for Tailscale's control and DERP
 hosts. A tenant whose Tailscale client must reach the control plane
 before it can use the exit node goes through it. It has no notion of caller,
 so it allows only the listed hosts and ports.
+
+### Connector listener
+
+When `connector` is omitted or null, the listener is off. When configured,
+`ts-egress` resolves `peerUser` to its numeric UID at startup, binds `socket`
+with mode `0660`, removes a stale dead socket file at that path, and refuses to
+replace an active socket or a non-socket file. Shutdown unlinks the socket and
+waits for in-flight requests after cancelling them.
+
+```json
+"connector": {
+  "socket": "/run/ts-egress-connector/connector.sock",
+  "authorizeSocket": "/run/ts-broker-authorize/authorize.sock",
+  "peerUser": "household-swamp",
+  "authorizeTimeout": "2s",
+  "maxConnections": 16
+}
+```
+
+Every connection is checked against `SO_PEERCRED` for that exact UID. Excess
+connections past `maxConnections` close immediately without touching the broker
+or upstream. Authorized calls dial only `www.googleapis.com:443` through
+`Floor.DialControl`, which blocks floor, self and private ranges, using
+`dnsUpstream` and disabled keep-alives so one broker authorization produces at
+most one upstream attempt. Redacted `connector` JSON lines go to the shared
+audit log on stdout. `connector.authorizeSocket` must be distinct from
+`connector.socket` and `brokerSocket`.
+
+NixOS wiring handoff for the unit when enabling `connector`:
+
+- Run `ts-egress` as a static system user instead of `DynamicUser` so the
+  socket directory owner and `ts-broker`'s peer check can name it.
+- Create `/run/ts-egress-connector` with mode `2750`, owned by
+  `ts-egress:ts-egress-connector`, with only `household-swamp` in that group,
+  and add `/run/ts-egress-connector` to `ReadWritePaths`.
+- Append `ts-broker-authorize` to `SupplementaryGroups` alongside the existing
+  broker-client group.
 
 ## Limitations
 

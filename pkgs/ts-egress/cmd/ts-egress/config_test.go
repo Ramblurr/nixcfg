@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ramblurr/nixcfg/pkgs/ts-egress/internal/connector"
 	"github.com/ramblurr/nixcfg/pkgs/ts-egress/internal/secrets"
 )
 
@@ -35,7 +36,14 @@ const fullConfig = `{
   "helper": {"listen": "192.0.2.26:3128", "hosts": ["controlplane.tailscale.com"], "ports": [443]},
   "ca": {"certCredential": "cert", "keyCredential": "key"},
   "onepassword": {"url": "http://op-connect:8080", "tokenCredential": "tok", "secretTTL": "5m"},
-  "brokerSocket": "/run/ts-broker/decide.sock"
+  "brokerSocket": "/run/ts-broker/decide.sock",
+  "connector": {
+    "socket": "/run/ts-egress-connector/connector.sock",
+    "authorizeSocket": "/run/ts-broker-authorize/authorize.sock",
+    "peerUser": "household-swamp",
+    "authorizeTimeout": "3s",
+    "maxConnections": 8
+  }
 }`
 
 func TestParseConfigFull(t *testing.T) {
@@ -64,6 +72,14 @@ func TestParseConfigFull(t *testing.T) {
 	if c.brokerSocket != "/run/ts-broker/decide.sock" {
 		t.Errorf("brokerSocket = %q", c.brokerSocket)
 	}
+	if c.connector == nil ||
+		c.connector.socket != "/run/ts-egress-connector/connector.sock" ||
+		c.connector.authorizeSocket != "/run/ts-broker-authorize/authorize.sock" ||
+		c.connector.peerUser != "household-swamp" ||
+		c.connector.authorizeTimeout != 3*time.Second ||
+		c.connector.maxConnections != 8 {
+		t.Errorf("connector = %+v", c.connector)
+	}
 }
 
 func TestParseConfigDefaults(t *testing.T) {
@@ -86,41 +102,85 @@ func TestParseConfigDefaults(t *testing.T) {
 }
 
 func TestParseConfigMinimalDisablesOptionalParts(t *testing.T) {
-	c, err := parseConfig([]byte(`{"dnsUpstream": "192.0.2.1:53"}`))
+	for _, raw := range []string{
+		`{"dnsUpstream": "192.0.2.1:53"}`,
+		`{"dnsUpstream": "192.0.2.1:53", "connector": null}`,
+	} {
+		c, err := parseConfig([]byte(raw))
+		if err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		if c.helper != "" || c.caCert != "" || c.opURL != "" || c.brokerSocket != "" || c.connector != nil {
+			t.Errorf("%s: helper %q ca %q op %q broker %q connector %+v, want all off", raw, c.helper, c.caCert, c.opURL, c.brokerSocket, c.connector)
+		}
+	}
+}
+
+func TestParseConfigConnectorStandaloneDefaults(t *testing.T) {
+	c, err := parseConfig([]byte(`{
+		"dnsUpstream": "192.0.2.1:53",
+		"connector": {
+			"socket": "/run/ts-egress-connector/connector.sock",
+			"authorizeSocket": "/run/ts-broker-authorize/authorize.sock",
+			"peerUser": "household-swamp"
+		}
+	}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.helper != "" || c.caCert != "" || c.opURL != "" || c.brokerSocket != "" {
-		t.Errorf("helper %q ca %q op %q broker %q, want all off", c.helper, c.caCert, c.opURL, c.brokerSocket)
+	if c.connector == nil {
+		t.Fatal("connector = nil")
+	}
+	if c.connector.authorizeTimeout != 2*time.Second || c.connector.maxConnections != connector.DefaultMaxConnections {
+		t.Errorf("defaults = %+v", c.connector)
+	}
+	if c.caCert != "" || c.opURL != "" || c.brokerSocket != "" || c.helper != "" {
+		t.Errorf("connector should not require other optional subsystems: %+v", c)
 	}
 }
 
 func TestParseConfigRejects(t *testing.T) {
 	for name, tc := range map[string]struct{ json, want string }{
-		"unknown key":           {`{"dnsUpstream": "192.0.2.1:53", "caKey": "/run/secrets/ca_key"}`, `unknown field "caKey"`},
-		"unknown nested key":    {`{"dnsUpstream": "192.0.2.1:53", "ca": {"keyFile": "/x"}}`, `unknown field "keyFile"`},
-		"trailing object":       {`{"dnsUpstream": "192.0.2.1:53"} {}`, "trailing data"},
-		"trailing garbage":      {`{"dnsUpstream": "192.0.2.1:53"} x`, "trailing data"},
-		"empty":                 {``, "EOF"},
-		"empty hostname":        {`{"dnsUpstream": "192.0.2.1:53", "hostname": ""}`, "hostname must not be empty"},
-		"relative stateDir":     {`{"dnsUpstream": "192.0.2.1:53", "stateDir": "state"}`, "stateDir must be an absolute path"},
-		"empty auth key":        {`{"dnsUpstream": "192.0.2.1:53", "authKeyCredential": ""}`, "authKeyCredential must not be empty"},
-		"auth key path":         {`{"dnsUpstream": "192.0.2.1:53", "authKeyCredential": "../key"}`, "not a plain file name"},
-		"port out of range":     {`{"dnsUpstream": "192.0.2.1:53", "port": 70000}`, "cannot unmarshal"},
-		"no dnsUpstream":        {`{}`, "dnsUpstream is required"},
-		"bad dnsUpstream":       {`{"dnsUpstream": "192.0.2.1"}`, "dnsUpstream"},
-		"bad self":              {`{"dnsUpstream": "192.0.2.1:53", "self": ["nope"]}`, "self"},
-		"bad duration":          {`{"dnsUpstream": "192.0.2.1:53", "udpIdle": "soon"}`, "invalid duration"},
-		"numeric duration":      {`{"dnsUpstream": "192.0.2.1:53", "udpIdle": 60}`, "duration must be a string"},
-		"zero duration":         {`{"dnsUpstream": "192.0.2.1:53", "peekTimeout": "0s"}`, "must be positive"},
-		"helper without listen": {`{"dnsUpstream": "192.0.2.1:53", "helper": {}}`, "helper.listen is required"},
-		"helper port zero":      {`{"dnsUpstream": "192.0.2.1:53", "helper": {"listen": ":3128", "ports": [0]}}`, "port 0"},
-		"onepassword alone":     {`{"dnsUpstream": "192.0.2.1:53", "onepassword": {"url": "http://op:8080"}}`, "onepassword needs ca"},
-		"onepassword no url":    {`{"dnsUpstream": "192.0.2.1:53", "ca": {}, "onepassword": {}}`, "onepassword.url is required"},
-		"credential path":       {`{"dnsUpstream": "192.0.2.1:53", "ca": {"keyCredential": "../ca-key"}}`, "not a plain file name"},
-		"credential dotdot":     {`{"dnsUpstream": "192.0.2.1:53", "ca": {"keyCredential": ".."}}`, "not a plain file name"},
-		"broker alone":          {`{"dnsUpstream": "192.0.2.1:53", "ca": {}, "brokerSocket": "/run/b.sock"}`, "brokerSocket needs onepassword"},
-		"broker relative":       {`{"dnsUpstream": "192.0.2.1:53", "ca": {}, "onepassword": {"url": "http://op:8080"}, "brokerSocket": "b.sock"}`, "absolute path"},
+		"unknown key":                   {`{"dnsUpstream": "192.0.2.1:53", "caKey": "/run/secrets/ca_key"}`, `unknown field "caKey"`},
+		"unknown nested key":            {`{"dnsUpstream": "192.0.2.1:53", "ca": {"keyFile": "/x"}}`, `unknown field "keyFile"`},
+		"trailing object":               {`{"dnsUpstream": "192.0.2.1:53"} {}`, "trailing data"},
+		"trailing garbage":              {`{"dnsUpstream": "192.0.2.1:53"} x`, "trailing data"},
+		"empty":                         {``, "EOF"},
+		"empty hostname":                {`{"dnsUpstream": "192.0.2.1:53", "hostname": ""}`, "hostname must not be empty"},
+		"relative stateDir":             {`{"dnsUpstream": "192.0.2.1:53", "stateDir": "state"}`, "stateDir must be an absolute path"},
+		"empty auth key":                {`{"dnsUpstream": "192.0.2.1:53", "authKeyCredential": ""}`, "authKeyCredential must not be empty"},
+		"auth key path":                 {`{"dnsUpstream": "192.0.2.1:53", "authKeyCredential": "../key"}`, "not a plain file name"},
+		"port out of range":             {`{"dnsUpstream": "192.0.2.1:53", "port": 70000}`, "cannot unmarshal"},
+		"no dnsUpstream":                {`{}`, "dnsUpstream is required"},
+		"bad dnsUpstream":               {`{"dnsUpstream": "192.0.2.1"}`, "dnsUpstream"},
+		"bad self":                      {`{"dnsUpstream": "192.0.2.1:53", "self": ["nope"]}`, "self"},
+		"bad duration":                  {`{"dnsUpstream": "192.0.2.1:53", "udpIdle": "soon"}`, "invalid duration"},
+		"numeric duration":              {`{"dnsUpstream": "192.0.2.1:53", "udpIdle": 60}`, "duration must be a string"},
+		"zero duration":                 {`{"dnsUpstream": "192.0.2.1:53", "peekTimeout": "0s"}`, "must be positive"},
+		"helper without listen":         {`{"dnsUpstream": "192.0.2.1:53", "helper": {}}`, "helper.listen is required"},
+		"helper port zero":              {`{"dnsUpstream": "192.0.2.1:53", "helper": {"listen": ":3128", "ports": [0]}}`, "port 0"},
+		"onepassword alone":             {`{"dnsUpstream": "192.0.2.1:53", "onepassword": {"url": "http://op:8080"}}`, "onepassword needs ca"},
+		"onepassword no url":            {`{"dnsUpstream": "192.0.2.1:53", "ca": {}, "onepassword": {}}`, "onepassword.url is required"},
+		"credential path":               {`{"dnsUpstream": "192.0.2.1:53", "ca": {"keyCredential": "../ca-key"}}`, "not a plain file name"},
+		"credential dotdot":             {`{"dnsUpstream": "192.0.2.1:53", "ca": {"keyCredential": ".."}}`, "not a plain file name"},
+		"broker alone":                  {`{"dnsUpstream": "192.0.2.1:53", "ca": {}, "brokerSocket": "/run/b.sock"}`, "brokerSocket needs onepassword"},
+		"broker relative":               {`{"dnsUpstream": "192.0.2.1:53", "ca": {}, "onepassword": {"url": "http://op:8080"}, "brokerSocket": "b.sock"}`, "absolute path"},
+		"connector unknown key":         {`{"dnsUpstream": "192.0.2.1:53", "connector": {"socket": "/run/c.sock", "authorizeSocket": "/run/a.sock", "peerUser": "u", "extra": 1}}`, `unknown field "extra"`},
+		"connector empty":               {`{"dnsUpstream": "192.0.2.1:53", "connector": {}}`, "connector.socket is required"},
+		"connector relative socket":     {`{"dnsUpstream": "192.0.2.1:53", "connector": {"socket": "c.sock", "authorizeSocket": "/run/a.sock", "peerUser": "u"}}`, "connector.socket must be an absolute file path"},
+		"connector root socket":         {`{"dnsUpstream": "192.0.2.1:53", "connector": {"socket": "/", "authorizeSocket": "/run/a.sock", "peerUser": "u"}}`, "connector.socket must be an absolute file path"},
+		"connector dir socket":          {`{"dnsUpstream": "192.0.2.1:53", "connector": {"socket": "/run/c/", "authorizeSocket": "/run/a.sock", "peerUser": "u"}}`, "connector.socket must be an absolute file path"},
+		"connector no authorizeSocket":  {`{"dnsUpstream": "192.0.2.1:53", "connector": {"socket": "/run/c.sock", "peerUser": "u"}}`, "connector.authorizeSocket is required"},
+		"connector relative authorize":  {`{"dnsUpstream": "192.0.2.1:53", "connector": {"socket": "/run/c.sock", "authorizeSocket": "a.sock", "peerUser": "u"}}`, "connector.authorizeSocket must be an absolute file path"},
+		"connector same sockets":        {`{"dnsUpstream": "192.0.2.1:53", "connector": {"socket": "/run//c.sock", "authorizeSocket": "/run/c.sock", "peerUser": "u"}}`, "must be distinct"},
+		"connector authorize is broker": {`{"dnsUpstream": "192.0.2.1:53", "ca": {}, "onepassword": {"url": "http://op:8080"}, "brokerSocket": "/run/b.sock", "connector": {"socket": "/run/c.sock", "authorizeSocket": "/run/b.sock", "peerUser": "u"}}`, "connector.authorizeSocket must not equal brokerSocket"},
+		"connector socket is broker":    {`{"dnsUpstream": "192.0.2.1:53", "ca": {}, "onepassword": {"url": "http://op:8080"}, "brokerSocket": "/run/b.sock", "connector": {"socket": "/run/b.sock", "authorizeSocket": "/run/a.sock", "peerUser": "u"}}`, "connector.socket must not equal brokerSocket"},
+		"connector no peerUser":         {`{"dnsUpstream": "192.0.2.1:53", "connector": {"socket": "/run/c.sock", "authorizeSocket": "/run/a.sock"}}`, "connector.peerUser is required"},
+		"connector bad peerUser":        {`{"dnsUpstream": "192.0.2.1:53", "connector": {"socket": "/run/c.sock", "authorizeSocket": "/run/a.sock", "peerUser": "bad/user"}}`, "not a valid user name"},
+		"connector dotdot peerUser":     {`{"dnsUpstream": "192.0.2.1:53", "connector": {"socket": "/run/c.sock", "authorizeSocket": "/run/a.sock", "peerUser": ".."}}`, "not a valid user name"},
+		"connector zero timeout":        {`{"dnsUpstream": "192.0.2.1:53", "connector": {"socket": "/run/c.sock", "authorizeSocket": "/run/a.sock", "peerUser": "u", "authorizeTimeout": "0s"}}`, "must be positive"},
+		"connector zero maxConnections": {`{"dnsUpstream": "192.0.2.1:53", "connector": {"socket": "/run/c.sock", "authorizeSocket": "/run/a.sock", "peerUser": "u", "maxConnections": 0}}`, "connector.maxConnections must be positive"},
+		"connector neg maxConnections":  {`{"dnsUpstream": "192.0.2.1:53", "connector": {"socket": "/run/c.sock", "authorizeSocket": "/run/a.sock", "peerUser": "u", "maxConnections": -2}}`, "connector.maxConnections must be positive"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := parseConfig([]byte(tc.json))

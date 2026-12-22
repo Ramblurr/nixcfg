@@ -15,6 +15,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -25,6 +26,10 @@ import (
 )
 
 const (
+	// DefaultMaxConnections bounds concurrent connections handled by Serve
+	// when Connector.MaxConnections is not set.
+	DefaultMaxConnections = 16
+
 	requestTimeout  = 5 * time.Second
 	upstreamTimeout = 30 * time.Second
 	writeTimeout    = 10 * time.Second
@@ -32,7 +37,7 @@ const (
 )
 
 // Connector answers one request per connection. The zero value refuses
-// every peer.
+// every peer and every upstream dial.
 type Connector struct {
 	// Peer reports whether conn comes from the one user the socket serves.
 	// Nil refuses everyone.
@@ -42,8 +47,11 @@ type Connector struct {
 	// AuthorizeTimeout bounds one authorization from dial to answer. Zero
 	// means two seconds.
 	AuthorizeTimeout time.Duration
-	// Dial opens the TCP connection to www.googleapis.com:443. Nil uses a
-	// plain dialer.
+	// MaxConnections bounds concurrent connections served by Serve. Zero or
+	// negative means DefaultMaxConnections.
+	MaxConnections int
+	// Dial opens the TCP connection to www.googleapis.com:443. Nil refuses
+	// every upstream dial.
 	Dial func(ctx context.Context, network, address string) (net.Conn, error)
 	// RootCAs verifies Google. Nil means the system roots.
 	RootCAs *x509.CertPool
@@ -53,14 +61,54 @@ type Connector struct {
 	transport *http.Transport
 }
 
-// Serve answers each connection ln accepts until ln is closed.
+// Serve answers connections accepted from ln until ln is closed or ctx ends,
+// enforcing MaxConnections and waiting for in-flight connections before
+// returning.
 func (c *Connector) Serve(ctx context.Context, ln net.Listener) error {
+	limit := c.MaxConnections
+	if limit <= 0 {
+		limit = DefaultMaxConnections
+	}
+	sem := make(chan struct{}, limit)
+	stopAccept := context.AfterFunc(ctx, func() { _ = ln.Close() })
+	defer stopAccept()
+	defer ln.Close()
+
+	var wg sync.WaitGroup
+	defer func() {
+		wg.Wait()
+		if c.transport != nil {
+			c.transport.CloseIdleConnections()
+		}
+	}()
+
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				continue
+			}
 			return err
 		}
-		go c.ServeConn(ctx, conn)
+		select {
+		case sem <- struct{}{}:
+		default:
+			_ = conn.Close()
+			slog.Warn("connector connection limit reached, closing connection", "limit", limit)
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			stopConn := context.AfterFunc(ctx, func() { _ = conn.Close() })
+			defer stopConn()
+			c.ServeConn(ctx, conn)
+		}()
 	}
 }
 
@@ -106,13 +154,13 @@ func (c *Connector) handle(ctx context.Context, conn net.Conn) (reply, *call) {
 func (c *Connector) roundTripper() http.RoundTripper {
 	c.once.Do(func() {
 		dial := c.Dial
-		if dial == nil {
-			dial = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
-		}
 		c.transport = &http.Transport{
 			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 				if address != googleHost+":443" {
 					return nil, fmt.Errorf("refusing to dial %s", address)
+				}
+				if dial == nil {
+					return nil, errors.New("connector dialer is not configured")
 				}
 				return dial(ctx, network, address)
 			},

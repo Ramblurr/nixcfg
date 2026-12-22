@@ -71,9 +71,19 @@ func (s *Server) dialer(c *Caller) DialFunc {
 	if s.Dial != nil {
 		return s.Dial(c)
 	}
+	return s.outboundDialer(&c.Policy)
+}
+
+// FloorDialer returns an outbound dialer guarded by s.Floor and the
+// private-range block, resolving through s.Resolver.
+func (s *Server) FloorDialer() DialFunc {
+	return s.outboundDialer(&policy.Policy{Private: policy.Private{Block: true}})
+}
+
+func (s *Server) outboundDialer(p *policy.Policy) DialFunc {
 	d := &net.Dialer{
 		Timeout: 10 * time.Second,
-		Control: s.Floor.DialControl(&c.Policy),
+		Control: s.Floor.DialControl(p),
 		Resolver: &net.Resolver{
 			PreferGo: true,
 			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {

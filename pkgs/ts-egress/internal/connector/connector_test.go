@@ -599,3 +599,342 @@ func TestRFC3339Validation(t *testing.T) {
 		})
 	}
 }
+
+func TestListenPermissionsAndLifecycle(t *testing.T) {
+	t.Run("binds 0660 and unlinks on close", func(t *testing.T) {
+		sock := filepath.Join(t.TempDir(), "connector.sock")
+		ln, err := Listen(sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Lstat(sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Type() != os.ModeSocket {
+			t.Fatalf("mode type = %v, want socket", info.Mode().Type())
+		}
+		if got := info.Mode().Perm(); got != 0o660 {
+			t.Fatalf("perm = %04o, want 0660", got)
+		}
+		if err := ln.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(sock); !os.IsNotExist(err) {
+			t.Fatalf("socket still exists after close: %v", err)
+		}
+	})
+
+	t.Run("replaces stale dead socket", func(t *testing.T) {
+		sock := filepath.Join(t.TempDir(), "stale.sock")
+		old, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old.(*net.UnixListener).SetUnlinkOnClose(false)
+		if err := old.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(sock); err != nil {
+			t.Fatalf("stale socket missing before test: %v", err)
+		}
+		ln, err := Listen(sock)
+		if err != nil {
+			t.Fatalf("Listen on stale socket failed: %v", err)
+		}
+		defer ln.Close()
+		info, err := os.Lstat(sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0o660 {
+			t.Fatalf("perm = %04o, want 0660", got)
+		}
+	})
+
+	t.Run("refuses active socket without disturbing it", func(t *testing.T) {
+		sock := filepath.Join(t.TempDir(), "active.sock")
+		first, err := Listen(sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer first.Close()
+		accepted := make(chan struct{}, 2)
+		go func() {
+			for {
+				c, err := first.Accept()
+				if err != nil {
+					return
+				}
+				c.Close()
+				accepted <- struct{}{}
+			}
+		}()
+
+		if second, err := Listen(sock); err == nil {
+			second.Close()
+			t.Fatal("Listen replaced an active socket")
+		}
+		c, err := net.DialTimeout("unix", sock, time.Second)
+		if err != nil {
+			t.Fatalf("original active socket broke after refused Listen: %v", err)
+		}
+		c.Close()
+		select {
+		case <-accepted:
+		case <-time.After(time.Second):
+			t.Fatal("original listener stopped accepting")
+		}
+	})
+
+	t.Run("refuses non-socket paths", func(t *testing.T) {
+		dir := t.TempDir()
+		regular := filepath.Join(dir, "regular")
+		if err := os.WriteFile(regular, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		subdir := filepath.Join(dir, "subdir")
+		if err := os.Mkdir(subdir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link")
+		if err := os.Symlink(regular, link); err != nil {
+			t.Fatal(err)
+		}
+		for name, p := range map[string]string{
+			"regular file":   regular,
+			"directory":      subdir,
+			"symlink":        link,
+			"relative path":  "connector.sock",
+			"trailing slash": dir + "/",
+		} {
+			t.Run(name, func(t *testing.T) {
+				if ln, err := Listen(p); err == nil {
+					ln.Close()
+					t.Fatalf("Listen(%q) succeeded, want error", p)
+				}
+			})
+		}
+		b, err := os.ReadFile(regular)
+		if err != nil || string(b) != "keep" {
+			t.Fatalf("regular file was modified: %q %v", b, err)
+		}
+	})
+}
+
+func TestNilDialerFailsClosed(t *testing.T) {
+	brokerSock := filepath.Join(t.TempDir(), "authorize.sock")
+	brokerLn, err := net.Listen("unix", brokerSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer brokerLn.Close()
+	go func() {
+		for {
+			conn, err := brokerLn.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				if _, err := bufio.NewReader(conn).ReadBytes('\n'); err != nil {
+					return
+				}
+				conn.Write(allow("c_casey-family@group.calendar.example.test")(nil))
+			}()
+		}
+	}()
+
+	sock := filepath.Join(t.TempDir(), "connector.sock")
+	ln, err := Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	c := &Connector{
+		Peer:             func(net.Conn) bool { return true },
+		AuthorizeSocket:  brokerSock,
+		AuthorizeTimeout: 300 * time.Millisecond,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = c.Serve(ctx, ln)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	conn, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	req := requestHead("GET", "/calendar/v3/calendars/"+testCalendar+"/events", binding("calendar.events.list"), nil)
+	if _, err := conn.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 502 || string(body) != `{"error":"upstream"}` {
+		t.Fatalf("got %d %s, want 502 upstream when Dial is nil", resp.StatusCode, body)
+	}
+}
+
+func TestServeMaxConnectionsAndShutdown(t *testing.T) {
+	var brokerCalls atomic.Int64
+	brokerHold := make(chan struct{})
+	brokerEntered := make(chan struct{}, 2)
+
+	brokerSock := filepath.Join(t.TempDir(), "authorize.sock")
+	brokerLn, err := net.Listen("unix", brokerSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer brokerLn.Close()
+	go func() {
+		for {
+			conn, err := brokerLn.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				if _, err := bufio.NewReader(conn).ReadBytes('\n'); err != nil {
+					return
+				}
+				brokerCalls.Add(1)
+				select {
+				case brokerEntered <- struct{}{}:
+				default:
+				}
+				<-brokerHold
+				conn.Write([]byte(`{"decision":"deny","reason":"not_found"}` + "\n"))
+			}()
+		}
+	}()
+
+	sock := filepath.Join(t.TempDir(), "connector.sock")
+	ln, err := Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := &Connector{
+		Peer:             func(net.Conn) bool { return true },
+		AuthorizeSocket:  brokerSock,
+		AuthorizeTimeout: 5 * time.Second,
+		MaxConnections:   2,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- c.Serve(ctx, ln)
+	}()
+
+	reqBytes := requestHead("GET", "/calendar/v3/calendars/"+testCalendar+"/events", binding("calendar.events.list"), nil)
+	openHeld := func() net.Conn {
+		conn, err := net.Dial("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(reqBytes); err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+
+	c1 := openHeld()
+	defer c1.Close()
+	c2 := openHeld()
+	defer c2.Close()
+	for range 2 {
+		select {
+		case <-brokerEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("held connections did not reach broker")
+		}
+	}
+
+	// Third connection exceeds MaxConnections and must close immediately.
+	c3, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+	_ = c3.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 1)
+	if n, err := c3.Read(buf); err == nil || n != 0 {
+		t.Fatalf("3rd connection was not closed at limit: n=%d err=%v", n, err)
+	}
+	if got := brokerCalls.Load(); got != 2 {
+		t.Fatalf("brokerCalls = %d, want 2 (3rd connection must not reach broker)", got)
+	}
+
+	// Release held connections, close client sockets so linger finishes, and
+	// verify a slot opens for the next request.
+	close(brokerHold)
+	for _, conn := range []net.Conn{c1, c2} {
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		conn.Close()
+		if resp.StatusCode != 403 {
+			t.Fatalf("held connection status = %d, want 403", resp.StatusCode)
+		}
+	}
+
+	var gotAfterFree int
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c4, err := net.Dial("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, werr := c4.Write(reqBytes)
+		resp, rerr := http.ReadResponse(bufio.NewReader(c4), nil)
+		c4.Close()
+		if werr == nil && rerr == nil {
+			resp.Body.Close()
+			gotAfterFree = resp.StatusCode
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gotAfterFree != 403 {
+		t.Fatalf("after slot freed: status = %d, want 403", gotAfterFree)
+	}
+
+	// Hold a silent client (waiting for headers) and verify ctx cancel shuts down promptly.
+	silent, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	start := time.Now()
+	cancel()
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			t.Fatalf("Serve returned %v on cancel, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not shut down promptly with a silent client")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("shutdown took %v, want < 1s", elapsed)
+	}
+	if _, err := os.Lstat(sock); !os.IsNotExist(err) {
+		t.Fatalf("socket not unlinked after shutdown: %v", err)
+	}
+}

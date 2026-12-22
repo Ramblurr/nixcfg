@@ -66,6 +66,8 @@ func authorize(ctx context.Context, socket string, timeout time.Duration, c *cal
 		return grant{}, "", err
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	deadline, _ := ctx.Deadline()
 	_ = conn.SetDeadline(deadline)
 	line, err := json.Marshal(c.authorizeRequest())
