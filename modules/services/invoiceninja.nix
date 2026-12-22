@@ -223,7 +223,7 @@ in
           };
           containerConfig = {
             # renovate: docker-image
-            Image = "public.ecr.aws/docker/library/redis:8.8.4-alpine@sha256:be8dfdf58574d626e0abe03073ce9178509e0e9564a316e34e71d2289b8370e1";
+            Image = "public.ecr.aws/docker/library/redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2";
             Network = "app.network";
             Volume = [ "${rootDir}/redis:/data:rw" ];
             HealthCmd = "redis-cli ping";
