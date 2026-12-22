@@ -169,6 +169,10 @@ enables it.
   credential; each caller waits until its own deadline, which also bounds
   the wait for a store reader and the reads. A token is handed out only
   while the link still uses the credential that got it.
+- Refresh, consent and revocation of one Google account take turns. A
+  refresh token that Google rotates after the last link's disconnect
+  replaces the pending record's credential, so the revocation presents the
+  successor.
 - Revocation presents the pending record's own refresh token. Concurrent
   retries of one record call Google once.
 

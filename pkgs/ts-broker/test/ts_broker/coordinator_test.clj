@@ -90,6 +90,12 @@
 (defn- await! [^CountDownLatch l]
   (.await l 10 TimeUnit/SECONDS))
 
+(defn- eventually
+  "Returns the first truthy value of `f` within two seconds, or nil."
+  [f]
+  (loop [n 100]
+    (or (f) (when (pos? n) (Thread/sleep 20) (recur (dec n))))))
+
 (defn- millis-since [start]
   (/ (- (System/nanoTime) start) 1e6))
 
@@ -351,20 +357,32 @@
 (deftest a-stale-refresh-neither-serves-nor-breaks-the-new-credential
   (let [casey (:account-id (connect! "casey" "sub-1" :scopes ["openid" google/scope-list google/scope-events-read]))
         old (read connections/link-credential "casey" casey)
-        entered (latch)
-        release (latch)]
-    (fake-google/script! *google* :refresh (fn [token]
-                                             (if (= token (:refresh-token old))
-                                               (do (.countDown entered) (await! release) :invalid-grant)
-                                               :ok)))
-    (let [pending (future (access! "casey" casey :within (Duration/ofSeconds 5)))]
-      (await! entered)
-      (is (= "linked" (:outcome (connect! "viki" "sub-1"))) "a broader grant replaces the credential")
-      (.countDown release)
+        release (hold-writer!)]
+    (fake-google/script! *google* :refresh #(if (= % (:refresh-token old)) :invalid-grant :ok))
+    (let [consent (future (connect! "viki" "sub-1"))
+          _ (is (eventually #(pos? (.size ^LinkedBlockingQueue (:queue *store*)))) "the consent holds the subject")
+          pending (future (access! "casey" casey :within (Duration/ofSeconds 5)))]
+      (is (eventually #(seq @(:inflight *coord*))) "the refresh read the old credential and waits")
+      (release)
+      (is (= "linked" (:outcome @consent)) "a broader grant replaces the credential")
       (is (= {:error "stale"} @pending)))
+    (is (= [(:refresh-token old)] (mapv :token (fake-google/calls *google* :refresh))))
     (is (some? (read connections/link-credential "casey" casey)) "the old grant's failure is ignored")
     (is (= (inc (:generation old)) (:generation (read connections/link-credential "casey" casey))))
     (is (some? (:bearer (access! "casey" casey))) "the new credential serves")))
+
+(deftest an-authorization-waits-for-its-subject-only-until-its-deadline
+  (let [casey (:account-id (connect! "casey" "sub-1"))
+        _ (advance! (Duration/ofHours 1))
+        release (hold-writer!)
+        consent (future (connect! "viki" "sub-1"))]
+    (is (eventually #(pos? (.size ^LinkedBlockingQueue (:queue *store*)))) "the consent holds the subject")
+    (let [started (System/nanoTime)]
+      (is (= {:error "timeout"} (access! "casey" casey :within (Duration/ofMillis 300))))
+      (is (< (millis-since started) 1000)))
+    (release)
+    (is (= "linked" (:outcome @consent)))
+    (is (some? (:bearer (access! "casey" casey))))))
 
 (deftest a-disconnect-during-a-refresh-hands-out-no-token
   (let [casey (:account-id (connect! "casey" "sub-1"))
@@ -373,10 +391,35 @@
     (fake-google/script! *google* :refresh (fn [_] (.countDown entered) (await! release) :ok))
     (let [pending (future (access! "casey" casey :within (Duration/ofSeconds 5)))]
       (await! entered)
-      (is (= {:outcome "revoked"} (disconnect! "casey" casey)))
-      (.countDown release)
+      (let [disconnecting (future (disconnect! "casey" casey))]
+        (is (eventually #(seq (read connections/pending-revocations "casey"))))
+        (.countDown release)
+        (is (= {:outcome "revoked"} (deref disconnecting 5000 ::hung))))
       (is (= {:error "stale"} @pending)))
     (is (= {:error "reconnect_required"} (access! "casey" casey)))))
+
+(deftest a-rotation-that-loses-to-the-last-disconnect-revokes-the-successor
+  (let [casey (:account-id (connect! "casey" "sub-1"))
+        old (:refresh-token (read connections/link-credential "casey" casey))
+        entered (latch)
+        release (latch)]
+    (fake-google/script! *google* :refresh (fn [_] (.countDown entered) (await! release) :replace))
+    (let [pending (future (access! "casey" casey :within (Duration/ofSeconds 5)))]
+      (await! entered)
+      (let [disconnecting (future (disconnect! "casey" casey))]
+        (is (eventually #(seq (read connections/pending-revocations "casey"))) "the disconnect commits first")
+        (.countDown release)
+        (is (= {:outcome "revoked"} (deref disconnecting 5000 ::hung))))
+      (is (= {:error "stale"} (deref pending 5000 ::hung))))
+    (let [[successor :as minted] (remove #{old} (filter #(str/starts-with? % "fake-refresh") (fake-google/tokens *google*)))]
+      (is (= 1 (count minted)) "Google rotated once and retired the predecessor")
+      (is (= [successor] (mapv :token (fake-google/calls *google* :revoke))) "the revocation presents the successor")
+      (is (fake-google/revoked? *google* successor)))
+    (is (= [] (read connections/pending-revocations "casey")))
+    (testing "a later grant of the subject is untouched"
+      (let [again (:account-id (connect! "casey" "sub-1"))]
+        (is (some? (:bearer (access! "casey" again))))
+        (is (= 1 (count (fake-google/calls *google* :revoke))))))))
 
 ;; Store limits
 

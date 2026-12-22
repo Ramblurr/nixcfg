@@ -13,7 +13,9 @@
   only opaque IDs: never a token, subject, email, Google calendar ID or
   calendar name. Commands from the network compare and set on the
   connection's `generation`, so a stale refresh never touches a later
-  credential."
+  credential. A rotation of a credential that a disconnect moved into a
+  pending revocation replaces the record's credential, so the revocation
+  presents the successor."
   (:require
    [babashka.sqlite :as sq]
    [cheshire.core :as json]
@@ -207,18 +209,29 @@
   (mapv :account_id (query db "select account_id from google_link where connection = ? order by account_id" conn-id)))
 
 (defmethod store/command :google/credential-rotated
-  [tx {:keys [connection generation refresh-token]}]
-  (when-not (text? refresh-token)
+  [tx {:keys [connection generation predecessor refresh-token]}]
+  (when-not (and (text? predecessor) (text? refresh-token))
     (refuse! :google/credential-rotated))
   (let [db (:conn tx)
-        {:keys [rows-changed]}
-        (sq/execute! db ["update google_connection set refresh_token = ?, generation = generation + 1, updated = ?
-                          where id = ? and generation = ? and working = 1"
-                         refresh-token (now tx) connection generation])]
-    (if (= 1 rows-changed)
+        at (now tx)
+        rotated (:rows-changed
+                 (sq/execute! db ["update google_connection set refresh_token = ?, generation = generation + 1, updated = ?
+                                   where id = ? and generation = ? and working = 1"
+                                  refresh-token at connection generation]))
+        pending (when-not (= 1 rotated)
+                  (first (query db "select retry_ref, member from google_revocation where refresh_token = ?" predecessor)))]
+    (cond
+      (= 1 rotated)
       (do (audit! tx nil nil "credential-rotated" {:accountIds (link-ids db connection)})
           {:outcome "rotated" :generation (inc generation)})
-      {:outcome "stale"})))
+
+      pending
+      (do (sq/execute! db ["update google_revocation set refresh_token = ?, updated = ? where retry_ref = ?"
+                           refresh-token at (:retry_ref pending)])
+          (audit! tx nil (:member pending) "credential-rotated" {:retryRef (:retry_ref pending)})
+          {:outcome "revoking"})
+
+      :else {:outcome "stale"})))
 
 (defmethod store/command :google/credential-invalid
   [tx {:keys [connection generation]}]
@@ -360,19 +373,23 @@
 
 (defn link-credential
   "Returns the stored refresh credential behind `member`'s link
-  `account-id` as `{:connection :generation :refresh-token :scopes}`, for a
-  token refresh, or nil when the link is not the member's, needs
-  reconnecting, or its credential no longer works. Pass `:connection` and
-  `:generation` back with the refresh's outcome."
+  `account-id` as `{:connection :generation :refresh-token :scopes :issuer
+  :client-id :subject}`, for a token refresh, or nil when the link is not
+  the member's, needs reconnecting, or its credential no longer works.
+  Pass `:connection`, `:generation` and the presented `:refresh-token`
+  back with the refresh's outcome."
   [db member account-id]
-  (when-let [row (first (query db "select c.id, c.generation, c.refresh_token, c.scopes
+  (when-let [row (first (query db "select c.id, c.generation, c.refresh_token, c.scopes, c.issuer, c.client_id, c.subject
                                    from google_link l join google_connection c on c.id = l.connection
                                    where l.account_id = ? and l.member = ? and l.state = 'ok' and c.working = 1"
                                account-id member))]
     {:connection    (:id row)
      :generation    (:generation row)
      :refresh-token (:refresh_token row)
-     :scopes        (json/parse-string (:scopes row))}))
+     :scopes        (json/parse-string (:scopes row))
+     :issuer        (:issuer row)
+     :client-id     (:client_id row)
+     :subject       (:subject row)}))
 
 (defn revocation-credential
   "Returns the refresh credential of `member`'s pending revocation

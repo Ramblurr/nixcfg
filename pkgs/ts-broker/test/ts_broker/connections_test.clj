@@ -198,7 +198,7 @@
       (let [{:keys [connection generation]} (read connections/link-credential "casey" casey)]
         (is (= {:outcome "rotated" :generation (inc generation)}
                (write! {:command :google/credential-rotated :connection connection :generation generation
-                        :refresh-token "rt-rotated"})))
+                        :predecessor "rt-casey-edit" :refresh-token "rt-rotated"})))
         (is (= "rt-rotated" (token-of "casey" casey) (token-of "viki" (:account-id viki))))
         (is (= ["edit"] (mapv :access (:calendars (read connections/calendars "casey" casey)))))))))
 
@@ -280,7 +280,7 @@
     (testing "a refresh that started before the replacement"
       (is (= {:outcome "stale"}
              (write! {:command :google/credential-rotated :connection (:connection before)
-                      :generation (:generation before) :refresh-token "rt-read-rotated"})))
+                      :generation (:generation before) :predecessor "rt-read" :refresh-token "rt-read-rotated"})))
       (is (= {:outcome "stale"}
              (write! {:command :google/credential-invalid :connection (:connection before)
                       :generation (:generation before)})))
@@ -308,10 +308,26 @@
       (is (not= (:connection old) (:connection (read connections/link-credential "casey" again))))
       (is (= {:outcome "stale"}
              (write! {:command :google/credential-rotated :connection (:connection old)
-                      :generation (:generation old) :refresh-token "rt-old-rotated"})))
+                      :generation (:generation old) :predecessor "rt-old" :refresh-token "rt-old-rotated"})))
       (is (= "rt-new" (token-of "casey" again))))))
 
 ;; Disconnect and revocation
+
+(deftest a-rotation-after-the-last-disconnect-moves-into-the-pending-record
+  (let [casey (:account-id (consent! "casey" "sub-1" :refresh-token "rt-old"))
+        {:keys [connection generation]} (read connections/link-credential "casey" casey)
+        {:keys [retry-ref]} (disconnect! "casey" casey)
+        rotated! #(write! {:command    :google/credential-rotated :connection connection :generation generation
+                           :predecessor %1 :refresh-token %2})]
+    (is (= {:outcome "revoking"} (rotated! "rt-old" "rt-successor")))
+    (is (= "rt-successor" (:refresh-token (read connections/revocation-credential "casey" retry-ref))))
+    (is (= {:outcome "stale"} (rotated! "rt-old" "rt-other")) "only the record's own credential rotates")
+    (is (= "rt-successor" (:refresh-token (read connections/revocation-credential "casey" retry-ref))))
+    (finish! "casey" retry-ref "ok")
+    (is (= {:outcome "stale"} (rotated! "rt-successor" "rt-late")) "a finished record takes no successor")
+    (let [again (:account-id (consent! "casey" "sub-1" :refresh-token "rt-new"))]
+      (is (= {:outcome "stale"} (rotated! "rt-old" "rt-late")))
+      (is (= "rt-new" (token-of "casey" again))))))
 
 (deftest pending-revocation-keeps-the-exact-credential-for-its-owner
   (let [casey (:account-id (consent! "casey" "sub-1" :refresh-token "rt-casey"))
@@ -419,7 +435,7 @@
             :discovered [{:calendar-id cal :name "Secret Calendar Name" :access-role "owner"}]
             :selections [{:calendar-id cal :access "edit"}]})
     (exec! {:command :google/credential-rotated :connection connection :generation generation
-            :refresh-token "rt-secret-rotated"})
+            :predecessor "rt-secret-casey" :refresh-token "rt-secret-rotated"})
     (exec! {:command :google/disconnect :actor "casey@example.test" :member "casey" :account-id casey :confirm casey})
     (let [{:keys [retry-ref]} (exec! {:command :google/disconnect :actor "viki@example.test" :member "viki"
                                       :account-id viki :confirm viki})]
@@ -428,7 +444,8 @@
       (exec! {:command :google/revocation-finished :actor "viki@example.test" :member "viki"
               :retry-ref retry-ref :upstream "ok"}))
     (let [refusals (for [cmd [(assoc (consent-cmd "casey" "sub-secret-subject" "rt-secret-casey") :intent "bogus")
-                              {:command :google/credential-rotated :connection 1 :generation 1 :refresh-token 42}
+                              {:command :google/credential-rotated :connection 1 :generation 1
+                               :predecessor "rt-secret-viki" :refresh-token 42}
                               {:command :google/revocation-finished :member "viki" :retry-ref "rt-secret-viki"
                                :upstream "maybe"}]]
                      (try (write! cmd) nil (catch Exception e [(ex-message e) (ex-data e)])))]

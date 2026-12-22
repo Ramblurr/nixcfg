@@ -151,6 +151,11 @@
         :rotate (let [rotated (mint! state "fake-refresh")]
                   (swap! state assoc-in [:grants rotated] grant)
                   (answer 200 (token-response state grant {:refresh_token rotated})))
+        :replace (let [rotated (mint! state "fake-refresh")]
+                   (swap! state #(-> %
+                                     (assoc-in [:grants rotated] grant)
+                                     (assoc-in [:grants token :revoked] true)))
+                   (answer 200 (token-response state grant {:refresh_token rotated})))
         :invalid-grant (answer 400 {:error "invalid_grant" :error_description "Token has been expired or revoked."})
         :error (answer 500 {:error "internal_failure"})))))
 
@@ -245,12 +250,18 @@
 
 (defn script!
   "Sets how the `kind` endpoint answers, `:refresh` or `:revoke`: `f` gets
-  the presented token and returns `:ok`, `:rotate` (refresh only),
+  the presented token and returns `:ok`, `:rotate` or `:replace`
+  (refresh only; `:replace` also retires the presented token),
   `:invalid-grant`, `:error` (refresh) or `:transient` (revoke). It may
   block to delay the answer. For `:exchange`, `f` gets the code before the
   exchange answers, to delay it."
   [{:keys [state]} kind f]
   (swap! state assoc-in [:script kind] f))
+
+(defn revoked?
+  "Returns true when refresh token `token` no longer works."
+  [{:keys [state]} token]
+  (boolean (get-in @state [:grants token :revoked])))
 
 (defn calls
   "Returns the calls to the `kind` endpoint, `:exchange`, `:refresh`,

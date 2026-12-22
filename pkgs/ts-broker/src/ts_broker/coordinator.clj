@@ -5,6 +5,11 @@
   Calls to Google run on the caller's thread or on a thread of their own,
   never inside a store command: each store command only records what
   Google answered. Consent flows and access tokens live in memory only.
+
+  Every call that uses one Google subject's credential, refresh included,
+  runs under that subject's lock, waiting at most `:subject-wait` for it.
+  A revocation therefore reads its credential only after a rotation in
+  flight has recorded the successor.
   Answers carry fixed outcomes and opaque IDs; a token leaves this
   namespace only as a [[ts-broker.oauth/Secret]].
 
@@ -19,6 +24,7 @@
    [ts-broker.store :as store])
   (:import
    [java.time Duration Instant]
+   [java.util.concurrent TimeUnit]
    [java.util.concurrent.locks ReentrantLock]))
 
 (def ^:private flow-ttl (Duration/ofMinutes 10))
@@ -36,16 +42,19 @@
   |-----------------|-------------|
   | `:consent?`     | True to let members start consent (default false) |
   | `:clock`        | Function that returns the current `Instant` (default `Instant/now`) |
-  | `:write-wait`   | `Duration` to wait for the store writer before a write is unconfirmed (default 10 s) |"
-  [store oauth {:keys [consent? clock write-wait]
+  | `:write-wait`   | `Duration` to wait for the store writer before a write is unconfirmed (default 10 s) |
+  | `:subject-wait` | `Duration` to wait for another call on the same Google subject (default 30 s) |"
+  [store oauth {:keys [consent? clock write-wait subject-wait]
                 :or   {consent?     false
                        clock        #(Instant/now)
-                       write-wait   (Duration/ofSeconds 10)}}]
+                       write-wait   (Duration/ofSeconds 10)
+                       subject-wait (Duration/ofSeconds 30)}}]
   {:store        store
    :oauth        oauth
    :consent?     consent?
    :clock        clock
    :write-wait   write-wait
+   :subject-wait subject-wait
    :flows        (atom {})
    :tokens       (atom {})
    :inflight     (atom {})
@@ -54,15 +63,17 @@
 (defn- with-subject
   "Calls `f` with the lock of Google subject `k` held, as
   `[issuer client-id subject]`, and with the number of revocation calls
-  made for it so far."
-  [{:keys [subjects]} k f]
+  made for it so far. Returns `busy` when the lock stays taken for
+  `:subject-wait`."
+  [{:keys [subjects ^Duration subject-wait]} k busy f]
   (let [^ReentrantLock lock (get-in (swap! subjects update k #(or % {:lock (ReentrantLock.) :revocations 0}))
                                     [k :lock])]
-    (.lock lock)
-    (try
-      (f (get-in @subjects [k :revocations]))
-      (finally
-        (.unlock lock)))))
+    (if (.tryLock lock (.toMillis subject-wait) TimeUnit/MILLISECONDS)
+      (try
+        (f (get-in @subjects [k :revocations]))
+        (finally
+          (.unlock lock)))
+      busy)))
 
 (defn- revocations
   "Returns the number of revocation calls made for each Google subject."
@@ -252,7 +263,7 @@
           (if (not= "exchanged" outcome)
             (notice outcome return)
             (consent-answer
-             (with-subject coord k
+             (with-subject coord k {:outcome "consent_failed"}
                (fn [revoked]
                  (if (not= revoked (get before k 0))
                    {:outcome "revocation_pending"}
@@ -277,29 +288,31 @@
 
 (defn- revoke!
   "Revokes `member`'s pending record `retry-ref` with the record's own
-  credential and records Google's answer. Concurrent calls for one record
-  share one call to Google. Returns `revoked`, `revocation_pending` or
-  `not_found`."
+  credential, read under the subject's lock, and records Google's answer.
+  Concurrent calls for one record share one call to Google. Returns
+  `revoked`, `revocation_pending` or `not_found`."
   [{:keys [oauth] :as coord} actor member retry-ref]
-  (deref
-   (single-flight coord [:revoke retry-ref] "revocation_pending"
-                  #(if-let [{:keys [refresh-token issuer client-id subject]}
-                            (read coord connections/revocation-credential member retry-ref)]
-                     (let [k [issuer client-id subject]]
-                       (with-subject coord k
-                         (fn [_]
-                           (let [upstream (try
-                                            (oauth/revoke oauth (oauth/secret refresh-token))
-                                            (finally
-                                              (count-revocation! coord k)))]
-                             (get-in (write! coord {:command   :google/revocation-finished
-                                                    :actor     actor
-                                                    :member    member
-                                                    :retry-ref retry-ref
-                                                    :upstream  upstream})
-                                     [:result :outcome]
-                                     "revocation_pending")))))
-                     "not_found"))))
+  (let [credential #(read coord connections/revocation-credential member retry-ref)]
+    (deref
+     (single-flight coord [:revoke retry-ref] "revocation_pending"
+                    #(if-let [{:keys [issuer client-id subject]} (credential)]
+                       (let [k [issuer client-id subject]]
+                         (with-subject coord k "revocation_pending"
+                           (fn [_]
+                             (if-let [{:keys [refresh-token]} (credential)]
+                               (let [upstream (try
+                                                (oauth/revoke oauth (oauth/secret refresh-token))
+                                                (finally
+                                                  (count-revocation! coord k)))]
+                                 (get-in (write! coord {:command   :google/revocation-finished
+                                                        :actor     actor
+                                                        :member    member
+                                                        :retry-ref retry-ref
+                                                        :upstream  upstream})
+                                         [:result :outcome]
+                                         "revocation_pending"))
+                               "not_found"))))
+                       "not_found")))))
 
 (defn- forget-token! [{:keys [tokens]} connection]
   (swap! tokens dissoc connection))
@@ -350,33 +363,36 @@
                     (assoc ts connection entry)))))
 
 (defn- refresh!
-  "Gets an access token for stored credential `cred` from Google and
-  records a rotation or an invalid grant. Returns the cache entry or
-  `{:error e}`."
-  [{:keys [oauth clock] :as coord} {:keys [connection generation refresh-token]}]
-  (let [{:keys [outcome access-token expires-at] rotated :refresh-token}
-        (oauth/refresh oauth (oauth/secret refresh-token) (clock))]
-    (case outcome
-      "ok"
-      (let [generation (if rotated
-                         (let [{w :result} (write! coord {:command       :google/credential-rotated
-                                                         :connection    connection
-                                                         :generation    generation
-                                                         :refresh-token (oauth/reveal rotated)})]
-                           (when (= "rotated" (:outcome w)) (:generation w)))
-                         generation)]
-        (if generation
-          (let [entry {:token access-token :expires-at expires-at :connection connection :generation generation}]
-            (cache-token! coord entry)
-            entry)
-          {:error "stale"}))
+  "Gets an access token for stored credential `cred` from Google under its
+  subject's lock and records a rotation or an invalid grant. Returns the
+  cache entry or `{:error e}`."
+  [{:keys [oauth clock] :as coord} {:keys [connection generation refresh-token issuer client-id subject]}]
+  (with-subject coord [issuer client-id subject] {:error "unavailable"}
+    (fn [_]
+      (let [{:keys [outcome access-token expires-at] rotated :refresh-token}
+            (oauth/refresh oauth (oauth/secret refresh-token) (clock))]
+        (case outcome
+          "ok"
+          (let [generation (if rotated
+                             (let [{:keys [result]} (write! coord {:command       :google/credential-rotated
+                                                                   :connection    connection
+                                                                   :generation    generation
+                                                                   :predecessor   refresh-token
+                                                                   :refresh-token (oauth/reveal rotated)})]
+                               (when (= "rotated" (:outcome result)) (:generation result)))
+                             generation)]
+            (if generation
+              (let [entry {:token access-token :expires-at expires-at :connection connection :generation generation}]
+                (cache-token! coord entry)
+                entry)
+              {:error "stale"}))
 
-      "invalid_grant"
-      (let [{w :result} (write! coord {:command :google/credential-invalid :connection connection :generation generation})]
-        (forget-token! coord connection)
-        {:error (case (:outcome w) "invalidated" "reconnect_required" "stale" "stale" "unavailable")})
+          "invalid_grant"
+          (let [{:keys [result]} (write! coord {:command :google/credential-invalid :connection connection :generation generation})]
+            (forget-token! coord connection)
+            {:error (case (:outcome result) "invalidated" "reconnect_required" "stale" "stale" "unavailable")})
 
-      {:error "unavailable"})))
+          {:error "unavailable"})))))
 
 (defn- remaining-ms [{:keys [clock]} deadline]
   (.toMillis (Duration/between ^Instant (clock) deadline)))
