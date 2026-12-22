@@ -163,9 +163,10 @@ A release that adds a schema version upgrades the database when it starts.
 An older release refuses to start on the newer database. To roll back from
 version 4:
 
-1. Stop the broker.
-2. Disconnect every Google account first, if any is connected, so that its
-   grant is revoked at Google.
+1. While version 4 is running, have each member disconnect their Google
+   accounts and finish any pending revocations. A failed revocation can
+   remain pending even after the account disappears from the list.
+2. Stop the broker.
 3. Run `ts-broker downgrade --db /var/lib/ts-broker/broker.db` with the
    current release. It drops the Google tables and keeps credentials,
    assignments, approvals and audit. It refuses while a Google connection,
