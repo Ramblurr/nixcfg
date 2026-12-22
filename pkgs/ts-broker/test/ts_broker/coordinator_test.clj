@@ -350,12 +350,14 @@
 (deftest shared-subject-links-join-one-rotating-refresh
   (let [err-log (StringWriter.)
         out-log (StringWriter.)
-        [casey viki before-cred before-gen]
+        [casey viki casey-initial-refresh before-cred before-gen]
         (binding [*err* err-log *out* out-log]
           (let [casey (:account-id (connect! "casey" "sub-1"))
+                casey-initial-refresh (:refresh-token (read connections/link-credential "casey" casey))
                 viki (:account-id (connect! "viki" "sub-1"))]
             [casey
              viki
+             casey-initial-refresh
              (read connections/link-credential "casey" casey)
              (read connections/link-generation "casey" casey)]))
         before-refreshes (into #{} (filter #(str/starts-with? % "fake-refresh")) (fake-google/tokens *google*))
@@ -369,8 +371,9 @@
                     {:member     member
                      :account-id account-id
                      :deadline   (.plus ^Instant (now) (Duration/ofSeconds 5))}))]
-    (is (not= casey viki))
-    (is (= before-gen (read connections/link-generation "viki" viki)))
+    (is (true? (not= casey viki)) "distinct account IDs for casey and viki")
+    (is (true? (= before-gen (read connections/link-generation "viki" viki)))
+        "both links share one connection and generation before refresh")
     (add-watch (:refreshes *coord*) ::both-joined
                (fn [_ _ _ state]
                  (when (= 2 (count (get-in state [k :deadlines])))
@@ -419,9 +422,10 @@
       (is (true? reached-google?) "first caller reached fake Google")
       (is (true? joined?) "second member link joined the in-flight refresh")
       (is (= {:upstream-calls 1 :waiting-callers 2} held-state))
-      (is (= expected-gen
-             (read connections/link-generation "casey" casey)
-             (read connections/link-generation "viki" viki)))
+      (is (true? (= expected-gen
+                    (read connections/link-generation "casey" casey)
+                    (read connections/link-generation "viki" viki)))
+          "both links advance to the rotated generation")
       (is (= 1 (count minted-refreshes)) "fake Google minted one replacement refresh token")
       (is (true? (and (string? replacement) (not (str/blank? replacement))))
           "replacement refresh token is non-blank")
@@ -433,38 +437,50 @@
           "predecessor refresh token is retired")
       (is (true? (and (string? replacement) (not (fake-google/revoked? *google* replacement))))
           "replacement refresh token remains active")
-      (is (instance? Instant (:expires-at casey-ans)))
-      (is (= (assoc expected-gen :expires-at (:expires-at casey-ans))
-             (dissoc casey-ans :bearer)
-             (dissoc viki-ans :bearer)
-             (dissoc casey-cached :bearer)
-             (dissoc viki-cached :bearer)))
-      (is (= {:expires-at (:expires-at casey-ans)}
-             (dissoc casey-public :bearer)
-             (dissoc viki-public :bearer)))
-      (is (true? (every? oauth/secret? (map :bearer answers))))
-      (is (true? (and (string? expected-bearer) (not (str/blank? expected-bearer)))))
+      (is (true? (instance? Instant (:expires-at casey-ans)))
+          "acquire answer carries an Instant expiry")
+      (is (true? (= (assoc expected-gen :expires-at (:expires-at casey-ans))
+                    (dissoc casey-ans :bearer)
+                    (dissoc viki-ans :bearer)
+                    (dissoc casey-cached :bearer)
+                    (dissoc viki-cached :bearer)))
+          "internal acquire answers carry expected binding and expiry without extra keys")
+      (is (true? (= {:expires-at (:expires-at casey-ans)}
+                    (dissoc casey-public :bearer)
+                    (dissoc viki-public :bearer)))
+          "public access-token answers carry only bearer and expiry")
+      (is (true? (every? oauth/secret? (map :bearer answers)))
+          "every answer wraps its bearer in an opaque secret")
+      (is (true? (and (string? expected-bearer) (not (str/blank? expected-bearer))))
+          "revealed bearer is non-blank")
       (is (true? (every? #(= expected-bearer %) revealed-bearers))
           "all joined callers and cache hits received the same bearer")
       (is (= 1 (count refresh-calls))
           "both joined callers and subsequent cache hits used one upstream refresh")
       (is (true? (= [(:refresh-token before-cred)] (mapv :token refresh-calls)))
           "the single upstream refresh presented the predecessor credential")
-      (is (= [{:kind       "account"
-               :identity   nil
-               :actor      nil
-               :credential nil
-               :detail     {:action "credential-rotated" :accountIds (vec (sort [casey viki]))}}]
-             (mapv #(select-keys % [:kind :identity :actor :credential :detail]) rotation-rows))
+      (is (true? (= [{:kind       "account"
+                      :identity   nil
+                      :actor      nil
+                      :credential nil
+                      :detail     {:action "credential-rotated" :accountIds (vec (sort [casey viki]))}}]
+                    (mapv #(select-keys % [:kind :identity :actor :credential :detail]) rotation-rows)))
           "committed store audit records one credential-rotated row for both links")
       (let [secrets (into [fake-google/client-secret] (fake-google/tokens *google*))
+            persisted-refreshes #{casey-initial-refresh (:refresh-token before-cred) replacement}
+            wal-forbidden (vec (remove persisted-refreshes secrets))
             db-forbidden (vec (remove #{replacement} secrets))
+            wal-path (str (:path *store*) "-wal")
+            live-wal-bytes (when (fs/exists? wal-path)
+                             (fs/read-all-bytes wal-path))
+            live-wal-text (if live-wal-bytes
+                            (String. ^bytes live-wal-bytes "ISO-8859-1")
+                            "")
             ckpt (let [db (sq/open (:path *store*))]
                    (try
                      (sq/query db "pragma wal_checkpoint(truncate)")
                      (finally
                        (sq/close! db))))
-            wal-path (str (:path *store*) "-wal")
             db-text (str (String. ^bytes (fs/read-all-bytes (:path *store*)) "ISO-8859-1")
                          (when (fs/exists? wal-path)
                            (String. ^bytes (fs/read-all-bytes wal-path) "ISO-8859-1")))]
@@ -477,22 +493,35 @@
                 :audits    (count (leaks secrets @*audits*))
                 :db-audits (count (leaks secrets db-audits))
                 :coord     (count (leaks secrets *coord*))}))
+        (is (true? (and (some? live-wal-bytes) (pos? (alength ^bytes live-wal-bytes))))
+            "live WAL exists and is non-empty before truncation")
+        (is (= {:client-secret true
+                :auth-code     true
+                :access-token  true}
+               {:client-secret (boolean (some #{fake-google/client-secret} wal-forbidden))
+                :auth-code     (boolean (some #(str/starts-with? % "fake-code") wal-forbidden))
+                :access-token  (boolean (some #(str/starts-with? % "fake-access") wal-forbidden))})
+            "live WAL scan covers client secret, authorization codes and access tokens")
+        (is (true? (and (string? replacement) (str/includes? live-wal-text replacement)))
+            "positive control: live WAL scan detects the persisted replacement credential before truncation")
+        (is (zero? (count (filter #(str/includes? live-wal-text %) wal-forbidden)))
+            "live WAL before truncation holds no client secret, authorization code, access token or unpersisted refresh token")
         (is (= 0 (:busy (first ckpt))) "WAL checkpoint completed without busy readers")
-        (is (= {:client-secret           true
-                :auth-code               true
-                :access-token            true
-                :retired-refresh         true
-                :non-persisted-refreshes true}
-               {:client-secret           (boolean (some #{fake-google/client-secret} db-forbidden))
-                :auth-code               (boolean (some #(str/starts-with? % "fake-code") db-forbidden))
-                :access-token            (boolean (some #(str/starts-with? % "fake-access") db-forbidden))
-                :retired-refresh         (boolean (some #{(:refresh-token before-cred)} db-forbidden))
-                :non-persisted-refreshes (<= 2 (count (filter #(str/starts-with? % "fake-refresh") db-forbidden)))})
-            "database scan covers client secret, authorization codes, access tokens and non-persisted refresh tokens")
+        (is (= {:client-secret        true
+                :auth-code            true
+                :access-token         true
+                :retired-refresh      true
+                :superseded-refreshes true}
+               {:client-secret        (boolean (some #{fake-google/client-secret} db-forbidden))
+                :auth-code            (boolean (some #(str/starts-with? % "fake-code") db-forbidden))
+                :access-token         (boolean (some #(str/starts-with? % "fake-access") db-forbidden))
+                :retired-refresh      (boolean (some #{(:refresh-token before-cred)} db-forbidden))
+                :superseded-refreshes (<= 2 (count (filter #(str/starts-with? % "fake-refresh") db-forbidden)))})
+            "checkpointed database scan covers client secret, authorization codes, access tokens and superseded refresh tokens")
         (is (true? (and (string? replacement) (str/includes? db-text replacement)))
-            "positive control: database file scan detects the persisted replacement credential")
+            "positive control: checkpointed database scan detects the persisted replacement credential")
         (is (zero? (count (filter #(str/includes? db-text %) db-forbidden)))
-            "database file holds no client secret, authorization code, access token or non-persisted refresh token")))))
+            "checkpointed database holds no client secret, authorization code, access token or superseded refresh token")))))
 
 (deftest a-caller-waits-only-until-its-deadline
   (let [account (:account-id (connect! "casey" "sub-1"))
