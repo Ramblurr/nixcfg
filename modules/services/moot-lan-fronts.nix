@@ -286,9 +286,9 @@ in
       _: front: "d ${dirOf front.peerHTTPS.socket} 2750 ${front.user} ${front.peerHTTPS.group} -"
     ) (lib.filterAttrs (_: front: front.peerHTTPS != null) cfg);
 
-    environment.persistence."/persist".directories = lib.mapAttrsToList (
-      _: front: "/var/lib/${front.unit}"
-    ) cfg;
+    environment.persistence."/persist".directories = lib.mkIf config.modules.impermanence.enable (
+      lib.mapAttrsToList (_: front: "/var/lib/${front.unit}") cfg
+    );
 
     systemd.services =
       lib.mapAttrs' (_: front: lib.nameValuePair front.unit (frontService front)) cfg

@@ -51,6 +51,7 @@ pkgs.testers.runNixOSTest {
           repo.secrets = stub;
           site.net = stub;
           environment.persistence = stub;
+          modules.impermanence.enable = lib.mkEnableOption "";
           modules.zfs.datasets.properties = stub;
           modules.services.dependency-mirror = stub;
           modules.services.neogrok = stub;
@@ -139,6 +140,7 @@ pkgs.testers.runNixOSTest {
           repo.secrets = stub;
           site.net = stub;
           environment.persistence = stub;
+          modules.impermanence.enable = lib.mkEnableOption "";
           modules.zfs.datasets.properties = stub;
         };
         config = {

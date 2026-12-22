@@ -220,6 +220,7 @@ pkgs.testers.runNixOSTest {
       ];
       options = {
         modules.services.hindsight = stub;
+        modules.impermanence.enable = lib.mkEnableOption "";
         sops = stub;
         repo.secrets = stub;
         site.net = stub;
@@ -243,6 +244,7 @@ pkgs.testers.runNixOSTest {
           enable = true;
           config.url."file:///srv/git/".insteadOf = "https://git.example.test/sc/";
         };
+        modules.impermanence.enable = true;
         modules.services.hindsight.ports.api = 8888;
         sops.secrets."hindsight/api-key".path = hindsightApiKey;
         modules.services.onepassword-systemd-credentials = {

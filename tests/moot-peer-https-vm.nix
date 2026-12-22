@@ -217,6 +217,7 @@ testPkgs.testers.runNixOSTest {
         sops = stub;
         repo.secrets = stub;
         site.net = stub;
+        modules.impermanence.enable = lib.mkEnableOption "";
         environment.persistence = lib.mkOption {
           type = lib.types.attrsOf (lib.types.attrsOf (lib.types.listOf lib.types.anything));
           default = { };
