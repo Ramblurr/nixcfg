@@ -47,6 +47,7 @@ let
     moot-builder = import ../tests/moot-builder.nix { inherit inputs pkgs; };
     moot-git-fronts-vm = import ../tests/moot-git-fronts-vm.nix { inherit pkgs; };
     moot-fronts-vm = import ../tests/moot-fronts-vm.nix { inherit inputs pkgs; };
+    moot-peer-https-vm = import ../tests/moot-peer-https-vm.nix { inherit pkgs; };
     immich-blob-retention = import ../tests/immich-blob-retention.nix { inherit pkgs; };
     immich-split = import ../tests/immich-split.nix { inherit pkgs; };
     immich-storage = import ../tests/immich-storage.nix { inherit pkgs; };

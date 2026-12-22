@@ -131,6 +131,39 @@ let
             )
           );
         };
+        peerHTTPS = lib.mkOption {
+          default = null;
+          description = ''
+            A Unix socket where a local service sends plain HTTP requests in
+            origin form, which the front's ts-plug sends as its node to one
+            tailnet peer at https://<peer>:443, verifying the peer's
+            certificate. It dials only that peer, found in the current
+            netmap, never the host network, and refuses absolute-form and
+            CONNECT requests. Only the front's user and members of group can
+            connect.
+          '';
+          type = lib.types.nullOr (
+            lib.types.submodule {
+              options = {
+                peer = lib.mkOption {
+                  type = lib.types.strMatching "([a-z0-9][a-z0-9-]*\\.)+[a-z0-9][a-z0-9-]*";
+                  example = "moot-hindsight.example.ts.net";
+                  description = "MagicDNS name of the peer.";
+                };
+                group = lib.mkOption {
+                  type = lib.types.strMatching "[a-z][a-z0-9-]{0,31}";
+                  description = "Group whose members may connect to the socket.";
+                };
+                socket = lib.mkOption {
+                  type = lib.types.str;
+                  default = "/run/${config.unit}-peer/http.sock";
+                  readOnly = true;
+                  description = "The Unix socket local services connect to.";
+                };
+              };
+            }
+          );
+        };
         unit = lib.mkOption {
           type = lib.types.str;
           default = "moot-lan-${name}";
@@ -178,6 +211,12 @@ let
               "-ssh-allow-tags"
               (lib.concatStringsSep "," front.ssh.allowTags)
             ]
+            ++ lib.optionals (front.peerHTTPS != null) [
+              "-peer-https"
+              front.peerHTTPS.peer
+              "-peer-https-listen"
+              "unix:${front.peerHTTPS.socket}"
+            ]
           )
         }
       '';
@@ -205,7 +244,11 @@ let
           "AF_NETLINK"
         ];
       }
-      // hardening;
+      // hardening
+      // lib.optionalAttrs (front.peerHTTPS != null) {
+        UMask = "0007";
+        ReadWritePaths = [ (dirOf front.peerHTTPS.socket) ];
+      };
     };
 
   proxied = lib.filterAttrs (_: front: front.proxy != null) cfg;
@@ -238,6 +281,10 @@ in
       // lib.mapAttrs' (_: front: lib.nameValuePair front.proxy.unit front.proxy.credentials) (
         lib.filterAttrs (_: front: front.proxy.credentials != { }) proxied
       );
+
+    systemd.tmpfiles.rules = lib.mapAttrsToList (
+      _: front: "d ${dirOf front.peerHTTPS.socket} 2750 ${front.user} ${front.peerHTTPS.group} -"
+    ) (lib.filterAttrs (_: front: front.peerHTTPS != null) cfg);
 
     environment.persistence."/persist".directories = lib.mapAttrsToList (
       _: front: "/var/lib/${front.unit}"
