@@ -65,20 +65,26 @@
         (.cancel deadline false)))))
 
 (defn next-frame!
-  "Returns the bytes of the next line of `conn` without its newline, or
-  the outcomes of [[next-line!]]. When the line does not arrive within
-  the read timeout, stops reading and returns `::timeout`; the connection
-  stays open for an answer."
-  [{:keys [^SocketChannel channel in ^ScheduledExecutorService timer read-timeout-ms max-line]}]
-  (let [late (volatile! false)
-        deadline (.schedule timer
-                            ^Runnable #(do (vreset! late true) (.shutdownInput channel))
-                            (long read-timeout-ms) TimeUnit/MILLISECONDS)]
-    (try
-      (let [frame (read-line! in max-line)]
-        (if @late ::timeout frame))
-      (finally
-        (.cancel deadline false)))))
+  "Returns the bytes of the one line of `conn` without its newline, or
+  the outcomes of [[next-line!]]. The read timeout counts from the
+  connection's accept, so time spent before this call, such as reading
+  the peer, comes out of it. When the line does not arrive in time,
+  stops reading and returns `::timeout`; the connection stays open for an
+  answer."
+  [{:keys [^SocketChannel channel in ^ScheduledExecutorService timer read-timeout-ms max-line accepted-at]}]
+  (let [left-ns (- (* (long read-timeout-ms) 1000000) (- (System/nanoTime) accepted-at))
+        late (volatile! false)]
+    (if-not (pos? left-ns)
+      ::timeout
+      (let [deadline (.schedule timer
+                                ^Runnable #(do (vreset! late true)
+                                               (try (.shutdownInput channel) (catch Exception _ nil)))
+                                (long left-ns) TimeUnit/NANOSECONDS)]
+        (try
+          (let [frame (read-line! in max-line)]
+            (if @late ::timeout frame))
+          (finally
+            (.cancel deadline false)))))))
 
 (defn answer!
   "Writes `response` to `conn` as one JSON line."
@@ -86,27 +92,33 @@
   (.write out (.getBytes (str (json/generate-string response) "\n") StandardCharsets/UTF_8))
   (.flush out))
 
-(defn- serve-connection [{:keys [serve open] :as listener} ^SocketChannel ch]
-  (swap! open conj ch)
+(defn- serve-connection [{:keys [serve] :as listener} ^SocketChannel ch accepted-at]
   (try
     (with-open [ch ch
                 in (BufferedInputStream. (Channels/newInputStream ch))
                 out (Channels/newOutputStream ch)]
-      (serve (assoc listener :channel ch :in in :out out)))
+      (serve (assoc listener :channel ch :in in :out out :accepted-at accepted-at)))
     (catch Exception e
-      (log! listener "connection closed:" (.getSimpleName (class e))))
-    (finally
-      (swap! open disj ch))))
+      (log! listener "connection closed:" (.getSimpleName (class e))))))
 
-(defn- accept-loop [{:keys [^Semaphore slots] :as listener} ^ServerSocketChannel channel]
+(defn- accept-loop [{:keys [^Semaphore slots open] :as listener} ^ServerSocketChannel channel]
   (loop []
     (when-let [ch (try (.accept channel) (catch Exception _ nil))]
       (if (.tryAcquire slots)
-        (future
+        (let [accepted-at (System/nanoTime)]
+          (swap! open conj ch)
           (try
-            (serve-connection listener ch)
-            (finally
-              (.release slots))))
+            (future
+              (try
+                (serve-connection listener ch accepted-at)
+                (finally
+                  (swap! open disj ch)
+                  (.release slots))))
+            (catch Throwable t
+              (swap! open disj ch)
+              (.release slots)
+              (.close ch)
+              (throw t))))
         (with-open [ch ch]
           (log! listener "refused a connection: too many open")
           (when-let [response (:busy-answer listener)]
@@ -128,7 +140,7 @@
   |--------------------|-------------|
   | `:name`            | Name in log lines and the accept thread |
   | `:serve`           | Function of one connection |
-  | `:read-timeout-ms` | Time for one request line to arrive |
+  | `:read-timeout-ms` | Time for one request line to arrive, counted from accept by [[next-frame!]] |
   | `:max-line`        | Longest request line in bytes |
   | `:max-connections` | Connections served at once |
   | `:busy-answer`     | Response written to a connection over the limit before it closes, or nil |"
