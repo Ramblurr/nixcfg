@@ -355,18 +355,27 @@
   (str/join ", " (distinct (map (comp name :component) (:failures (ex-data ex))))))
 
 (defn shutdown!
-  "Drains `system` for process shutdown (such as SIGTERM). Bounds each
-  [[stop!]] attempt to `:stop-timeout-ms` (default 5000 ms) and keeps
-  retrying across drain-timeout failures with a `:retry-delay-ms` pause
-  (default 250 ms) until active work (including in-flight rotating
-  refreshes) finishes and the store closes. Never returns solely on an
-  aggregate retry timeout. External process supervisors such as systemd
-  bound total stop time.
+  "Drains `system` for process shutdown, such as `SIGTERM`.
 
-  Rate-limits stderr waiting diagnostics to `:log-interval-ms` (default
-  10000 ms). Returns true when drained cleanly, or false without closing
-  the store when the shutdown thread is interrupted or an unexpected
-  non-drain stop error occurs."
+  Each [[stop!]] attempt receives `:stop-timeout-ms` as a per-component
+  drain budget. Because [[stop!]] drains components sequentially, one
+  attempt may take longer than that budget. `shutdown!` retries across
+  drain-timeout failures with no aggregate retry cutoff until active
+  work, including in-flight rotating refreshes, finishes and the store
+  closes. External kill limits, such as systemd `TimeoutStopSec`, are
+  separate and bound total stop time.
+
+  Returns `true` when drained cleanly, or `false` without closing the
+  store when the shutdown thread is interrupted or an unexpected
+  non-drain stop error occurs.
+
+  Options:
+
+  | key                | description |
+  |--------------------|-------------|
+  | `:stop-timeout-ms` | Per-component drain budget passed to each [[stop!]] attempt, in milliseconds (default `5000`) |
+  | `:retry-delay-ms`  | Pause between drain retries, in milliseconds (default `250`) |
+  | `:log-interval-ms` | Minimum interval between stderr waiting logs, in milliseconds (default `10000`) |"
   ([system] (shutdown! system nil))
   ([system {:keys [stop-timeout-ms retry-delay-ms log-interval-ms]}]
    (let [step-ms (max 1 (long (or stop-timeout-ms default-shutdown-step-ms)))
