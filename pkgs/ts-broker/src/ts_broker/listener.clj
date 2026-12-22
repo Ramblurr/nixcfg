@@ -1,0 +1,140 @@
+(ns ts-broker.listener
+  "A bounded unix socket listener for line protocols.
+
+  The listener binds a socket file with mode 0660, serves at most a fixed
+  number of connections at once and closes the others at once. Each
+  request line must arrive whole within the read timeout and fit the line
+  limit. [[stop!]] closes the open connections and removes the socket
+  file, so a new listener can start on the same path."
+  (:require
+   [cheshire.core :as json])
+  (:import
+   [java.io BufferedInputStream ByteArrayOutputStream InputStream OutputStream]
+   [java.net StandardProtocolFamily UnixDomainSocketAddress]
+   [java.nio.channels Channels ServerSocketChannel SocketChannel]
+   [java.nio.charset StandardCharsets]
+   [java.nio.file Files Path]
+   [java.nio.file.attribute PosixFilePermissions]
+   [java.util.concurrent Executors ScheduledExecutorService Semaphore TimeUnit]
+   [jdk.net ExtendedSocketOptions]))
+
+(defn log!
+  "Prints `message` on stderr after the listener's name."
+  [{:keys [name]} & message]
+  (binding [*out* *err*]
+    (apply println (str name ":") message)))
+
+(def ^:private principal-re #"UnixDomainPrincipal\[user=([^,\]\s]+), group=([^,\]\s]+)\]")
+
+(defn principal-user
+  "Returns the user of the text of a `UnixDomainPrincipal`, or nil when the
+  text has another shape. Babashka refuses the principal's `user` method."
+  [s]
+  (second (re-matches principal-re (str s))))
+
+(defn peer-user
+  "Returns the user name of the peer process of `ch` from `SO_PEERCRED`,
+  or nil when it cannot be read."
+  [^SocketChannel ch]
+  (try
+    (principal-user (.getOption ch ExtendedSocketOptions/SO_PEERCRED))
+    (catch Exception _ nil)))
+
+(defn- read-line!
+  [^InputStream in limit]
+  (let [buf (ByteArrayOutputStream.)]
+    (loop []
+      (let [b (.read in)]
+        (cond
+          (= -1 b) (when (pos? (.size buf)) ::unterminated)
+          (= 10 b) (.toString buf StandardCharsets/UTF_8)
+          (>= (.size buf) limit) ::too-long
+          :else (do (.write buf b) (recur)))))))
+
+(defn next-line!
+  "Returns the next request line of `conn` without its newline, nil at the
+  end of the stream, `::unterminated` when the stream ends inside a line,
+  or `::too-long` once the line passes the limit. Closes the connection
+  when the line does not arrive within the read timeout."
+  [{:keys [^SocketChannel channel in ^ScheduledExecutorService timer read-timeout-ms max-line]}]
+  (let [deadline (.schedule timer ^Runnable #(.close channel) (long read-timeout-ms) TimeUnit/MILLISECONDS)]
+    (try
+      (read-line! in max-line)
+      (finally
+        (.cancel deadline false)))))
+
+(defn answer!
+  "Writes `response` to `conn` as one JSON line."
+  [{:keys [^OutputStream out]} response]
+  (.write out (.getBytes (str (json/generate-string response) "\n") StandardCharsets/UTF_8))
+  (.flush out))
+
+(defn- serve-connection [{:keys [serve open] :as listener} ^SocketChannel ch]
+  (swap! open conj ch)
+  (try
+    (with-open [ch ch
+                in (BufferedInputStream. (Channels/newInputStream ch))
+                out (Channels/newOutputStream ch)]
+      (serve (assoc listener :channel ch :in in :out out)))
+    (catch Exception e
+      (log! listener "connection closed:" (.getSimpleName (class e))))
+    (finally
+      (swap! open disj ch))))
+
+(defn- accept-loop [{:keys [^Semaphore slots] :as listener} ^ServerSocketChannel channel]
+  (loop []
+    (when-let [ch (try (.accept channel) (catch Exception _ nil))]
+      (if (.tryAcquire slots)
+        (future
+          (try
+            (serve-connection listener ch)
+            (finally
+              (.release slots))))
+        (do (log! listener "refused a connection: too many open")
+            (.close ^SocketChannel ch)))
+      (recur))))
+
+(defn start!
+  "Listens on the unix socket at `path` and calls `serve` with each
+  connection on its own thread. Replaces a stale socket file and sets the
+  file's mode to 0660. Returns a listener for [[stop!]].
+
+  `serve` takes a connection for [[next-line!]] and [[answer!]], with
+  `:channel` and the options below. The listener closes the connection
+  when `serve` returns.
+
+  | key                | description |
+  |--------------------|-------------|
+  | `:name`            | Name in log lines and the accept thread |
+  | `:serve`           | Function of one connection |
+  | `:read-timeout-ms` | Time for one request line to arrive |
+  | `:max-line`        | Longest request line in bytes |
+  | `:max-connections` | Connections served at once |"
+  [path {:keys [name max-connections] :as opts}]
+  (let [p (Path/of path (into-array String []))
+        _ (Files/deleteIfExists p)
+        channel (doto (ServerSocketChannel/open StandardProtocolFamily/UNIX)
+                  (.bind (UnixDomainSocketAddress/of p)))
+        listener (assoc opts
+                        :timer (Executors/newSingleThreadScheduledExecutor)
+                        :slots (Semaphore. max-connections)
+                        :open (atom #{}))]
+    (Files/setPosixFilePermissions p (PosixFilePermissions/fromString "rw-rw----"))
+    (assoc listener
+           :channel channel
+           :path    p
+           :thread  (doto (Thread. #(accept-loop listener channel) (str "ts-broker-" name))
+                      (.setDaemon true)
+                      (.start)))))
+
+(defn stop!
+  "Stops accepting, closes the open connections and removes the socket
+  file."
+  [{:keys [^ServerSocketChannel channel ^Path path ^ScheduledExecutorService timer open ^Thread thread]}]
+  (.close channel)
+  (.join thread 1000)
+  (doseq [^SocketChannel ch @open]
+    (.close ch))
+  (.shutdownNow timer)
+  (Files/deleteIfExists path)
+  nil)
