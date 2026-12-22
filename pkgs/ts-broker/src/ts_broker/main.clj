@@ -330,31 +330,54 @@
         (fail! (str "ts-broker: " (ex-message e)))
         (throw e)))))
 
-(def ^:private default-shutdown-timeout-ms 30000)
 (def ^:private default-shutdown-step-ms 5000)
+(def ^:private default-shutdown-retry-delay-ms 250)
+(def ^:private default-shutdown-log-interval-ms 10000)
+
+(def ^:private drain-timeout-types
+  #{::listener/drain-timeout ::coordinator/drain-timeout})
+
+(defn- log-shutdown! [& parts]
+  (binding [*out* *err*]
+    (apply println parts)))
+
+(defn- drain-timeout-ex? [ex]
+  (let [{:keys [type failures]} (ex-data ex)]
+    (and (= ::listener/drain-timeout type)
+         (boolean (some #(contains? drain-timeout-types (:type %)) failures)))))
+
+(defn- interrupted-drain? [ex]
+  (or (.isInterrupted (Thread/currentThread))
+      (boolean (some #(or (:interrupted? %) (get-in % [:state :interrupted?]))
+                     (:failures (ex-data ex))))))
+
+(defn- waiting-components [ex]
+  (str/join ", " (distinct (map (comp name :component) (:failures (ex-data ex))))))
 
 (defn shutdown!
-  "Drains `system` for process shutdown (such as SIGTERM), retrying on
-  `:ts-broker.listener/drain-timeout` until active work including
-  in-flight rotating refreshes completes and the store closes, or until
-  `:shutdown-timeout-ms` elapses (default 30000 ms). Never closes the
-  store while active work remains. Returns true when drained cleanly,
-  false when incomplete."
+  "Drains `system` for process shutdown (such as SIGTERM). Bounds each
+  [[stop!]] attempt to `:stop-timeout-ms` (default 5000 ms) and keeps
+  retrying across drain-timeout failures with a `:retry-delay-ms` pause
+  (default 250 ms) until active work (including in-flight rotating
+  refreshes) finishes and the store closes. Never returns solely on an
+  aggregate retry timeout. External process supervisors such as systemd
+  bound total stop time.
+
+  Rate-limits stderr waiting diagnostics to `:log-interval-ms` (default
+  10000 ms). Returns true when drained cleanly, or false without closing
+  the store when the shutdown thread is interrupted or an unexpected
+  non-drain stop error occurs."
   ([system] (shutdown! system nil))
-  ([system {:keys [shutdown-timeout-ms stop-timeout-ms retry-delay-ms]
-            :or   {shutdown-timeout-ms default-shutdown-timeout-ms
-                   stop-timeout-ms     default-shutdown-step-ms
-                   retry-delay-ms      50}}]
-   (let [deadline-ns (+ (System/nanoTime) (* (max 0 (long shutdown-timeout-ms)) 1000000))]
-     (loop []
-       (let [left-ns (- deadline-ns (System/nanoTime))
-             step-ms (min (long stop-timeout-ms)
-                          (if (pos? left-ns) (quot (+ left-ns 999999) 1000000) 0))
-             res (try
+  ([system {:keys [stop-timeout-ms retry-delay-ms log-interval-ms]}]
+   (let [step-ms (max 1 (long (or stop-timeout-ms default-shutdown-step-ms)))
+         delay-ms (max 1 (long (or retry-delay-ms default-shutdown-retry-delay-ms)))
+         log-interval-ns (* (max 1 (long (or log-interval-ms default-shutdown-log-interval-ms))) 1000000)]
+     (loop [last-log-ns nil]
+       (let [res (try
                    (stop! system {:stop-timeout-ms step-ms})
                    :drained
                    (catch clojure.lang.ExceptionInfo e
-                     (if (= ::listener/drain-timeout (:type (ex-data e)))
+                     (if (drain-timeout-ex? e)
                        {:timeout e}
                        {:error e}))
                    (catch Exception e
@@ -363,26 +386,28 @@
            (= :drained res) true
 
            (:timeout res)
-           (let [rem-ns (- deadline-ns (System/nanoTime))]
-             (if (pos? rem-ns)
-               (do (when (pos? (long retry-delay-ms))
-                     (try
-                       (Thread/sleep (min (long retry-delay-ms)
-                                          (quot (+ rem-ns 999999) 1000000)))
-                       (catch InterruptedException _
-                         (.interrupt (Thread/currentThread)))))
-                   (if (.isInterrupted (Thread/currentThread))
-                     (do (binding [*out* *err*]
-                           (println "ts-broker: shutdown incomplete:" (ex-message (:timeout res))))
-                         false)
-                     (recur)))
-               (do (binding [*out* *err*]
-                     (println "ts-broker: shutdown incomplete:" (ex-message (:timeout res))))
-                   false)))
+           (let [ex (:timeout res)]
+             (if (interrupted-drain? ex)
+               (do (log-shutdown! "ts-broker: shutdown incomplete:" (ex-message ex))
+                   false)
+               (let [now-ns (System/nanoTime)
+                     next-log-ns (if (or (nil? last-log-ns)
+                                         (>= (- now-ns (long last-log-ns)) log-interval-ns))
+                                   (do (log-shutdown! "ts-broker: shutdown waiting for active work to drain (store kept open):"
+                                                      (waiting-components ex))
+                                       now-ns)
+                                   last-log-ns)]
+                 (try
+                   (Thread/sleep delay-ms)
+                   (catch InterruptedException _
+                     (.interrupt (Thread/currentThread))))
+                 (if (.isInterrupted (Thread/currentThread))
+                   (do (log-shutdown! "ts-broker: shutdown incomplete:" (ex-message ex))
+                       false)
+                   (recur next-log-ns)))))
 
            :else
-           (do (binding [*out* *err*]
-                 (println "ts-broker: shutdown incomplete:" (ex-message (:error res))))
+           (do (log-shutdown! "ts-broker: shutdown incomplete:" (ex-message (:error res)))
                false)))))))
 
 (defn -main [& args]

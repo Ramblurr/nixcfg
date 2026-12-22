@@ -961,7 +961,7 @@
                   (.countDown release-google)
                   (try (main/stop! sys {:stop-timeout-ms 2000}) (catch Exception _ nil)))))))
 
-        (testing "main/shutdown! retries across drain timeouts until delayed rotating refresh commits"
+        (testing "main/shutdown! retries bounded drain steps without log floods until delayed rotating refresh commits"
           (let [refresh-entered (CountDownLatch. 1)
                 release-google (CountDownLatch. 1)
                 live-clock #(Instant/now)]
@@ -983,36 +983,106 @@
                                     :audit-out           (fn [_])})
                   before-cred (store/read (:store sys) #(ts-broker.connections/link-credential % "casey" casey-acct))]
               (try
-                (let [client (future
-                               (try
-                                 (uds-exchange auth-sock
-                                               {:op         "connector-authorize"
-                                                :operation  "calendar.events.list"
-                                                :access     "read"
-                                                :definition (select-keys casey-def [:id :name])
-                                                :member     "casey"
-                                                :accountId  casey-acct
-                                                :calendarId casey-cal
-                                                :setup      nil})
-                                 (catch Exception _ nil)))]
-                  (is (.await refresh-entered 5 TimeUnit/SECONDS))
-                  (let [shutting-down (future (main/shutdown! sys {:stop-timeout-ms     60
-                                                                   :shutdown-timeout-ms 5000
-                                                                   :retry-delay-ms      25}))]
-                    (Thread/sleep 200)
-                    (is (not (realized? shutting-down))
-                        "shutdown! keeps waiting across step timeouts while rotating refresh runs")
-                    (is (.isAlive ^Thread (:thread (:store sys))))
-                    (.countDown release-google)
-                    (is (true? (deref shutting-down 5000 ::timeout))
-                        "shutdown! completes cleanly once rotating refresh finishes")
-                    (deref client 4000 nil)))
+                (with-captured-err
+                  (fn [log]
+                    (let [client (future
+                                   (try
+                                     (uds-exchange auth-sock
+                                                   {:op         "connector-authorize"
+                                                    :operation  "calendar.events.list"
+                                                    :access     "read"
+                                                    :definition (select-keys casey-def [:id :name])
+                                                    :member     "casey"
+                                                    :accountId  casey-acct
+                                                    :calendarId casey-cal
+                                                    :setup      nil})
+                                     (catch Exception _ nil)))]
+                      (is (.await refresh-entered 5 TimeUnit/SECONDS))
+                      (let [shutting-down (future (main/shutdown! sys {:stop-timeout-ms 40
+                                                                       :retry-delay-ms  30
+                                                                       :log-interval-ms 10000}))]
+                        (Thread/sleep 350)
+                        (is (not (realized? shutting-down))
+                            "shutdown! keeps waiting across repeated step timeouts while rotating refresh runs")
+                        (is (.isAlive ^Thread (:thread (:store sys))))
+                        (.countDown release-google)
+                        (is (true? (deref shutting-down 5000 ::timeout))
+                            "shutdown! completes cleanly once rotating refresh finishes")
+                        (deref client 4000 nil))
+                      (let [log-lines (remove str/blank? (str/split-lines (str log)))
+                            waiting-lines (filter #(str/includes? % "shutdown waiting") log-lines)]
+                        (is (= 1 (count waiting-lines))
+                            "waiting diagnostics are rate-limited across repeated drain attempts")
+                        (is (not (str/includes? (str log) "shutdown incomplete")))))))
                 (is (not (.isAlive ^Thread (:thread (:store sys)))))
                 (let [st2 (store/start! db {:audit-out (fn [_]) :clock live-clock})
                       after-cred (store/read st2 #(ts-broker.connections/link-credential % "casey" casey-acct))]
                   (store/stop! st2)
                   (is (= (inc (:generation before-cred)) (:generation after-cred))
                       "shutdown! preserved rotated refresh replacement")
+                  (is (not= (:refresh-token before-cred) (:refresh-token after-cred))))
+                (finally
+                  (.countDown release-google)
+                  (try (main/stop! sys {:stop-timeout-ms 2000}) (catch Exception _ nil)))))))
+
+        (testing "main/shutdown! exits false without closing store when shutdown thread is interrupted"
+          (let [refresh-entered (CountDownLatch. 1)
+                release-google (CountDownLatch. 1)
+                live-clock #(Instant/now)]
+            (fake-google/script! google :refresh
+                                 (fn [_token]
+                                   (.countDown refresh-entered)
+                                   (await-latch-uninterruptibly! release-google 10000)
+                                   :replace))
+            (let [sys (main/start! {:db                  db
+                                    :socket              decide
+                                    :ui-socket           ui
+                                    :members             members
+                                    :authorize-socket    auth-sock
+                                    :authorize-peer-user me
+                                    :google-origin       fake-google/origin
+                                    :google-client-file  client-file
+                                    :clock               live-clock
+                                    :datastar-js         ""
+                                    :audit-out           (fn [_])})
+                  before-cred (store/read (:store sys) #(ts-broker.connections/link-credential % "casey" casey-acct))
+                  result (promise)]
+              (try
+                (with-captured-err
+                  (fn [log]
+                    (let [client (future
+                                   (try
+                                     (uds-exchange auth-sock
+                                                   {:op         "connector-authorize"
+                                                    :operation  "calendar.events.list"
+                                                    :access     "read"
+                                                    :definition (select-keys casey-def [:id :name])
+                                                    :member     "casey"
+                                                    :accountId  casey-acct
+                                                    :calendarId casey-cal
+                                                    :setup      nil})
+                                     (catch Exception _ nil)))
+                          t (Thread. #(deliver result
+                                               (main/shutdown! sys {:stop-timeout-ms 50
+                                                                    :retry-delay-ms  25
+                                                                    :log-interval-ms 10000})))]
+                      (is (.await refresh-entered 5 TimeUnit/SECONDS))
+                      (.start t)
+                      (Thread/sleep 120)
+                      (.interrupt t)
+                      (is (false? (deref result 5000 ::timeout))
+                          "interrupted shutdown! returns false")
+                      (is (.isAlive ^Thread (:thread (:store sys)))
+                          "interrupted shutdown! leaves SQLite store open while rotation runs")
+                      (is (str/includes? (str log) "shutdown incomplete"))
+                      (.countDown release-google)
+                      (is (nil? (main/stop! sys {:stop-timeout-ms 5000}))
+                          "subsequent stop! completes once rotation finishes")
+                      (deref client 4000 nil))))
+                (let [st2 (store/start! db {:audit-out (fn [_]) :clock live-clock})
+                      after-cred (store/read st2 #(ts-broker.connections/link-credential % "casey" casey-acct))]
+                  (store/stop! st2)
+                  (is (= (inc (:generation before-cred)) (:generation after-cred)))
                   (is (not= (:refresh-token before-cred) (:refresh-token after-cred))))
                 (finally
                   (.countDown release-google)
@@ -1488,6 +1558,100 @@
                   (.destroyForcibly ^Process (:proc proc)))))
             (finally
               (.countDown release-google)
+              (fake-google/stop! google)
+              (fs/delete-tree sig-dir)))))
+
+      (testing "real SIGTERM subprocess waits beyond 30s cutoff for delayed SQLite rotation and persists gen 2"
+        (let [sig-dir (fs/create-temp-dir {:prefix "ts-broker-rt-sigterm-33s"})
+              sig-db (str (fs/path sig-dir "broker.db"))
+              sig-decide (str (fs/path sig-dir "decide.sock"))
+              sig-ui (str (fs/path sig-dir "ui.sock"))
+              sig-auth (str (fs/path sig-dir "authorize.sock"))
+              marker (str (fs/path sig-dir "rotation-delayed.marker"))
+              sig-members (write-members! sig-dir)
+              sig-client (write-google-client! sig-dir)
+              live-clock #(Instant/now)
+              google (fake-google/start! :clock live-clock)]
+          (try
+            (let [init-st (store/start! sig-db {:audit-out (fn [_]) :clock live-clock})]
+              (store/stop! init-st))
+            (world/seed! sig-db transport-world)
+            (seed-google! google)
+            (fake-google/script! google :refresh (fn [_token] :replace))
+            (let [before-st (store/start! sig-db {:audit-out (fn [_]) :clock live-clock})
+                  before-cred (store/read before-st #(ts-broker.connections/link-credential % "casey" casey-acct))
+                  _ (store/stop! before-st)
+                  endpoints-edn (pr-str (:endpoints google))
+                  bootstrap (str "(require '[ts-broker.main :as main] '[ts-broker.oauth :as oauth] '[ts-broker.store :as store]) "
+                                 "(alter-var-root #'oauth/google-endpoints (constantly " endpoints-edn ")) "
+                                 "(let [orig store/submit!] "
+                                 "  (alter-var-root #'store/submit! "
+                                 "    (constantly (fn [st cmd] "
+                                 "      (when (= :google/credential-rotated (:command cmd)) "
+                                 "        (spit " (pr-str marker) " \"entered\") "
+                                 "        (let [deadline (+ (System/nanoTime) 33000000000)] "
+                                 "          (loop [] "
+                                 "            (let [left-ns (- deadline (System/nanoTime))] "
+                                 "              (when (pos? left-ns) "
+                                 "                (try (Thread/sleep (quot (+ left-ns 999999) 1000000)) "
+                                 "                  (catch InterruptedException _ nil)) "
+                                 "                (recur)))))) "
+                                 "      (orig st cmd))))) "
+                                 "(apply main/-main *command-line-args*)")
+                  cmd [bb-bin "--config" empty-bb-edn "--classpath" classpath "-e" bootstrap "--"
+                       "serve"
+                       "--db" sig-db
+                       "--socket" sig-decide
+                       "--ui-socket" sig-ui
+                       "--members" sig-members
+                       "--authorize-socket" sig-auth
+                       "--authorize-peer-user" me
+                       "--google-origin" fake-google/origin
+                       "--google-client-file" sig-client]
+                  proc (process/process cmd {:out :string :err :string :extra-env env})]
+              (try
+                (is (wait-for-sockets [sig-decide sig-ui sig-auth] 10000)
+                    "subprocess bound sockets")
+                (let [client (future
+                               (try
+                                 (uds-exchange sig-auth
+                                               {:op         "connector-authorize"
+                                                :operation  "calendar.events.list"
+                                                :access     "read"
+                                                :definition (select-keys casey-def [:id :name])
+                                                :member     "casey"
+                                                :accountId  casey-acct
+                                                :calendarId casey-cal
+                                                :setup      nil})
+                                 (catch Exception _ nil)))]
+                  (is (wait-for-sockets [marker] 10000)
+                      "subprocess reached delayed rotation before SQLite commit")
+                  @(process/process ["sh" "-c" (str "kill -TERM " (.pid ^Process (:proc proc)))])
+                  (Thread/sleep 30500)
+                  (is (.isAlive ^Process (:proc proc))
+                      "subprocess stays alive beyond the old 30s cutoff while rotation is pending")
+                  (let [res (deref proc 15000 ::timeout)]
+                    (is (not= ::timeout res)
+                        "subprocess exited cleanly after delayed rotation reached SQLite")
+                    (let [err-text (str (:err res))
+                          waiting-lines (filter #(str/includes? % "shutdown waiting")
+                                                (str/split-lines err-text))]
+                      (is (not (str/includes? err-text "shutdown incomplete"))
+                          "SIGTERM drain completed cleanly without incomplete warning")
+                      (is (<= 1 (count waiting-lines) 5)
+                          "stderr waiting diagnostics stay rate-limited over a 33s drain"))
+                    (is (every? #(not (fs/exists? %)) [sig-decide sig-ui sig-auth])
+                        "all sockets removed on SIGTERM drain"))
+                  (deref client 4000 nil))
+                (let [after-st (store/start! sig-db {:audit-out (fn [_]) :clock live-clock})
+                      after-cred (store/read after-st #(ts-broker.connections/link-credential % "casey" casey-acct))]
+                  (store/stop! after-st)
+                  (is (= (inc (:generation before-cred)) (:generation after-cred))
+                      "reopened DB persisted generation 2 after 33s SIGTERM drain")
+                  (is (not= (:refresh-token before-cred) (:refresh-token after-cred))))
+                (finally
+                  (.destroyForcibly ^Process (:proc proc)))))
+            (finally
               (fake-google/stop! google)
               (fs/delete-tree sig-dir)))))
       (finally

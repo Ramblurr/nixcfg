@@ -301,9 +301,20 @@ back every socket and close the store before failing.
   `coordinator/stop!`, then setup registry), and the decide socket before
   closing the store. If any step does not drain in time, `stop!` throws
   `:ts-broker.listener/drain-timeout`, leaves the store open, and may be
-  retried once active work finishes. Process shutdown on `SIGTERM`
-  (`ts-broker.main/shutdown!`) retries across drain timeouts so in-flight
-  rotating refreshes commit before SQLite closes.
+  retried once active work finishes.
+- Process `SIGTERM` shutdown versus external kill limits: the `SIGTERM`
+  shutdown hook (`ts-broker.main/shutdown!`) bounds each `stop!` attempt
+  (default 5 seconds), pauses between retries (default 250 ms), and
+  rate-limits stderr waiting diagnostics (default every 10 seconds). It
+  never returns solely because an aggregate retry timeout elapsed, so an
+  in-flight rotating refresh that takes longer to reach SQLite can commit
+  before the store closes. It returns early without closing the store only
+  when the shutdown thread is interrupted or an unexpected non-drain stop
+  error occurs. External process supervisors bound total stop time instead.
+  Systemd enforces `TimeoutStopSec` (90 seconds by default) before sending
+  `SIGKILL`. Any parent wrapper such as `ts-plug` must forward `SIGTERM`
+  and wait for `ts-broker` to exit rather than sending `SIGKILL` early, or
+  the drain loop ends before `TimeoutStopSec`.
 - Socket path safety: `ts-broker.listener` refuses to unlink non-socket
   paths (including regular files, databases, symlinks, directories, and
   FIFOs) and active listeners, recovers only verified stale unix sockets,
