@@ -478,3 +478,39 @@
       (finally
         (setup/stop-server! server)
         (setup/stop! reg)))))
+
+(deftest selection-gate-serializes-open-without-blocking-report-or-other-links
+  (let [now (atom (Instant/parse "2026-12-23T10:00:00Z"))
+        reg (registry {:clock #(deref now) :max-sessions 4})
+        acct "acct_caseypersonalaaaaaaaaaaaaa"
+        other "acct_caseysharedaaaaaaaaaaaaaaa"]
+    (try
+      (let [{stp1 :setup} (setup/open! reg "casey" acct)
+            _ (is (= {"v" 1 "ok" true "state" "reported" "count" 1}
+                     (setup/report! reg (.getBytes (report-line acct stp1 [choir]) "UTF-8"))))
+            {other-open :setup} (setup/open! reg "casey" other)
+            {:keys [resolve unlock!]} (setup/selection-gate reg "casey" acct stp1)]
+        (try
+          (is (= :reported (:status (resolve))))
+          (let [open-same (future (setup/open! reg "casey" acct))
+                report-other (future (setup/report! reg (.getBytes (report-line other other-open [choir]) "UTF-8")))
+                open-other (future (setup/open! reg "viki" "acct_vikinewaaaaaaaaaaaaaaaaaaa"))]
+            (is (= {"v" 1 "ok" true "state" "reported" "count" 1}
+                   (deref report-other 2000 nil))
+                "report! completes without deadlocking on another link's selection gate")
+            (is (some? (:setup (deref open-other 2000 nil)))
+                "another link opens without waiting on a different account's selection gate")
+            (is (= ::blocked (deref open-same 80 ::blocked))
+                "opening a newer session for the same link waits while the selection gate is held")
+            (unlock!)
+            (let [{stp2 :setup} (deref open-same 2000 nil)]
+              (is (some? stp2) "same-link open completes immediately once selection gate unlocks")
+              (is (= {:status :superseded} (setup/submission-session reg "casey" acct stp1)))
+              (setup/fail! reg stp2 "start_refused")
+              (swap! (:sessions reg) dissoc stp2)
+              (is (= {:status :superseded} (setup/submission-session reg "casey" acct stp1))
+                  "a superseded session stays superseded even if the newer session is later dropped")))
+          (finally
+            (unlock!))))
+      (finally
+        (setup/stop! reg)))))

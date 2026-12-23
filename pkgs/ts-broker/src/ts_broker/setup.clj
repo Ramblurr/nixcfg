@@ -27,7 +27,12 @@
    [java.time Duration Instant]
    [java.time.temporal ChronoUnit]
    [java.util Locale]
-   [java.util.concurrent Executors ScheduledExecutorService TimeUnit]))
+   [java.util.concurrent Executors ScheduledExecutorService TimeUnit]
+   [java.util.concurrent.atomic AtomicLong]
+   [java.util.concurrent.locks ReentrantLock]))
+
+(def ^:private lock-stripes 64)
+(def ^:private setup-id-re #"stp_[a-z2-7]{20,32}")
 
 ;; Sessions
 
@@ -59,7 +64,21 @@
    :max-sessions max-sessions
    :sessions     (atom {})
    :watchers     (atom {})
+   :select-locks (vec (repeatedly lock-stripes #(ReentrantLock.)))
+   :seq-counter  (AtomicLong. 0)
+   :latest-seq   (atom {})
    :timer        (Executors/newSingleThreadScheduledExecutor)})
+
+(defn- link-lock ^ReentrantLock [{:keys [select-locks]} account-id]
+  (nth select-locks (bit-and (hash account-id) (dec (count select-locks)))))
+
+(defn- with-link-lock [reg account-id f]
+  (let [lock (link-lock reg account-id)]
+    (.lock lock)
+    (try
+      (f)
+      (finally
+        (.unlock lock)))))
 
 (defn stop!
   "Stops the expiry timer of `registry`."
@@ -123,7 +142,7 @@
     (if (pos? surplus)
       (apply dissoc kept (->> kept
                               (filter (fn [[_ s]] (ended? reg s)))
-                              (sort-by (comp :expires-at val))
+                              (sort-by (juxt (comp :expires-at val) #(long (or (:seq (val %)) 0))))
                               (take surplus)
                               (map key)))
       kept)))
@@ -154,7 +173,7 @@
   end once, even when it drops the session it ends. Reads the store, so
   call it off the store writer; throws when no store reader frees up
   within 2 seconds."
-  [{:keys [store clock ^Duration ttl sessions max-sessions] :as reg} member account-id]
+  [{:keys [store clock ^Duration ttl sessions max-sessions ^AtomicLong seq-counter latest-seq] :as reg} member account-id]
   (let [[id definition-name] (member-definition reg member)]
     (cond
       (nil? (store/read store (Duration/ofSeconds 2) #(connections/account % member account-id)))
@@ -167,26 +186,34 @@
       (let [setup (google/mint-id "stp_")
             expires-at (.plus (.truncatedTo ^Instant (clock) ChronoUnit/SECONDS) ttl)
             ended (volatile! nil)
-            opened (fn [all]
-                     (let [next-seq (inc (long (reduce max 0 (keep :seq (vals all)))))
-                           prior (some (fn [[ref s]]
-                                         (when (and (= account-id (:account-id s)) (open? reg s))
-                                           ref))
-                                       all)
-                           marked (cond-> all
-                                    prior (update prior assoc :state "failed" :failure "superseded"))
-                           kept (prune reg marked)]
-                       (vreset! ended (cond-> (apply dissoc marked (keys kept))
-                                        prior (assoc prior (marked prior))))
-                       (if (< (count kept) max-sessions)
-                         (assoc kept setup {:member     member
-                                            :account-id account-id
-                                            :definition id
-                                            :state      "open"
-                                            :seq        next-seq
-                                            :expires-at expires-at})
-                         kept)))
-            all (swap! sessions opened)]
+            inserted? (volatile! false)
+            all (with-link-lock reg account-id
+                  (fn []
+                    (let [next-seq (.incrementAndGet seq-counter)
+                          opened (fn [all]
+                                   (let [prior (some (fn [[ref s]]
+                                                       (when (and (= account-id (:account-id s)) (open? reg s))
+                                                         ref))
+                                                     all)
+                                         marked (cond-> all
+                                                  prior (update prior assoc :state "failed" :failure "superseded"))
+                                         kept (prune reg marked)]
+                                     (vreset! ended (cond-> (apply dissoc marked (keys kept))
+                                                      prior (assoc prior (marked prior))))
+                                     (if (< (count kept) max-sessions)
+                                       (do (vreset! inserted? true)
+                                           (assoc kept setup {:member     member
+                                                              :account-id account-id
+                                                              :definition id
+                                                              :state      "open"
+                                                              :seq        next-seq
+                                                              :expires-at expires-at}))
+                                       (do (vreset! inserted? false)
+                                           kept))))
+                          after (swap! sessions opened)]
+                      (when @inserted?
+                        (swap! latest-seq assoc account-id next-seq))
+                      after)))]
         (doseq [[ref s] @ended]
           (notify! reg ref s))
         (if (contains? all setup)
@@ -226,17 +253,17 @@
        (view reg s)))))
 
 (defn- superseded-by-newer?
-  "Returns true when `all` holds a newer session opened for the same link
-  as `s`."
-  [all setup s]
+  "Returns true when a newer session was opened for the same link as `s`."
+  [all latest setup s]
   (let [acct (:account-id s)
         seq-n (long (or (:seq s) 0))]
-    (boolean
-     (some (fn [[ref other]]
-             (and (not= ref setup)
-                  (= acct (:account-id other))
-                  (> (long (or (:seq other) 0)) seq-n)))
-           all))))
+    (or (> (long (get latest acct 0)) seq-n)
+        (boolean
+         (some (fn [[ref other]]
+                 (and (not= ref setup)
+                      (= acct (:account-id other))
+                      (> (long (or (:seq other) 0)) seq-n)))
+               all)))))
 
 (defn submission-session
   "Returns the picker submission binding of `setup` for `member`'s link
@@ -251,19 +278,38 @@
   | `:open`       | discovery has not reported yet |
   | `:failed`     | discovery failed; includes `:failure` |
   | `:expired`    | the session expired before reporting |"
-  [{:keys [sessions] :as reg} member account-id setup]
+  [{:keys [sessions latest-seq] :as reg} member account-id setup]
   (let [all @sessions
+        latest (if latest-seq @latest-seq {})
         s (get all setup)]
     (cond
       (nil? s) {:status :missing}
       (not= [member account-id] [(:member s) (:account-id s)]) {:status :foreign}
-      (superseded-by-newer? all setup s) {:status :superseded}
+      (superseded-by-newer? all latest setup s) {:status :superseded}
       :else (let [{:keys [state candidates failure]} (view reg s)]
               (case state
                 "reported" {:status :reported :candidates candidates}
                 "open" {:status :open}
                 "failed" {:status :failed :failure failure}
                 "expired" {:status :expired})))))
+
+(defn selection-gate
+  "Returns `{:resolve f :unlock! g}` for serializing a picker save on
+  `member`'s link `account-id` with [[open!]]. Calling `f` acquires the
+  link's lock and returns [[submission-session]] for `setup`; calling
+  `g` releases the lock once when held by the caller's thread."
+  [reg member account-id setup]
+  (let [lock (link-lock reg account-id)
+        held (atom false)]
+    {:resolve (fn []
+                (.lock lock)
+                (reset! held true)
+                (if (and (string? setup) (re-matches setup-id-re setup))
+                  (submission-session reg member account-id setup)
+                  {:status :missing}))
+     :unlock! (fn []
+                (when (compare-and-set! held true false)
+                  (.unlock lock)))}))
 
 (defn picker-state
   "Returns the picker's signals for a session view from [[session]]:

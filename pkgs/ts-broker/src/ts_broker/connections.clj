@@ -273,15 +273,26 @@
         {:outcome "ok" :calendar-ids (select-keys (calendar-ids db account-id) google-ids)}))))
 
 (defmethod store/command :google/select
-  [tx {:keys [actor member account-id discovered] :as cmd}]
+  [tx {:keys [actor member account-id discovered session-resolve session-unlock!] :as cmd}]
   (let [db (:conn tx)
         link (member-link db member account-id)
+        session-info (when (and link session-resolve) (session-resolve))
+        foreign? (= :foreign (:status session-info))
+        discovered (if session-resolve
+                     (when (= :reported (:status session-info))
+                       (:candidates session-info))
+                     discovered)
         own (set (vals (when link (calendar-ids db account-id))))
         discovered (filter #(own (:calendar-id %)) discovered)
-        {:keys [error selected]} (when link
-                                   (google/selection link discovered (select-keys cmd [:revision :selections])))
+        {:keys [error selected]}
+        (when (and link (not foreign?))
+          (let [res (google/selection link discovered (select-keys cmd [:revision :selections]))]
+            (cond
+              (#{"reconnect_required" "stale_form"} (:error res)) res
+              (and session-resolve (not= :reported (:status session-info))) {:error "stale_form"}
+              :else res)))
         result (cond
-                 (nil? link) {:outcome "not_found"}
+                 (or (nil? link) foreign?) {:outcome "not_found"}
                  error {:outcome error}
                  :else
                  (let [by-id (into {} (map (juxt :calendar-id identity)) discovered)
@@ -297,6 +308,8 @@
                    (sq/execute! db ["update google_link set revision = ?, updated = ? where account_id = ?"
                                     new-revision (now tx) account-id])
                    {:outcome "saved" :selected selected :revision new-revision}))]
+    (when (and session-unlock! (not= "saved" (:outcome result)))
+      (session-unlock!))
     (audit! tx actor member "calendars"
             (cond-> {:outcome (:outcome result) :accountId account-id}
               selected (assoc :calendarIds (mapv :calendar-id selected))))
