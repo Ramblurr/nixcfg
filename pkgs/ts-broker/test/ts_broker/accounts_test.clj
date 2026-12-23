@@ -18,14 +18,16 @@
    [ts-broker.main :as main]
    [ts-broker.oauth :as oauth]
    [ts-broker.pages :as pages]
+   [ts-broker.picker :as picker]
    [ts-broker.store :as store])
   (:import
-   [java.io BufferedReader InputStreamReader StringWriter]
-   [java.net InetSocketAddress StandardProtocolFamily URI URLDecoder URLEncoder UnixDomainSocketAddress]
+   [java.io BufferedReader ByteArrayOutputStream InputStream InputStreamReader StringWriter]
+   [java.net InetAddress InetSocketAddress ServerSocket Socket StandardProtocolFamily URI URLDecoder URLEncoder UnixDomainSocketAddress]
    [java.nio ByteBuffer]
-   [java.nio.channels ServerSocketChannel SocketChannel]
+   [java.nio.channels Channels ServerSocketChannel SocketChannel]
+   [java.nio.charset StandardCharsets]
    [java.time Duration Instant]
-   [java.util.concurrent CountDownLatch TimeUnit]))
+   [java.util.concurrent CountDownLatch Executors TimeUnit]))
 
 (def ^:private client
   (http-client/client {:version :http1.1 :follow-redirects :never}))
@@ -110,10 +112,9 @@
 
 (defn- with-broker
   "Starts a broker UI server over a unix socket with fake Google, optional
-  seeded `world-data`, `consent?`, `handoff-fn`, `picker`, `coord-opts`,
-  and `origin`. Passes `{:base :store :db :google :coord :audits :advance!}`
-  to `f`."
-  [{:keys [world-data consent? handoff-fn picker coord-opts origin store-opts]
+  seeded `world-data`, `consent?`, `handoff-fn`, `coord-opts`, and `origin`.
+  Passes `{:base :store :db :google :coord :audits :advance!}` to `f`."
+  [{:keys [world-data consent? handoff-fn coord-opts origin store-opts]
     :or   {consent? true origin fake-google/origin}} f]
   (let [offset (atom Duration/ZERO)
         clock #(.plus (Instant/now) ^Duration @offset)
@@ -135,10 +136,9 @@
           srv (http/start! (merge (lib/routes 'ts-broker.accounts 'ts-broker.pages 'ts-broker.actions)
                                   {:socket      sock
                                    :ctx         ctx
-                                   :css         pages/css
+                                   :css         (str pages/css "\n" picker/css)
                                    :datastar-js ""
-                                   :members     world-members
-                                   :picker      picker}))
+                                   :members     world-members}))
           bridge (tcp-bridge sock)]
       (try
         (f {:base     (:url bridge)
@@ -789,7 +789,26 @@
           (is (some? (store/read store #(connections/account % "casey" "acct_caseypersonalaaaaaaaaaaaaa")))
               "failed outage disconnect never removes the link")
           (is (str/includes? (:body retry-resp) "Google Calendar is temporarily unavailable."))
-          (is (= 1 (count (store/read store #(connections/pending-revocations % "casey")))))))))
+          (is (= 1 (count (store/read store #(connections/pending-revocations % "casey")))))
+          (is (= [404 404 404]
+                 (mapv :status [(http-req base :get "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                                          :headers (login-headers "casey@example.test"))
+                                (json-post base "casey@example.test" "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar" {})
+                                (json-post base "casey@example.test" picker/action-path
+                                           {:accountId "acct_caseypersonalaaaaaaaaaaaaa" :revision "r0" :selections []})])))))))
+
+  (testing "malformed connectors handoff fails closed as outage through connectors/google-state"
+    (with-broker {:world-data world/world
+                  :handoff-fn (constantly {:enabled? false :google-configured? true})}
+      (fn [{:keys [base]}]
+        (let [home (render-page base "casey@example.test" "/")
+              list-page (render-page base "casey@example.test" "/accounts/google")
+              disc (http-req base :get "/api/v1/connectors" :headers (login-headers "casey@example.test"))]
+          (is (= 200 (:status home)))
+          (is (str/includes? (:body home) "Google Calendar is temporarily unavailable."))
+          (is (= 200 (:status list-page)))
+          (is (str/includes? (:body list-page) "Google Calendar is temporarily unavailable."))
+          (is (= 503 (:status disc)))))))
 
   (testing "disabled runtime cleanly distinguishes not-configured from outage"
     (with-broker {:handoff-fn (constantly (disabled-handoff))}
@@ -803,84 +822,443 @@
           (is (str/includes? (:body list-page) "No Google account is linked."))
           (is (str/includes? (:body list-page) "Connecting Google accounts is not available yet.")))))))
 
-(deftest picker-route-reservation-placeholder-and-custom-wiring
-  (testing "default placeholder reserves picker routes with owner isolation and zero mutations"
-    (with-broker {:world-data world/world}
-      (fn [{:keys [base store]}]
-        (let [own-get (http-req base :get "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
-                                :headers (login-headers "casey@example.test"))
-              own-sse (render-page base "casey@example.test" "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar?return=live")
-              foreign-get (http-req base :get "/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa/calendar"
-                                    :headers (login-headers "casey@example.test"))
-              own-save (json-post base "casey@example.test" "/accounts/action/google-calendars"
-                                  {:accountId "acct_caseypersonalaaaaaaaaaaaaa" :revision "r0" :selections []})
-              foreign-save (json-post base "casey@example.test" "/accounts/action/google-calendars"
-                                      {:accountId "acct_vikisharedaaaaaaaaaaaaaaaa" :revision "r0" :selections []})
-              missing-save (json-post base "casey@example.test" "/accounts/action/google-calendars"
-                                      {:revision "r0" :selections []})]
-          (is (= 200 (:status own-get)))
-          (assert-no-store-and-framed! own-get)
-          (is (= 200 (:status own-sse)))
-          (is (str/includes? (:body own-sse) "Calendar selection is not enabled in this build yet."))
-          (is (str/includes? (:body own-sse) "Return to Mycroft"))
-          (is (= 404 (:status foreign-get)))
-          (is (= 200 (:status own-save)))
-          (is (str/includes? (:body own-save) "Calendar selection is not enabled in this build yet."))
-          (is (= 2 (count (:selections (store/read store #(connections/account % "casey" "acct_caseypersonalaaaaaaaaaaaaa")))))
-              "placeholder never mutates stored selections")
-          (is (= 404 (:status foreign-save)))
-          (is (= 400 (:status missing-save)))))))
+(defn- read-until-crlf-crlf [^InputStream in]
+  (let [out (ByteArrayOutputStream.)]
+    (loop [state 0]
+      (let [b (.read in)]
+        (when-not (neg? b)
+          (.write out b)
+          (let [next-state (case [state b]
+                             [0 13] 1 [1 10] 2 [2 13] 3 [3 10] 4
+                             (if (= 13 b) 1 0))]
+            (if (= 4 next-state)
+              (.toString out "ISO-8859-1")
+              (recur next-state))))))))
 
-  (testing "custom :picker map plugs into reserved routes behind auth and owner checks"
-    (let [seen (atom [])
-          custom-picker
-          {:css      ".picker-marker{color:#172033}"
-           :get      (fn [{:keys [assets]} req]
-                       (swap! seen conj [:get (:member req) (:account-id req)])
-                       (http/html-response req (http/shell-page assets "Custom Picker")))
-           :post     (fn [_ req]
-                       (swap! seen conj [:post (:member req) (:account-id req)])
-                       {:status 200 :headers {"Content-Type" "text/plain" "Cache-Control" "no-store"} :body "picker-sse"})
-           :discover (fn [_ req]
-                       (swap! seen conj [:discover (:member req) (:account-id req)])
-                       {:status 200 :headers {"Content-Type" "text/plain" "Cache-Control" "no-store"} :body "picker-discover"})
-           :save     (fn [app req]
-                       (swap! seen conj [:save (:member req) (:account-id req) (:json-body req)])
-                       (http/action-response app req (fn [_ _] {:flash {:kind :ok :messages ["Picker saved."]}})))}]
-      (with-broker {:world-data world/world :picker custom-picker}
-        (fn [{:keys [base]}]
-          (let [own-get (http-req base :get "/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa/calendar"
-                                  :headers (login-headers "viki@example.test"))
-                [css-path] (map second (re-seq #"href=\"(/[A-Za-z0-9_-]{16})\"" (:body own-get)))
-                css-resp (http-req base :get css-path :headers (login-headers "viki@example.test"))
-                own-post (json-post base "viki@example.test" "/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa/calendar" {})
-                own-disc (json-post base "viki@example.test" "/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa/calendar/discover" {})
-                own-save (json-post base "viki@example.test" "/accounts/action/google-calendars"
-                                    {:accountId  "acct_vikisharedaaaaaaaaaaaaaaaa"
-                                     :revision   "r0"
-                                     :selections [{:calendarId "cal_familyaaaaaaaaaaaaaaaaaaac" :access "read"}]})
-                foreign-disc (json-post base "casey@example.test" "/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa/calendar/discover" {})
-                foreign-save (json-post base "casey@example.test" "/accounts/action/google-calendars"
-                                        {:accountId "acct_vikisharedaaaaaaaaaaaaaaaa" :revision "r0" :selections []})]
-            (is (= 200 (:status own-get)))
-            (is (str/includes? (:body own-get) "<title>Custom Picker</title>"))
-            (is (str/includes? (:body css-resp) ".picker-marker{color:#172033}")
-                "picker CSS merges into the single registered stylesheet asset")
-            (is (= [200 "picker-sse"] [(:status own-post) (:body own-post)]))
-            (is (= [200 "picker-discover"] [(:status own-disc) (:body own-disc)]))
-            (is (= 200 (:status own-save)))
-            (is (str/includes? (:body own-save) "Picker saved."))
-            (is (= 404 (:status foreign-disc)))
-            (is (= 404 (:status foreign-save)))
-            (is (= [[:get "viki" "acct_vikisharedaaaaaaaaaaaaaaaa"]
-                    [:post "viki" "acct_vikisharedaaaaaaaaaaaaaaaa"]
-                    [:discover "viki" "acct_vikisharedaaaaaaaaaaaaaaaa"]
-                    [:save "viki" "acct_vikisharedaaaaaaaaaaaaaaaa"
-                     {"accountId"  "acct_vikisharedaaaaaaaaaaaaaaaa"
-                      "revision"   "r0"
-                      "selections" [{"calendarId" "cal_familyaaaaaaaaaaaaaaaaaaac" "access" "read"}]}]]
-                   @seen)
-                "foreign requests never reach picker handlers and structured JSON body reaches :save")))))))
+(defn- read-exact [^InputStream in n]
+  (let [buf (byte-array n)]
+    (loop [off 0]
+      (if (= off n)
+        buf
+        (let [r (.read in buf off (- n off))]
+          (when-not (neg? r)
+            (recur (+ off r))))))))
+
+(defn- send-uds-line! [socket-path obj]
+  (with-open [ch (SocketChannel/open StandardProtocolFamily/UNIX)]
+    (.connect ch (UnixDomainSocketAddress/of ^String socket-path))
+    (let [bs (.getBytes (str (json/generate-string obj) "\n") StandardCharsets/UTF_8)]
+      (.write ch (ByteBuffer/wrap bs))
+      (.shutdownOutput ch))
+    (let [in (Channels/newInputStream ch)
+          out (ByteArrayOutputStream.)]
+      (.transferTo in out)
+      (json/parse-string (str/trim (.toString out "UTF-8")) true))))
+
+(defn- start-swamp-mcp!
+  "Starts a loopback HTTP/1.1 Swamp MCP fixture server and passes each
+  `discover` call to `on-discover`."
+  [run-id-sentinel on-discover]
+  (let [ss (ServerSocket. 0 64 (InetAddress/getByName "127.0.0.1"))
+        port (.getLocalPort ss)
+        pool (Executors/newCachedThreadPool)
+        stopped (atom false)
+        calls (atom [])
+        sockets (atom #{})]
+    (doto (Thread.
+           (fn []
+             (while (not @stopped)
+               (when-let [^Socket sock (try (.accept ss) (catch Exception _ nil))]
+                 (swap! sockets conj sock)
+                 (.execute pool
+                           ^Runnable
+                           (fn []
+                             (try
+                               (with-open [sock sock]
+                                 (let [in (.getInputStream sock)]
+                                   (when-let [head (read-until-crlf-crlf in)]
+                                     (let [[_ & header-lines] (remove empty? (str/split head #"\r\n"))
+                                           headers (into {}
+                                                         (map #(let [[k v] (str/split % #":\s*" 2)]
+                                                                 [(str/lower-case k) (or v "")]))
+                                                         header-lines)
+                                           len (or (some-> (headers "content-length") parse-long) 0)
+                                           raw (if (pos? len) (read-exact in len) (byte-array 0))
+                                           parsed (json/parse-string (String. ^bytes raw StandardCharsets/UTF_8))
+                                           args (get-in parsed ["params" "arguments"])
+                                           entry {:behavior   (args "behavior")
+                                                  :method     (args "method")
+                                                  :account-id (get-in args ["inputs" "accountId"])
+                                                  :setup      (get-in args ["inputs" "setup"])
+                                                  :auth       (headers "authorization")}
+                                           body (json/generate-string
+                                                 {"jsonrpc" "2.0"
+                                                  "id"      1
+                                                  "result"  {"structuredContent" {"runId" run-id-sentinel}}})
+                                           bs (.getBytes body StandardCharsets/UTF_8)
+                                           resp (str "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                                     (alength bs) "\r\nConnection: close\r\n\r\n")
+                                           out (.getOutputStream sock)]
+                                       (swap! calls conj entry)
+                                       (.write out (.getBytes resp StandardCharsets/ISO_8859_1))
+                                       (.write out bs)
+                                       (.flush out)
+                                       (on-discover entry)))))
+                               (catch Exception _ nil)
+                               (finally
+                                 (swap! sockets disj sock))))))))
+           "accounts-test-swamp")
+      (.setDaemon true)
+      (.start))
+    {:url   (str "http://127.0.0.1:" port)
+     :calls calls
+     :stop! (fn []
+              (reset! stopped true)
+              (try (.close ss) (catch Exception _ nil))
+              (doseq [^Socket s @sockets] (try (.close s) (catch Exception _ nil)))
+              (.shutdownNow pool)
+              nil)}))
+
+(defn- parse-sse-events [text]
+  (let [normalized (str/replace (str text) "\r\n" "\n")
+        blocks (remove str/blank? (str/split normalized #"\n\n"))]
+    (mapv (fn [block]
+            (reduce (fn [acc line]
+                      (cond
+                        (str/starts-with? line "event: ") (assoc acc :event (subs line 7))
+                        (str/starts-with? line "data: ") (update acc :data conj (subs line 6))
+                        :else acc))
+                    {:event "message" :data []}
+                    (str/split-lines block)))
+          blocks)))
+
+(defn- sse-signals [events]
+  (->> events
+       (filter #(= "datastar-patch-signals" (:event %)))
+       (mapv (fn [{:keys [data]}]
+               (let [line (first (filter #(str/starts-with? % "signals ") data))]
+                 (json/parse-string (subs line 8)))))))
+
+(defn- sse-elements [events]
+  (->> events
+       (filter #(= "datastar-patch-elements" (:event %)))
+       (mapv (fn [{:keys [data]}]
+               (str/join "\n" (keep #(when (str/starts-with? % "elements ") (subs % 9)) data))))))
+
+(defn- hidden-inputs [html]
+  (into {}
+        (for [[_ attrs] (re-seq #"<input ([^>]*type=\"hidden\"[^>]*)>" (str html))
+              :let [[_ n] (re-find #"name=\"([^\"]+)\"" attrs)
+                    [_ v] (re-find #"value=\"([^\"]*)\"" attrs)]
+              :when n]
+          [n v])))
+
+(defn- checked-radios [html]
+  (into {}
+        (for [[_ attrs] (re-seq #"<input ([^>]*type=\"radio\"[^>]*checked=\"checked\"[^>]*|[^>]*checked[^>]*type=\"radio\"[^>]*)>" (str html))
+              :let [[_ cid] (re-find #"name=\"access\[([^\]]+)\]\"" attrs)
+                    [_ lvl] (re-find #"value=\"([^\"]+)\"" attrs)]
+              :when (and cid lvl)]
+          [cid lvl])))
+
+(defn- picker-outcome [sse-body]
+  (let [[_ a b] (re-find #"id=\"picker-feedback\"[^>]*data-outcome=\"([^\"]+)\"|data-outcome=\"([^\"]+)\"[^>]*id=\"picker-feedback\""
+                         (str sse-body))]
+    (or a b)))
+
+(defn- form-encode-pairs [pairs]
+  (str/join "&" (for [[k v] pairs]
+                  (str (URLEncoder/encode (str k) "UTF-8") "=" (URLEncoder/encode (str v) "UTF-8")))))
+
+(deftest main-start-picker-flow-sse-resume-save-disable-and-return
+  (let [dir (fs/create-temp-dir {:prefix "ts-broker-integrated-main"})
+        db (str (fs/path dir "broker.db"))
+        decide (str (fs/path dir "decide.sock"))
+        ui (str (fs/path dir "ui.sock"))
+        setup-sock (str (fs/path dir "setup.sock"))
+        members-file (str (fs/path dir "members.json"))
+        client-file (str (fs/path dir "google-client.json"))
+        token-file (str (fs/path dir "swamp-token"))
+        me (System/getProperty "user.name")
+        swamp-token "SYNTHETIC_INTEGRATED_SWAMP_TOKEN_4421"
+        run-id "run_INTEGRATED_SENTINEL_8832"
+        client-secret "GOCSPX-INTEGRATED-MAIN-SECRET-1190"
+        google-id-primary "viki.primary.secret@example.test"
+        google-id-school "c_viki-school-secret@group.calendar.example.test"
+        viki-def (first (filter #(= "viki" (:member %)) (:definitions world/world)))
+        audits (atom [])
+        google (fake-google/start!)
+        swamp (start-swamp-mcp!
+               run-id
+               (fn [{:keys [account-id setup]}]
+                 (future
+                   (send-uds-line!
+                    setup-sock
+                    {"v"          1
+                     "op"         "report"
+                     "definition" {"id" (:id viki-def) "name" (:name viki-def)}
+                     "member"     "viki"
+                     "accountId"  account-id
+                     "setup"      setup
+                     "complete"   true
+                     "calendars"  [{"providerId" google-id-primary
+                                    "summary"    google-id-primary
+                                    "accessRole" "owner"}
+                                   {"providerId" google-id-school
+                                    "summary"    "School"
+                                    "accessRole" "owner"}]}))))]
+    (try
+      (spit members-file (json/generate-string {"members"     (:logins world/world)
+                                                "admins"      (:admins world/world)
+                                                "definitions" (:definitions world/world)}))
+      (spit client-file (json/generate-string
+                         {"web" {"client_id"     world/client
+                                 "client_secret" client-secret
+                                 "redirect_uris" [(str fake-google/origin "/oauth/google/callback")]}}))
+      (spit token-file (str swamp-token "\n"))
+      (let [st (store/start! db {:audit-out (fn [_])})]
+        (store/stop! st))
+      (world/seed! db (assoc world/world :calendars (:calendars (world/fixture "transport-world"))))
+      (with-captured-err
+        (fn [err-log]
+          (with-redefs [oauth/google-endpoints (:endpoints google)]
+            (let [sys (main/start! {:db                   db
+                                    :socket               decide
+                                    :ui-socket            ui
+                                    :setup-socket         setup-sock
+                                    :setup-peer-user      me
+                                    :members              members-file
+                                    :google-origin        fake-google/origin
+                                    :google-client-file   client-file
+                                    :google-consent       true
+                                    :swamp-url            (:url swamp)
+                                    :discovery-token-file token-file
+                                    :datastar-js          "/* synthetic datastar */"
+                                    :audit-out            #(swap! audits conj %)})
+                  bridge (tcp-bridge ui)
+                  base (:url bridge)
+                  expected-live (accounts/return-link fake-google/origin "return=live")
+                  expected-dev (accounts/return-link fake-google/origin "return=dev")
+                  acct-new "acct_vikinewaaaaaaaaaaaaaaaaaaa"
+                  acct-reconn "acct_vikiworkaaaaaaaaaaaaaaaaaa"
+                  picker-path (str "/accounts/google/" acct-new "/calendar")]
+              (try
+                (store/write! (:store sys)
+                              {:command    :credential/create
+                               :actor      "casey@example.test"
+                               :credential {:name        "BRK_ORDINARY"
+                                            :vault       "v"
+                                            :item        "i"
+                                            :field       "f"
+                                            :vault-title "V"
+                                            :item-title  "I"
+                                            :field-label "f"
+                                            :header      "Authorization"
+                                            :hosts       ["api.example.com"]}})
+                (store/write! (:store sys)
+                              {:command     :assignment/assign
+                               :credentials ["BRK_ORDINARY"]
+                               :subjects    ["group:agents"]
+                               :mode        "inject"
+                               :approval    "auto"
+                               :actor       "casey@example.test"})
+
+                (testing "shared two-asset contract combines pages/css and picker/css in one stylesheet"
+                  (let [accts-get (http-req base :get "/accounts?return=live"
+                                            :headers (login-headers "viki@example.test"))
+                        pick-get (http-req base :get (str picker-path "?notice=linked&return=live")
+                                           :headers (login-headers "viki@example.test"))
+                        accts-assets (mapv second (re-seq #"(?:href|src)=\"(/[A-Za-z0-9_-]{16})\"" (:body accts-get)))
+                        pick-assets (mapv second (re-seq #"(?:href|src)=\"(/[A-Za-z0-9_-]{16})\"" (:body pick-get)))
+                        css-resp (http-req base :get (first pick-assets)
+                                           :headers (login-headers "viki@example.test"))]
+                    (is (= [200 200 200] (mapv :status [accts-get pick-get css-resp])))
+                    (assert-no-store-and-framed! pick-get)
+                    (is (= 2 (count pick-assets)))
+                    (is (= accts-assets pick-assets))
+                    (is (= "max-age=31536000, immutable" (get-in css-resp [:headers "cache-control"])))
+                    (is (str/includes? (:body css-resp) ".account-card"))
+                    (is (str/includes? (:body css-resp) ".picker-calendar"))
+                    (is (str/includes? (:body pick-get) "retryMaxCount: 0"))
+                    (is (not (str/includes? (:body pick-get) "retryMaxCount: Infinity")))
+                    (is (str/includes? (:body pick-get) expected-live))
+                    (is (zero? (count @(:calls swamp))) "GET never starts discovery")))
+
+                (testing "return links follow allowlist and foreign member access fails closed"
+                  (let [dev-get (http-req base :get (str picker-path "?return=dev")
+                                          :headers (login-headers "viki@example.test"))
+                        direct-get (http-req base :get picker-path
+                                             :headers (login-headers "viki@example.test"))
+                        bad-ret (http-req base :get (str picker-path "?return=https%3A%2F%2Fevil.example")
+                                          :headers (login-headers "viki@example.test"))
+                        casey-get (http-req base :get picker-path
+                                            :headers (login-headers "casey@example.test"))
+                        casey-post (json-post base "casey@example.test" picker-path {})
+                        casey-save (json-post base "casey@example.test" picker/action-path
+                                              {:accountId acct-new :revision "r0" :selections []})
+                        missing-id (json-post base "viki@example.test" picker/action-path
+                                              {:revision "r0" :selections []})]
+                    (is (= 200 (:status dev-get)))
+                    (is (str/includes? (:body dev-get) expected-dev))
+                    (is (not (str/includes? (:body direct-get) "intent://")))
+                    (is (not (str/includes? (:body bad-ret) "intent://")))
+                    (is (= [404 404 404 400] (mapv :status [casey-get casey-post casey-save missing-id])))))
+
+                (testing "initial POST {}, SSE report, browser-received setup resume, save, disable, and return"
+                  (let [start-sse (json-post base "viki@example.test" (str picker-path "?return=live") {})
+                        start-events (parse-sse-events (:body start-sse))
+                        start-sigs (sse-signals start-events)
+                        form-html (last (sse-elements start-events))
+                        hiddens (hidden-inputs form-html)
+                        checked (checked-radios form-html)
+                        browser-setup (get hiddens "setup")
+                        candidates (get (first start-sigs) "candidates")
+                        school-id (get (first (filter #(= "School" (get % "name")) candidates)) "calendarId")
+                        primary-id (get (first (filter #(= "Unnamed calendar" (get % "name")) candidates)) "calendarId")]
+                    (is (= 200 (:status start-sse)))
+                    (assert-no-store-and-framed! start-sse)
+                    (is (= 1 (count @(:calls swamp))))
+                    (is (= 1 (count start-sigs)))
+                    (is (= "reported" (get (first start-sigs) "state")))
+                    (is (= {primary-id "off" school-id "off"} checked)
+                        "fresh link never preselects primary or owned calendars")
+                    (is (re-matches #"stp_[a-z2-7]{20,32}" (str browser-setup)))
+                    (is (= acct-new (get hiddens "accountId") (get hiddens "formAccountId")))
+                    (is (= "live" (get hiddens "return")))
+                    (is (str/includes? form-html expected-live))
+
+                    (testing "explicit resume uses browser-received setup ref via query and JSON body without re-running discovery"
+                      (let [calls-before (count @(:calls swamp))
+                            res-query (json-post base "viki@example.test"
+                                                 (str picker-path "?setup=" browser-setup "&return=live")
+                                                 {})
+                            res-body (json-post base "viki@example.test"
+                                                (str picker-path "?return=live")
+                                                {:setup browser-setup})
+                            foreign-res (json-post base "casey@example.test"
+                                                   (str "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar?setup=" browser-setup)
+                                                   {})]
+                        (is (= [200 200 404] (mapv :status [res-query res-body foreign-res])))
+                        (assert-no-store-and-framed! res-query)
+                        (assert-no-store-and-framed! res-body)
+                        (is (= start-sigs (sse-signals (parse-sse-events (:body res-query)))))
+                        (is (= start-sigs (sse-signals (parse-sse-events (:body res-body)))))
+                        (is (= calls-before (count @(:calls swamp)))
+                            "explicit resume never starts a new Swamp discovery run")))
+
+                    (testing "saving selected calendar updates SQLite, /api/v1/connectors, and detail page"
+                      (let [save-resp (http-req base :post picker/action-path
+                                                :headers (assoc (datastar-headers "viki@example.test")
+                                                                "Content-Type" "application/x-www-form-urlencoded")
+                                                :body (form-encode-pairs [["accountId" (get hiddens "accountId")]
+                                                                          ["formAccountId" (get hiddens "formAccountId")]
+                                                                          ["setup" browser-setup]
+                                                                          ["revision" (get hiddens "revision")]
+                                                                          ["return" "live"]
+                                                                          [(str "access[" school-id "]") "edit"]
+                                                                          [(str "access[" primary-id "]") "off"]]))
+                            replay-resp (http-req base :post picker/action-path
+                                                  :headers (assoc (datastar-headers "viki@example.test")
+                                                                  "Content-Type" "application/x-www-form-urlencoded")
+                                                  :body (form-encode-pairs [["accountId" (get hiddens "accountId")]
+                                                                            ["formAccountId" (get hiddens "formAccountId")]
+                                                                            ["setup" browser-setup]
+                                                                            ["revision" (get hiddens "revision")]
+                                                                            [(str "access[" school-id "]") "read"]]))
+                            disc-resp (http-req base :get "/api/v1/connectors"
+                                                :headers (login-headers "viki@example.test"))
+                            disc-doc (json/parse-string (:body disc-resp) true)
+                            disc-acct (first (filter #(= acct-new (:accountId %))
+                                                     (get-in disc-doc [:connectors 0 :accounts])))
+                            detail-page (render-page base "viki@example.test"
+                                                     (str "/accounts/google/" acct-new "?return=live"))]
+                        (is (= 200 (:status save-resp)))
+                        (assert-no-store-and-framed! save-resp)
+                        (is (= "saved" (picker-outcome (:body save-resp))))
+                        (is (str/includes? (:body save-resp) "Saved 1 calendar."))
+                        (is (str/includes? (:body save-resp) expected-live))
+                        (is (= "stale_form" (picker-outcome (:body replay-resp))))
+                        (is (= 200 (:status disc-resp)))
+                        (is (= "connected" (:state disc-acct)))
+                        (is (= 200 (:status detail-page)))
+                        (is (str/includes? (:body detail-page) "School"))
+                        (is (str/includes? (:body detail-page) expected-live))))
+
+                    (testing "saving all calendars off disables Calendar without revoking Google"
+                      (let [refresh-sse (json-post base "viki@example.test" (str picker-path "?return=live") {})
+                            refresh-html (last (sse-elements (parse-sse-events (:body refresh-sse))))
+                            h2 (hidden-inputs refresh-html)
+                            checked2 (checked-radios refresh-html)
+                            disable-resp (http-req base :post picker/action-path
+                                                   :headers (assoc (datastar-headers "viki@example.test")
+                                                                   "Content-Type" "application/x-www-form-urlencoded")
+                                                   :body (form-encode-pairs [["accountId" (get h2 "accountId")]
+                                                                             ["formAccountId" (get h2 "formAccountId")]
+                                                                             ["setup" (get h2 "setup")]
+                                                                             ["revision" (get h2 "revision")]
+                                                                             ["return" "live"]
+                                                                             [(str "access[" school-id "]") "off"]
+                                                                             [(str "access[" primary-id "]") "off"]]))
+                            disc-resp (http-req base :get "/api/v1/connectors"
+                                                :headers (login-headers "viki@example.test"))
+                            disc-acct (first (filter #(= acct-new (:accountId %))
+                                                     (get-in (json/parse-string (:body disc-resp) true)
+                                                             [:connectors 0 :accounts])))
+                            reopen-sse (json-post base "viki@example.test" picker-path {})
+                            reopen-checked (checked-radios (last (sse-elements (parse-sse-events (:body reopen-sse)))))]
+                        (is (= {primary-id "off" school-id "edit"} checked2))
+                        (is (= 200 (:status disable-resp)))
+                        (is (= "saved" (picker-outcome (:body disable-resp))))
+                        (is (str/includes? (:body disable-resp) "Calendar turned off"))
+                        (is (str/includes? (:body disable-resp) expected-live))
+                        (is (= "disabled" (:state disc-acct)))
+                        (is (some? (store/read (:store sys) #(connections/link-credential % "viki" acct-new))))
+                        (is (empty? (fake-google/calls google :revoke)))
+                        (is (= {primary-id "off" school-id "off"} reopen-checked)
+                            "re-opening picker after disable has no default selections")))
+
+                    (testing "reconnect_required link renders reconnect guidance without calling Swamp"
+                      (let [calls-before (count @(:calls swamp))
+                            reconn-get (http-req base :get (str "/accounts/google/" acct-reconn "/calendar?return=live")
+                                                 :headers (login-headers "viki@example.test"))
+                            reconn-post (json-post base "viki@example.test"
+                                                   (str "/accounts/google/" acct-reconn "/calendar?return=live")
+                                                   {})
+                            reconn-save (json-post base "viki@example.test" picker/action-path
+                                                   {:accountId acct-reconn :revision "r0" :selections []})]
+                        (is (= [200 200 200] (mapv :status [reconn-get reconn-post reconn-save])))
+                        (is (str/includes? (:body reconn-get) "Reconnect account"))
+                        (is (not (str/includes? (:body reconn-get) "data-init")))
+                        (is (str/includes? (:body reconn-get) expected-live))
+                        (is (= [{"state" "failed" "reason" "reconnect_required"}]
+                               (sse-signals (parse-sse-events (:body reconn-post)))))
+                        (is (= "reconnect_required" (picker-outcome (:body reconn-save))))
+                        (is (= calls-before (count @(:calls swamp))))))
+
+                    (testing "ordinary decide socket stays working and no secrets leak"
+                      (let [dec-ans (send-uds-line! decide
+                                                    {:op         "decide"
+                                                     :identity   "tag:t3-alice"
+                                                     :node       "t3-alice"
+                                                     :groups     ["agents"]
+                                                     :modes      ["inject"]
+                                                     :credential "BRK_ORDINARY"
+                                                     :host       "api.example.com"
+                                                     :header     "Authorization"
+                                                     :mode       "inject"})
+                            sentinels [swamp-token run-id client-secret google-id-primary google-id-school]
+                            surfaces (str (:body start-sse) "\n" (pr-str @audits) "\n" err-log)]
+                        (is (= "allow" (:decision dec-ans)))
+                        (is (some #(str/includes? (str "positive:" google-id-school) %) sentinels))
+                        (doseq [s sentinels]
+                          (is (not (str/includes? surfaces s)) (str "unexpected leak: " s)))))))
+                (finally
+                  ((:stop bridge))
+                  (main/stop! sys)))))))
+      (finally
+        ((:stop! swamp))
+        (fake-google/stop! google)
+        (fs/delete-tree dir)))))
 
 (deftest secret-hygiene-across-pages-redirects-audits-and-logs
   (with-captured-err

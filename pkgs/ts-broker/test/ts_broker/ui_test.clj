@@ -79,9 +79,13 @@
           st (store/start! (str (fs/path dir "broker.db")) {:audit-out (fn [_])})
           server (http/start! (merge (lib/routes 'ts-broker.accounts 'ts-broker.pages 'ts-broker.actions)
                                      {:socket      socket
-                                      :ctx         {:store   st
-                                                    :clock   #(Instant/now)
-                                                    :connect (connect/client (:url fake) fake-connect/token)}
+                                      :ctx         {:store      st
+                                                    :clock      #(Instant/now)
+                                                    :connect    (connect/client (:url fake) fake-connect/token)
+                                                    :connectors {:enabled?           true
+                                                                 :google-configured? true
+                                                                 :consent-enabled?   false
+                                                                 :status             {:google {:state :running :consent? false}}}}
                                       :css         (asset-body "css")
                                       :datastar-js (asset-body "datastar")
                                       :members     (http/parse-members

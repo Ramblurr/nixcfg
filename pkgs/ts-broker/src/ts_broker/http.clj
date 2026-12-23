@@ -29,12 +29,9 @@
   owner isolation (`404 not_found`) and required body identifiers
   (`400 malformed`) before running handlers.
 
-  Picker integration: [[start!]] accepts an optional `:picker` map for the
-  reserved calendar picker routes (`/accounts/google/<accountId>/calendar`
-  GET/POST, optional `/accounts/google/<accountId>/calendar/discover` POST,
-  and `/accounts/action/google-calendars` POST) and optional `:css` appended
-  to the single registered stylesheet asset. When `:picker` is absent,
-  explicit safe placeholders answer with no shadow picker logic."
+  Calendar picker routes (`/accounts/google/<accountId>/calendar` GET/POST
+  and `/accounts/action/google-calendars` POST) dispatch directly to
+  [[ts-broker.picker/handle]] after authentication, method, and CSRF checks."
   (:require
    [cheshire.core :as json]
    [cheshire.factory :as factory]
@@ -49,6 +46,7 @@
    [ts-broker.google :as google]
    [ts-broker.lib :as lib]
    [ts-broker.listener :as listener]
+   [ts-broker.picker :as picker]
    [ts-broker.store :as store])
   (:import
    [java.io ByteArrayOutputStream InputStream StringReader]
@@ -74,17 +72,11 @@
 (def ^:private account-page-re
   #"/accounts/google/(acct_[a-z2-7]{20,32})")
 
-(def ^:private picker-page-re
-  #"/accounts/google/(acct_[a-z2-7]{20,32})/calendar")
-
-(def ^:private picker-discover-re
-  #"/accounts/google/(acct_[a-z2-7]{20,32})/calendar/discover")
-
 (def ^:private account-action-re
   #"/accounts/action/([a-z-]{1,64})")
 
 (def ^:private account-action-names
-  #{"google-connect" "google-calendars" "google-label" "google-disconnect" "google-revocation-retry"})
+  #{"google-connect" "google-label" "google-disconnect" "google-revocation-retry"})
 
 (defn- digest [^String s]
   (-> (doto (MessageDigest/getInstance "SHA-256") (.update (.getBytes s "UTF-8")))
@@ -225,7 +217,7 @@
   {"Content-Security-Policy" "frame-ancestors 'none'"
    "X-Frame-Options"         "DENY"})
 
-(defn shell-page
+(defn- shell-page
   "Returns the HTML shell document loading the registered stylesheet and
   Datastar bundle assets."
   [{:keys [css js]} title]
@@ -244,7 +236,7 @@
           [:main#morph [:p "Loading"]]
           [:noscript "This page needs JavaScript."]]])))
 
-(defn html-response
+(defn- html-response
   "Returns a `no-store` HTML response for `body`, gzipped when accepted."
   [request body]
   (let [gzip? (accepts-gzip? request)]
@@ -283,7 +275,7 @@
       [:div {:class (if kind (str "message " (name kind)) "message")}
        (for [m messages] [:p m])])]))
 
-(defn action-response
+(defn- action-response
   "Runs `action` against `ctx` and `request`, returning a single-shot
   Datastar SSE response that patches `#flash`, optionally replaces an
   element, sends extra response headers such as `Set-Cookie`, and
@@ -377,7 +369,7 @@
         :else ::invalid))
     (lib/param {:params params} k)))
 
-(defn- route-account-action [{:keys [ctx picker] :as app} {:keys [member] :as request} action-name]
+(defn- route-account-action [{:keys [ctx] :as app} {:keys [member] :as request} action-name]
   (if-not (account-action-names action-name)
     (deny 404 "not_found" "Not found")
     (let [{:keys [params json-body] :as parsed} (parse-account-body request)
@@ -423,21 +415,14 @@
                 (action-response app owned-req accounts/google-label)
 
                 "google-disconnect"
-                (action-response app owned-req accounts/google-disconnect)
+                (action-response app owned-req accounts/google-disconnect)))))))))
 
-                "google-calendars"
-                (if-let [save-fn (:save picker)]
-                  (save-fn app owned-req)
-                  (action-response app owned-req accounts/google-calendars-placeholder))))))))))
-
-(defn- route [{:keys [ctx pages actions assets picker] :as app}
+(defn- route [{:keys [ctx pages actions assets] :as app}
               {:keys [request-method uri member admin?] :as request}]
   (let [page (get pages uri)
         asset (some #(when (= uri (:path %)) %) (vals assets))
         get? (= :get request-method)
         [_ account-id] (re-matches account-page-re uri)
-        [_ picker-account-id] (re-matches picker-page-re uri)
-        [_ discover-account-id] (re-matches picker-discover-re uri)
         [_ account-action] (re-matches account-action-re uri)]
     (cond
       asset
@@ -449,6 +434,9 @@
       (= "/oauth/google/callback" uri)
       (if get? (accounts/oauth-callback ctx request) (deny 404 "not_found" "Not found"))
 
+      (picker/route? uri)
+      (picker/handle app request)
+
       account-id
       (if-not (owns-account? ctx member account-id)
         (deny 404 "not_found" "Not found")
@@ -459,25 +447,6 @@
                                 :account-id account-id
                                 :params (parse-params (:query-string request)))
                          accounts/account-page)))
-
-      picker-account-id
-      (if-not (owns-account? ctx member picker-account-id)
-        (deny 404 "not_found" "Not found")
-        (let [picker-req (assoc request
-                                :account-id picker-account-id
-                                :params (parse-params (:query-string request)))]
-          (if get?
-            (if-let [get-fn (:get picker)]
-              (get-fn app picker-req)
-              (html-response request (shell-page assets "Choose calendars")))
-            (if-let [post-fn (:post picker)]
-              (post-fn app picker-req)
-              (render-stream app picker-req accounts/picker-placeholder-page)))))
-
-      (and discover-account-id (not get?) (:discover picker))
-      (if-not (owns-account? ctx member discover-account-id)
-        (deny 404 "not_found" "Not found")
-        ((:discover picker) app (assoc request :account-id discover-account-id)))
 
       account-action
       (if get?
@@ -607,21 +576,16 @@
   | `:actions`     | Actions from [[ts-broker.lib/routes]] |
   | `:css`         | Stylesheet text |
   | `:datastar-js` | Datastar bundle text |
-  | `:members`     | Member table from [[parse-members]]; none reaches the UI without it |
-  | `:picker`      | Optional picker handler map `{:get :post :discover :save :css}` |"
-  [{:keys [socket ctx pages actions css datastar-js members picker]}]
+  | `:members`     | Member table from [[parse-members]]; none reaches the UI without it |"
+  [{:keys [socket ctx pages actions css datastar-js members]}]
   (let [renders (atom {})
         refresh (refresh-fn renders)
-        full-css (if (and (string? (:css picker)) (not (str/blank? (:css picker))))
-                   (str css "\n" (:css picker))
-                   css)
         app {:ctx     ctx
              :members members
              :pages   pages
              :actions actions
-             :picker  picker
              :renders renders
-             :assets  {:css (asset full-css "text/css; charset=utf-8")
+             :assets  {:css (asset css "text/css; charset=utf-8")
                        :js  (asset datastar-js "text/javascript; charset=utf-8")}}
         path (Path/of socket (into-array String []))
         address (UnixDomainSocketAddress/of path)

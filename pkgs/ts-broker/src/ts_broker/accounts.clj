@@ -62,32 +62,23 @@
 
 ;; Runtime state and origin helpers
 
-(defn google-runtime-state
-  "Classifies the Google connector runtime state in `ctx` as `:running`,
-  `:failed`, or `:disabled`."
+(defn- google-state
+  "Returns the Google connector runtime state from [[connectors/google-state]]
+  (`:running`, `:failed`, or `:disabled`), failing closed to `:failed` when
+  the connectors handoff is malformed or inconsistent."
   [ctx]
-  (let [handoff (:connectors ctx)]
-    (cond
-      (nil? handoff) :disabled
-      (not (map? handoff)) :failed
-      (= :failed (get-in handoff [:status :google :state])) :failed
-      (and (true? (:google-configured? handoff))
-           (or (not (true? (:enabled? handoff)))
-               (nil? (:coordinator handoff))
-               (and (contains? handoff :status)
-                    (not= :running (get-in handoff [:status :google :state])))))
-      :failed
-      (and (true? (:enabled? handoff))
-           (true? (:google-configured? handoff))
-           (some? (:coordinator handoff)))
-      :running
-      :else :disabled)))
+  (try
+    (connectors/google-state ctx)
+    (catch clojure.lang.ExceptionInfo e
+      (if (= ::connectors/config (:type (ex-data e)))
+        :failed
+        (throw e)))))
 
 (defn consent-enabled?
   "Returns true only when Google OAuth is running and the consent feature
   flag is explicitly enabled."
   [ctx]
-  (and (= :running (google-runtime-state ctx))
+  (and (= :running (google-state ctx))
        (true? (get-in ctx [:connectors :consent-enabled?]))
        (true? (get-in ctx [:connectors :coordinator :consent?]))))
 
@@ -146,7 +137,7 @@
         (when (contains? return-packages v) v))
       (parse-return-variant (:query-string request))))
 
-(defn account-href
+(defn- account-href
   "Returns `path` with optional `query` map and the allowlisted `return`
   variant from `request` preserved."
   ([request path] (account-href request path nil))
@@ -258,7 +249,7 @@
    [:p.actions
     [:a.button {:href (account-href request (:uri request))} "Try again"]]])
 
-(defn layout
+(defn- layout
   "Shared shell content layout for member account pages."
   [ctx request title & body]
   (let [{:keys [actor admin? uri]} request
@@ -312,7 +303,7 @@
     (str/join ", " parts)))
 
 (defn- accounts-overview [ctx request]
-  (let [rt-state (google-runtime-state ctx)
+  (let [rt-state (google-state ctx)
         member (:member request)
         {:keys [name description path]} connectors/google-calendar]
     (layout ctx request "Accounts"
@@ -392,7 +383,8 @@
 
 (defn- pending-revocation-card [ctx {:keys [retry-ref label attempts]}]
   (let [title (if (str/blank? label) "Disconnected Google account" label)
-        running? (= :running (google-runtime-state ctx))]
+        running? (and (= :running (google-state ctx))
+                      (some? (get-in ctx [:connectors :coordinator])))]
     [:article.account-card
      [:div.account-meta
       [:div.account-title title]
@@ -415,7 +407,7 @@
   "Renders the member's linked Google accounts and pending revocations."
   {:path "/accounts/google" :title "Google accounts"}
   [ctx request]
-  (let [rt-state (google-runtime-state ctx)
+  (let [rt-state (google-state ctx)
         member (:member request)
         ret (request-return-variant request)]
     (layout ctx request "Google accounts"
@@ -512,7 +504,7 @@
 (defn account-page
   "Renders one member link at `/accounts/google/<accountId>`."
   [ctx {:keys [member account-id] :as request}]
-  (let [rt-state (google-runtime-state ctx)
+  (let [rt-state (google-state ctx)
         ret (request-return-variant request)
         list-href (account-href request "/accounts/google")
         res (safe-read ctx #(connections/account % member account-id))]
@@ -587,7 +579,7 @@
                 [:section.panel.danger-zone
                  [:h2 "Disconnect"]
                  [:p "Disconnecting removes this link from your account immediately."]
-                 (if (= :running rt-state)
+                 (if (and (= :running rt-state) (some? (get-in ctx [:connectors :coordinator])))
                    (list
                     [:div.actions
                      [:button.danger {:type          "button"
@@ -595,16 +587,6 @@
                       "Disconnect Google account"]]
                     (disconnect-dialog account-id label ret))
                    [:p.muted "Disconnecting is unavailable while Google OAuth is not running."])])))))
-
-(defn picker-placeholder-page
-  "Safe explicit placeholder for `/accounts/google/<accountId>/calendar`
-  until the picker handler is wired into [[ts-broker.http/start!]]."
-  [ctx {:keys [account-id] :as request}]
-  (let [detail-href (account-href request (str "/accounts/google/" account-id))]
-    (layout ctx request "Choose calendars"
-            [:p [:a {:href detail-href} "Back to Google account"]]
-            [:div.message.info {:role "status"}
-             [:p "Calendar selection is not enabled in this build yet."]])))
 
 ;; OAuth callback
 
@@ -633,7 +615,7 @@
   `Cache-Control: no-store`. Consumes the flow atomically via
   [[ts-broker.coordinator/finish-consent!]]."
   [ctx {:keys [member actor query-string] :as request}]
-  (let [coord (when (= :running (google-runtime-state ctx))
+  (let [coord (when (= :running (google-state ctx))
                 (get-in ctx [:connectors :coordinator]))
         cookie (parse-cookie request oauth-cookie-name)
         params (or (parse-callback-query query-string) {})
@@ -666,7 +648,7 @@
   Sets the `__Host-ward-oauth` cookie and sends a Datastar redirect to
   Google on success."
   [ctx {:keys [member] :as request}]
-  (let [rt-state (google-runtime-state ctx)
+  (let [rt-state (google-state ctx)
         coord (get-in ctx [:connectors :coordinator])
         intent (body-string request :intent)
         account-id (body-string request :accountId)
@@ -725,13 +707,13 @@
   "Handles `POST /accounts/action/google-disconnect` with explicit
   confirmation matching `accountId`."
   [ctx {:keys [actor member account-id] :as request}]
-  (let [rt-state (google-runtime-state ctx)
+  (let [rt-state (google-state ctx)
         coord (get-in ctx [:connectors :coordinator])
         confirm (body-string request :confirm)
         ret (body-return-variant request)
         safe-ret (when (string? ret) ret)]
     (cond
-      (not= :running rt-state)
+      (not (and (= :running rt-state) (some? coord)))
       {:replace (actions/feedback "disconnect-feedback"
                                   ["Google Calendar is temporarily unavailable. Reload your accounts before trying again."])}
 
@@ -767,9 +749,9 @@
   "Handles `POST /accounts/action/google-revocation-retry` for the
   caller's own pending revocation."
   [ctx {:keys [actor member retry-ref]}]
-  (let [rt-state (google-runtime-state ctx)
+  (let [rt-state (google-state ctx)
         coord (get-in ctx [:connectors :coordinator])]
-    (if (not= :running rt-state)
+    (if-not (and (= :running rt-state) (some? coord))
       {:flash {:kind :error :messages ["Google Calendar is temporarily unavailable. Try again later."]}}
       (let [{:keys [outcome]}
             (try
@@ -786,9 +768,3 @@
           {:flash {:kind :info :messages ["That pending revocation is no longer active."]}}
 
           {:flash {:kind :warn :messages ["Revoking access at Google did not finish. Try again later."]}})))))
-
-(defn google-calendars-placeholder
-  "Safe explicit placeholder for `POST /accounts/action/google-calendars`
-  until the picker handler is wired into [[ts-broker.http/start!]]."
-  [_ctx _request]
-  {:flash {:kind :info :messages ["Calendar selection is not enabled in this build yet."]}})

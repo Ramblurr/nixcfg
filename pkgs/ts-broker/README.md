@@ -315,19 +315,22 @@ back every socket and close the store before failing.
   `:failed`) so `:disabled` hides unconfigured Google Calendar while
   `:failed` keeps the broker UI running and renders a degraded
   unavailable notice instead of claiming Google is not configured.
-- Member account pages and OAuth callback (`ts-broker.accounts`,
-  `ts-broker.http`): serves `/`, `/accounts`, `/accounts/google`,
-  owner-isolated `/accounts/google/<accountId>`, `GET /oauth/google/callback`
-  (`303` with `Cache-Control: no-store`), and `POST /accounts/action/*`
-  (`google-connect`, `google-label`, `google-disconnect`,
-  `google-revocation-retry`). Reserves `/accounts/google/<accountId>/calendar`
-  (GET, SSE/discovery POST, optional `/discover` POST) and
-  `POST /accounts/action/google-calendars` via the optional `:picker` map on
-  `ts-broker.http/start!`, answering with an explicit safe placeholder when
-  absent. Keeps consent off unless `--google-consent` is enabled, renders a
-  failed Google runtime startup (`:status :google :state :failed`) as an
-  outage with retry rather than an empty account list, and preserves
-  allowlisted `return=live|dev` Return to Mycroft links.
+- Member account pages, calendar picker, and OAuth callback
+  (`ts-broker.accounts`, `ts-broker.picker`, `ts-broker.http`): serves `/`,
+  `/accounts`, `/accounts/google`, owner-isolated
+  `/accounts/google/<accountId>`, `GET /oauth/google/callback` (`303` with
+  `Cache-Control: no-store`), `POST /accounts/action/*` (`google-connect`,
+  `google-calendars`, `google-label`, `google-disconnect`,
+  `google-revocation-retry`), and `/accounts/google/<accountId>/calendar`
+  (no-side-effect GET shell with `retryMaxCount: 0` and discovery/resume SSE
+  POST). `ts-broker.main/start!` merges `pages/css` and `picker/css` into
+  the single shared stylesheet asset to preserve the two-asset contract.
+  Account pages classify Google runtime state through
+  `ts-broker.connectors/google-state`, keep consent off unless
+  `--google-consent` is enabled, render a failed Google runtime startup
+  (`:status :google :state :failed`) as an outage with retry rather than an
+  empty account list, and preserve allowlisted `return=live|dev` Return to
+  Mycroft links.
 - Shutdown and drain boundary: `ts-broker.main/stop!` marks the coordinator
   stopping immediately (`coordinator/begin-stop!`), drains title refreshes,
   HTTP, `ts-broker.runtime/stop!` (discovery workers, authorization socket
@@ -395,7 +398,8 @@ version 4:
 | `ts-broker.connect` | Read-only Connect catalog. Field values are dropped. |
 | `ts-broker.http` | Datastar server. Each page opens one SSE stream, which re-renders from the database after each committed write. |
 | `ts-broker.lib` | `defview` and `defaction`: pages and actions as vars that carry their paths |
-| `ts-broker.accounts` | Member pages (`/`, `/accounts`, `/accounts/google`, `/accounts/google/<accountId>`), OAuth callback, non-picker account actions, fixed return links, and picker placeholders |
+| `ts-broker.accounts` | Member pages (`/`, `/accounts`, `/accounts/google`, `/accounts/google/<accountId>`), OAuth callback, non-picker account actions, and fixed return links |
+| `ts-broker.picker` | Calendar picker shell page (`/accounts/google/<accountId>/calendar`), discovery/resume SSE stream, selection save (`POST /accounts/action/google-calendars`), and picker CSS |
 | `ts-broker.pages` | Administration pages under `/admin` (approvals, credentials, catalog, assign, identities, audit) |
 | `ts-broker.actions` | Administration actions, each served at `/admin/action/<name>` |
 | `ts-broker.main` | Command line |

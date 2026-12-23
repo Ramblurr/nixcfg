@@ -14,6 +14,7 @@
    [ts-broker.lib :as lib]
    [ts-broker.listener :as listener]
    [ts-broker.pages :as pages]
+   [ts-broker.picker :as picker]
    [ts-broker.runtime :as runtime]
    [ts-broker.socket :as socket]
    [ts-broker.store :as store])
@@ -223,7 +224,7 @@
             http-srv (http/start! (merge (lib/routes 'ts-broker.accounts 'ts-broker.pages 'ts-broker.actions)
                                          {:socket      (:ui-socket opts)
                                           :ctx         ctx
-                                          :css         pages/css
+                                          :css         (str pages/css "\n" picker/css)
                                           :datastar-js (or (:datastar-js opts) (datastar-js))
                                           :members     members}))
             _ (swap! partial assoc :http http-srv)
