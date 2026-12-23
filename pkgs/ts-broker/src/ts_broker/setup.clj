@@ -168,7 +168,8 @@
             expires-at (.plus (.truncatedTo ^Instant (clock) ChronoUnit/SECONDS) ttl)
             ended (volatile! nil)
             opened (fn [all]
-                     (let [prior (some (fn [[ref s]]
+                     (let [next-seq (inc (long (reduce max 0 (keep :seq (vals all)))))
+                           prior (some (fn [[ref s]]
                                          (when (and (= account-id (:account-id s)) (open? reg s))
                                            ref))
                                        all)
@@ -182,6 +183,7 @@
                                             :account-id account-id
                                             :definition id
                                             :state      "open"
+                                            :seq        next-seq
                                             :expires-at expires-at})
                          kept)))
             all (swap! sessions opened)]
@@ -209,13 +211,59 @@
 (defn session
   "Returns `member`'s session `setup` as `{:state s}`, plus `:candidates`
   `[{:calendar-id :name :access-role}]` when `reported` or `:failure`
-  when `failed`, or nil when the session is not the member's. States are
-  `open`, `reported`, `failed` and `expired`. `:name` is nil when the
-  broker stores no name for the calendar."
-  [{:keys [sessions] :as reg} member setup]
-  (let [s (get @sessions setup)]
-    (when (= member (:member s))
-      (view reg s))))
+  when `failed`, or nil when the session is not the member's (or, with
+  `account-id`, not bound to that link). States are `open`, `reported`,
+  `failed` and `expired`. `:name` is nil when the broker stores no name
+  for the calendar."
+  ([{:keys [sessions] :as reg} member setup]
+   (let [s (get @sessions setup)]
+     (when (= member (:member s))
+       (view reg s))))
+  ([{:keys [sessions] :as reg} member account-id setup]
+   (let [s (get @sessions setup)]
+     (when (and (= member (:member s))
+                (= account-id (:account-id s)))
+       (view reg s)))))
+
+(defn- superseded-by-newer?
+  "Returns true when `all` holds a newer session opened for the same link
+  as `s`."
+  [all setup s]
+  (let [acct (:account-id s)
+        seq-n (long (or (:seq s) 0))]
+    (boolean
+     (some (fn [[ref other]]
+             (and (not= ref setup)
+                  (= acct (:account-id other))
+                  (> (long (or (:seq other) 0)) seq-n)))
+           all))))
+
+(defn submission-session
+  "Returns the picker submission binding of `setup` for `member`'s link
+  `account-id`:
+
+  | `:status`     | when |
+  |---------------|------|
+  | `:missing`    | `setup` is unknown or was pruned |
+  | `:foreign`    | `setup` belongs to another member or another link |
+  | `:superseded` | a newer setup session was opened for `account-id` |
+  | `:reported`   | ready to commit; includes `:candidates` |
+  | `:open`       | discovery has not reported yet |
+  | `:failed`     | discovery failed; includes `:failure` |
+  | `:expired`    | the session expired before reporting |"
+  [{:keys [sessions] :as reg} member account-id setup]
+  (let [all @sessions
+        s (get all setup)]
+    (cond
+      (nil? s) {:status :missing}
+      (not= [member account-id] [(:member s) (:account-id s)]) {:status :foreign}
+      (superseded-by-newer? all setup s) {:status :superseded}
+      :else (let [{:keys [state candidates failure]} (view reg s)]
+              (case state
+                "reported" {:status :reported :candidates candidates}
+                "open" {:status :open}
+                "failed" {:status :failed :failure failure}
+                "expired" {:status :expired})))))
 
 (defn picker-state
   "Returns the picker's signals for a session view from [[session]]:
@@ -230,22 +278,31 @@
                                                    candidates))
     (= "failed" state) (assoc "reason" failure)))
 
+(defn- subscribe-session!
+  [{:keys [sessions watchers] :as reg} member account-id check-account? setup f]
+  (let [s (get @sessions setup)]
+    (when (and (= member (:member s))
+               (or (not check-account?) (= account-id (:account-id s))))
+      (let [k (Object.)
+            cancel #(do (swap! watchers drop-watcher setup k) nil)]
+        (swap! watchers assoc-in [setup k] f)
+        (if-let [s (get @sessions setup)]
+          (do (notify! reg setup s)
+              cancel)
+          (cancel))))))
+
 (defn subscribe!
   "Calls `f` once with the view of `member`'s session `setup` when it
-  leaves `open`, at once when it already has. Returns a function that
-  cancels the subscription and may be called any number of times, or nil
-  when the session is not the member's or is no longer held. `f` runs on
-  the thread that ends the session and must return quickly; an exception
-  it throws reaches no other subscriber."
-  [{:keys [sessions watchers] :as reg} member setup f]
-  (when (= member (:member (get @sessions setup)))
-    (let [k (Object.)
-          cancel #(do (swap! watchers drop-watcher setup k) nil)]
-      (swap! watchers assoc-in [setup k] f)
-      (if-let [s (get @sessions setup)]
-        (do (notify! reg setup s)
-            cancel)
-        (cancel)))))
+  leaves `open`, at once when it already has. With `account-id`, requires
+  `setup` to be bound to that link too. Returns a function that cancels
+  the subscription and may be called any number of times, or nil when the
+  session is not the member's (or link's) or is no longer held. `f` runs
+  on the thread that ends the session and must return quickly; an
+  exception it throws reaches no other subscriber."
+  ([reg member setup f]
+   (subscribe-session! reg member nil false setup f))
+  ([reg member account-id setup f]
+   (subscribe-session! reg member account-id true setup f)))
 
 (defn- refusal
   "Returns why session `s` is not open for the binding, or nil."
