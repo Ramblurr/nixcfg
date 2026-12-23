@@ -318,7 +318,10 @@
   (into {} (map (juxt :calendar-id :access)) (:selections account)))
 
 (defn- refresh-expr [account-id variant]
-  (str "@post('" (calendar-path account-id variant) "', {retryMaxCount: 0})"))
+  (str "@post('" (calendar-path account-id variant) "', {payload: {}, retryMaxCount: 0})"))
+
+(defn- resume-expr [account-id variant setup-ref]
+  (str "@post('" (calendar-path account-id variant) "', {payload: {setup: '" setup-ref "'}, retryMaxCount: 0})"))
 
 (defn- save-expr []
   (str "@post('" action-path "', {contentType: 'form', retryMaxCount: 0})"))
@@ -412,14 +415,30 @@
        [:a.button-link {:href (account-path account-id variant)} "Back to account"]
        (return-anchor origin variant)]]]))
 
-(defn- loading-panel [account-id variant]
-  [:section#picker-panel
+(defn- loading-panel [account-id variant setup-ref origin]
+  [:section#picker-panel (when setup-ref {:data-setup setup-ref})
    [:div.picker-loading
     [:progress {:aria-label "Loading calendars"} "Loading"]
-    [:p "Loading calendars from Google..."]]
+    [:p "Loading calendars from Google..."]
+    [:p.picker-note {:role "alert" :data-show "$_streamError"}
+     (if setup-ref
+       "Connection interrupted while waiting for Google. Resume loading to check this refresh."
+       "Could not start loading calendars. Retry discovery to try again.")]]
    (picker-feedback nil nil :status)
    [:div.picker-actions
-    [:a.button-link {:href (account-path account-id variant)} "Back to account"]]])
+    (if setup-ref
+      [:button {:type           "button"
+                :data-indicator "_resuming"
+                :data-attr:disabled "$_resuming"
+                :data-on:click  (resume-expr account-id variant setup-ref)}
+       "Resume loading"]
+      [:button {:type           "button"
+                :data-indicator "_refreshing"
+                :data-attr:disabled "$_refreshing"
+                :data-on:click  (refresh-expr account-id variant)}
+       "Retry discovery"])
+    [:a.button-link {:href (account-path account-id variant)} "Back to account"]
+    (return-anchor origin variant)]])
 
 (defn- reconnect-panel [account-id variant origin]
   [:section#picker-panel
@@ -511,8 +530,11 @@
                (reconnect-panel account-id variant origin)
 
                auto-discover?
-               [:div {:data-init (refresh-expr account-id variant)}
-                (loading-panel account-id variant)]
+               [:div {:data-signals "{_streamError: false}"
+                      :data-on:datastar-fetch__document
+                      "evt.detail.type === 'started' ? ($_streamError = false) : ((evt.detail.type === 'error' || evt.detail.type === 'retries-failed') && ($_streamError = true))"
+                      :data-init (refresh-expr account-id variant)}
+                (loading-panel account-id variant nil origin)]
 
                :else
                (failure-panel account-id "swamp_unavailable"
@@ -642,7 +664,7 @@
                    (fn [sse]
                      (when show-loading?
                        (try
-                         (d*/patch-elements! sse (str (h/html (loading-panel account-id variant)))
+                         (d*/patch-elements! sse (str (h/html (loading-panel account-id variant setup-ref origin)))
                                              {d*/patch-mode d*/pm-replace})
                          (catch Exception _ nil)))
                      (let [deliver! (fn [view]
@@ -719,9 +741,10 @@
             (let [reg (get-in ctx [:connectors :setup-registry])
                   starter (get-in ctx [:connectors :discovery])]
               (if (= :ok stp-status)
-                (if (and reg (string? stp) (re-matches setup-id-re stp)
-                         (some? (setup/session reg member account-id stp)))
-                  (subscribe-sse-response ctx request member account-id stp variant origin false)
+                (if-let [session-view (and reg (string? stp) (re-matches setup-id-re stp)
+                                           (setup/session reg member account-id stp))]
+                  (subscribe-sse-response ctx request member account-id stp variant origin
+                                          (= "open" (:state session-view)))
                   (text-response 404 "not_found" "Not found"))
                 (cond
                   (= "reconnect_required" (:state account))
@@ -900,37 +923,34 @@
 
           :else
           (let [account (read-account ctx member account-id)
-                reg (get-in ctx [:connectors :setup-registry])
-                session-info (when (and reg (string? setup) (re-matches setup-id-re setup))
-                               (setup/submission-session reg member account-id setup))]
+                reg (get-in ctx [:connectors :setup-registry])]
             (cond
               (nil? account)
               (text-response 404 "not_found" "Not found")
 
-              (= :foreign (:status session-info))
-              (text-response 404 "not_found" "Not found")
-
-              (= "reconnect_required" (:state account))
-              (save-rejection-response request "reconnect_required")
-
-              (not= (:revision account) revision)
-              (save-rejection-response request "stale_form")
-
               (nil? reg)
-              (save-rejection-response request "unavailable")
+              (cond
+                (= "reconnect_required" (:state account))
+                (save-rejection-response request "reconnect_required")
 
-              (not= :reported (:status session-info))
-              (save-rejection-response request "stale_form")
+                (not= (:revision account) revision)
+                (save-rejection-response request "stale_form")
+
+                :else
+                (save-rejection-response request "unavailable"))
 
               :else
-              (let [{:keys [outcome selected]}
-                    (submit-select! ctx {:command    :google/select
-                                         :actor      actor
-                                         :member     member
-                                         :account-id account-id
-                                         :revision   revision
-                                         :discovered (:candidates session-info)
-                                         :selections selections})]
+              (let [{:keys [resolve unlock!]} (setup/selection-gate reg member account-id setup)
+                    {:keys [outcome selected]}
+                    (submit-select! ctx {:command         :google/select
+                                         :actor           actor
+                                         :member          member
+                                         :account-id      account-id
+                                         :revision        revision
+                                         :selections      selections
+                                         :session-resolve resolve
+                                         :session-unlock! unlock!
+                                         :on-complete     (fn [_] (unlock!))})]
                 (case outcome
                   "not_found" (text-response 404 "not_found" "Not found")
                   "saved" (let [updated (or (try (read-account ctx member account-id) (catch Exception _ nil))

@@ -1126,3 +1126,353 @@
             (is (nil? (setup/session reg "casey" "acct_caseysharedaaaaaaaaaaaaaaa" stp)))
             (is (= {:status :foreign} (setup/submission-session reg "casey" "acct_caseysharedaaaaaaaaaaaaaaa" stp)))
             (is (= {:status :open} (setup/submission-session reg "casey" "acct_caseypersonalaaaaaaaaaaaaa" stp)))))))))
+
+(defmethod store/command ::hold-writer [_ {:keys [^CountDownLatch entered ^CountDownLatch release]}]
+  (.countDown entered)
+  (.await release 10 TimeUnit/SECONDS)
+  nil)
+
+(defn- read-line-crlf [^InputStream in]
+  (let [out (ByteArrayOutputStream.)]
+    (loop [prev -1]
+      (let [b (.read in)]
+        (cond
+          (neg? b) (when (pos? (.size out)) (.toString out "UTF-8"))
+          (and (= prev 13) (= b 10)) (let [s (.toString out "UTF-8")]
+                                       (subs s 0 (dec (count s))))
+          :else (do (.write out b) (recur b)))))))
+
+(defn- read-chunked-until-sse-event [^InputStream in]
+  (let [sb (StringBuilder.)]
+    (loop []
+      (let [size-line (read-line-crlf in)
+            n (when size-line (try (Long/parseLong (str/trim (first (str/split size-line #";" 2))) 16)
+                                   (catch Exception _ nil)))]
+        (when (and n (pos? n))
+          (let [chunk (read-exact in n)]
+            (read-line-crlf in)
+            (.append sb (String. ^bytes chunk StandardCharsets/UTF_8))
+            (let [s (.toString sb)]
+              (if (str/includes? (str/replace s "\r\n" "\n") "\n\n")
+                s
+                (recur)))))))))
+
+(defn- open-and-read-first-sse-event!
+  "Opens a raw HTTP/1.1 POST SSE connection over `socket-path`, reads ONLY
+  the response headers and the first complete SSE event (`\\n\\n`), and
+  closes the connection immediately (simulating a dropped stream before
+  report)."
+  [socket-path target headers body]
+  (with-open [ch (SocketChannel/open StandardProtocolFamily/UNIX)]
+    (.connect ch (UnixDomainSocketAddress/of ^String socket-path))
+    (let [body-bs (.getBytes ^String (or body "") StandardCharsets/UTF_8)
+          req (str "POST " target " HTTP/1.1\r\n"
+                   "Host: localhost\r\n"
+                   (apply str (for [[k v] headers] (str k ": " v "\r\n")))
+                   "Content-Length: " (alength body-bs) "\r\n"
+                   "Connection: close\r\n\r\n")]
+      (.write ch (ByteBuffer/wrap (.getBytes req StandardCharsets/ISO_8859_1)))
+      (when (pos? (alength body-bs))
+        (.write ch (ByteBuffer/wrap body-bs))))
+    (let [in (Channels/newInputStream ch)
+          head (read-until-crlf-crlf in)
+          chunked? (boolean (re-find #"(?i)transfer-encoding:\s*chunked" (or head "")))
+          first-event (if chunked?
+                        (read-chunked-until-sse-event in)
+                        (let [sb (StringBuilder.)]
+                          (loop []
+                            (let [b (.read in)]
+                              (if (neg? b)
+                                (.toString sb)
+                                (do (.append sb (char b))
+                                    (let [s (.toString sb)]
+                                      (if (str/includes? (str/replace s "\r\n" "\n") "\n\n")
+                                        s
+                                        (recur)))))))))]
+      {:head head :first-event first-event})))
+
+(defn- await-until
+  "Polls `pred` every 5 ms up to `timeout-ms`, returning true when met."
+  [pred timeout-ms]
+  (let [deadline (+ (System/nanoTime) (* (long timeout-ms) 1000000))]
+    (loop []
+      (cond
+        (pred) true
+        (>= (System/nanoTime) deadline) false
+        :else (do (Thread/sleep 5) (recur))))))
+
+(deftest supersession-between-snapshot-and-writer-loses-deterministically
+  (let [setup-sock-ref (atom nil)
+        round (atom 0)
+        tab2-started (CountDownLatch. 1)
+        allow-tab2-report (CountDownLatch. 1)]
+    (with-picker-stack
+      {:on-discover (fn [{:keys [account-id setup out]}]
+                      (let [n (swap! round inc)]
+                        (write-mcp-ok! out)
+                        (if (= 1 n)
+                          (future
+                            (send-uds-line!
+                             @setup-sock-ref
+                             (report-frame "casey" account-id setup
+                                           [{"providerId" google-id-family "summary" "Family" "accessRole" "owner"}])))
+                          (do (.countDown tab2-started)
+                              (future
+                                (.await allow-tab2-report 5 TimeUnit/SECONDS)
+                                (send-uds-line!
+                                 @setup-sock-ref
+                                 (report-frame "casey" account-id setup
+                                               [{"providerId" google-id-family "summary" "Family" "accessRole" "reader"}])))))))}
+      (fn [{:keys [base store setup-sock decide-sock]}]
+        (reset! setup-sock-ref setup-sock)
+        (let [tab1 (http-req base :post "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                             :headers casey-datastar :body "{}")
+              h1 (hidden-inputs (last (sse-elements (parse-sse-events (:body tab1)))))
+              cal-id (first (keys (checked-radios (last (sse-elements (parse-sse-events (:body tab1)))))))
+              baseline (http-req base :post picker/action-path
+                                 :headers (assoc casey-datastar "Content-Type" "application/json")
+                                 :body (json/generate-string
+                                        {"accountId"  "acct_caseypersonalaaaaaaaaaaaaa"
+                                         "setup"      (get h1 "setup")
+                                         "revision"   (get h1 "revision")
+                                         "selections" [{"calendarId" cal-id "access" "read"}]}))
+              acct-before (store/read store #(connections/account % "casey" "acct_caseypersonalaaaaaaaaaaaaa"))
+              _ (is (= "saved" (extract-outcome (:body baseline))))
+              _ (is (= [{:calendar-id cal-id :name "Family" :access "read" :access-role "owner"}]
+                       (:selections acct-before)))
+              _ (reset! round 0)
+              tab1b (http-req base :post "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                              :headers casey-datastar :body "{}")
+              h1b (hidden-inputs (last (sse-elements (parse-sse-events (:body tab1b)))))
+              entered (CountDownLatch. 1)
+              release (CountDownLatch. 1)
+              holder (store/submit! store {:command ::hold-writer :entered entered :release release})]
+          (try
+            (is (.await entered 5 TimeUnit/SECONDS) "writer is held deterministically")
+            (let [save-fut (future
+                             (http-req base :post picker/action-path
+                                       :headers (assoc casey-datastar "Content-Type" "application/json")
+                                       :body (json/generate-string
+                                              {"accountId"  "acct_caseypersonalaaaaaaaaaaaaa"
+                                               "setup"      (get h1b "setup")
+                                               "revision"   (get h1b "revision")
+                                               "selections" [{"calendarId" cal-id "access" "edit"}]})))]
+              (is (await-until #(pos? (.size ^java.util.concurrent.LinkedBlockingQueue (:queue store))) 5000)
+                  "Tab 1 save passed pre-writer checks and entered store writer queue")
+              (let [tab2-fut (future
+                               (http-req base :post "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                                         :headers casey-datastar :body "{}"))]
+                (is (.await tab2-started 5 TimeUnit/SECONDS)
+                    "Tab 2 newer discovery opened without deadlocking on held writer")
+                (.countDown release)
+                (is (some? (deref holder 5000 nil)))
+                (let [save-resp (deref save-fut 5000 nil)
+                      acct-after (store/read store #(connections/account % "casey" "acct_caseypersonalaaaaaaaaaaaaa"))]
+                  (is (= 200 (:status save-resp)))
+                  (is (= "stale_form" (extract-outcome (:body save-resp)))
+                      "superseded Tab 1 owner edit loses deterministically")
+                  (is (= (:selections acct-before) (:selections acct-after))
+                      "previous selections stay unchanged in SQLite")
+                  (is (= (:revision acct-before) (:revision acct-after))
+                      "link revision stays unchanged when superseded save is rejected"))
+                (.countDown allow-tab2-report)
+                (let [tab2-resp (deref tab2-fut 5000 nil)
+                      dec-ans (send-uds-line! decide-sock
+                                              {:op "decide" :identity "tag:t3-alice" :node "t3-alice"
+                                               :groups [] :modes ["inject"] :credential "UNKNOWN"
+                                               :host "api.example.com" :header "Authorization" :mode "inject"})]
+                  (is (= 200 (:status tab2-resp)))
+                  (is (= "reported" (get (first (sse-signals (parse-sse-events (:body tab2-resp)))) "state")))
+                  (is (= {:decision "deny" :reason "unknown"} dec-ans)))))
+            (finally
+              (.countDown release)
+              (.countDown allow-tab2-report))))))))
+
+(defn- html-unescape [s]
+  (when s
+    (-> s
+        (str/replace "&apos;" "'")
+        (str/replace "&quot;" "\"")
+        (str/replace "&amp;" "&"))))
+
+(deftest loading-panel-delivers-setup-ref-for-explicit-authenticated-resume-without-redispatch
+  (let [setup-sock-ref (atom nil)
+        round (atom 0)
+        disc-started-1 (CountDownLatch. 1)
+        allow-report-1 (CountDownLatch. 1)
+        allow-report-2 (CountDownLatch. 1)
+        reported-2 (CountDownLatch. 1)]
+    (with-picker-stack
+      {:on-discover (fn [{:keys [account-id setup out]}]
+                      (let [n (swap! round inc)]
+                        (write-mcp-ok! out)
+                        (when (= 1 n)
+                          (.countDown disc-started-1))
+                        (future
+                          (if (= 1 n)
+                            (do (.await allow-report-1 5 TimeUnit/SECONDS)
+                                (send-uds-line!
+                                 @setup-sock-ref
+                                 (report-frame "casey" account-id setup
+                                               [{"providerId" google-id-family "summary" "Family" "accessRole" "owner"}])))
+                            (do (.await allow-report-2 5 TimeUnit/SECONDS)
+                                (send-uds-line!
+                                 @setup-sock-ref
+                                 (report-frame "casey" account-id setup
+                                               [{"providerId" google-id-family "summary" "Family" "accessRole" "reader"}]))
+                                (.countDown reported-2))))))}
+      (fn [{:keys [base store ui-sock setup-sock swamp audits err-log]}]
+        (reset! setup-sock-ref setup-sock)
+
+        (testing "GET shell has explicit empty payload, no polling, and fetch-error fallback"
+          (let [get-r (http-req base :get "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar?return=live"
+                                :headers casey-login)
+                decoded-get (html-unescape (:body get-r))]
+            (is (= 200 (:status get-r)))
+            (is (str/includes? decoded-get "payload: {}, retryMaxCount: 0"))
+            (is (str/includes? decoded-get "Retry discovery"))
+            (is (str/includes? decoded-get "data-on:datastar-fetch__document"))
+            (is (not (str/includes? decoded-get "retryMaxCount: Infinity")))))
+
+        (testing "initial SSE delivers setup ref + explicit resume button before report; resume while open does not redispatch"
+          (let [{:keys [head first-event]}
+                (open-and-read-first-sse-event!
+                 ui-sock
+                 "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar?return=live"
+                 (assoc casey-datastar "Content-Type" "application/json")
+                 "{}")
+                events (parse-sse-events first-event)
+                els (sse-elements events)
+                loading-html (first els)
+                delivered-stp (second (re-find #"data-setup=\"(stp_[a-z2-7]{20,32})\"" (or loading-html "")))]
+            (is (str/starts-with? (or head "") "HTTP/1.1 200 OK"))
+            (is (empty? (sse-signals events)) "no datastar-patch-signals before report")
+            (is (some? delivered-stp) "setup ref delivered directly in initial SSE loading panel before report")
+            (is (.await disc-started-1 5 TimeUnit/SECONDS) "async Swamp discovery call started once")
+            (when delivered-stp
+              (let [decoded-loading (html-unescape loading-html)]
+                (is (str/includes? decoded-loading (str "{payload: {setup: '" delivered-stp "'}, retryMaxCount: 0}"))
+                    "loading panel wires explicit authenticated resume on the delivered setup ref without polling")
+                (is (str/includes? decoded-loading "Resume loading"))
+                (is (= 1 (count @(:calls swamp)))))
+
+              (testing "resume enforces auth, CSRF, member, and link boundaries without redispatching Swamp"
+                (is (= 403 (:status (http-req base :post "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                                              :headers {"Content-Type" "application/json"}
+                                              :body (json/generate-string {"setup" delivered-stp})))))
+                (is (= 403 (:status (http-req base :post "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                                              :headers (assoc casey-login "Content-Type" "application/json")
+                                              :body (json/generate-string {"setup" delivered-stp})))))
+                (is (= 404 (:status (http-req base :post "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                                              :headers (assoc viki-datastar "Content-Type" "application/json")
+                                              :body (json/generate-string {"setup" delivered-stp})))))
+                (is (= 404 (:status (http-req base :post "/accounts/google/acct_caseysharedaaaaaaaaaaaaaaa/calendar"
+                                              :headers (assoc casey-datastar "Content-Type" "application/json")
+                                              :body (json/generate-string {"setup" delivered-stp})))))
+                (is (= 1 (count @(:calls swamp))) "rejected resumes never redispatch Swamp"))
+
+              (let [resume-fut (future
+                                 (http-req base :post "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar?return=live"
+                                           :headers (assoc casey-datastar "Content-Type" "application/json")
+                                           :body (json/generate-string {"setup" delivered-stp})))]
+                (.countDown allow-report-1)
+                (let [resumed (deref resume-fut 5000 nil)
+                      res-events (parse-sse-events (:body resumed))
+                      res-sigs (sse-signals res-events)
+                      form-html (last (sse-elements res-events))
+                      hiddens (hidden-inputs form-html)
+                      cal-id (get-in (first res-sigs) ["candidates" 0 "calendarId"])]
+                  (is (= 200 (:status resumed)))
+                  (assert-no-store-and-unframed! resumed "resumed SSE while open")
+                  (is (= 1 (count @(:calls swamp))) "resume reuses same setup without Swamp redispatch")
+                  (is (= 1 (count res-sigs)))
+                  (is (= "reported" (get (first res-sigs) "state")))
+                  (is (= delivered-stp (get hiddens "setup")))
+                  (let [save-resp (http-req base :post picker/action-path
+                                            :headers (assoc casey-datastar "Content-Type" "application/json")
+                                            :body (json/generate-string
+                                                   {"accountId"  "acct_caseypersonalaaaaaaaaaaaaa"
+                                                    "setup"      (get hiddens "setup")
+                                                    "revision"   (get hiddens "revision")
+                                                    "selections" [{"calendarId" cal-id "access" "read"}]}))
+                        acct (store/read store #(connections/account % "casey" "acct_caseypersonalaaaaaaaaaaaaa"))]
+                    (is (= "saved" (extract-outcome (:body save-resp))))
+                    (is (str/includes? (html-unescape (:body save-resp))
+                                       "payload: {}, retryMaxCount: 0")
+                        "saved panel refresh also uses explicit empty payload")
+                    (is (= [{:calendar-id cal-id :name "Family" :access "read" :access-role "owner"}]
+                           (:selections acct))))
+                  (assert-no-leaks! [first-event (:body resumed) (pr-str @audits) (str err-log)] []))))))
+
+        (testing "resume after Swamp already reported while disconnected returns terminal state with zero redispatch"
+          (let [{:keys [first-event]}
+                (open-and-read-first-sse-event!
+                 ui-sock
+                 "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                 (assoc casey-datastar "Content-Type" "application/json")
+                 "{}")
+                loading-html (first (sse-elements (parse-sse-events first-event)))
+                delivered-stp (second (re-find #"data-setup=\"(stp_[a-z2-7]{20,32})\"" (or loading-html "")))]
+            (is (some? delivered-stp))
+            (.countDown allow-report-2)
+            (is (.await reported-2 5 TimeUnit/SECONDS))
+            (when delivered-stp
+              (let [calls-before (count @(:calls swamp))
+                    resumed (http-req base :post "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                                      :headers (assoc casey-datastar "Content-Type" "application/json")
+                                      :body (json/generate-string {"setup" delivered-stp}))
+                    res-events (parse-sse-events (:body resumed))
+                    res-sigs (sse-signals res-events)]
+                (is (= 200 (:status resumed)))
+                (is (= calls-before (count @(:calls swamp))) "post-report resume never redispatches Swamp")
+                (is (= 1 (count res-sigs)))
+                (is (= "reported" (get (first res-sigs) "state")))
+                (is (= "reader" (get-in (first res-sigs) ["candidates" 0 "accessRole"])))))))))))
+
+(deftest large-calendar-list-refresh-uses-explicit-empty-payload-without-candidate-roundtrip
+  (let [setup-sock-ref (atom nil)
+        name-pad (apply str (repeat 650 "x"))
+        large-calendars (mapv (fn [i]
+                                {"providerId" (format "c_bulk-%03d@group.calendar.example.test" i)
+                                 "summary"    (format "Bulk Calendar %03d %s" i name-pad)
+                                 "accessRole" "reader"})
+                              (range 420))]
+    (with-picker-stack
+      {:on-discover (fn [{:keys [account-id setup out]}]
+                      (write-mcp-ok! out)
+                      (future
+                        (send-uds-line!
+                         @setup-sock-ref
+                         (report-frame "casey" account-id setup large-calendars))))}
+      (fn [{:keys [base setup-sock swamp]}]
+        (reset! setup-sock-ref setup-sock)
+        (let [resp1 (http-req base :post "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                              :headers casey-datastar :body "{}")
+              events1 (parse-sse-events (:body resp1))
+              sig1 (first (sse-signals events1))
+              sig1-json (json/generate-string sig1)
+              sig1-bytes (alength (.getBytes sig1-json StandardCharsets/UTF_8))
+              form-html (last (sse-elements events1))]
+          (is (= 200 (:status resp1)))
+          (is (= 420 (count (get sig1 "candidates"))))
+          (is (> sig1-bytes 262144) "valid candidate list exceeds 256 KiB server body limit")
+
+          (testing "posting full public signals back (>256 KiB) is rejected by server body bound"
+            (let [oversized (http-req base :post "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                                      :headers (assoc casey-datastar "Content-Type" "application/json")
+                                      :body sig1-json)]
+              (is (= 400 (:status oversized)))))
+
+          (testing "refresh button specifies explicit empty payload so browser sends {} with no candidate roundtrip"
+            (let [expected-expr "@post('/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar', {payload: {}, retryMaxCount: 0})"
+                  decoded-form (html-unescape form-html)]
+              (is (str/includes? decoded-form expected-expr)
+                  "Refresh calendars uses explicit payload: {} to prevent Datastar from serializing public candidates")
+              (let [refresh-resp (http-req base :post "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                                           :headers (assoc casey-datastar "Content-Type" "application/json")
+                                           :body "{}")
+                    refresh-sig (first (sse-signals (parse-sse-events (:body refresh-resp))))]
+                (is (= 200 (:status refresh-resp)))
+                (is (= "reported" (get refresh-sig "state")))
+                (is (= 420 (count (get refresh-sig "candidates"))))
+                (is (= 2 (count @(:calls swamp))) "bounded {} refresh starts a fresh discovery")))))))))
