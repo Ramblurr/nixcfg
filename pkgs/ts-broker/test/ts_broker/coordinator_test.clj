@@ -840,6 +840,41 @@
     (is (some? (:bearer (access! "casey" account))))
     (is (= (:readers *store*) (.size ^LinkedBlockingQueue (:pool *store*))))))
 
+(deftest busy-readers-bound-start-consent-disconnect-and-revocation-retry
+  (binding [*coord* (coordinator-with {:read-wait (Duration/ofMillis 150)})]
+    (let [acct (:account-id (connect! "casey" "sub-busy-1"))
+          acct-pending (:account-id (connect! "casey" "sub-busy-2"))]
+      (fake-google/script! *google* :revoke (constantly :transient))
+      (let [{:keys [outcome retry-ref]} (disconnect! "casey" acct-pending)]
+        (is (= "revocation_pending" outcome))
+        (let [revokes-before (count (fake-google/calls *google* :revoke))
+              release (hold-readers!)]
+          (try
+            (let [t0 (System/nanoTime)
+                  reconn (start! "casey" :intent "reconnect" :account-id acct)]
+              (is (= {:error "unavailable"} reconn))
+              (is (< (millis-since t0) 800)))
+            (let [t1 (System/nanoTime)
+                  disc (disconnect! "casey" acct)]
+              (is (= {:outcome "unavailable"} disc))
+              (is (< (millis-since t1) 800)))
+            (let [t2 (System/nanoTime)
+                  ret (coordinator/retry-revocation! *coord* {:actor (actor "casey") :member "casey"
+                                                              :retry-ref retry-ref})]
+              (is (= {:outcome "revocation_pending"} ret))
+              (is (< (millis-since t2) 800)))
+            (finally
+              (release)))
+          (is (= revokes-before (count (fake-google/calls *google* :revoke)))
+              "busy readers never invoke upstream revocation")
+          (is (some? (read connections/account "casey" acct))
+              "busy-reader disconnect never removes the link")
+          (fake-google/script! *google* :revoke (constantly :ok))
+          (is (= {:outcome "revoked"}
+                 (coordinator/retry-revocation! *coord* {:actor (actor "casey") :member "casey"
+                                                         :retry-ref retry-ref})))
+          (is (= [] (read connections/pending-revocations "casey"))))))))
+
 (deftest a-consent-the-store-rolls-back-ends-consent-failed
   (let [viki (:account-id (connect! "viki" "sub-1"))]
     (refuse-links!)

@@ -14,18 +14,20 @@
   Babashka lacks `RSAPublicKeySpec`, so the PEM certificates replace the
   JWK set."
   (:require
-   [babashka.http-client :as http]
    [cheshire.core :as json]
    [clojure.string :as str]
    [ts-broker.google :as google])
   (:import
-   [java.io ByteArrayInputStream]
+   [java.io ByteArrayInputStream ByteArrayOutputStream InputStream]
    [java.net URI URLEncoder]
+   [java.net.http HttpClient HttpClient$Redirect HttpClient$Version HttpHeaders HttpRequest HttpRequest$BodyPublishers HttpResponse HttpResponse$BodyHandlers]
    [java.nio.charset StandardCharsets]
    [java.security MessageDigest SecureRandom Signature]
    [java.security.cert CertificateFactory]
    [java.time Duration Instant]
-   [java.util Base64]))
+   [java.util Base64]
+   [java.util.concurrent CompletableFuture Executors ScheduledExecutorService ScheduledFuture ThreadFactory TimeUnit TimeoutException]
+   [java.util.function BiConsumer]))
 
 (deftype Secret [value]
   Object
@@ -66,7 +68,18 @@
   "Scopes that consent asks for."
   ["openid" "email" google/scope-list google/scope-events])
 
-(def ^:private request-timeout (Duration/ofSeconds 10))
+(def ^:private default-request-timeout (Duration/ofSeconds 10))
+(def ^:private max-connect-timeout (Duration/ofSeconds 5))
+(def ^:private max-response-bytes 65536)
+(def ^:private max-certs-bytes 262144)
+
+(def ^:private timeout-scheduler
+  (delay
+    (Executors/newSingleThreadScheduledExecutor
+     (reify ThreadFactory
+       (newThread [_ r]
+         (doto (Thread. r "ts-broker-oauth-timeout")
+           (.setDaemon true)))))))
 
 ;; Random values and PKCE
 
@@ -114,27 +127,37 @@
 (defn client
   "Returns a Google OAuth client. Throws when an option is invalid.
 
-  | key              | description |
-  |------------------|-------------|
-  | `:client-id`     | OAuth client ID |
-  | `:client-secret` | OAuth client secret, a [[Secret]] |
-  | `:origin`        | `https://` and the broker's host; the callback is `/oauth/google/callback` on it |
-  | `:endpoints`     | Tests only: loopback replacements for [[google-endpoints]] |"
-  [{:keys [client-id client-secret origin endpoints]}]
+  | key                | description |
+  |--------------------|-------------|
+  | `:client-id`       | OAuth client ID |
+  | `:client-secret`   | OAuth client secret, a [[Secret]] |
+  | `:origin`          | `https://` and the broker's host; the callback is `/oauth/google/callback` on it |
+  | `:endpoints`       | Tests only: loopback replacements for [[google-endpoints]] |
+  | `:request-timeout` | Total `Duration` per HTTP call covering connect, headers and body (default 10 s) |"
+  [{:keys [client-id client-secret origin endpoints request-timeout]
+    :or   {request-timeout default-request-timeout}}]
   (let [endpoints (or endpoints google-endpoints)]
     (when-not (and (string? client-id) (not (str/blank? client-id))
                    (instance? Secret client-secret)
                    (nil? (origin-error origin))
                    (= (set (keys google-endpoints)) (set (keys endpoints)))
-                   (or (= google-endpoints endpoints) (every? loopback? (vals endpoints))))
+                   (or (= google-endpoints endpoints) (every? loopback? (vals endpoints)))
+                   (instance? Duration request-timeout)
+                   (pos? (.toNanos ^Duration request-timeout)))
       (throw (ex-info "Invalid Google OAuth client options." {:type ::client})))
-    {:client-id     client-id
-     :client-secret client-secret
-     :redirect-uri  (str origin "/oauth/google/callback")
-     :endpoints     endpoints
-     :http          (http/client {:follow-redirects :never
-                                  :connect-timeout  (Duration/ofSeconds 5)})
-     :certs         (atom nil)}))
+    (let [connect-timeout (if (neg? (.compareTo ^Duration request-timeout max-connect-timeout))
+                            request-timeout
+                            max-connect-timeout)]
+      {:client-id       client-id
+       :client-secret   client-secret
+       :redirect-uri    (str origin "/oauth/google/callback")
+       :endpoints       endpoints
+       :request-timeout request-timeout
+       :http            (-> (HttpClient/newBuilder)
+                            (.followRedirects HttpClient$Redirect/NEVER)
+                            (.connectTimeout connect-timeout)
+                            (.build))
+       :certs           (atom nil)})))
 
 (defn- encode [s]
   (str/replace (URLEncoder/encode (str s) "UTF-8") "+" "%20"))
@@ -159,21 +182,99 @@
 
 ;; Transport
 
+(defn- close-quietly! [^InputStream in]
+  (when in
+    (try (.close in) (catch Exception _ nil))))
+
+(defn- abort! [handle]
+  (let [[_ after] (swap-vals! handle assoc :aborted? true)]
+    (when-let [^CompletableFuture cf (:cf after)]
+      (.cancel cf true))
+    (close-quietly! (:stream after))))
+
+(defn- read-bounded-body
+  [^InputStream in ^long max-bytes ^long deadline-ns handle]
+  (let [out (ByteArrayOutputStream.)
+        buf (byte-array 4096)]
+    (loop []
+      (when (or (:aborted? @handle) (not (pos? (- deadline-ns (System/nanoTime)))))
+        (throw (TimeoutException.)))
+      (let [n (.read in buf)]
+        (when (or (:aborted? @handle) (not (pos? (- deadline-ns (System/nanoTime)))))
+          (throw (TimeoutException.)))
+        (cond
+          (neg? n) (.toByteArray out)
+          (> (+ (.size out) n) max-bytes) ::too-large
+          :else (do (.write out buf 0 n)
+                    (recur)))))))
+
+(defn- form-body [params]
+  (str/join "&" (for [[k v] params]
+                  (str (URLEncoder/encode (str k) "UTF-8")
+                       "="
+                       (URLEncoder/encode (str v) "UTF-8")))))
+
+(defn- send-bounded
+  "Sends `req` through `c`'s HTTP client with a strict total deadline
+  covering connect, response headers, and reading up to `max-bytes` of the
+  response body. Returns `{:status s :headers h :body str}` or nil."
+  [{:keys [^HttpClient http ^Duration request-timeout]} ^HttpRequest req ^long max-bytes]
+  (let [abort (atom {:aborted? false :cf nil :stream nil})
+        timeout-ns (.toNanos request-timeout)
+        deadline-ns (+ (System/nanoTime) timeout-ns)
+        task-ref (volatile! nil)]
+    (try
+      (vreset! task-ref (.schedule ^ScheduledExecutorService @timeout-scheduler
+                                   ^Runnable #(abort! abort)
+                                   timeout-ns
+                                   TimeUnit/NANOSECONDS))
+      (let [cf (.sendAsync http req (HttpResponse$BodyHandlers/ofInputStream))]
+        (.whenComplete cf (reify BiConsumer
+                            (accept [_ resp _]
+                              (when (and resp (:aborted? @abort))
+                                (close-quietly! (.body ^HttpResponse resp))))))
+        (let [[_ after] (swap-vals! abort assoc :cf cf)]
+          (when (:aborted? after)
+            (.cancel cf true)))
+        (let [rem-ns (- deadline-ns (System/nanoTime))
+              _ (when-not (pos? rem-ns) (throw (TimeoutException.)))
+              ^HttpResponse resp (.get cf rem-ns TimeUnit/NANOSECONDS)
+              ^InputStream in (.body resp)]
+          (let [[_ after] (swap-vals! abort assoc :stream in)]
+            (when (:aborted? after)
+              (close-quietly! in)
+              (throw (TimeoutException.))))
+          (with-open [in in]
+            (let [body-bytes (read-bounded-body in max-bytes deadline-ns abort)]
+              (when (bytes? body-bytes)
+                {:status  (.statusCode resp)
+                 :headers (.headers resp)
+                 :body    (String. ^bytes body-bytes StandardCharsets/UTF_8)})))))
+      (catch Exception _
+        nil)
+      (finally
+        (when-let [^ScheduledFuture task @task-ref]
+          (.cancel task false))
+        (close-quietly! (:stream @abort))))))
+
+(defn- request-builder [url ^Duration timeout]
+  (cond-> (-> (HttpRequest/newBuilder (URI. url))
+              (.timeout timeout))
+    (loopback? url) (.version HttpClient$Version/HTTP_1_1)))
+
 (defn- post-form
   "Posts `params` to endpoint `k` and returns `{:status s :body m}` with
   the body parsed when it is a JSON object, or nil when the request
   fails."
-  [{:keys [endpoints] :as c} k params]
-  (try
-    (let [{:keys [status body]} (http/post (endpoints k) {:client      (:http c)
-                                                          :form-params params
-                                                          :headers     {"Accept" "application/json"}
-                                                          :timeout     request-timeout
-                                                          :throw       false})
-          parsed (try (json/parse-string body) (catch Exception _ nil))]
-      {:status status :body (when (map? parsed) parsed)})
-    (catch Exception _
-      nil)))
+  [{:keys [endpoints ^Duration request-timeout] :as c} k params]
+  (let [req (-> (request-builder (endpoints k) request-timeout)
+                (.header "Content-Type" "application/x-www-form-urlencoded")
+                (.header "Accept" "application/json")
+                (.POST (HttpRequest$BodyPublishers/ofString (form-body params) StandardCharsets/UTF_8))
+                (.build))]
+    (when-let [{:keys [status body]} (send-bounded c req max-response-bytes)]
+      (let [parsed (try (json/parse-string body) (catch Exception _ nil))]
+        {:status status :body (when (map? parsed) parsed)}))))
 
 (defn- error-code [{:keys [status body]}]
   (when (= 400 status)
@@ -201,24 +302,25 @@
     (json/parse-string (String. (.decode (Base64/getUrlDecoder) s) StandardCharsets/UTF_8))
     (catch Exception _ nil)))
 
-(defn- max-age [headers]
-  (or (some->> (get headers "cache-control") (re-find #"max-age=(\d+)") second parse-long)
+(defn- max-age [^HttpHeaders headers]
+  (or (some->> (.orElse (.firstValue headers "cache-control") nil) (re-find #"max-age=(\d+)") second parse-long)
       3600))
 
 (defn- fetch-certs
   "Returns Google's signing certificates by key ID, or nil."
-  [{:keys [endpoints] :as c} ^Instant now]
+  [{:keys [endpoints ^Duration request-timeout] :as c} ^Instant now]
   (try
-    (let [{:keys [status body headers]} (http/get (:certs endpoints) {:client  (:http c)
-                                                                      :timeout request-timeout
-                                                                      :throw   false})
-          pems (when (= 200 status) (json/parse-string body))
-          factory (CertificateFactory/getInstance "X.509")]
-      (when (and (map? pems) (seq pems))
-        {:fetched-at now
-         :expires-at (.plusSeconds now (min 86400 (max-age headers)))
-         :certs      (into {} (for [[kid pem] pems]
-                                [kid (.generateCertificate factory (ByteArrayInputStream. (.getBytes ^String pem StandardCharsets/US_ASCII)))]))}))
+    (let [req (-> (request-builder (:certs endpoints) request-timeout)
+                  (.GET)
+                  (.build))]
+      (when-let [{:keys [status body headers]} (send-bounded c req max-certs-bytes)]
+        (let [pems (when (= 200 status) (json/parse-string body))
+              factory (CertificateFactory/getInstance "X.509")]
+          (when (and (map? pems) (seq pems))
+            {:fetched-at now
+             :expires-at (.plusSeconds now (min 86400 (max-age headers)))
+             :certs      (into {} (for [[kid pem] pems]
+                                    [kid (.generateCertificate factory (ByteArrayInputStream. (.getBytes ^String pem StandardCharsets/US_ASCII)))]))}))))
     (catch Exception _ nil)))
 
 (defn- signing-cert

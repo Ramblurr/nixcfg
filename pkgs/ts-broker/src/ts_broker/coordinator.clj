@@ -42,11 +42,13 @@
   |-----------------|-------------|
   | `:consent?`     | True to let members start consent (default false) |
   | `:clock`        | Function that returns the current `Instant` (default `Instant/now`) |
+  | `:read-wait`    | `Duration` to wait for a store reader before failing closed (default 2 s) |
   | `:write-wait`   | `Duration` to wait for the store writer before a write is unconfirmed (default 10 s); a rotation waits for its answer |
   | `:subject-wait` | `Duration` to wait for another call on the same Google subject (default 30 s) |"
-  [store oauth {:keys [consent? clock write-wait subject-wait]
+  [store oauth {:keys [consent? clock read-wait write-wait subject-wait]
                 :or   {consent?     false
                        clock        #(Instant/now)
+                       read-wait    (Duration/ofSeconds 2)
                        write-wait   (Duration/ofSeconds 10)
                        subject-wait (Duration/ofSeconds 30)}}]
   (let [lock (ReentrantLock.)]
@@ -54,6 +56,7 @@
      :oauth        oauth
      :consent?     consent?
      :clock        clock
+     :read-wait    read-wait
      :write-wait   write-wait
      :subject-wait subject-wait
      :lifecycle    {:lock    lock
@@ -185,8 +188,16 @@
 (defn- count-revocation! [{:keys [subjects]} k]
   (swap! subjects update-in [k :revocations] inc))
 
-(defn- read [{:keys [store]} f & args]
-  (store/read store #(apply f % args)))
+(defn- read [{:keys [store ^Duration read-wait]} f & args]
+  (store/read store read-wait #(apply f % args)))
+
+(defn- read-or-busy [coord f & args]
+  (try
+    {:ok (apply read coord f args)}
+    (catch clojure.lang.ExceptionInfo e
+      (if (= ::store/busy (:type (ex-data e)))
+        {:busy true}
+        (throw e)))))
 
 (defn- read-before
   "Like [[read]], but throws `:ts-broker.store/busy` when no reader frees
@@ -274,31 +285,35 @@
                    (contains? return-variants return)))
          {:error "malformed"}
 
-         (and (= "reconnect" intent) (nil? (read coord connections/account member account-id)))
-         {:error "not_found"}
-
          :else
-         (let [cookie (oauth/random-token)
-               flow {:state      (oauth/random-token)
-                     :nonce      (oauth/random-token)
-                     :verifier   (oauth/random-token)
-                     :member     member
-                     :binding    (oauth/digest cookie)
-                     :intent     intent
-                     :account-id account-id
-                     :return     return
-                     :expires-at (.plus now flow-ttl)
-                     :used       false}
-               [_ after] (swap-vals! flows (fn [fs]
-                                             (let [fs (prune-flows fs now)]
-                                               (if (< (open-flow-count fs member now) open-flows-per-member)
-                                                 (assoc fs (:state flow) flow)
-                                                 fs))))]
-           (if (contains? after (:state flow))
-             {:location (oauth/authorization-url oauth flow)
-              :cookie   cookie
-              :max-age  (.getSeconds flow-ttl)}
-             {:error "busy"}))))))
+         (let [target (when (= "reconnect" intent)
+                        (read-or-busy coord connections/account member account-id))]
+           (cond
+             (:busy target) {:error "unavailable"}
+             (and (= "reconnect" intent) (nil? (:ok target))) {:error "not_found"}
+
+             :else
+             (let [cookie (oauth/random-token)
+                   flow {:state      (oauth/random-token)
+                         :nonce      (oauth/random-token)
+                         :verifier   (oauth/random-token)
+                         :member     member
+                         :binding    (oauth/digest cookie)
+                         :intent     intent
+                         :account-id account-id
+                         :return     return
+                         :expires-at (.plus now flow-ttl)
+                         :used       false}
+                   [_ after] (swap-vals! flows (fn [fs]
+                                                 (let [fs (prune-flows fs now)]
+                                                   (if (< (open-flow-count fs member now) open-flows-per-member)
+                                                     (assoc fs (:state flow) flow)
+                                                     fs))))]
+               (if (contains? after (:state flow))
+                 {:location (oauth/authorization-url oauth flow)
+                  :cookie   cookie
+                  :max-age  (.getSeconds flow-ttl)}
+                 {:error "busy"}))))))))
 
 (defn- take-flow!
   "Consumes the flow named by `state` when `member` with `cookie` may
@@ -446,19 +461,22 @@
   member's retry, `not_found`, `confirmation_required` or `unavailable`."
   [coord {:keys [actor member account-id confirm]}]
   (with-active coord :call {:outcome "unavailable"}
-    #(let [connection (:connection (read coord connections/link-credential member account-id))
-           {:keys [outcome retry-ref]} (:result (write! coord {:command    :google/disconnect
-                                                               :actor      actor
-                                                               :member     member
-                                                               :account-id account-id
-                                                               :confirm    confirm})
-                                                {:outcome "unavailable"})]
-       (if (not= "revoking" outcome)
-         {:outcome outcome}
-         (do (some->> connection (forget-token! coord))
-             (let [revoked (revoke! coord actor member retry-ref)]
-               (cond-> {:outcome revoked}
-                 (= "revocation_pending" revoked) (assoc :retry-ref retry-ref))))))))
+    #(let [{:keys [ok busy]} (read-or-busy coord connections/link-credential member account-id)]
+       (if busy
+         {:outcome "unavailable"}
+         (let [connection (:connection ok)
+               {:keys [outcome retry-ref]} (:result (write! coord {:command    :google/disconnect
+                                                                   :actor      actor
+                                                                   :member     member
+                                                                   :account-id account-id
+                                                                   :confirm    confirm})
+                                                    {:outcome "unavailable"})]
+           (if (not= "revoking" outcome)
+             {:outcome outcome}
+             (do (some->> connection (forget-token! coord))
+                 (let [revoked (revoke! coord actor member retry-ref)]
+                   (cond-> {:outcome revoked}
+                     (= "revocation_pending" revoked) (assoc :retry-ref retry-ref))))))))))
 
 (defn retry-revocation!
   "Retries `member`'s pending revocation `retry-ref`. Google is called only
