@@ -218,7 +218,7 @@ let
     "443:unix:${uiSocket}"
     "-inherit-output"
     "-response-header-timeout"
-    "15s"
+    (if connectorsEnabled then "80s" else "15s")
   ]
   ++ lib.optionals connectEnabled [
     "-http-proxy"

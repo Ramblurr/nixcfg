@@ -474,6 +474,7 @@ pkgs.runCommand "ts-broker-evaluation"
   }
   ''
     minimal_start=${minimalUnit.serviceConfig.ExecStart}
+    op_start=${opUnit.serviceConfig.ExecStart}
     conn_start=${connUnit.serviceConfig.ExecStart}
     consent_start=${consentUnit.serviceConfig.ExecStart}
     sockets_start=${socketsUnit.serviceConfig.ExecStart}
@@ -495,9 +496,25 @@ pkgs.runCommand "ts-broker-evaluation"
     grep -qF "head -c 65537" "$google_reader"
     grep -qF "head -c 8193" "$discovery_reader"
 
+    for default_start in "$minimal_start" "$op_start"; do
+      grep -qE -- "-response-header-timeout[[:space:]]+15s([[:space:]]|$)" "$default_start"
+      if grep -qE -- "-response-header-timeout[[:space:]]+(0|80s)([[:space:]]|$)" "$default_start"; then
+        echo "non-connector ts-broker-start must keep 15s response-header-timeout: $default_start" >&2
+        exit 1
+      fi
+    done
+
     for flag in -child-shutdown-timeout --connector-socket --setup-socket --authorize-socket --google-origin --google-client-file --google-consent --swamp-url --discovery-token-file; do
       if grep -qF -- "$flag" "$minimal_start"; then
         echo "default ts-broker-start must not contain $flag" >&2
+        exit 1
+      fi
+    done
+
+    for connector_start in "$conn_start" "$consent_start" "$sockets_start"; do
+      grep -qE -- "-response-header-timeout[[:space:]]+80s([[:space:]]|$)" "$connector_start"
+      if grep -qE -- "-response-header-timeout[[:space:]]+(0|15s)([[:space:]]|$)" "$connector_start"; then
+        echo "connector ts-broker-start must use finite 80s response-header-timeout: $connector_start" >&2
         exit 1
       fi
     done
