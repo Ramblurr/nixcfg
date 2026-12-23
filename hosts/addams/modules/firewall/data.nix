@@ -38,9 +38,27 @@ let
   ++ keys (filter (_: iface: iface.type == "bridge") config.site.hosts.${hostName}.interfaces);
 
   lan0_ip = first config.site.net.lan0.hosts4.${hostName};
+  dewey_prim_ip = first config.site.net.prim.hosts4.dewey;
   dewey_mgmt_ip = first config.site.net.mgmt.hosts4.dewey;
   quine_mgmt_ip = first config.site.net.mgmt.hosts4.quine;
+  debord_prim_ip = first config.site.net.prim.hosts4.debord;
   debord_mgmt_ip = first config.site.net.mgmt.hosts4.debord;
+  ward_svc_ip = first config.site.net.svc.hosts4.ward;
+  onepassword_connect_mgmt_ip = first config.site.net.mgmt.hosts4.onepassword-connect;
+  onepassword_connect_tls_port =
+    (import ../../../../configs/home-ops/onepassword-connect-tls.nix).port;
+  brother_printer_prim_ip =
+    (lib.findFirst (
+      reservation: reservation.hostname == "brother-printer"
+    ) (throw "no DHCP reservation for brother-printer") config.site.net.prim.dhcp.reservations)
+    .ip-address;
+  mkWardForwardRule =
+    {
+      address,
+      port,
+      comment,
+    }:
+    ''ip saddr ${ward_svc_ip} ip daddr ${address} tcp dport ${toString port} ct state new counter accept comment "${comment}"'';
   exporter_ports =
     lib.concatMapStringsSep ", " (name: toString config.services.prometheus.exporters.${name}.port)
       [
@@ -551,6 +569,45 @@ let
     #    ]
     #  );
     #};
+
+    ward_household_swamp_prim = {
+      from = [ zones.svc ];
+      to = [ zones.prim ];
+      extraLines = map mkWardForwardRule [
+        {
+          address = dewey_prim_ip;
+          port = 443;
+          comment = "allow ward household-swamp to dewey prim HTTPS";
+        }
+        {
+          address = debord_prim_ip;
+          port = 8000;
+          comment = "allow ward household-swamp to debord label-printer";
+        }
+        {
+          address = brother_printer_prim_ip;
+          port = 631;
+          comment = "allow ward household-swamp to brother laser printer IPP";
+        }
+      ];
+    };
+
+    ward_household_swamp_mgmt = {
+      from = [ zones.svc ];
+      to = [ zones.mgmt ];
+      extraLines = map mkWardForwardRule [
+        {
+          address = dewey_mgmt_ip;
+          port = 443;
+          comment = "allow ward household-swamp to dewey mgmt HTTPS";
+        }
+        {
+          address = onepassword_connect_mgmt_ip;
+          port = onepassword_connect_tls_port;
+          comment = "allow ward household-swamp to 1Password Connect TLS";
+        }
+      ];
+    };
 
     temporary_allow_inter_vlan = {
       from = internal_zones;
