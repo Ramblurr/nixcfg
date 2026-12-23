@@ -699,9 +699,10 @@
                 (is (= "allow" (:decision (uds-exchange decide static-decide-request))))
                 (is (= 200 (:status (ui-get (:url bridge) "/" "casey@example.test"))))
                 (let [disc (ui-get (:url bridge) "/api/v1/connectors" "casey@example.test")]
-                  (is (= 200 (:status disc)))
+                  (is (= 503 (:status disc)))
+                  (is (= "application/json" (get-in disc [:headers "content-type"])))
                   (is (= "no-store" (get-in disc [:headers "cache-control"])))
-                  (is (= {:version 1 :member "casey" :connectors []}
+                  (is (= {:version 1 :error "unavailable"}
                          (json/parse-string (:body disc) true))))
                 (let [log-text (str log)]
                   (is (not (str/includes? log-text evil-secret-sentinel)))

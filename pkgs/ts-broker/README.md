@@ -298,14 +298,23 @@ back every socket and close the store before failing.
   the authenticated `connectors-discovery/1` JSON document with
   `Cache-Control: no-store` using the verified Tailscale login's member
   ID, `(:connectors ctx)`, and read-only `ts-broker.connections/member-accounts`.
-  It makes no provider calls and omits `google_calendar` when Google
-  OAuth is unconfigured or failed to load. Auth, method, CSRF, store,
-  handoff, size, and contract failures answer `no-store` JSON errors
-  (`403`, `404`, `405`, `503`) while HTML routes keep plain text errors.
-  Future browser account pages in `ts-broker.accounts` can call
-  `ts-broker.connectors/google-configured?`, `google-calendar`, and
-  `connector-state` against the same `ctx` handoff and store read so the
-  pages and discovery stay aligned.
+  It makes no provider calls and omits `google_calendar` only when Google
+  OAuth is unconfigured (`:disabled`). When Google OAuth is configured
+  but failed to load (`:failed`), discovery fails closed with
+  `503 {"version":1,"error":"unavailable"}` (`no-store` JSON) so Android
+  clients preserve retry instead of treating an outage as unconfigured.
+  Auth, method, CSRF, store, handoff, size, and contract failures also
+  answer `no-store` JSON errors (`403`, `404`, `405`, `503`) while HTML
+  routes keep plain text errors.
+- Account page integration: `ts-broker.connectors/google-configured?`,
+  `google-calendar`, and `connector-state` remain the stable page
+  helpers, with `google-configured?` returning `true` only for `:running`
+  and `false` for both `:disabled` and `:failed`. Browser account pages
+  under `/`, `/accounts`, and `/accounts/google` should branch on
+  `ts-broker.connectors/google-state` (`:running`, `:disabled`,
+  `:failed`) so `:disabled` hides unconfigured Google Calendar while
+  `:failed` keeps the broker UI running and renders a degraded
+  unavailable notice instead of claiming Google is not configured.
 - Shutdown and drain boundary: `ts-broker.main/stop!` marks the coordinator
   stopping immediately (`coordinator/begin-stop!`), drains title refreshes,
   HTTP, `ts-broker.runtime/stop!` (discovery workers, authorization socket

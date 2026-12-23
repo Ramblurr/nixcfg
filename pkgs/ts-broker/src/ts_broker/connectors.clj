@@ -4,13 +4,19 @@
 
   Builds and validates the discovery document from the broker's SQLite
   store and the runtime handoff in `(:connectors ctx)`. Makes no provider
-  calls and performs no writes. Fails closed with `503 unavailable` when
-  the store, runtime handoff, body size, or contract checks fail.
+  calls and performs no writes. Omits `google_calendar` when Google is
+  `:disabled` and fails closed with `503 unavailable` when Google is
+  `:failed` or when the store, runtime handoff, body size, or contract
+  checks fail.
 
   Future browser account pages under `/`, `/accounts`, and
-  `/accounts/google` can reuse [[google-configured?]],
+  `/accounts/google` can reuse [[google-state]], [[google-configured?]],
   [[google-calendar]], and [[connector-state]] so the web UI and
-  discovery API share one source of truth."
+  discovery API share one source of truth. Branch on [[google-state]]
+  when rendering pages: `:running` shows Google accounts, `:disabled`
+  omits unconfigured Google Calendar, and `:failed` keeps the broker UI
+  running with a degraded unavailable notice instead of presenting a
+  failed Google client as unconfigured."
   (:require
    [cheshire.core :as json]
    [clojure.string :as str]
@@ -131,27 +137,60 @@
                                               [(keyword (str (:key c))) e])))
                                     connectors)})))
 
-(defn google-configured?
-  "Returns true when `ctx` carries an enabled, configured Google
-  connector handoff from [[ts-broker.runtime/handoff]]. Returns false
-  when connectors are absent or Google is not configured, and throws
-  `:ts-broker.connectors/config` when `:connectors` is malformed or
-  inconsistent."
+(defn google-state
+  "Returns the Google connector runtime state from `(:connectors ctx)`:
+  `:running` when enabled and configured, `:disabled` when connectors
+  are absent or Google is not configured, or `:failed` when Google was
+  configured but failed to start. Throws `:ts-broker.connectors/config`
+  when `:connectors` is malformed or inconsistent."
   [ctx]
   (let [handoff (:connectors ctx)]
     (cond
-      (nil? handoff) false
+      (nil? handoff) :disabled
+
       (not (map? handoff))
       (throw (ex-info "Invalid connectors handoff." {:type ::config}))
+
       (and (true? (:google-configured? handoff))
            (not (true? (:enabled? handoff))))
       (throw (ex-info "Inconsistent connectors handoff." {:type ::config}))
-      (and (true? (:google-configured? handoff))
-           (contains? handoff :status)
-           (not= :running (get-in handoff [:status :google :state])))
-      (throw (ex-info "Inconsistent Google status in connectors handoff." {:type ::config}))
-      :else (and (true? (:enabled? handoff))
-                 (true? (:google-configured? handoff))))))
+
+      (contains? handoff :status)
+      (let [status (:status handoff)
+            google-status (when (map? status) (:google status))
+            state (when (map? google-status) (:state google-status))
+            configured? (true? (:google-configured? handoff))
+            enabled? (true? (:enabled? handoff))]
+        (case state
+          :running  (if (and enabled? configured?)
+                      :running
+                      (throw (ex-info "Inconsistent Google status in connectors handoff." {:type ::config})))
+          :disabled (if configured?
+                      (throw (ex-info "Inconsistent Google status in connectors handoff." {:type ::config}))
+                      :disabled)
+          :failed   (if (and enabled? (not configured?))
+                      :failed
+                      (throw (ex-info "Inconsistent Google status in connectors handoff." {:type ::config})))
+          (throw (ex-info "Invalid Google status in connectors handoff." {:type ::config}))))
+
+      (and (true? (:enabled? handoff))
+           (true? (:google-configured? handoff)))
+      :running
+
+      :else :disabled)))
+
+(defn google-configured?
+  "Returns true when `ctx` carries an enabled, running Google connector
+  handoff from [[ts-broker.runtime/handoff]]. Returns false when
+  connectors are absent, Google is not configured (`:disabled`), or
+  Google failed to start (`:failed`). Throws
+  `:ts-broker.connectors/config` when `:connectors` is malformed or
+  inconsistent.
+
+  Call [[google-state]] when a caller must distinguish unconfigured
+  (`:disabled`) from a degraded configuration failure (`:failed`)."
+  [ctx]
+  (= :running (google-state ctx)))
 
 (defn document
   "Returns the `connectors-discovery/1` response map for `member`.
@@ -188,32 +227,38 @@
 (defn response
   "Returns the Ring response for `GET /api/v1/connectors` for
   authenticated `member`. Reads only from `(:store ctx)` and the runtime
-  handoff in `(:connectors ctx)` with no provider calls. Fails closed
-  with `503 unavailable` on store, handoff, size, or contract validation
-  failures."
+  handoff in `(:connectors ctx)` with no provider calls. Omits
+  `google_calendar` when Google is `:disabled` and fails closed with
+  `503 unavailable` when Google is `:failed` or on store, handoff, size,
+  or contract validation failures."
   [ctx member]
   (try
     (let [store (:store ctx)
           read-wait (or (:connectors-read-wait ctx) default-read-wait)]
       (when-not store
         (throw (ex-info "Store is missing from context." {:type ::unavailable})))
-      (let [configured? (google-configured? ctx)
-            accounts (if configured?
-                       (store/read store read-wait #(connections/member-accounts % member))
-                       [])
-            doc (document member configured? accounts)
-            checked (validate-document doc)
-            body (json/generate-string doc)
-            size (alength (.getBytes body StandardCharsets/UTF_8))]
-        (if (and (= {:valid true :connectorErrors {}} checked)
-                 (<= size max-body-bytes))
-          {:status  200
-           :headers json-headers
-           :body    body}
-          (do (log-unavailable! "contract" (or (:error checked)
-                                               (when (seq (:connectorErrors checked)) "connector")
-                                               "too_large"))
-              (error-response 503 "unavailable")))))
+      (let [state (google-state ctx)]
+        (if (= :failed state)
+          (let [reason (get-in ctx [:connectors :status :google :reason])]
+            (log-unavailable! "config" (if (keyword? reason) (name reason) "google_failed"))
+            (error-response 503 "unavailable"))
+          (let [configured? (= :running state)
+                accounts (if configured?
+                           (store/read store read-wait #(connections/member-accounts % member))
+                           [])
+                doc (document member configured? accounts)
+                checked (validate-document doc)
+                body (json/generate-string doc)
+                size (alength (.getBytes body StandardCharsets/UTF_8))]
+            (if (and (= {:valid true :connectorErrors {}} checked)
+                     (<= size max-body-bytes))
+              {:status  200
+               :headers json-headers
+               :body    body}
+              (do (log-unavailable! "contract" (or (:error checked)
+                                                   (when (seq (:connectorErrors checked)) "connector")
+                                                   "too_large"))
+                  (error-response 503 "unavailable")))))))
     (catch Exception e
       (log-unavailable! "read" (or (some-> (ex-data e) :type name)
                                    (.getSimpleName (class e))))

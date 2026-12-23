@@ -410,6 +410,44 @@
           (is (= "DENY" (get-in resp [:headers "X-Frame-Options"])))
           (is (= {:version 1 :error "unavailable"} (parse-json resp)))))))
 
+  (testing "configured but failed Google handoff fails closed with 503"
+    (with-captured-err
+      (fn [log]
+        (with-broker {:world-data    world/world
+                      :ctx-overrides {:connectors {:enabled?           true
+                                                   :google-configured? false
+                                                   :consent-enabled?   false
+                                                   :definitions        #{}
+                                                   :coordinator        nil
+                                                   :setup-registry     nil
+                                                   :discovery          nil
+                                                   :status             {:google {:state :failed :reason :invalid_json}}}}}
+          (fn [{:keys [base]}]
+            (let [resp (get-connectors base "casey@example.test")]
+              (is (= 503 (:status resp)))
+              (assert-json-no-store! resp)
+              (is (= {:version 1 :error "unavailable"} (parse-json resp)))
+              (is (str/includes? (str log) "invalid_json"))
+              (is (not-any? #(str/includes? (str log) %) secrets))))))))
+
+  (testing "google-state distinguishes disabled, running, and failed while google-configured? stays stable"
+    (is (= :disabled (connectors/google-state {})))
+    (is (false? (connectors/google-configured? {})))
+    (let [disabled {:connectors (configured-handoff false)}
+          enabled-without-google {:connectors (assoc (configured-handoff false) :enabled? true)}
+          running {:connectors (configured-handoff true)}
+          failed {:connectors {:enabled?           true
+                               :google-configured? false
+                               :status             {:google {:state :failed :reason :missing_file}}}}]
+      (is (= :disabled (connectors/google-state disabled)))
+      (is (false? (connectors/google-configured? disabled)))
+      (is (= :disabled (connectors/google-state enabled-without-google)))
+      (is (false? (connectors/google-configured? enabled-without-google)))
+      (is (= :running (connectors/google-state running)))
+      (is (true? (connectors/google-configured? running)))
+      (is (= :failed (connectors/google-state failed)))
+      (is (false? (connectors/google-configured? failed)))))
+
   (testing "malformed or inconsistent runtime handoff fails closed with 503"
     (doseq [[label overrides]
             [["non-map handoff" {:connectors "bad"}]
@@ -417,8 +455,26 @@
              ["configured with failed google status"
               {:connectors {:enabled?           true
                             :google-configured? true
-                            :status             {:google {:state :failed :reason :invalid_json}}}}]]]
+                            :status             {:google {:state :failed :reason :invalid_json}}}}]
+             ["disabled runtime with failed google status"
+              {:connectors {:enabled?           false
+                            :google-configured? false
+                            :status             {:google {:state :failed :reason :invalid_json}}}}]
+             ["unconfigured with running google status"
+              {:connectors {:enabled?           true
+                            :google-configured? false
+                            :status             {:google {:state :running}}}}]
+             ["unknown google status state"
+              {:connectors {:enabled?           true
+                            :google-configured? false
+                            :status             {:google {:state :mystery}}}}]]]
       (testing label
+        (is (= :ts-broker.connectors/config
+               (try
+                 (connectors/google-state overrides)
+                 nil
+                 (catch clojure.lang.ExceptionInfo e
+                   (:type (ex-data e))))))
         (with-captured-err
           (fn [_log]
             (with-broker {:ctx-overrides overrides}
@@ -483,8 +539,10 @@
                                        {:ip "127.0.0.1" :port 0 :legacy-return-value? false})
         swamp-port (http-kit/server-port swamp-srv)
         google-client-file (str (fs/path dir "google-client.json"))
+        missing-client-file (str (fs/path dir "missing-client.json"))
         bad-client-file (str (fs/path dir "bad-client.json"))
-        disc-token-file (str (fs/path dir "disc-token"))]
+        disc-token-file (str (fs/path dir "disc-token"))
+        conn-sock (str (fs/path dir "connector.sock"))]
     (try
       (spit members-file (json/generate-string {"members"     (:logins world/world)
                                                 "admins"      (:admins world/world)
@@ -493,14 +551,91 @@
                                 {"web" {"client_id"     world/client
                                         "client_secret" "GOCSPX-DISCOVERY-TEST-SECRET"
                                         "redirect_uris" [(str fake-google/origin "/oauth/google/callback")]}}))
-      (spit bad-client-file "{not json")
+      (spit bad-client-file "{\"web\":{\"client_secret\":\"GOCSPX-DISCOVERY-BAD-SENTINEL\",")
       (spit disc-token-file "swamp-discovery-token-sentinel")
 
       (let [init-store (store/start! db {:audit-out (fn [_])})]
         (store/stop! init-store))
       (world/seed! db world/world)
 
-      (testing "configured runtime serves real seeded links without calling Google or Swamp"
+      (testing "absent Google config omits google_calendar even when DB has links"
+        (doseq [[label extra-opts]
+                [["default-off connectors runtime" {}]
+                 ["connectors runtime without Google options" {:connector-socket conn-sock
+                                                               :connector-peer-user me}]]]
+          (testing label
+            (let [sys (main/start! (merge {:db          db
+                                           :socket      decide
+                                           :ui-socket   ui
+                                           :members     members-file
+                                           :datastar-js ""
+                                           :audit-out   (fn [_])}
+                                          extra-opts))
+                  bridge (tcp-bridge ui)]
+              (try
+                (is (= :disabled (get-in sys [:http :ctx :connectors :status :google :state])))
+                (let [resp (get-connectors (:url bridge) "casey@example.test")]
+                  (is (= 200 (:status resp)))
+                  (assert-json-no-store! resp)
+                  (is (= {:version 1 :member "casey" :connectors []} (parse-json resp))))
+                (finally
+                  ((:stop bridge))
+                  (main/stop! sys)))))))
+
+      (testing "missing Google credential file answers 503 unavailable while HTML UI stays up"
+        (with-captured-err
+          (fn [log]
+            (let [sys (main/start! {:db                 db
+                                    :socket             decide
+                                    :ui-socket          ui
+                                    :members            members-file
+                                    :google-origin      fake-google/origin
+                                    :google-client-file missing-client-file
+                                    :datastar-js        ""
+                                    :audit-out          (fn [_])})
+                  bridge (tcp-bridge ui)]
+              (try
+                (is (= {:state :failed :reason :missing_file}
+                       (get-in sys [:http :ctx :connectors :status :google])))
+                (let [resp (get-connectors (:url bridge) "casey@example.test")]
+                  (is (= 503 (:status resp)))
+                  (assert-json-no-store! resp)
+                  (is (= {:version 1 :error "unavailable"} (parse-json resp)))
+                  (is (= 200 (:status (http-req (:url bridge) :get "/"
+                                                :headers {"Tailscale-User-Login" "casey@example.test"}))))
+                  (is (not (str/includes? (str log) "GOCSPX-DISCOVERY-TEST-SECRET"))))
+                (finally
+                  ((:stop bridge))
+                  (main/stop! sys)))))))
+
+      (testing "malformed Google credential file answers 503 unavailable without leaking secrets"
+        (with-captured-err
+          (fn [log]
+            (let [sys (main/start! {:db                 db
+                                    :socket             decide
+                                    :ui-socket          ui
+                                    :members            members-file
+                                    :google-origin      fake-google/origin
+                                    :google-client-file bad-client-file
+                                    :datastar-js        ""
+                                    :audit-out          (fn [_])})
+                  bridge (tcp-bridge ui)]
+              (try
+                (is (= {:state :failed :reason :invalid_json}
+                       (get-in sys [:http :ctx :connectors :status :google])))
+                (let [resp (get-connectors (:url bridge) "casey@example.test")]
+                  (is (= 503 (:status resp)))
+                  (assert-json-no-store! resp)
+                  (is (= {:version 1 :error "unavailable"} (parse-json resp)))
+                  (is (= 200 (:status (http-req (:url bridge) :get "/"
+                                                :headers {"Tailscale-User-Login" "casey@example.test"}))))
+                  (is (not (str/includes? (str log) "GOCSPX-DISCOVERY-BAD-SENTINEL")))
+                  (is (not (str/includes? (str log) "GOCSPX-DISCOVERY-TEST-SECRET"))))
+                (finally
+                  ((:stop bridge))
+                  (main/stop! sys)))))))
+
+      (testing "successful recovery after credential fix restores seeded links with zero provider calls"
         (with-redefs [oauth/google-endpoints (:endpoints google)]
           (let [sys (main/start! {:db                   db
                                   :socket               decide
@@ -534,28 +669,6 @@
               (finally
                 ((:stop bridge))
                 (main/stop! sys))))))
-
-      (testing "failed Google client config omits google_calendar even when DB has links"
-        (with-captured-err
-          (fn [log]
-            (let [sys (main/start! {:db                 db
-                                    :socket             decide
-                                    :ui-socket          ui
-                                    :members            members-file
-                                    :google-origin      fake-google/origin
-                                    :google-client-file bad-client-file
-                                    :datastar-js        ""
-                                    :audit-out          (fn [_])})
-                  bridge (tcp-bridge ui)]
-              (try
-                (let [resp (get-connectors (:url bridge) "casey@example.test")]
-                  (is (= 200 (:status resp)))
-                  (assert-json-no-store! resp)
-                  (is (= {:version 1 :member "casey" :connectors []} (parse-json resp)))
-                  (is (not (str/includes? (str log) "GOCSPX-DISCOVERY-TEST-SECRET"))))
-                (finally
-                  ((:stop bridge))
-                  (main/stop! sys)))))))
       (finally
         (some-> (http-kit/server-stop! swamp-srv {:timeout 1000}) deref)
         (fake-google/stop! google)
