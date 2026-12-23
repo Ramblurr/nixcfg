@@ -1,0 +1,41 @@
+[
+  {"case": "live variant", "kind": "accept",
+   "input": {"origin": "https://moot-broker.example.ts.net", "query": "return=live"},
+   "expect": {"link": "intent://connectors#Intent;scheme=mycroft;package=com.outskirtslabs.mycroft;S.browser_fallback_url=https%3A%2F%2Fmoot-broker.example.ts.net%2Faccounts;end"}},
+
+  {"case": "dev variant", "kind": "accept",
+   "input": {"origin": "https://moot-broker.example.ts.net", "query": "return=dev"},
+   "expect": {"link": "intent://connectors#Intent;scheme=mycroft;package=com.outskirtslabs.mycroft.dev;S.browser_fallback_url=https%3A%2F%2Fmoot-broker.example.ts.net%2Faccounts;end"}},
+
+  {"case": "variant after an unrelated parameter", "kind": "accept",
+   "input": {"origin": "https://moot-broker.example.ts.net", "query": "notice=linked&return=dev"},
+   "expect": {"link": "intent://connectors#Intent;scheme=mycroft;package=com.outskirtslabs.mycroft.dev;S.browser_fallback_url=https%3A%2F%2Fmoot-broker.example.ts.net%2Faccounts;end"}},
+
+  {"case": "direct browser entry: no return link", "kind": "reject",
+   "input": {"origin": "https://moot-broker.example.ts.net", "query": ""},
+   "expect": {"link": null}},
+
+  {"case": "variant outside the allowlist", "kind": "reject",
+   "input": {"origin": "https://moot-broker.example.ts.net", "query": "return=avatars"},
+   "expect": {"link": null}},
+
+  {"case": "injected destination", "kind": "reject",
+   "input": {"origin": "https://moot-broker.example.ts.net", "query": "return=https%3A%2F%2Fevil.example"},
+   "expect": {"link": null}},
+
+  {"case": "injected package", "kind": "reject",
+   "input": {"origin": "https://moot-broker.example.ts.net", "query": "return=com.evil.app"},
+   "expect": {"link": null}},
+
+  {"case": "repeated variant", "kind": "reject",
+   "input": {"origin": "https://moot-broker.example.ts.net", "query": "return=dev&return=live"},
+   "expect": {"link": null}},
+
+  {"case": "case variant", "kind": "reject",
+   "input": {"origin": "https://moot-broker.example.ts.net", "query": "return=Dev"},
+   "expect": {"link": null}},
+
+  {"case": "malformed escape", "kind": "reject",
+   "input": {"origin": "https://moot-broker.example.ts.net", "query": "return=%zz"},
+   "expect": {"link": null}}
+]

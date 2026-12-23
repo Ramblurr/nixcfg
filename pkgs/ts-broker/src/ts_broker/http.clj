@@ -1,16 +1,18 @@
 (ns ts-broker.http
   "Datastar HTTP server for the broker UI.
 
-  Pages and actions come from [[ts-broker.lib/routes]]. GET on a page path
-  serves a shell page; its `data-init` opens one long-lived SSE stream by
-  POST on the same path. The stream renders the page when it opens and
-  again after each committed store write. Pages read their parameters from
-  the query string. An action is a POST that runs a command and answers
-  with the `#flash` element, empty on success. When the action returns a
-  map with `:replace`, that element also replaces the element with its id,
-  which morphing would skip. With `:redirect`, the browser then loads that
-  path. Actions read their parameters from the body
-  only, a form or a JSON object.
+  Pages and actions come from [[ts-broker.lib/routes]], plus the member
+  account routes of `broker-accounts-ui/1`. GET on a page path serves a
+  shell page; its `data-init` opens one long-lived SSE stream by POST on
+  the same path. The stream renders the page when it opens and again after
+  each committed store write. Pages read their parameters from the query
+  string. An action is a POST that runs a command and answers with the
+  `#flash` element, empty on success unless `:flash` is returned. When the
+  action returns a map with `:replace`, that element also replaces the
+  element with its id, which morphing would skip. With `:redirect`, the
+  browser then loads that path. With `:headers`, those headers (such as
+  `Set-Cookie`) are sent on the SSE response before events stream. Actions
+  read their parameters from the body only, a form or a JSON object.
 
   The server listens on a unix socket that only ts-plug reaches. Every
   request needs the `Tailscale-User-Login` header, which ts-plug sets from
@@ -21,21 +23,35 @@
   the request's `:actor`, its member ID `:member`, and `:admin?` tells the
   role. `GET /api/v1/connectors` serves the authenticated
   `connectors-discovery/1` JSON document with `Cache-Control: no-store`,
-  and errors on that path answer JSON. Other routes keep plain text
-  errors. Malformed URL encoding is a 400. No response may be framed,
-  errors included."
+  and errors on that path answer JSON. `GET /oauth/google/callback` answers
+  `303` with `Cache-Control: no-store`. Member link routes under
+  `/accounts/google/<accountId>` and `/accounts/action/<name>` enforce
+  owner isolation (`404 not_found`) and required body identifiers
+  (`400 malformed`) before running handlers.
+
+  Picker integration: [[start!]] accepts an optional `:picker` map for the
+  reserved calendar picker routes (`/accounts/google/<accountId>/calendar`
+  GET/POST, optional `/accounts/google/<accountId>/calendar/discover` POST,
+  and `/accounts/action/google-calendars` POST) and optional `:css` appended
+  to the single registered stylesheet asset. When `:picker` is absent,
+  explicit safe placeholders answer with no shadow picker logic."
   (:require
    [cheshire.core :as json]
+   [cheshire.factory :as factory]
    [clojure.string :as str]
    [hiccup2.core :as h]
    [org.httpkit.server :as server]
    [starfederation.datastar.clojure.adapter.http-kit :as hk-gen]
    [starfederation.datastar.clojure.api :as d*]
+   [ts-broker.accounts :as accounts]
+   [ts-broker.connections :as connections]
    [ts-broker.connectors :as connectors]
+   [ts-broker.google :as google]
+   [ts-broker.lib :as lib]
    [ts-broker.listener :as listener]
    [ts-broker.store :as store])
   (:import
-   [java.io ByteArrayOutputStream]
+   [java.io ByteArrayOutputStream InputStream StringReader]
    [java.net StandardProtocolFamily UnixDomainSocketAddress URLDecoder]
    [java.nio ByteBuffer]
    [java.nio.channels ServerSocketChannel]
@@ -43,8 +59,32 @@
    [java.nio.file Files Path]
    [java.nio.file.attribute PosixFilePermissions]
    [java.security MessageDigest]
+   [java.time Duration]
    [java.util Base64]
    [java.util.zip GZIPOutputStream]))
+
+(def ^:private read-wait
+  (Duration/ofSeconds 2))
+
+(def ^:private max-account-body-bytes 131072)
+
+(def ^:private strict-json
+  (factory/make-json-factory (assoc factory/default-factory-options :strict-duplicate-detection true)))
+
+(def ^:private account-page-re
+  #"/accounts/google/(acct_[a-z2-7]{20,32})")
+
+(def ^:private picker-page-re
+  #"/accounts/google/(acct_[a-z2-7]{20,32})/calendar")
+
+(def ^:private picker-discover-re
+  #"/accounts/google/(acct_[a-z2-7]{20,32})/calendar/discover")
+
+(def ^:private account-action-re
+  #"/accounts/action/([a-z-]{1,64})")
+
+(def ^:private account-action-names
+  #{"google-connect" "google-calendars" "google-label" "google-disconnect" "google-revocation-retry"})
 
 (defn- digest [^String s]
   (-> (doto (MessageDigest/getInstance "SHA-256") (.update (.getBytes s "UTF-8")))
@@ -75,6 +115,15 @@
     {:status 200 :headers (assoc headers "Content-Encoding" "gzip") :body gzip-body}
     {:status 200 :headers headers :body body}))
 
+(defn- decode-utf8-bytes [^bytes bs]
+  (try
+    (str (.decode (doto (.newDecoder StandardCharsets/UTF_8)
+                    (.onMalformedInput CodingErrorAction/REPORT)
+                    (.onUnmappableCharacter CodingErrorAction/REPORT))
+                  (ByteBuffer/wrap bs)))
+    (catch CharacterCodingException e
+      (throw (ex-info "Malformed UTF-8." {:type ::bad-request} e)))))
+
 (defn- decode
   "Decodes the URL-encoded `s` as strict UTF-8, throwing a bad request for a
   broken escape or an invalid byte sequence instead of substituting U+FFFD."
@@ -82,13 +131,8 @@
   (try
     (let [latin1 (URLDecoder/decode (str s) "ISO-8859-1")
           bytes  (.getBytes latin1 StandardCharsets/ISO_8859_1)]
-      (str (.decode (doto (.newDecoder StandardCharsets/UTF_8)
-                      (.onMalformedInput CodingErrorAction/REPORT)
-                      (.onUnmappableCharacter CodingErrorAction/REPORT))
-                    (ByteBuffer/wrap bytes))))
+      (decode-utf8-bytes bytes))
     (catch IllegalArgumentException e
-      (throw (ex-info "Malformed URL encoding." {:type ::bad-request} e)))
-    (catch CharacterCodingException e
       (throw (ex-info "Malformed URL encoding." {:type ::bad-request} e)))))
 
 (defn parse-params
@@ -103,14 +147,42 @@
           {}
           (str/split (str s) #"&")))
 
+(defn- read-body-bytes [body]
+  (cond
+    (nil? body) (byte-array 0)
+    (bytes? body) body
+    (string? body) (.getBytes ^String body StandardCharsets/UTF_8)
+    (instance? InputStream body)
+    (with-open [^InputStream in body]
+      (let [bs (.readNBytes in (inc max-account-body-bytes))]
+        (when (> (alength bs) max-account-body-bytes)
+          (throw (ex-info "Request body too large." {:type ::bad-request})))
+        bs))
+    :else (throw (ex-info "Unsupported request body." {:type ::bad-request}))))
+
+(defn- parse-json-object-strict [s]
+  (try
+    (binding [factory/*json-factory* strict-json]
+      (let [[m & more] (doall (json/parsed-seq (StringReader. s)))]
+        (when-not (and (map? m) (empty? more))
+          (throw (ex-info "Expected a JSON object." {:type ::bad-request})))
+        m))
+    (catch clojure.lang.ExceptionInfo e
+      (throw e))
+    (catch Exception e
+      (throw (ex-info "Malformed JSON body." {:type ::bad-request} e)))))
+
+(defn- json-map->params [m]
+  (into {}
+        (keep (fn [[k v]]
+                (when (some? v)
+                  [(keyword k) (if (sequential? v) (mapv str v) [(str v)])])))
+        m))
+
 (defn- json-params [s]
   (let [m (try (json/parse-string s) (catch Exception _ nil))]
     (if (map? m)
-      (into {}
-            (keep (fn [[k v]]
-                    (when (some? v)
-                      [(keyword k) (if (sequential? v) (mapv str v) [(str v)])])))
-            m)
+      (json-map->params m)
       {})))
 
 (defn- body-params
@@ -126,11 +198,37 @@
       (str/starts-with? content-type "application/json") (json-params (some-> body slurp))
       :else {})))
 
+(defn- parse-account-body
+  "Parses an account action body as form data or a strict JSON object,
+  preserving `:json-body` for structured payloads such as picker saves."
+  [request]
+  (let [content-type (str/lower-case (str (get-in request [:headers "content-type"])))
+        body (:body request)]
+    (cond
+      (str/starts-with? content-type "application/x-www-form-urlencoded")
+      (let [raw (if (string? body)
+                  body
+                  (String. ^bytes (read-body-bytes body) StandardCharsets/ISO_8859_1))]
+        {:params (parse-params raw) :json-body nil})
+
+      (str/starts-with? content-type "application/json")
+      (let [s (decode-utf8-bytes (read-body-bytes body))]
+        (if (str/blank? s)
+          {:params {} :json-body nil}
+          (let [m (parse-json-object-strict s)]
+            {:params (json-map->params m) :json-body m})))
+
+      :else
+      {:params {} :json-body nil})))
+
 (def ^:private security-headers
   {"Content-Security-Policy" "frame-ancestors 'none'"
    "X-Frame-Options"         "DENY"})
 
-(defn- shell-page [{:keys [css js]} title]
+(defn shell-page
+  "Returns the HTML shell document loading the registered stylesheet and
+  Datastar bundle assets."
+  [{:keys [css js]} title]
   (str "<!doctype html>"
        (h/html
         [:html {:lang "en"}
@@ -146,7 +244,9 @@
           [:main#morph [:p "Loading"]]
           [:noscript "This page needs JavaScript."]]])))
 
-(defn- html-response [request body]
+(defn html-response
+  "Returns a `no-store` HTML response for `body`, gzipped when accepted."
+  [request body]
   (let [gzip? (accepts-gzip? request)]
     {:status  200
      :headers (cond-> {"Content-Type"  "text/html; charset=utf-8"
@@ -155,9 +255,14 @@
                 gzip? (assoc "Content-Encoding" "gzip"))
      :body    (if gzip? (gzip body) body)}))
 
-(defn- sse-options [request opts]
-  (cond-> (assoc opts :headers (assoc security-headers "Cache-Control" "no-store" "Vary" "Accept-Encoding"))
-    (accepts-gzip? request) (assoc hk-gen/write-profile hk-gen/gzip-profile)))
+(defn- sse-options
+  ([request opts] (sse-options request nil opts))
+  ([request extra-headers opts]
+   (cond-> (assoc opts :headers (merge security-headers
+                                       {"Cache-Control" "no-store"
+                                        "Vary"          "Accept-Encoding"}
+                                       extra-headers))
+     (accepts-gzip? request) (assoc hk-gen/write-profile hk-gen/gzip-profile))))
 
 (defn- render-stream [{:keys [renders ctx]} request page]
   (hk-gen/->sse-response
@@ -170,23 +275,37 @@
                  hk-gen/on-close (fn [sse _status]
                                    (swap! renders dissoc sse))})))
 
-(defn- flash [messages]
-  [:div#flash {:role "status"}
-   (when (seq messages)
-     [:div.message (for [m messages] [:p m])])])
+(defn- flash
+  ([messages] (flash messages nil))
+  ([messages kind]
+   [:div#flash {:role (if (= :error kind) "alert" "status")}
+    (when (seq messages)
+      [:div {:class (if kind (str "message " (name kind)) "message")}
+       (for [m messages] [:p m])])]))
 
-(defn- action-response [{:keys [ctx]} request action]
-  (let [[elements {:keys [replace redirect]}]
+(defn action-response
+  "Runs `action` against `ctx` and `request`, returning a single-shot
+  Datastar SSE response that patches `#flash`, optionally replaces an
+  element, sends extra response headers such as `Set-Cookie`, and
+  optionally redirects."
+  [{:keys [ctx]} request action]
+  (let [[elements {:keys [replace redirect headers]}]
         (try
-          [(flash nil) (action ctx request)]
+          (let [result (action ctx request)
+                flash-msg (:flash result)]
+            [(if flash-msg
+               (flash (:messages flash-msg) (:kind flash-msg))
+               (flash nil))
+             result])
           (catch Exception e
             [(flash (or (store/invalid-errors e)
                         (do (binding [*out* *err*]
-                              (println "action failed:" (ex-message e)))
+                              (println "action failed:" (.getSimpleName (class e))))
                             ["The action failed. See the broker log."])))]))]
     (hk-gen/->sse-response
      request
      (sse-options request
+                  headers
                   {hk-gen/on-open (fn [sse]
                                     (d*/patch-elements! sse (str (h/html elements)))
                                     (when replace
@@ -197,17 +316,21 @@
                                     (d*/close-sse! sse))}))))
 
 (defn- text-response [status message]
-  {:status status :headers {"Content-Type" "text/plain; charset=utf-8"} :body message})
-
-(defn- error-response [e]
-  (if (= ::bad-request (:type (ex-data e)))
-    (text-response 400 (str "Bad request: " (ex-message e) "\n"))
-    (do (binding [*out* *err*]
-          (println "request failed:" (ex-message e)))
-        (text-response 500 "The request failed. See the broker log.\n"))))
+  {:status  status
+   :headers {"Content-Type"  "text/plain; charset=utf-8"
+             "Cache-Control" "no-store"}
+   :body    message})
 
 (defn- deny [status reason message]
   (text-response status (str message " (" reason ")\n")))
+
+(defn- error-response [e]
+  (case (:type (ex-data e))
+    ::bad-request (deny 400 "malformed" (str "Bad request: " (ex-message e)))
+    ::unavailable (deny 503 "unavailable" "Service unavailable")
+    (do (binding [*out* *err*]
+          (println "request failed:" (.getSimpleName (class e))))
+        (text-response 500 "The request failed. See the broker log.\n"))))
 
 (defn- connectors-api? [uri]
   (= connectors/api-path uri))
@@ -223,18 +346,158 @@
   (or (and (contains? pages uri) (or (= "/admin" uri) (str/starts-with? uri "/admin/")))
       (some? (re-matches #"/admin/action/[a-z-]{1,64}" uri))))
 
-(defn- route [{:keys [ctx pages actions assets] :as app} {:keys [request-method uri member admin?] :as request}]
+(defn- store-read-bounded [store f]
+  (when-not store
+    (throw (ex-info "Store is missing from context." {:type ::unavailable})))
+  (try
+    (store/read store read-wait f)
+    (catch clojure.lang.ExceptionInfo e
+      (if (= ::store/busy (:type (ex-data e)))
+        (throw (ex-info "Store readers are busy." {:type ::unavailable} e))
+        (throw e)))))
+
+(defn- owns-account? [ctx member account-id]
+  (and (google/id? "acct_" account-id)
+       (some? (store-read-bounded (:store ctx) #(connections/account % member account-id)))))
+
+(defn- owns-revocation? [ctx member retry-ref]
+  (and (google/id? "rvk_" retry-ref)
+       (some? (store-read-bounded (:store ctx) #(connections/revocation-credential % member retry-ref)))))
+
+(defn- body-id-value
+  "Returns the string value of `k` in parsed body `{:params :json-body}`,
+  nil when absent/nil, or `::invalid` when present as a non-string JSON
+  value."
+  [{:keys [params json-body]} k]
+  (if (some? json-body)
+    (let [v (get json-body (name k))]
+      (cond
+        (nil? v) nil
+        (string? v) v
+        :else ::invalid))
+    (lib/param {:params params} k)))
+
+(defn- route-account-action [{:keys [ctx picker] :as app} {:keys [member] :as request} action-name]
+  (if-not (account-action-names action-name)
+    (deny 404 "not_found" "Not found")
+    (let [{:keys [params json-body] :as parsed} (parse-account-body request)
+          req (assoc request :params params :json-body json-body)]
+      (case action-name
+        "google-revocation-retry"
+        (let [retry-ref (body-id-value parsed :retryRef)]
+          (cond
+            (or (nil? retry-ref) (= ::invalid retry-ref) (str/blank? retry-ref))
+            (deny 400 "malformed" "Bad request: retryRef is required")
+
+            (not (owns-revocation? ctx member retry-ref))
+            (deny 404 "not_found" "Not found")
+
+            :else
+            (action-response app (assoc req :retry-ref retry-ref) accounts/google-revocation-retry)))
+
+        "google-connect"
+        (let [account-id (body-id-value parsed :accountId)]
+          (cond
+            (= ::invalid account-id)
+            (deny 400 "malformed" "Bad request: invalid accountId")
+
+            (and (some? account-id) (not (owns-account? ctx member account-id)))
+            (deny 404 "not_found" "Not found")
+
+            :else
+            (action-response app (cond-> req account-id (assoc :account-id account-id))
+                             accounts/google-connect)))
+
+        (let [account-id (body-id-value parsed :accountId)]
+          (cond
+            (or (nil? account-id) (= ::invalid account-id) (str/blank? account-id))
+            (deny 400 "malformed" "Bad request: accountId is required")
+
+            (not (owns-account? ctx member account-id))
+            (deny 404 "not_found" "Not found")
+
+            :else
+            (let [owned-req (assoc req :account-id account-id)]
+              (case action-name
+                "google-label"
+                (action-response app owned-req accounts/google-label)
+
+                "google-disconnect"
+                (action-response app owned-req accounts/google-disconnect)
+
+                "google-calendars"
+                (if-let [save-fn (:save picker)]
+                  (save-fn app owned-req)
+                  (action-response app owned-req accounts/google-calendars-placeholder))))))))))
+
+(defn- route [{:keys [ctx pages actions assets picker] :as app}
+              {:keys [request-method uri member admin?] :as request}]
   (let [page (get pages uri)
         asset (some #(when (= uri (:path %)) %) (vals assets))
-        get? (= :get request-method)]
+        get? (= :get request-method)
+        [_ account-id] (re-matches account-page-re uri)
+        [_ picker-account-id] (re-matches picker-page-re uri)
+        [_ discover-account-id] (re-matches picker-discover-re uri)
+        [_ account-action] (re-matches account-action-re uri)]
     (cond
-      asset (if get? (asset-response asset request) (deny 404 "not_found" "Not found"))
-      (connectors-api? uri) (if get? (connectors/response ctx member) (connectors/error-response 404 "not_found"))
-      (and (admin-route? pages uri) (not admin?)) (deny 403 "admin_only" "Forbidden: administration only")
-      (and page get?) (html-response request (shell-page assets (:title page)))
-      page (render-stream app (assoc request :params (parse-params (:query-string request))) (:fn page))
-      (and (not get?) (get actions uri)) (action-response app (assoc request :params (body-params request)) (get actions uri))
-      :else (deny 404 "not_found" "Not found"))))
+      asset
+      (if get? (asset-response asset request) (deny 404 "not_found" "Not found"))
+
+      (connectors-api? uri)
+      (if get? (connectors/response ctx member) (connectors/error-response 404 "not_found"))
+
+      (= "/oauth/google/callback" uri)
+      (if get? (accounts/oauth-callback ctx request) (deny 404 "not_found" "Not found"))
+
+      account-id
+      (if-not (owns-account? ctx member account-id)
+        (deny 404 "not_found" "Not found")
+        (if get?
+          (html-response request (shell-page assets "Google account"))
+          (render-stream app
+                         (assoc request
+                                :account-id account-id
+                                :params (parse-params (:query-string request)))
+                         accounts/account-page)))
+
+      picker-account-id
+      (if-not (owns-account? ctx member picker-account-id)
+        (deny 404 "not_found" "Not found")
+        (let [picker-req (assoc request
+                                :account-id picker-account-id
+                                :params (parse-params (:query-string request)))]
+          (if get?
+            (if-let [get-fn (:get picker)]
+              (get-fn app picker-req)
+              (html-response request (shell-page assets "Choose calendars")))
+            (if-let [post-fn (:post picker)]
+              (post-fn app picker-req)
+              (render-stream app picker-req accounts/picker-placeholder-page)))))
+
+      (and discover-account-id (not get?) (:discover picker))
+      (if-not (owns-account? ctx member discover-account-id)
+        (deny 404 "not_found" "Not found")
+        ((:discover picker) app (assoc request :account-id discover-account-id)))
+
+      account-action
+      (if get?
+        (deny 404 "not_found" "Not found")
+        (route-account-action app request account-action))
+
+      (and (admin-route? pages uri) (not admin?))
+      (deny 403 "admin_only" "Forbidden: administration only")
+
+      (and page get?)
+      (html-response request (shell-page assets (:title page)))
+
+      page
+      (render-stream app (assoc request :params (parse-params (:query-string request))) (:fn page))
+
+      (and (not get?) (get actions uri))
+      (action-response app (assoc request :params (body-params request)) (get actions uri))
+
+      :else
+      (deny 404 "not_found" "Not found"))))
 
 (defn handler
   "Returns the Ring handler of `app`. See the namespace docstring for the
@@ -328,7 +591,7 @@
                         (render)
                         (catch Exception e
                           (binding [*out* *err*]
-                            (println "render failed:" (ex-message e))))))))))))
+                            (println "render failed:" (.getSimpleName (class e)))))))))))))
 
 (defn start!
   "Starts the UI server on a unix socket and returns it for [[stop!]].
@@ -344,16 +607,21 @@
   | `:actions`     | Actions from [[ts-broker.lib/routes]] |
   | `:css`         | Stylesheet text |
   | `:datastar-js` | Datastar bundle text |
-  | `:members`     | Member table from [[parse-members]]; none reaches the UI without it |"
-  [{:keys [socket ctx pages actions css datastar-js members]}]
+  | `:members`     | Member table from [[parse-members]]; none reaches the UI without it |
+  | `:picker`      | Optional picker handler map `{:get :post :discover :save :css}` |"
+  [{:keys [socket ctx pages actions css datastar-js members picker]}]
   (let [renders (atom {})
         refresh (refresh-fn renders)
+        full-css (if (and (string? (:css picker)) (not (str/blank? (:css picker))))
+                   (str css "\n" (:css picker))
+                   css)
         app {:ctx     ctx
              :members members
              :pages   pages
              :actions actions
+             :picker  picker
              :renders renders
-             :assets  {:css (asset css "text/css; charset=utf-8")
+             :assets  {:css (asset full-css "text/css; charset=utf-8")
                        :js  (asset datastar-js "text/javascript; charset=utf-8")}}
         path (Path/of socket (into-array String []))
         address (UnixDomainSocketAddress/of path)

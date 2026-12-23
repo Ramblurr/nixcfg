@@ -133,7 +133,7 @@
     {:url  (str "http://127.0.0.1:" (.getPort ^InetSocketAddress (.getLocalAddress srv)))
      :stop #(.close srv)}))
 
-(def ^:private http1 (http-client/client {:version :http1.1}))
+(def ^:private http1 (http-client/client {:version :http1.1 :follow-redirects :never}))
 
 (defn- ui-get [base path login]
   (http-client/request {:client  http1
@@ -271,11 +271,14 @@
                   :secret   {:vault "vlt-1" :item "itm-1" :field "credential"}
                   :inject   {:header "Authorization"}}
                  (uds-exchange decide static-decide-request)))
-          (is (= [200 200 200 403 200 404]
+          (is (= [200 200 200 403 200 303]
                  (mapv #(:status (ui-get (:url bridge) %1 %2))
                        ["/" "/accounts/google" "/admin" "/admin" "/api/v1/connectors" "/oauth/google/callback"]
                        ["casey@example.test" "viki@example.test" "casey@example.test"
                         "viki@example.test" "casey@example.test" "casey@example.test"])))
+          (let [cb (ui-get (:url bridge) "/oauth/google/callback" "casey@example.test")]
+            (is (= "no-store" (get-in cb [:headers "cache-control"])))
+            (is (= "/accounts/google?notice=flow_unknown" (get-in cb [:headers "location"]))))
           (let [disc (ui-get (:url bridge) "/api/v1/connectors" "casey@example.test")]
             (is (= "application/json" (get-in disc [:headers "content-type"])))
             (is (= "no-store" (get-in disc [:headers "cache-control"])))
@@ -698,6 +701,27 @@
                 (seed-static-credential! (:store sys))
                 (is (= "allow" (:decision (uds-exchange decide static-decide-request))))
                 (is (= 200 (:status (ui-get (:url bridge) "/" "casey@example.test"))))
+                (let [outage-stream
+                      (http-client/request {:client  http1
+                                            :method  :post
+                                            :uri     (str (:url bridge) "/accounts/google")
+                                            :headers {"Tailscale-User-Login" "casey@example.test"
+                                                      "Datastar-Request"     "true"
+                                                      "Sec-Fetch-Site"       "same-origin"}
+                                            :body    "{}"
+                                            :as      :stream
+                                            :throw   false
+                                            :timeout 5000})
+                      outage-event
+                      (with-open [r (BufferedReader. (InputStreamReader. (:body outage-stream)))]
+                        (loop [lines []]
+                          (let [line (.readLine r)]
+                            (if (or (nil? line) (and (str/blank? line) (seq lines)))
+                              (str/join "\n" lines)
+                              (recur (conj lines line))))))]
+                  (is (= 200 (:status outage-stream)))
+                  (is (str/includes? outage-event "Google Calendar is temporarily unavailable."))
+                  (is (not (str/includes? outage-event "No Google account is linked."))))
                 (let [disc (ui-get (:url bridge) "/api/v1/connectors" "casey@example.test")]
                   (is (= 503 (:status disc)))
                   (is (= "application/json" (get-in disc [:headers "content-type"])))

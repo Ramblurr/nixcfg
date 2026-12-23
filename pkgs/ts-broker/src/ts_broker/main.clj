@@ -5,7 +5,7 @@
    [babashka.fs :as fs]
    [babashka.http-client :as http-client]
    [clojure.string :as str]
-   [ts-broker.accounts]
+   [ts-broker.accounts :as accounts]
    [ts-broker.actions]
    [ts-broker.connect :as connect]
    [ts-broker.connections]
@@ -212,10 +212,12 @@
                                                  :reserved-sockets          reserved-sockets
                                                  :reserved-credential-files reserved-credentials))
             _ (swap! partial assoc :connectors connectors)
-            ctx {:store      st
-                 :clock      clock
-                 :connect    (some-> connect-url (connect/client token {:proxy-socket (:connect-proxy opts)}))
-                 :connectors (runtime/handoff connectors)}
+            ctx (cond-> {:store      st
+                         :clock      clock
+                         :connect    (some-> connect-url (connect/client token {:proxy-socket (:connect-proxy opts)}))
+                         :connectors (runtime/handoff connectors)}
+                  (accounts/valid-origin? (:google-origin opts))
+                  (assoc :google-origin (:google-origin opts)))
             sock (socket/start! st (:socket opts) {})
             _ (swap! partial assoc :socket sock)
             http-srv (http/start! (merge (lib/routes 'ts-broker.accounts 'ts-broker.pages 'ts-broker.actions)

@@ -9,6 +9,7 @@
    [ts-broker.accounts]
    [ts-broker.actions :as actions]
    [ts-broker.connect :as connect]
+   [ts-broker.contract-world :as contract-world]
    [ts-broker.domain :as domain]
    [ts-broker.fake-connect :as fake-connect]
    [ts-broker.http :as http]
@@ -106,7 +107,7 @@
 (def client
   "An HTTP/1.1 client. The default client's h2c upgrade stalls on SSE
   responses from http-kit."
-  (http-client/client {:version :http1.1}))
+  (http-client/client {:version :http1.1 :follow-redirects :never}))
 
 (defn- request [method path & {:keys [headers body]}]
   (http-client/request {:client  client
@@ -175,6 +176,9 @@
                     (request :get "/")
                     (request :get "/api/v1/connectors" :headers login)
                     (request :get "/api/v1/connectors")
+                    (request :get "/oauth/google/callback" :headers login)
+                    (request :get "/accounts/google" :headers login)
+                    (json-post "/accounts/action/google-connect" {})
                     (request :get "/nowhere" :headers login)
                     (json-post actions/delete-credential {:name "X"})
                     (stream-post "/" datastar)
@@ -405,15 +409,10 @@
     (is (str/includes? (:body (form-post actions/update-credential (assoc edit :header "Authorization")))
                        "changed or was deleted since the form was shown"))))
 
-(def ^:private later-routes
-  "Path prefixes of route-access cases that the remaining Google account
-  UI and OAuth tickets implement. Until then these routes do not exist."
-  ["/accounts/google/acct_" "/accounts/action/" "/oauth/"])
-
 (deftest answers-the-route-access-contract
+  (contract-world/seed! (:path *store*) contract-world/world)
   (doseq [{:strs [case input expect]} (json/parse-string (slurp (io/resource "ts_broker/fixtures/route-access.json")))
-          :let [{:strs [login method path datastar accountId retryRef]} input]
-          :when (not-any? #(str/starts-with? path %) later-routes)]
+          :let [{:strs [login method path datastar accountId retryRef]} input]]
     (let [{:keys [status headers body]}
           (http-client/request {:client  client
                                 :method  (keyword (str/lower-case method))

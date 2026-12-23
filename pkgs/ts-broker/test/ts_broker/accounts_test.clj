@@ -1,0 +1,986 @@
+(ns ts-broker.accounts-test
+  (:require
+   [babashka.fs :as fs]
+   [babashka.http-client :as http-client]
+   [babashka.sqlite :as sq]
+   [cheshire.core :as json]
+   [clojure.string :as str]
+   [clojure.test :refer [deftest is testing]]
+   [ts-broker.accounts :as accounts]
+   [ts-broker.actions]
+   [ts-broker.connections :as connections]
+   [ts-broker.contract-world :as world]
+   [ts-broker.coordinator :as coordinator]
+   [ts-broker.domain :as domain]
+   [ts-broker.fake-google :as fake-google]
+   [ts-broker.http :as http]
+   [ts-broker.lib :as lib]
+   [ts-broker.main :as main]
+   [ts-broker.oauth :as oauth]
+   [ts-broker.pages :as pages]
+   [ts-broker.store :as store])
+  (:import
+   [java.io BufferedReader InputStreamReader StringWriter]
+   [java.net InetSocketAddress StandardProtocolFamily URI URLDecoder URLEncoder UnixDomainSocketAddress]
+   [java.nio ByteBuffer]
+   [java.nio.channels ServerSocketChannel SocketChannel]
+   [java.time Duration Instant]
+   [java.util.concurrent CountDownLatch TimeUnit]))
+
+(def ^:private client
+  (http-client/client {:version :http1.1 :follow-redirects :never}))
+
+(def ^:private world-members
+  (http/parse-members
+   (json/generate-string {"members"     (:logins world/world)
+                          "admins"      (:admins world/world)
+                          "definitions" (:definitions world/world)})))
+
+(defn- pump [^SocketChannel from ^SocketChannel to]
+  (future
+    (let [buf (ByteBuffer/allocate 8192)]
+      (try
+        (loop []
+          (.clear buf)
+          (when (<= 0 (.read from buf))
+            (.flip buf)
+            (while (.hasRemaining buf)
+              (.write to buf))
+            (recur)))
+        (.shutdownOutput to)
+        (catch Exception _
+          (.close from)
+          (.close to))))))
+
+(defn- tcp-bridge [socket-path]
+  (let [listener (doto (ServerSocketChannel/open)
+                   (.bind (InetSocketAddress. "127.0.0.1" 0)))
+        upstream (UnixDomainSocketAddress/of ^String socket-path)]
+    (future
+      (loop []
+        (when-let [tcp (try (.accept listener) (catch Exception _ nil))]
+          (let [uds (SocketChannel/open StandardProtocolFamily/UNIX)]
+            (.connect uds upstream)
+            (let [up (pump tcp uds)
+                  down (pump uds tcp)]
+              (future @up @down (.close tcp) (.close uds))))
+          (recur))))
+    {:url  (str "http://127.0.0.1:" (.getPort ^InetSocketAddress (.getLocalAddress listener)))
+     :stop #(.close listener)}))
+
+(defn- with-captured-err [f]
+  (let [w (StringWriter.)
+        prev *err*]
+    (alter-var-root #'*err* (constantly w))
+    (try
+      (binding [*err* w]
+        (f w))
+      (finally
+        (alter-var-root #'*err* (constantly prev))))))
+
+(defn- running-handoff [coord consent?]
+  {:enabled?           true
+   :google-configured? true
+   :consent-enabled?   (boolean consent?)
+   :definitions        (:definitions world-members)
+   :coordinator        coord
+   :setup-registry     nil
+   :discovery          nil
+   :status             {:google {:state :running :consent? (boolean consent?)}}})
+
+(defn- failed-handoff []
+  {:enabled?           true
+   :google-configured? false
+   :consent-enabled?   false
+   :definitions        (:definitions world-members)
+   :coordinator        nil
+   :setup-registry     nil
+   :discovery          nil
+   :status             {:google {:state :failed :reason :invalid_json}}})
+
+(defn- disabled-handoff []
+  {:enabled?           false
+   :google-configured? false
+   :consent-enabled?   false
+   :definitions        (:definitions world-members)
+   :coordinator        nil
+   :setup-registry     nil
+   :discovery          nil
+   :status             {:google {:state :disabled}}})
+
+(defn- with-broker
+  "Starts a broker UI server over a unix socket with fake Google, optional
+  seeded `world-data`, `consent?`, `handoff-fn`, `picker`, `coord-opts`,
+  and `origin`. Passes `{:base :store :db :google :coord :audits :advance!}`
+  to `f`."
+  [{:keys [world-data consent? handoff-fn picker coord-opts origin store-opts]
+    :or   {consent? true origin fake-google/origin}} f]
+  (let [offset (atom Duration/ZERO)
+        clock #(.plus (Instant/now) ^Duration @offset)
+        dir (fs/create-temp-dir {:prefix "ts-broker-accounts-test"})
+        db (str (fs/path dir "broker.db"))
+        sock (str (fs/path dir "ui.sock"))
+        audits (atom [])
+        google (fake-google/start! :clock clock)
+        st (store/start! db (merge {:audit-out #(swap! audits conj %) :clock clock} store-opts))]
+    (when world-data
+      (world/seed! db world-data))
+    (let [coord (coordinator/coordinator st (fake-google/client google)
+                                         (merge {:consent? consent? :clock clock} coord-opts))
+          handoff (if handoff-fn (handoff-fn coord) (running-handoff coord consent?))
+          ctx (cond-> {:store      st
+                       :clock      clock
+                       :connectors handoff}
+                origin (assoc :google-origin origin))
+          srv (http/start! (merge (lib/routes 'ts-broker.accounts 'ts-broker.pages 'ts-broker.actions)
+                                  {:socket      sock
+                                   :ctx         ctx
+                                   :css         pages/css
+                                   :datastar-js ""
+                                   :members     world-members
+                                   :picker      picker}))
+          bridge (tcp-bridge sock)]
+      (try
+        (f {:base     (:url bridge)
+            :store    st
+            :db       db
+            :google   google
+            :coord    coord
+            :audits   audits
+            :clock    clock
+            :advance! #(swap! offset (fn [^Duration d] (.plus d ^Duration %)))})
+        (finally
+          ((:stop bridge))
+          (http/stop! srv)
+          (try (coordinator/stop! coord) (catch Exception _ nil))
+          (try (store/stop! st) (catch Exception _ nil))
+          (fake-google/stop! google)
+          (fs/delete-tree dir))))))
+
+(defn- login-headers [login]
+  (cond-> {} login (assoc "Tailscale-User-Login" login)))
+
+(defn- datastar-headers [login]
+  (assoc (login-headers login)
+         "Datastar-Request" "true"
+         "Sec-Fetch-Site"   "same-origin"))
+
+(defn- http-req [base method path & {:keys [headers body]}]
+  (http-client/request {:client  client
+                        :method  method
+                        :uri     (str base path)
+                        :headers (into {} (remove (comp nil? val)) headers)
+                        :body    body
+                        :throw   false
+                        :timeout 5000}))
+
+(defn- json-post [base login path payload & {:keys [headers]}]
+  (http-req base :post path
+            :headers (merge (datastar-headers login) {"Content-Type" "application/json"} headers)
+            :body (json/generate-string payload)))
+
+(defn- form-post [base login path form & {:keys [headers]}]
+  (http-req base :post path
+            :headers (merge (datastar-headers login) {"Content-Type" "application/x-www-form-urlencoded"} headers)
+            :body (str/join "&" (for [[k v] form]
+                                  (str (name k) "=" (URLEncoder/encode (str v) "UTF-8"))))))
+
+(defn- render-page [base login path]
+  (let [{:keys [status headers body]}
+        (http-client/request {:client  client
+                              :method  :post
+                              :uri     (str base path)
+                              :headers (datastar-headers login)
+                              :body    "{}"
+                              :as      :stream
+                              :throw   false
+                              :timeout 5000})]
+    (if (not= 200 status)
+      {:status status :headers headers :body (with-open [in body] (slurp in))}
+      (with-open [r (BufferedReader. (InputStreamReader. body))]
+        (loop [lines []]
+          (let [line (.readLine r)]
+            (if (or (nil? line) (and (str/blank? line) (seq lines)))
+              {:status status :headers headers :body (str/join "\n" lines)}
+              (recur (conj lines line)))))))))
+
+(defn- assert-no-store-and-framed! [resp]
+  (is (= "no-store" (get-in resp [:headers "cache-control"])))
+  (is (= "frame-ancestors 'none'" (get-in resp [:headers "content-security-policy"])))
+  (is (= "DENY" (get-in resp [:headers "x-frame-options"]))))
+
+(defn- extract-redirect [sse-body]
+  (second (re-find #"window\.location\.href =\"([^\"]+)\"" (str sse-body))))
+
+(defn- extract-set-cookie [resp]
+  (let [v (get-in resp [:headers "set-cookie"])]
+    (if (sequential? v) (first v) v)))
+
+(defn- extract-oauth-cookie-value [set-cookie]
+  (second (re-find #"__Host-ward-oauth=([^;]+)" (str set-cookie))))
+
+(defn- url-query-map [url]
+  (let [uri (URI. url)]
+    {:endpoint (str (.getScheme uri) "://" (.getHost uri) (.getPath uri))
+     :params   (into {} (for [pair (str/split (or (.getRawQuery uri) "") #"&")
+                              :when (seq pair)
+                              :let [[k v] (str/split pair #"=" 2)]]
+                          [(URLDecoder/decode k "UTF-8") (URLDecoder/decode (or v "") "UTF-8")]))}))
+
+(defn- encode-query [m]
+  (str/join "&" (for [[k v] m :when (some? v)]
+                  (str (URLEncoder/encode (str k) "UTF-8") "=" (URLEncoder/encode (str v) "UTF-8")))))
+
+(defn- callback-get [base login params cookie-header]
+  (let [path (if (seq params)
+               (str "/oauth/google/callback?" (encode-query params))
+               "/oauth/google/callback")]
+    (http-req base :get path
+              :headers (cond-> (login-headers login)
+                         cookie-header (assoc "Cookie" cookie-header)))))
+
+(deftest frozen-return-link-cases
+  (doseq [{:keys [case input expect]} (world/fixture "return-link")]
+    (is (= (:link expect) (accounts/return-link (:origin input) (:query input))) case))
+
+  (testing "account pages render exact return link and preserve allowlisted return across navigation"
+    (with-broker {:world-data world/world}
+      (fn [{:keys [base]}]
+        (let [expected-live "intent://connectors#Intent;scheme=mycroft;package=com.outskirtslabs.mycroft;S.browser_fallback_url=https%3A%2F%2Fmoot-broker.example.ts.net%2Faccounts;end"
+              expected-dev  "intent://connectors#Intent;scheme=mycroft;package=com.outskirtslabs.mycroft.dev;S.browser_fallback_url=https%3A%2F%2Fmoot-broker.example.ts.net%2Faccounts;end"
+              home-live (render-page base "viki@example.test" "/?return=live")
+              google-dev (render-page base "viki@example.test" "/accounts/google?return=dev")
+              detail-dev (render-page base "viki@example.test" "/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa?return=dev")
+              direct (render-page base "viki@example.test" "/accounts/google")
+              injected (render-page base "viki@example.test" "/accounts/google?return=https%3A%2F%2Fevil.example")
+              repeated (render-page base "viki@example.test" "/accounts/google?return=dev&return=live")]
+          (is (str/includes? (:body home-live) (str "href=\"" expected-live "\"")))
+          (is (str/includes? (:body home-live) "href=\"/accounts/google?return=live\""))
+          (is (str/includes? (:body google-dev) (str "href=\"" expected-dev "\"")))
+          (is (str/includes? (:body google-dev) "href=\"/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa?return=dev\""))
+          (is (str/includes? (:body detail-dev) (str "href=\"" expected-dev "\"")))
+          (is (str/includes? (:body detail-dev) "href=\"/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa/calendar?return=dev\""))
+          (is (not (str/includes? (:body direct) "Return to Mycroft")))
+          (is (not (str/includes? (:body injected) "Return to Mycroft")))
+          (is (not (str/includes? (:body injected) "evil.example")))
+          (is (not (str/includes? (:body repeated) "Return to Mycroft")))))))
+
+  (testing "no return link is rendered when no broker origin is configured"
+    (with-broker {:handoff-fn (constantly (disabled-handoff)) :origin nil}
+      (fn [{:keys [base]}]
+        (let [page (render-page base "viki@example.test" "/accounts/google?return=live")]
+          (is (= 200 (:status page)))
+          (is (not (str/includes? (:body page) "Return to Mycroft"))))))))
+
+(deftest frozen-oauth-request-and-connect-flow-over-uds-http
+  (testing "add and reconnect emit exact authorization URLs and __Host-ward-oauth cookie"
+    (with-broker {:world-data world/world :consent? true}
+      (fn [{:keys [base]}]
+        (doseq [{:keys [case kind input]} (world/fixture "oauth-request")
+                :when (= "accept" kind)
+                :let [{:keys [intent url]} input
+                      expected (url-query-map url)
+                      payload (cond-> {:intent intent :return "live"}
+                                (= "reconnect" intent) (assoc :accountId "acct_caseypersonalaaaaaaaaaaaaa"))
+                      resp (json-post base "casey@example.test" "/accounts/action/google-connect" payload)
+                      set-cookie (extract-set-cookie resp)
+                      cookie-val (extract-oauth-cookie-value set-cookie)
+                      redirect-url (extract-redirect (:body resp))
+                      actual (url-query-map redirect-url)
+                      random ["state" "nonce" "code_challenge"]]]
+          (testing case
+            (is (= 200 (:status resp)))
+            (assert-no-store-and-framed! resp)
+            (is (some? set-cookie))
+            (is (str/includes? set-cookie "Path=/"))
+            (is (str/includes? set-cookie "Secure"))
+            (is (str/includes? set-cookie "HttpOnly"))
+            (is (str/includes? set-cookie "SameSite=Lax"))
+            (is (str/includes? set-cookie "Max-Age=600"))
+            (is (not (str/includes? set-cookie "Domain=")))
+            (is (oauth/random-token? cookie-val))
+            (is (= (:endpoint expected) (:endpoint actual)))
+            (is (= (apply dissoc (:params expected) random)
+                   (apply dissoc (:params actual) random)))
+            (is (every? oauth/random-token? (map (:params actual) random)))
+            (is (= 4 (count (distinct (conj (map (:params actual) random) cookie-val))))))))))
+
+  (testing "consent feature flag stays off by default and blocks start-consent over HTTP"
+    (with-broker {:world-data world/world :consent? false}
+      (fn [{:keys [base]}]
+        (let [page (render-page base "casey@example.test" "/accounts/google")
+              resp (json-post base "casey@example.test" "/accounts/action/google-connect" {:intent "add"})]
+          (is (= 200 (:status page)))
+          (is (str/includes? (:body page) "Connecting Google accounts is not available yet."))
+          (is (not (str/includes? (:body page) "Add another Google account")))
+          (is (= 200 (:status resp)))
+          (is (nil? (extract-set-cookie resp)))
+          (is (nil? (extract-redirect (:body resp))))
+          (is (str/includes? (:body resp) "Connecting Google accounts is not available yet."))))))
+
+  (testing "reconnect of foreign link returns 404 and invalid return variant is rejected"
+    (with-broker {:world-data world/world :consent? true}
+      (fn [{:keys [base]}]
+        (let [foreign (json-post base "casey@example.test" "/accounts/action/google-connect"
+                                 {:intent "reconnect" :accountId "acct_vikisharedaaaaaaaaaaaaaaaa"})
+              bad-ret (json-post base "casey@example.test" "/accounts/action/google-connect"
+                                 {:intent "add" :return "https://evil.example"})]
+          (is (= 404 (:status foreign)))
+          (is (nil? (extract-set-cookie foreign)))
+          (is (= 200 (:status bad-ret)))
+          (is (nil? (extract-set-cookie bad-ret)))
+          (is (nil? (extract-redirect (:body bad-ret)))))))))
+
+(defn- subject-row [store subject]
+  (store/read store #(first (sq/query % ["select id, generation from google_connection where subject = ?" subject]))))
+
+(defn- member-links-map [store member]
+  (store/read store #(into {} (map (juxt :account_id :revision))
+                           (sq/query % ["select account_id, revision from google_link where member = ?" member]))))
+
+(defn- credential-change [before after outcome]
+  (cond
+    (nil? before) (if after "created" "none")
+    (not= (:generation before) (:generation after)) "replaced"
+    (#{"linked" "reconnected"} outcome) "kept"
+    :else "none"))
+
+(defn- link-change [before after]
+  (cond
+    (seq (remove before (keys after))) "created"
+    (not= before after) "updated"
+    :else "none"))
+
+(defn- fixture-claims [clock {:keys [clientId flows exchange] fixture-now :now}]
+  (when-let [{:keys [iss aud exp nonce sub]} (:idToken exchange)]
+    (cond-> {:iss iss :sub sub}
+      (not= aud clientId) (assoc :aud "client-2.apps.googleusercontent.com")
+      (<= exp (.getEpochSecond (Instant/parse fixture-now))) (assoc :exp (- (.getEpochSecond ^Instant (clock)) 60))
+      (not= nonce (:nonce (first flows))) (assoc :nonce "f0reign-f0reign-f0reign-f0reign-f0reign-f0r"))))
+
+(defn- location-account-id [loc]
+  (second (re-find #"/accounts/google/(acct_[a-z2-7]{20,32})" (str loc))))
+
+(defn- location-outcome [loc]
+  (or (second (re-find #"[?&]notice=([a-z_]+)" (str loc)))
+      (when (re-matches #"/accounts/google/acct_[a-z2-7]{20,32}/calendar(?:\?.*)?" (str loc))
+        "linked")
+      (when (re-matches #"/accounts/google/acct_[a-z2-7]{20,32}(?:\?.*)?" (str loc))
+        "reconnected")))
+
+(deftest frozen-oauth-callback-cases-over-uds-http
+  (doseq [{:keys [case input expect]} (world/fixture "oauth-callback")]
+    (testing case
+      (with-broker {:world-data (world/callback-world input) :consent? true}
+        (fn [{:keys [base store google clock advance!]}]
+          (let [flow (first (:flows input))
+                owner-login (some (fn [[k v]] (when (= (:member flow) v) (name k))) (:logins world/world))
+                caller-login (:login input)
+                caller (world/member-of caller-login)
+                start-payload (cond-> {:intent (:intent flow)}
+                                (:accountId flow) (assoc :accountId (:accountId flow))
+                                (:returnVariant flow) (assoc :return (:returnVariant flow)))
+                start-resp (json-post base owner-login "/accounts/action/google-connect" start-payload)]
+            (if (= 404 (:status start-resp))
+              (is (= "not_found" (:outcome expect))
+                  "a reconnect of another member's link stops at route ownership check")
+              (let [_ (is (= 200 (:status start-resp)))
+                    auth-url (extract-redirect (:body start-resp))
+                    flow-cookie (extract-oauth-cookie-value (extract-set-cookie start-resp))
+                    flow-state (get-in (url-query-map auth-url) [:params "state"])
+                    exchange (:exchange input)
+                    subject (get-in exchange [:idToken :sub])
+                    consented (when (get-in input [:params :code])
+                                (fake-google/consent! google auth-url subject
+                                                      :scopes (:scopes exchange)
+                                                      :refresh-token? (:refreshToken exchange)
+                                                      :claims (fixture-claims clock input)
+                                                      :error (:error exchange)))
+                    state-param (if (= (get-in input [:params :state]) (:state flow))
+                                  flow-state
+                                  (get-in input [:params :state]))
+                    cb-params (cond-> {}
+                                state-param (assoc "state" state-param)
+                                consented (assoc "code" (consented "code"))
+                                (get-in input [:params :error]) (assoc "error" (get-in input [:params :error])))
+                    presented-cookie (if (= (:cookie input) (:binding flow))
+                                       flow-cookie
+                                       (oauth/random-token))]
+                (when (:used flow)
+                  (is (= 303 (:status (callback-get base owner-login cb-params
+                                                    (str accounts/oauth-cookie-name "=" flow-cookie))))))
+                (when (.isBefore (Instant/parse (:expiresAt flow)) (.plusSeconds (Instant/parse (:now input)) 1))
+                  (advance! (Duration/ofMinutes 11)))
+                (let [conn-before (subject-row store subject)
+                      links-before (member-links-map store caller)
+                      resp (callback-get base caller-login cb-params
+                                         (str accounts/oauth-cookie-name "=" presented-cookie))
+                      loc (get-in resp [:headers "location"])
+                      set-cookie (extract-set-cookie resp)
+                      outcome (location-outcome loc)
+                      acct-id (location-account-id loc)
+                      conn-after (subject-row store subject)
+                      links-after (member-links-map store caller)
+                      ceiling-after (when acct-id
+                                      (:ceiling (store/read store #(connections/account % caller acct-id))))
+                      replay (callback-get base owner-login cb-params
+                                           (str accounts/oauth-cookie-name "=" flow-cookie))
+                      replay-loc (get-in replay [:headers "location"])
+                      consumed? (= "flow_used" (location-outcome replay-loc))
+                      actual {:outcome    outcome
+                              :credential (credential-change conn-before conn-after outcome)
+                              :link       (link-change links-before links-after)
+                              :ceiling    ceiling-after
+                              :redirect   loc
+                              :consumed   consumed?}
+                      expected (cond-> expect
+                                 acct-id (update :redirect str/replace "{new}" acct-id))]
+                  (is (= 303 (:status resp)))
+                  (assert-no-store-and-framed! resp)
+                  (if (#{"flow_unknown" "flow_foreign" "flow_used"} outcome)
+                    (is (nil? set-cookie) "unconsumed callback does not clear an unrelated browser cookie")
+                    (is (str/includes? (str set-cookie) "Max-Age=0") "consumed callback clears oauth cookie"))
+                  (is (= (cond-> expected (:used flow) (dissoc :consumed))
+                         (cond-> (select-keys actual (keys expected)) (:used flow) (dissoc :consumed)))))))))))))
+
+(deftest callback-edge-cases-repeated-cookie-malformed-query-and-unconfirmed-write
+  (with-broker {:world-data world/world :consent? true}
+    (fn [{:keys [base google]}]
+      (let [started (json-post base "casey@example.test" "/accounts/action/google-connect" {:intent "add"})
+            auth-url (extract-redirect (:body started))
+            cookie (extract-oauth-cookie-value (extract-set-cookie started))
+            params (fake-google/consent! google auth-url "sub-new-edge")]
+        (testing "repeated __Host-ward-oauth cookie fails closed as flow_foreign without consuming flow"
+          (let [dup-cookie (str accounts/oauth-cookie-name "=" cookie "; " accounts/oauth-cookie-name "=" cookie)
+                resp (callback-get base "casey@example.test" params dup-cookie)]
+            (is (= 303 (:status resp)))
+            (is (= "/accounts/google?notice=flow_foreign" (get-in resp [:headers "location"])))
+            (is (empty? (fake-google/calls google :exchange)))))
+        (testing "malformed URL encoding in callback query fails closed with 303 flow_unknown"
+          (let [uri (URI. base)
+                raw-req (str "GET /oauth/google/callback?state=%zz&code=abc HTTP/1.1\r\n"
+                             "Host: 127.0.0.1\r\n"
+                             "Tailscale-User-Login: casey@example.test\r\n"
+                             "Cookie: " accounts/oauth-cookie-name "=" cookie "\r\n"
+                             "Connection: close\r\n\r\n")
+                resp-text (with-open [ch (SocketChannel/open (InetSocketAddress. "127.0.0.1" (.getPort uri)))]
+                            (.write ch (ByteBuffer/wrap (.getBytes raw-req "US-ASCII")))
+                            (slurp (java.nio.channels.Channels/newInputStream ch)))]
+            (is (str/starts-with? resp-text "HTTP/1.1 303"))
+            (is (re-find #"(?i)location: /accounts/google\?notice=flow_unknown\r\n" resp-text))
+            (is (re-find #"(?i)cache-control: no-store\r\n" resp-text))))
+        (testing "POST to callback is 404"
+          (let [resp (json-post base "casey@example.test" "/oauth/google/callback" {})]
+            (is (= 404 (:status resp))))))))
+
+  (testing "unconfirmed store write redirects to consent_unconfirmed with exact safe notice text"
+    (with-broker {:consent? true :coord-opts {:write-wait (Duration/ofMillis 50)}}
+      (fn [{:keys [base store google]}]
+        (let [entered (CountDownLatch. 1)
+              release (CountDownLatch. 1)
+              _ (defmethod store/command ::hold-test [_ {:keys [^CountDownLatch e ^CountDownLatch r]}]
+                  (.countDown e)
+                  (.await r 5 TimeUnit/SECONDS)
+                  {:outcome "ok"})
+              started (json-post base "casey@example.test" "/accounts/action/google-connect" {:intent "add" :return "dev"})
+              auth-url (extract-redirect (:body started))
+              cookie (extract-oauth-cookie-value (extract-set-cookie started))
+              params (fake-google/consent! google auth-url "sub-unconfirmed")
+              held (store/submit! store {:command ::hold-test :e entered :r release})]
+          (try
+            (is (.await entered 5 TimeUnit/SECONDS))
+            (let [resp (callback-get base "casey@example.test" params (str accounts/oauth-cookie-name "=" cookie))
+                  loc (get-in resp [:headers "location"])]
+              (is (= 303 (:status resp)))
+              (is (= "/accounts/google?notice=consent_unconfirmed&return=dev" loc)))
+            (finally
+              (.countDown release)
+              @held))
+          (let [notice-page (render-page base "casey@example.test" "/accounts/google?notice=consent_unconfirmed&return=dev")]
+            (is (= 200 (:status notice-page)))
+            (is (str/includes? (:body notice-page)
+                               "We couldn&apos;t confirm the connection. Check your accounts before trying again."))))))))
+
+(deftest safe-fixed-notices-and-xss-resistance
+  (with-broker {:world-data world/world}
+    (fn [{:keys [base]}]
+      (doseq [[code {:keys [text]}] accounts/notices]
+        (let [page (render-page base "casey@example.test" (str "/accounts/google?notice=" code))
+              escaped (str/replace text "'" "&apos;")]
+          (is (= 200 (:status page)) code)
+          (is (str/includes? (:body page) escaped) code)))
+      (let [xss (render-page base "casey@example.test" "/accounts/google?notice=%3Cscript%3Ealert(1)%3C%2Fscript%3E")]
+        (is (= 200 (:status xss)))
+        (is (not (str/includes? (:body xss) "alert(1)")))
+        (is (not (str/includes? (:body xss) "<script>")))))))
+
+(deftest account-pages-render-owner-isolated-links-labels-and-disable-guidance
+  (with-broker {:world-data world/world :consent? true}
+    (fn [{:keys [base]}]
+      (testing "home and /accounts show derived state and admin link only for admins"
+        (let [casey-home (render-page base "casey@example.test" "/")
+              viki-home (render-page base "viki@example.test" "/accounts")]
+          (is (str/includes? (:body casey-home) "href=\"/admin\""))
+          (is (str/includes? (:body casey-home) "Connected"))
+          (is (str/includes? (:body casey-home) "1 pending revocation"))
+          (is (not (str/includes? (:body viki-home) "href=\"/admin\"")))
+          (is (str/includes? (:body viki-home) "Connected"))))
+
+      (testing "/accounts/google isolates links and pending revocations by member"
+        (let [casey-list (render-page base "casey@example.test" "/accounts/google")
+              viki-list (render-page base "viki@example.test" "/accounts/google")]
+          (is (str/includes? (:body casey-list) "acct_caseypersonalaaaaaaaaaaaaa"))
+          (is (str/includes? (:body casey-list) "rvk_caseyoldaaaaaaaaaaaaaaaaaaaa"))
+          (is (str/includes? (:body casey-list) "Retry revocation"))
+          (is (not (str/includes? (:body casey-list) "acct_vikisharedaaaaaaaaaaaaaaaa")))
+          (is (str/includes? (:body viki-list) "acct_vikisharedaaaaaaaaaaaaaaaa"))
+          (is (str/includes? (:body viki-list) "acct_vikiworkaaaaaaaaaaaaaaaaaa"))
+          (is (str/includes? (:body viki-list) "Unnamed Google account"))
+          (is (str/includes? (:body viki-list) "Reconnect"))
+          (is (not (str/includes? (:body viki-list) "acct_caseypersonalaaaaaaaaaaaaa")))
+          (is (not (str/includes? (:body viki-list) "rvk_caseyoldaaaaaaaaaaaaaaaaaaaa")))))
+
+      (testing "/accounts/google/<accountId> renders label form, effective calendars, disable guidance, and native confirmation dialog"
+        (let [detail (render-page base "casey@example.test" "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa")
+              body (:body detail)]
+          (is (= 200 (:status detail)))
+          (is (str/includes? body "<h1>Personal</h1>"))
+          (is (str/includes? body "id=\"label-form\""))
+          (is (str/includes? body "href=\"/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar\""))
+          (is (str/includes? body "Choose calendars"))
+          (is (str/includes? body "save with no calendars selected"))
+          (is (str/includes? body "cal_familyaaaaaaaaaaaaaaaaaaaa"))
+          (is (str/includes? body "cal_birthdaysaaaaaaaaaaaaaaaaa"))
+          (is (re-find #"<td>Birthdays</td><td><code>cal_birthdaysaaaaaaaaaaaaaaaaa</code></td><td>Read only</td>" body)
+              "calendar access reflects effective access capped by Google reader role")
+          (is (re-find #"<dialog [^>]*aria-labelledby=\"disconnect-dialog-title\"[^>]*id=\"disconnect-dialog\"" body)
+              "uses native modal dialog for disconnect confirmation")
+          (is (str/includes? body "name=\"confirm\" type=\"hidden\" value=\"acct_caseypersonalaaaaaaaaaaaaa\""))
+          (is (str/includes? body "autofocus"))
+          (is (not (str/includes? body "role=\"dialog\""))
+              "native dialog omits redundant role=dialog")
+          (is (not (str/includes? body "aria-modal"))
+              "native dialog omits redundant aria-modal")))
+
+      (testing "admin role cannot open another member's link page or picker"
+        (doseq [path ["/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa"
+                      "/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa/calendar"]]
+          (is (= 404 (:status (http-req base :get path :headers (login-headers "casey@example.test")))))
+          (is (= 404 (:status (render-page base "casey@example.test" path)))))))))
+
+(deftest label-mutations-over-uds-http
+  (with-broker {:world-data world/world}
+    (fn [{:keys [base store]}]
+      (testing "valid label saves and updates page"
+        (let [resp (form-post base "casey@example.test" "/accounts/action/google-label"
+                              {:accountId "acct_caseypersonalaaaaaaaaaaaaa" :label "  Work Calendar  "})]
+          (is (= 200 (:status resp)))
+          (is (str/includes? (:body resp) "Label saved."))
+          (is (= "Work Calendar" (:label (store/read store #(connections/account % "casey" "acct_caseypersonalaaaaaaaaaaaaa")))))
+          (is (str/includes? (:body (render-page base "casey@example.test" "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa"))
+                             "<h1>Work Calendar</h1>"))))
+
+      (testing "blank label clears stored label to nil"
+        (let [resp (form-post base "casey@example.test" "/accounts/action/google-label"
+                              {:accountId "acct_caseypersonalaaaaaaaaaaaaa" :label "   "})]
+          (is (= 200 (:status resp)))
+          (is (str/includes? (:body resp) "Label cleared."))
+          (is (nil? (:label (store/read store #(connections/account % "casey" "acct_caseypersonalaaaaaaaaaaaaa")))))))
+
+      (testing "invalid labels are refused without modifying store"
+        (doseq [bad-label [(apply str (repeat 129 "a"))
+                           "Bad\u202eLabel"
+                           "Line\nBreak"]]
+          (let [resp (json-post base "casey@example.test" "/accounts/action/google-label"
+                                {:accountId "acct_caseypersonalaaaaaaaaaaaaa" :label bad-label})]
+            (is (= 200 (:status resp)))
+            (is (str/includes? (:body resp) "id=\"label-feedback\""))
+            (is (nil? (:label (store/read store #(connections/account % "casey" "acct_caseypersonalaaaaaaaaaaaaa")))))))
+        (let [non-str (json-post base "casey@example.test" "/accounts/action/google-label"
+                                 {:accountId "acct_caseypersonalaaaaaaaaaaaaa" :label 42})]
+          (is (= 200 (:status non-str)))
+          (is (str/includes? (:body non-str) "id=\"label-feedback\""))))
+
+      (testing "foreign accountId is 404 and missing accountId is 400"
+        (is (= 404 (:status (json-post base "casey@example.test" "/accounts/action/google-label"
+                                       {:accountId "acct_vikisharedaaaaaaaaaaaaaaaa" :label "Hijack"}))))
+        (is (= "Family" (:label (store/read store #(connections/account % "viki" "acct_vikisharedaaaaaaaaaaaaaaaa")))))
+        (is (= 400 (:status (json-post base "casey@example.test" "/accounts/action/google-label"
+                                       {:label "Orphan"}))))))))
+
+(defn- seed-fake-google-world! [google]
+  (doseq [[sub {:keys [credentialHandle scopes working]}] (:connections world/world)]
+    (fake-google/grant! google (name sub) scopes credentialHandle)
+    (when-not working
+      (swap! (:state google) assoc-in [:grants credentialHandle :revoked] true)))
+  (doseq [[_ {:keys [sub credentialHandle]}] (:pendingRevocations world/world)]
+    (fake-google/grant! google sub oauth/scopes credentialHandle)))
+
+(defn- script-revoke-check! [google expected-handle scripted]
+  (let [mismatch (atom nil)]
+    (fake-google/script! google :revoke
+                         (fn [token]
+                           (if (and expected-handle (= token expected-handle))
+                             (case scripted
+                               "ok" :ok
+                               "invalid_grant" :invalid-grant
+                               "transient" :transient
+                               :transient)
+                             (do (reset! mismatch {:expected expected-handle :got token})
+                                 :transient))))
+    mismatch))
+
+(defn- stored-credential-state [store sub]
+  (let [conn (store/read store #(first (sq/query % ["select 1 from google_connection where subject = ?" sub])))
+        pend (store/read store #(first (sq/query % ["select 1 from google_revocation where subject = ?" sub])))]
+    (cond
+      conn "retained"
+      pend "pending"
+      :else "deleted")))
+
+(deftest frozen-disconnect-and-pending-revocation-lifecycle-over-uds-http
+  (doseq [{:keys [input expect] case-name :case} (world/fixture "disconnect")]
+    (testing case-name
+      (with-broker {:world-data world/world :consent? true}
+        (fn [{:keys [base store google]}]
+          (seed-fake-google-world! google)
+          (let [ref-map (atom {})]
+            (doseq [[step-spec expected] (map vector (:steps input) expect)]
+              (let [step-type (:step step-spec)
+                    login (:login step-spec)
+                    member (world/member-of login)]
+                (case step-type
+                  "disconnect"
+                  (let [{:keys [accountId confirm revoke expectedHandle mint]} step-spec
+                        sub (get-in world/world [:links (keyword accountId) :sub])
+                        before-calls (count (fake-google/calls google :revoke))
+                        before-refs (set (map :retry-ref (store/read store #(connections/pending-revocations % member))))
+                        mismatch (script-revoke-check! google expectedHandle revoke)
+                        resp (json-post base login "/accounts/action/google-disconnect"
+                                        (cond-> {:accountId accountId}
+                                          (some? confirm) (assoc :confirm confirm)))
+                        after-calls (count (fake-google/calls google :revoke))
+                        revoke-called? (> after-calls before-calls)
+                        cred-state (stored-credential-state store sub)
+                        after-refs (set (map :retry-ref (store/read store #(connections/pending-revocations % member))))
+                        minted (first (remove before-refs after-refs))
+                        result (cond
+                                 (= 404 (:status resp)) "not_found"
+                                 (extract-redirect (:body resp)) (location-outcome (extract-redirect (:body resp)))
+                                 (str/includes? (:body resp) "Confirmation is required") "confirmation_required"
+                                 :else "unavailable")]
+                    (is (nil? @mismatch) "fake Google received exact expected credential handle")
+                    (when (and mint minted)
+                      (swap! ref-map assoc mint minted))
+                    (is (= (:result expected) result))
+                    (is (= (:revokeCalled expected) revoke-called?))
+                    (is (= (:credential expected) cred-state))
+                    (when (= "kept_for_others" result)
+                      (let [notice-page (render-page base login "/accounts/google?notice=kept_for_others")]
+                        (is (not (str/includes? (str/lower-case (:body notice-page)) "viki"))
+                            "kept_for_others message never names other members"))))
+
+                  "retry"
+                  (let [{:keys [retryRef revoke expectedHandle]} step-spec
+                        actual-ref (get @ref-map retryRef retryRef)
+                        before-calls (count (fake-google/calls google :revoke))
+                        mismatch (script-revoke-check! google expectedHandle revoke)
+                        resp (json-post base login "/accounts/action/google-revocation-retry"
+                                        {:retryRef actual-ref})
+                        after-calls (count (fake-google/calls google :revoke))
+                        revoke-called? (> after-calls before-calls)
+                        result (cond
+                                 (= 404 (:status resp)) "not_found"
+                                 (str/includes? (:body resp) "Google access revoked.") "revoked"
+                                 :else "revocation_pending")]
+                    (is (nil? @mismatch) "fake Google received exact expected credential handle on retry")
+                    (is (= (:result expected) result))
+                    (is (= (:revokeCalled expected) revoke-called?)))
+
+                  "discovery"
+                  (let [resp (http-req base :get "/api/v1/connectors" :headers (login-headers login))
+                        doc (json/parse-string (:body resp) true)]
+                    (is (= 200 (:status resp)))
+                    (is (= (:accounts expected)
+                           (mapv :accountId (get-in doc [:connectors 0 :accounts])))))
+
+                  "route"
+                  (let [{:keys [method path datastar retryRef]} step-spec
+                        actual-ref (when retryRef (get @ref-map retryRef retryRef))
+                        _ (when retryRef
+                            (fake-google/script! google :revoke (constantly :transient)))
+                        resp (http-req base (keyword (str/lower-case method)) path
+                                       :headers (if datastar
+                                                  (assoc (datastar-headers login) "Content-Type" "application/json")
+                                                  (login-headers login))
+                                       :body (when datastar
+                                               (json/generate-string (cond-> {} actual-ref (assoc :retryRef actual-ref)))))]
+                    (is (= (:status expected) (:status resp)))
+                    (when-let [r (:reason expected)]
+                      (is (str/includes? (:body resp) (str "(" r ")")))))
+
+                  "socket"
+                  (is (= expected
+                         (world/read-step (fn [f & args] (store/read store #(apply f % args)))
+                                          nil
+                                          step-spec)))
+
+                  "consent"
+                  (let [started (json-post base login "/accounts/action/google-connect" {:intent "add"})
+                        auth-url (extract-redirect (:body started))
+                        cookie (extract-oauth-cookie-value (extract-set-cookie started))
+                        params (fake-google/consent! google auth-url (:sub step-spec))
+                        cb (callback-get base login params (str accounts/oauth-cookie-name "=" cookie))
+                        outcome (location-outcome (get-in cb [:headers "location"]))]
+                    (is (= 303 (:status cb)))
+                    (is (= (:outcome expected) outcome)))))))))))
+
+  (testing "unconfirmed local disconnect write returns unavailable feedback without claiming removal"
+    (with-broker {:world-data world/world :consent? true :coord-opts {:write-wait (Duration/ofMillis 50)}}
+      (fn [{:keys [base store]}]
+        (let [entered (CountDownLatch. 1)
+              release (CountDownLatch. 1)
+              _ (defmethod store/command ::hold-disconnect [_ {:keys [^CountDownLatch e ^CountDownLatch r]}]
+                  (.countDown e)
+                  (.await r 5 TimeUnit/SECONDS)
+                  {:outcome "ok"})
+              held (store/submit! store {:command ::hold-disconnect :e entered :r release})]
+          (try
+            (is (.await entered 5 TimeUnit/SECONDS))
+            (let [resp (json-post base "casey@example.test" "/accounts/action/google-disconnect"
+                                  {:accountId "acct_caseysharedaaaaaaaaaaaaaaa"
+                                   :confirm   "acct_caseysharedaaaaaaaaaaaaaaa"})]
+              (is (= 200 (:status resp)))
+              (is (nil? (extract-redirect (:body resp))))
+              (is (str/includes? (:body resp) "We could not confirm disconnecting this account."))
+              (is (not (str/includes? (:body resp) "revoked"))))
+            (finally
+              (.countDown release)
+              @held)))))))
+
+(deftest google-outage-vs-disabled-preserves-admin-and-ordinary-ui
+  (testing "runtime [:status :google :state] :failed renders outage alert instead of empty/disconnected"
+    (with-broker {:world-data world/world :handoff-fn (constantly (failed-handoff))}
+      (fn [{:keys [base store]}]
+        (let [home (render-page base "casey@example.test" "/")
+              list-page (render-page base "casey@example.test" "/accounts/google")
+              detail (render-page base "casey@example.test" "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa")
+              admin-page (render-page base "casey@example.test" "/admin")
+              connect-resp (json-post base "casey@example.test" "/accounts/action/google-connect" {:intent "add"})
+              disc-resp (json-post base "casey@example.test" "/accounts/action/google-disconnect"
+                                   {:accountId "acct_caseypersonalaaaaaaaaaaaaa"
+                                    :confirm   "acct_caseypersonalaaaaaaaaaaaaa"})
+              retry-resp (json-post base "casey@example.test" "/accounts/action/google-revocation-retry"
+                                    {:retryRef "rvk_caseyoldaaaaaaaaaaaaaaaaaaaa"})]
+          (is (= 200 (:status home)))
+          (is (str/includes? (:body home) "Google Calendar is temporarily unavailable."))
+          (is (str/includes? (:body home) "Try again"))
+          (is (str/includes? (:body home) "href=\"/admin\""))
+          (is (= 200 (:status list-page)))
+          (is (str/includes? (:body list-page) "Google Calendar is temporarily unavailable."))
+          (is (not (str/includes? (:body list-page) "No Google account is linked.")))
+          (is (= 200 (:status detail)))
+          (is (str/includes? (:body detail) "Google Calendar is temporarily unavailable."))
+          (is (= 200 (:status admin-page)))
+          (is (str/includes? (:body admin-page) "<h1>Approvals</h1>"))
+          (is (str/includes? (:body connect-resp) "Google Calendar is temporarily unavailable."))
+          (is (nil? (extract-set-cookie connect-resp)))
+          (is (str/includes? (:body disc-resp) "Google Calendar is temporarily unavailable."))
+          (is (some? (store/read store #(connections/account % "casey" "acct_caseypersonalaaaaaaaaaaaaa")))
+              "failed outage disconnect never removes the link")
+          (is (str/includes? (:body retry-resp) "Google Calendar is temporarily unavailable."))
+          (is (= 1 (count (store/read store #(connections/pending-revocations % "casey")))))))))
+
+  (testing "disabled runtime cleanly distinguishes not-configured from outage"
+    (with-broker {:handoff-fn (constantly (disabled-handoff))}
+      (fn [{:keys [base]}]
+        (let [home (render-page base "viki@example.test" "/")
+              list-page (render-page base "viki@example.test" "/accounts/google")]
+          (is (= 200 (:status home)))
+          (is (str/includes? (:body home) "Not configured"))
+          (is (not (str/includes? (:body home) "temporarily unavailable")))
+          (is (= 200 (:status list-page)))
+          (is (str/includes? (:body list-page) "No Google account is linked."))
+          (is (str/includes? (:body list-page) "Connecting Google accounts is not available yet.")))))))
+
+(deftest picker-route-reservation-placeholder-and-custom-wiring
+  (testing "default placeholder reserves picker routes with owner isolation and zero mutations"
+    (with-broker {:world-data world/world}
+      (fn [{:keys [base store]}]
+        (let [own-get (http-req base :get "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                                :headers (login-headers "casey@example.test"))
+              own-sse (render-page base "casey@example.test" "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar?return=live")
+              foreign-get (http-req base :get "/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa/calendar"
+                                    :headers (login-headers "casey@example.test"))
+              own-save (json-post base "casey@example.test" "/accounts/action/google-calendars"
+                                  {:accountId "acct_caseypersonalaaaaaaaaaaaaa" :revision "r0" :selections []})
+              foreign-save (json-post base "casey@example.test" "/accounts/action/google-calendars"
+                                      {:accountId "acct_vikisharedaaaaaaaaaaaaaaaa" :revision "r0" :selections []})
+              missing-save (json-post base "casey@example.test" "/accounts/action/google-calendars"
+                                      {:revision "r0" :selections []})]
+          (is (= 200 (:status own-get)))
+          (assert-no-store-and-framed! own-get)
+          (is (= 200 (:status own-sse)))
+          (is (str/includes? (:body own-sse) "Calendar selection is not enabled in this build yet."))
+          (is (str/includes? (:body own-sse) "Return to Mycroft"))
+          (is (= 404 (:status foreign-get)))
+          (is (= 200 (:status own-save)))
+          (is (str/includes? (:body own-save) "Calendar selection is not enabled in this build yet."))
+          (is (= 2 (count (:selections (store/read store #(connections/account % "casey" "acct_caseypersonalaaaaaaaaaaaaa")))))
+              "placeholder never mutates stored selections")
+          (is (= 404 (:status foreign-save)))
+          (is (= 400 (:status missing-save)))))))
+
+  (testing "custom :picker map plugs into reserved routes behind auth and owner checks"
+    (let [seen (atom [])
+          custom-picker
+          {:css      ".picker-marker{color:#172033}"
+           :get      (fn [{:keys [assets]} req]
+                       (swap! seen conj [:get (:member req) (:account-id req)])
+                       (http/html-response req (http/shell-page assets "Custom Picker")))
+           :post     (fn [_ req]
+                       (swap! seen conj [:post (:member req) (:account-id req)])
+                       {:status 200 :headers {"Content-Type" "text/plain" "Cache-Control" "no-store"} :body "picker-sse"})
+           :discover (fn [_ req]
+                       (swap! seen conj [:discover (:member req) (:account-id req)])
+                       {:status 200 :headers {"Content-Type" "text/plain" "Cache-Control" "no-store"} :body "picker-discover"})
+           :save     (fn [app req]
+                       (swap! seen conj [:save (:member req) (:account-id req) (:json-body req)])
+                       (http/action-response app req (fn [_ _] {:flash {:kind :ok :messages ["Picker saved."]}})))}]
+      (with-broker {:world-data world/world :picker custom-picker}
+        (fn [{:keys [base]}]
+          (let [own-get (http-req base :get "/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa/calendar"
+                                  :headers (login-headers "viki@example.test"))
+                [css-path] (map second (re-seq #"href=\"(/[A-Za-z0-9_-]{16})\"" (:body own-get)))
+                css-resp (http-req base :get css-path :headers (login-headers "viki@example.test"))
+                own-post (json-post base "viki@example.test" "/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa/calendar" {})
+                own-disc (json-post base "viki@example.test" "/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa/calendar/discover" {})
+                own-save (json-post base "viki@example.test" "/accounts/action/google-calendars"
+                                    {:accountId  "acct_vikisharedaaaaaaaaaaaaaaaa"
+                                     :revision   "r0"
+                                     :selections [{:calendarId "cal_familyaaaaaaaaaaaaaaaaaaac" :access "read"}]})
+                foreign-disc (json-post base "casey@example.test" "/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa/calendar/discover" {})
+                foreign-save (json-post base "casey@example.test" "/accounts/action/google-calendars"
+                                        {:accountId "acct_vikisharedaaaaaaaaaaaaaaaa" :revision "r0" :selections []})]
+            (is (= 200 (:status own-get)))
+            (is (str/includes? (:body own-get) "<title>Custom Picker</title>"))
+            (is (str/includes? (:body css-resp) ".picker-marker{color:#172033}")
+                "picker CSS merges into the single registered stylesheet asset")
+            (is (= [200 "picker-sse"] [(:status own-post) (:body own-post)]))
+            (is (= [200 "picker-discover"] [(:status own-disc) (:body own-disc)]))
+            (is (= 200 (:status own-save)))
+            (is (str/includes? (:body own-save) "Picker saved."))
+            (is (= 404 (:status foreign-disc)))
+            (is (= 404 (:status foreign-save)))
+            (is (= [[:get "viki" "acct_vikisharedaaaaaaaaaaaaaaaa"]
+                    [:post "viki" "acct_vikisharedaaaaaaaaaaaaaaaa"]
+                    [:discover "viki" "acct_vikisharedaaaaaaaaaaaaaaaa"]
+                    [:save "viki" "acct_vikisharedaaaaaaaaaaaaaaaa"
+                     {"accountId"  "acct_vikisharedaaaaaaaaaaaaaaaa"
+                      "revision"   "r0"
+                      "selections" [{"calendarId" "cal_familyaaaaaaaaaaaaaaaaaaac" "access" "read"}]}]]
+                   @seen)
+                "foreign requests never reach picker handlers and structured JSON body reaches :save")))))))
+
+(deftest secret-hygiene-across-pages-redirects-audits-and-logs
+  (with-captured-err
+    (fn [err-log]
+      (with-broker {:consent? true}
+        (fn [{:keys [base store google audits]}]
+          (let [subject "100000000000000999999"
+                email (str subject "@example.test")
+                start-resp (json-post base "casey@example.test" "/accounts/action/google-connect" {:intent "add" :return "live"})
+                auth-url (extract-redirect (:body start-resp))
+                cookie (extract-oauth-cookie-value (extract-set-cookie start-resp))
+                cb-params (fake-google/consent! google auth-url subject)
+                cb-resp (callback-get base "casey@example.test" cb-params (str accounts/oauth-cookie-name "=" cookie))
+                acct-id (location-account-id (get-in cb-resp [:headers "location"]))
+                list-page (render-page base "casey@example.test" "/accounts/google")
+                detail-page (render-page base "casey@example.test" (str "/accounts/google/" acct-id))
+                label-resp (form-post base "casey@example.test" "/accounts/action/google-label"
+                                      {:accountId acct-id :label "My Calendar"})
+                disc-resp (json-post base "casey@example.test" "/accounts/action/google-disconnect"
+                                     {:accountId acct-id :confirm acct-id :return "live"})
+                sentinels (vec (distinct (concat [fake-google/client-secret subject email cookie (cb-params "code") (cb-params "state")]
+                                                 (fake-google/tokens google))))
+                surfaces {:callback-loc (get-in cb-resp [:headers "location"])
+                          :callback-body (:body cb-resp)
+                          :list-page    (:body list-page)
+                          :detail-page  (:body detail-page)
+                          :label-resp   (:body label-resp)
+                          :disc-resp    (:body disc-resp)
+                          :audits       (json/generate-string @audits)
+                          :db-audits    (json/generate-string (store/read store #(store/audit % {} 200)))
+                          :err-log      (str err-log)}]
+            (is (= 303 (:status cb-resp)))
+            (is (some? acct-id))
+            (is (some #(str/includes? (str auth-url " " cookie " " (pr-str cb-params)) %) sentinels)
+                "positive control: sentinel scanner detects live OAuth values")
+            (doseq [[surface text] surfaces
+                    sentinel sentinels]
+              (is (not (str/includes? (str text) sentinel))
+                  (str (name surface) " leaked sentinel " sentinel)))))))))
+
+(deftest main-start-keeps-consent-off-and-preserves-ordinary-decisions
+  (let [dir (fs/create-temp-dir {:prefix "ts-broker-accounts-main"})
+        db (str (fs/path dir "broker.db"))
+        decide (str (fs/path dir "decide.sock"))
+        ui (str (fs/path dir "ui.sock"))
+        members-file (str (fs/path dir "members.json"))
+        client-file (str (fs/path dir "google-client.json"))]
+    (try
+      (spit members-file (json/generate-string {"members"     (:logins world/world)
+                                                "admins"      (:admins world/world)
+                                                "definitions" (:definitions world/world)}))
+      (spit client-file (json/generate-string
+                         {"web" {"client_id"     fake-google/client-id
+                                 "client_secret" "GOCSPX-MAIN-TEST-SECRET"
+                                 "redirect_uris" [(str fake-google/origin "/oauth/google/callback")]}}))
+      (let [sys (main/start! {:db                 db
+                              :socket             decide
+                              :ui-socket          ui
+                              :members            members-file
+                              :google-origin      fake-google/origin
+                              :google-client-file client-file
+                              :datastar-js        ""
+                              :audit-out          (fn [_])})
+            bridge (tcp-bridge ui)]
+        (try
+          (store/write! (:store sys)
+                        {:command    :credential/create
+                         :actor      "casey@example.test"
+                         :credential {:name        "BRK_ORDINARY"
+                                      :vault       "v"
+                                      :item        "i"
+                                      :field       "f"
+                                      :vault-title "V"
+                                      :item-title  "I"
+                                      :field-label "f"
+                                      :header      "Authorization"
+                                      :hosts       ["api.example.com"]}})
+          (store/write! (:store sys)
+                        {:command     :assignment/assign
+                         :credentials ["BRK_ORDINARY"]
+                         :subjects    ["group:agents"]
+                         :mode        "inject"
+                         :approval    "auto"
+                         :actor       "casey@example.test"})
+          (is (= false (get-in sys [:http :ctx :connectors :consent-enabled?])))
+          (let [page (render-page (:url bridge) "viki@example.test" "/accounts/google?return=live")
+                connect-resp (json-post (:url bridge) "viki@example.test" "/accounts/action/google-connect" {:intent "add"})
+                decide-res (store/write! (:store sys)
+                                         {:command :decide
+                                          :request (domain/parse-request
+                                                    {:op "decide" :identity "tag:t3-alice" :node "t3-alice"
+                                                     :groups ["agents"] :modes ["inject"] :credential "BRK_ORDINARY"
+                                                     :host "api.example.com" :header "Authorization" :mode "inject"})})]
+            (is (= 200 (:status page)))
+            (is (str/includes? (:body page) "Return to Mycroft"))
+            (is (str/includes? (:body page) "Connecting Google accounts is not available yet."))
+            (is (nil? (extract-set-cookie connect-resp)))
+            (is (= "allow" (:decision decide-res))))
+          (finally
+            ((:stop bridge))
+            (main/stop! sys))))
+      (finally
+        (fs/delete-tree dir)))))
