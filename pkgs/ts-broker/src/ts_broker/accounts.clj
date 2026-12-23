@@ -40,25 +40,26 @@
 (def notices
   "Fixed notice enum rendered as static text on account pages. Unknown
   notice parameters are ignored."
-  {"linked"              {:kind :ok    :text "Google account connected. Choose which calendars Mycroft may access."}
-   "reconnected"         {:kind :ok    :text "Google account reconnected."}
-   "already_linked"      {:kind :info  :text "That Google account is already connected."}
-   "kept_for_others"     {:kind :ok    :text "Account disconnected. Google access remains active for other connected links."}
-   "revoked"             {:kind :ok    :text "Account disconnected and Google access revoked."}
-   "revocation_pending"  {:kind :warn  :text "Google access revocation is still pending. Retry revocation below before connecting that Google account again."}
-   "flow_unknown"        {:kind :error :text "That sign-in session was not found. Start again from your accounts page."}
-   "flow_foreign"        {:kind :error :text "That sign-in session belongs to a different browser or member. Start again from this browser."}
-   "flow_used"           {:kind :warn  :text "That sign-in callback was already used."}
-   "flow_expired"        {:kind :error :text "That sign-in session expired. Try connecting again."}
-   "consent_denied"      {:kind :info  :text "Google sign-in was cancelled. No changes were made."}
-   "consent_failed"      {:kind :error :text "Google sign-in could not be completed. Try again."}
-   "exchange_failed"     {:kind :error :text "Could not complete sign-in with Google. Try again."}
-   "identity_invalid"    {:kind :error :text "Could not verify the Google account identity. Try again."}
-   "insufficient_scope"  {:kind :error :text "Required Google Calendar permissions were not granted. Try again and allow Calendar access."}
-   "not_found"           {:kind :error :text "That Google account link was not found."}
-   "wrong_account"       {:kind :error :text "You signed into a different Google account than the one being reconnected. Choose the same Google account and try again."}
-   "no_refresh_token"    {:kind :error :text "Google did not grant offline access. Try connecting again and approve the consent prompt."}
-   "consent_unconfirmed" {:kind :warn  :text "We couldn't confirm the connection. Check your accounts before trying again."}})
+  {"linked"                 {:kind :ok    :text "Google account connected. Choose which calendars Mycroft may access."}
+   "reconnected"            {:kind :ok    :text "Google account reconnected."}
+   "already_linked"         {:kind :info  :text "That Google account is already connected."}
+   "kept_for_others"        {:kind :ok    :text "Account disconnected. Google access remains active for other connected links."}
+   "revoked"                {:kind :ok    :text "Account disconnected and Google access revoked."}
+   "revocation_pending"     {:kind :warn  :text "Google access revocation is still pending. Retry revocation below before connecting that Google account again."}
+   "disconnect_unconfirmed" {:kind :warn  :text "We couldn't confirm disconnecting that account. Check your linked accounts and pending revocations below before trying again."}
+   "flow_unknown"           {:kind :error :text "That sign-in session was not found. Start again from your accounts page."}
+   "flow_foreign"           {:kind :error :text "That sign-in session belongs to a different browser or member. Start again from this browser."}
+   "flow_used"              {:kind :warn  :text "That sign-in callback was already used."}
+   "flow_expired"           {:kind :error :text "That sign-in session expired. Try connecting again."}
+   "consent_denied"         {:kind :info  :text "Google sign-in was cancelled. No changes were made."}
+   "consent_failed"         {:kind :error :text "Google sign-in could not be completed. Try again."}
+   "exchange_failed"        {:kind :error :text "Could not complete sign-in with Google. Try again."}
+   "identity_invalid"       {:kind :error :text "Could not verify the Google account identity. Try again."}
+   "insufficient_scope"     {:kind :error :text "Required Google Calendar permissions were not granted. Try again and allow Calendar access."}
+   "not_found"              {:kind :error :text "That Google account link was not found."}
+   "wrong_account"          {:kind :error :text "You signed into a different Google account than the one being reconnected. Choose the same Google account and try again."}
+   "no_refresh_token"       {:kind :error :text "Google did not grant offline access. Try connecting again and approve the consent prompt."}
+   "consent_unconfirmed"    {:kind :warn  :text "We couldn't confirm the connection. Check your accounts before trying again."}})
 
 ;; Runtime state and origin helpers
 
@@ -221,9 +222,10 @@
    "available"          {:text "Available"          :class "pill available"}})
 
 (def ^:private access-labels
-  {"edit" "Edit"
-   "read" "Read only"
-   "off"  "Off"})
+  {"edit"        "Edit"
+   "read"        "Read only"
+   "off"         "Off"
+   "unavailable" "Unavailable until reconnected"})
 
 (def ^:private role-labels
   {"owner"          "Owner"
@@ -471,9 +473,9 @@
 
 (defn- disconnect-dialog [account-id label ret]
   (let [title (account-title label)]
-    [:dialog#disconnect-dialog {:aria-labelledby "disconnect-dialog-title"
-                                :data-ignore-morph true}
-     [:h1#disconnect-dialog-title "Disconnect Google account?"]
+    [:dialog#disconnect-dialog {:aria-labelledby    "disconnect-dialog-title"
+                                :data-preserve-attr "open"}
+     [:h2#disconnect-dialog-title "Disconnect Google account?"]
      [:p "You are disconnecting " [:strong title] " (" [:code account-id] ")."]
      [:p.muted "This immediately removes this link and its calendar selections. If no other household link uses this Google account, Google access will be revoked."]
      [:form.stack {:method                  "post"
@@ -491,15 +493,18 @@
                  :data-on:click "el.closest('dialog').close()"}
         "Cancel"]
        [:button.danger {:type               "submit"
-                        :data-attr:disabled "$_disconnecting"}
+                        :data-attr:disabled "$_disconnecting"
+                        :data-preserve-attr "disabled"}
         "Disconnect account"]]]]))
 
-(defn- effective-selection-access [ceiling credential-ceiling {:keys [access access-role]}]
-  (let [role-cap (case access-role
-                   ("owner" "writer") "edit"
-                   "reader" "read"
-                   "off")]
-    (google/lower-access access ceiling credential-ceiling role-cap)))
+(defn- effective-selection-access [state ceiling credential-ceiling {:keys [access access-role]}]
+  (if (= "reconnect_required" state)
+    "unavailable"
+    (let [role-cap (case access-role
+                     ("owner" "writer") "edit"
+                     "reader" "read"
+                     "off")]
+      (google/lower-access access ceiling credential-ceiling role-cap))))
 
 (defn account-page
   "Renders one member link at `/accounts/google/<accountId>`."
@@ -523,6 +528,7 @@
       (let [{:keys [label state ceiling credential-ceiling selections]} (:ok res)
             title (account-title label)
             derived-state (google/link-state {:state state :selected (count selections)})
+            reconnect-required? (= "reconnect_required" derived-state)
             picker-href (account-href request (str "/accounts/google/" account-id "/calendar"))]
         (layout ctx request title
                 [:p [:a {:href list-href} "Back to Google accounts"]]
@@ -533,7 +539,9 @@
                  [:dt "Status"] [:dd (state-pill derived-state)]
                  [:dt "Account ID"] [:dd [:code account-id]]
                  [:dt "Link permission"] [:dd (get access-labels ceiling ceiling)]
-                 [:dt "Google grant"] [:dd (get access-labels credential-ceiling credential-ceiling)]]
+                 [:dt "Google grant"] [:dd (get access-labels
+                                                (if reconnect-required? "unavailable" credential-ceiling)
+                                                credential-ceiling)]]
                 [:section
                  [:h2 "Account label"]
                  (label-form account-id label)]
@@ -549,16 +557,19 @@
                              [:th {:scope "col"} "Google role"]]]
                     [:tbody
                      (for [{:keys [calendar-id name access-role] :as sel} selections
-                           :let [effective (effective-selection-access ceiling credential-ceiling sel)]]
+                           :let [effective (effective-selection-access derived-state ceiling credential-ceiling sel)]]
                        [:tr
                         [:td (or name "Unnamed calendar")]
                         [:td [:code calendar-id]]
                         [:td (get access-labels effective effective)]
                         [:td (get role-labels access-role access-role)]])]]
                    [:p "No calendars are selected. Calendar access is disabled for this account."])
-                 [:div.actions
-                  [:a.button {:href picker-href} "Choose calendars"]]
-                 [:p.muted "To disable Calendar access without disconnecting this Google account, open Choose calendars and save with no calendars selected."]]
+                 (if reconnect-required?
+                   [:p.muted "Calendar access and selection are unavailable until you reconnect this Google account."]
+                   (list
+                    [:div.actions
+                     [:a.button {:href picker-href} "Choose calendars"]]
+                    [:p.muted "To disable Calendar access without disconnecting this Google account, open Choose calendars and save with no calendars selected."]))]
                 [:section
                  [:h2 "Connection"]
                  (cond
@@ -742,8 +753,7 @@
           {:replace (actions/feedback "disconnect-feedback"
                                       ["That Google account was not found."])}
 
-          {:replace (actions/feedback "disconnect-feedback"
-                                      ["We could not confirm disconnecting this account. Reload your accounts before trying again."])})))))
+          {:redirect (with-return "/accounts/google?notice=disconnect_unconfirmed" safe-ret)})))))
 
 (defn google-revocation-retry
   "Handles `POST /accounts/action/google-revocation-retry` for the

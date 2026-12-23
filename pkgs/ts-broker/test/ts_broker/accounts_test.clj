@@ -204,6 +204,23 @@
               {:status status :headers headers :body (str/join "\n" lines)}
               (recur (conj lines line)))))))))
 
+(defn- open-stream [base login path]
+  (let [{:keys [body]} (http-client/request {:client  client
+                                             :method  :post
+                                             :uri     (str base path)
+                                             :headers (datastar-headers login)
+                                             :body    "{}"
+                                             :as      :stream
+                                             :timeout 5000})
+        r (BufferedReader. (InputStreamReader. body))]
+    (fn
+      ([] (loop [lines []]
+            (let [line (.readLine r)]
+              (if (or (nil? line) (and (str/blank? line) (seq lines)))
+                (str/join "\n" lines)
+                (recur (cond-> lines (not (str/blank? line)) (conj line)))))))
+      ([_] (.close r)))))
+
 (defn- assert-no-store-and-framed! [resp]
   (is (= "no-store" (get-in resp [:headers "cache-control"])))
   (is (= "frame-ancestors 'none'" (get-in resp [:headers "content-security-policy"])))
@@ -555,12 +572,27 @@
               "calendar access reflects effective access capped by Google reader role")
           (is (re-find #"<dialog [^>]*aria-labelledby=\"disconnect-dialog-title\"[^>]*id=\"disconnect-dialog\"" body)
               "uses native modal dialog for disconnect confirmation")
+          (is (str/includes? body "<h2 id=\"disconnect-dialog-title\">Disconnect Google account?</h2>")
+              "uses h2 for disconnect dialog title so the page keeps a single h1")
+          (is (= 1 (count (re-seq #"<h1\b" body))))
+          (is (str/includes? pages/css "dialog{box-sizing:border-box;")
+              "modal dialog uses border-box sizing so mobile viewports do not clip")
+          (is (str/includes? pages/css "dialog h2{"))
           (is (str/includes? body "name=\"confirm\" type=\"hidden\" value=\"acct_caseypersonalaaaaaaaaaaaaa\""))
           (is (str/includes? body "autofocus"))
           (is (not (str/includes? body "role=\"dialog\""))
               "native dialog omits redundant role=dialog")
           (is (not (str/includes? body "aria-modal"))
               "native dialog omits redundant aria-modal")))
+
+      (testing "working=0 reconnect_required link detail hides Choose calendars and shows unavailable"
+        (let [detail (render-page base "viki@example.test" "/accounts/google/acct_vikiworkaaaaaaaaaaaaaaaaaa")
+              body (:body detail)]
+          (is (= 200 (:status detail)))
+          (is (str/includes? body "Reconnect required"))
+          (is (re-find #"<dt>Google grant</dt><dd>Unavailable until reconnected</dd>" body))
+          (is (re-find #"<td>Work</td><td><code>cal_workaaaaaaaaaaaaaaaaaaaaaa</code></td><td>Unavailable until reconnected</td>" body))
+          (is (not (str/includes? body "Choose calendars")))))
 
       (testing "admin role cannot open another member's link page or picker"
         (doseq [path ["/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa"
@@ -607,6 +639,133 @@
         (is (= "Family" (:label (store/read store #(connections/account % "viki" "acct_vikisharedaaaaaaaaaaaaaaaa")))))
         (is (= 400 (:status (json-post base "casey@example.test" "/accounts/action/google-label"
                                        {:label "Orphan"}))))))))
+
+(deftest disconnect-dialog-preserves-open-state-and-updates-label-on-live-rerender
+  (with-broker {:world-data world/world}
+    (fn [{:keys [base]}]
+      (let [next-event (open-stream base "casey@example.test" "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa")
+            dialog-tag #(re-find #"<dialog [^>]*id=\"disconnect-dialog\"[^>]*>" %)]
+        (try
+          (let [initial (next-event)
+                tag (dialog-tag initial)]
+            (is (some? tag))
+            (is (not (str/includes? tag "data-ignore-morph"))
+                "disconnect dialog must not ignore morphs or its label freezes after rename")
+            (is (str/includes? tag "data-preserve-attr=\"open\"")
+                "disconnect dialog preserves native modal open attribute across morphs")
+            (is (str/includes? initial
+                               "You are disconnecting <strong>Personal</strong> (<code>acct_caseypersonalaaaaaaaaaaaaa</code>)."))
+            (is (re-find #"<div class=\"feedback\"[^>]*data-ignore-morph[^>]*id=\"disconnect-feedback\"" initial)
+                "inline disconnect feedback remains morph-ignored"))
+
+          (let [rename-resp (form-post base "casey@example.test" "/accounts/action/google-label"
+                                       {:accountId "acct_caseypersonalaaaaaaaaaaaaa" :label "Household Primary"})
+                rerender (next-event)
+                tag (dialog-tag rerender)]
+            (is (= 200 (:status rename-resp)))
+            (is (str/includes? tag "data-preserve-attr=\"open\""))
+            (is (not (str/includes? tag "data-ignore-morph")))
+            (is (str/includes? rerender
+                               "You are disconnecting <strong>Household Primary</strong> (<code>acct_caseypersonalaaaaaaaaaaaaa</code>).")))
+
+          (let [clear-resp (form-post base "casey@example.test" "/accounts/action/google-label"
+                                      {:accountId "acct_caseypersonalaaaaaaaaaaaaa" :label "   "})
+                rerender (next-event)]
+            (is (= 200 (:status clear-resp)))
+            (is (str/includes? rerender
+                               "You are disconnecting <strong>Unnamed Google account</strong> (<code>acct_caseypersonalaaaaaaaaaaaaa</code>).")))
+          (finally
+            (next-event :close)))))))
+
+(deftest reconnect-required-shared-subject-stays-unavailable-after-other-member-reconnects
+  (with-broker {:consent? true}
+    (fn [{:keys [base store google]}]
+      (let [link-member! (fn [login]
+                           (let [started (json-post base login "/accounts/action/google-connect" {:intent "add"})
+                                 auth-url (extract-redirect (:body started))
+                                 cookie (extract-oauth-cookie-value (extract-set-cookie started))
+                                 cb-params (fake-google/consent! google auth-url "sub-shared-reconnect")
+                                 cb-resp (callback-get base login cb-params (str accounts/oauth-cookie-name "=" cookie))]
+                             (is (= 303 (:status cb-resp)))
+                             (location-account-id (get-in cb-resp [:headers "location"]))))
+            select-family! (fn [actor member account-id]
+                             (let [{:keys [calendar-ids]}
+                                   (store/write! store {:command    :google/calendar-ids
+                                                        :member     member
+                                                        :account-id account-id
+                                                        :google-ids ["gcal-shared-family"]})
+                                   cal-id (get calendar-ids "gcal-shared-family")
+                                   rev (:revision (store/read store #(connections/account % member account-id)))]
+                               (is (= "saved"
+                                      (:outcome (store/write! store {:command    :google/select
+                                                                     :actor      actor
+                                                                     :member     member
+                                                                     :account-id account-id
+                                                                     :revision   rev
+                                                                     :discovered [{:calendar-id cal-id
+                                                                                   :name        "Family"
+                                                                                   :access-role "writer"}]
+                                                                     :selections [{:calendar-id cal-id
+                                                                                   :access      "edit"}]}))))
+                               cal-id))
+            reconnect-member! (fn [login account-id]
+                                (let [started (json-post base login "/accounts/action/google-connect"
+                                                         {:intent "reconnect" :accountId account-id})
+                                      auth-url (extract-redirect (:body started))
+                                      cookie (extract-oauth-cookie-value (extract-set-cookie started))
+                                      cb-params (fake-google/consent! google auth-url "sub-shared-reconnect")
+                                      cb-resp (callback-get base login cb-params (str accounts/oauth-cookie-name "=" cookie))]
+                                  (is (= 303 (:status cb-resp)))
+                                  (is (= (str "/accounts/google/" account-id)
+                                         (get-in cb-resp [:headers "location"])))))
+            casey-acct (link-member! "casey@example.test")
+            viki-acct (link-member! "viki@example.test")
+            casey-cal (select-family! "casey@example.test" "casey" casey-acct)
+            viki-cal (select-family! "viki@example.test" "viki" viki-acct)
+            {:keys [id generation]} (subject-row store "sub-shared-reconnect")]
+        (is (= "invalidated"
+               (:outcome (store/write! store {:command    :google/credential-invalid
+                                              :connection id
+                                              :generation generation}))))
+        (reconnect-member! "casey@example.test" casey-acct)
+
+        (let [viki-stored (store/read store #(connections/account % "viki" viki-acct))
+              viki-detail (render-page base "viki@example.test" (str "/accounts/google/" viki-acct))
+              viki-body (:body viki-detail)
+              casey-detail (render-page base "casey@example.test" (str "/accounts/google/" casey-acct))
+              casey-body (:body casey-detail)]
+          (is (= "reconnect_required" (:state viki-stored)))
+          (is (= "edit" (:credential-ceiling viki-stored))
+              "shared connection now holds Casey's working edit credential")
+          (is (= {:error "reconnect_required"}
+                 (store/read store #(connections/calendars % "viki" viki-acct))))
+
+          (is (= 200 (:status viki-detail)))
+          (is (str/includes? viki-body "Reconnect required"))
+          (is (re-find #"<dt>Google grant</dt><dd>Unavailable until reconnected</dd>" viki-body)
+              "never implies another member's reconnected credential is usable for this link")
+          (is (re-find (re-pattern (str "<td>Family</td><td><code>" viki-cal "</code></td><td>Unavailable until reconnected</td>"))
+                       viki-body)
+              "saved selection renders unavailable until reconnected, never Edit")
+          (is (not (re-find (re-pattern (str "<td><code>" viki-cal "</code></td><td>(?:Edit|Read only)</td>"))
+                            viki-body)))
+          (is (not (str/includes? viki-body "Choose calendars"))
+              "does not offer calendar picker while link requires reconnect")
+          (is (str/includes? viki-body "Reconnect Google account"))
+
+          (is (= 200 (:status casey-detail)))
+          (is (re-find (re-pattern (str "<td>Family</td><td><code>" casey-cal "</code></td><td>Edit</td>"))
+                       casey-body))
+          (is (str/includes? casey-body "Choose calendars")))
+
+        (reconnect-member! "viki@example.test" viki-acct)
+        (let [viki-after (render-page base "viki@example.test" (str "/accounts/google/" viki-acct))
+              after-body (:body viki-after)]
+          (is (= 200 (:status viki-after)))
+          (is (re-find #"<dt>Google grant</dt><dd>Edit</dd>" after-body))
+          (is (re-find (re-pattern (str "<td>Family</td><td><code>" viki-cal "</code></td><td>Edit</td>"))
+                       after-body))
+          (is (str/includes? after-body "Choose calendars")))))))
 
 (defn- seed-fake-google-world! [google]
   (doseq [[sub {:keys [credentialHandle scopes working]}] (:connections world/world)]
@@ -735,7 +894,7 @@
                     (is (= 303 (:status cb)))
                     (is (= (:outcome expected) outcome)))))))))))
 
-  (testing "unconfirmed local disconnect write returns unavailable feedback without claiming removal"
+  (testing "unconfirmed local disconnect write redirects to accounts list with fixed notice and preserved return variant"
     (with-broker {:world-data world/world :consent? true :coord-opts {:write-wait (Duration/ofMillis 50)}}
       (fn [{:keys [base store]}]
         (let [entered (CountDownLatch. 1)
@@ -749,14 +908,58 @@
             (is (.await entered 5 TimeUnit/SECONDS))
             (let [resp (json-post base "casey@example.test" "/accounts/action/google-disconnect"
                                   {:accountId "acct_caseysharedaaaaaaaaaaaaaaa"
-                                   :confirm   "acct_caseysharedaaaaaaaaaaaaaaa"})]
+                                   :confirm   "acct_caseysharedaaaaaaaaaaaaaaa"
+                                   :return    "dev"})]
               (is (= 200 (:status resp)))
-              (is (nil? (extract-redirect (:body resp))))
-              (is (str/includes? (:body resp) "We could not confirm disconnecting this account."))
+              (is (= "/accounts/google?notice=disconnect_unconfirmed&return=dev"
+                     (extract-redirect (:body resp))))
+              (is (not (str/includes? (:body resp) "id=\"disconnect-feedback\""))
+                  "redirects away from the dialog instead of re-enabling destructive submit in place")
               (is (not (str/includes? (:body resp) "revoked"))))
             (finally
               (.countDown release)
-              @held)))))))
+              @held))
+          (store/write! store {:command ::hold-disconnect :e (CountDownLatch. 1) :r (CountDownLatch. 0)})
+          (let [reloaded (render-page base "casey@example.test" "/accounts/google?notice=disconnect_unconfirmed&return=dev")
+                body (:body reloaded)]
+            (is (= 200 (:status reloaded)))
+            (is (str/includes? body
+                               "We couldn&apos;t confirm disconnecting that account. Check your linked accounts and pending revocations below before trying again."))
+            (is (not (str/includes? body "Account disconnected")))
+            (is (str/includes? body "package=com.outskirtslabs.mycroft.dev"))
+            (is (not (str/includes? body "acct_caseysharedaaaaaaaaaaaaaaa"))
+                "reloaded accounts list reflects the committed removal")
+            (is (str/includes? body "acct_caseypersonalaaaaaaaaaaaaa"))
+            (is (str/includes? body "rvk_caseyoldaaaaaaaaaaaaaaaaaaaa")
+                "reloaded accounts list shows current pending revocations"))))))
+
+  (testing "unavailable disconnect without removal still redirects with fixed notice, keeps link on reload, and drops invalid return"
+    (with-broker {:world-data world/world :consent? true}
+      (fn [{:keys [base coord]}]
+        (coordinator/begin-stop! coord)
+        (let [resp-live (form-post base "casey@example.test" "/accounts/action/google-disconnect"
+                                   {:accountId "acct_caseysharedaaaaaaaaaaaaaaa"
+                                    :confirm   "acct_caseysharedaaaaaaaaaaaaaaa"
+                                    :return    "live"})
+              resp-bad-ret (json-post base "casey@example.test" "/accounts/action/google-disconnect"
+                                      {:accountId "acct_caseysharedaaaaaaaaaaaaaaa"
+                                       :confirm   "acct_caseysharedaaaaaaaaaaaaaaa"
+                                       :return    "https://evil.example"})]
+          (is (= 200 (:status resp-live)))
+          (is (= "/accounts/google?notice=disconnect_unconfirmed&return=live"
+                 (extract-redirect (:body resp-live))))
+          (is (= 200 (:status resp-bad-ret)))
+          (is (= "/accounts/google?notice=disconnect_unconfirmed"
+                 (extract-redirect (:body resp-bad-ret))))
+          (let [reloaded (render-page base "casey@example.test" "/accounts/google?notice=disconnect_unconfirmed&return=live")
+                body (:body reloaded)]
+            (is (= 200 (:status reloaded)))
+            (is (str/includes? body
+                               "We couldn&apos;t confirm disconnecting that account. Check your linked accounts and pending revocations below before trying again."))
+            (is (str/includes? body "package=com.outskirtslabs.mycroft;"))
+            (is (str/includes? body "acct_caseysharedaaaaaaaaaaaaaaa")
+                "reloaded accounts list keeps the link when disconnect did not commit")
+            (is (str/includes? body "rvk_caseyoldaaaaaaaaaaaaaaaaaaaa"))))))))
 
 (deftest google-outage-vs-disabled-preserves-admin-and-ordinary-ui
   (testing "runtime [:status :google :state] :failed renders outage alert instead of empty/disconnected"

@@ -462,10 +462,10 @@ code{font-family:ui-monospace,monospace;font-size:.92em}
 .facts dt{font-weight:600;color:#586579}.facts dd{margin:0;display:flex;flex-wrap:wrap;gap:.6rem;align-items:baseline}
 .facts .id{font-family:ui-monospace,monospace;font-size:.75rem;color:#8a95a6}button.copy{font-size:.8rem;padding:0 .45rem}.detail{overflow-wrap:anywhere;font-size:.8em;color:#3b4658}
 table.audit td{font-size:.86rem}
-dialog{max-width:30rem;width:calc(100% - 2rem);border:1px solid #ccd4df;border-radius:8px;padding:1rem 1.1rem;background:#fff;color:#172033;box-shadow:0 12px 32px rgba(23,32,51,.22)}
+dialog{box-sizing:border-box;max-width:30rem;width:calc(100% - 2rem);border:1px solid #ccd4df;border-radius:8px;padding:1rem 1.1rem;background:#fff;color:#172033;box-shadow:0 12px 32px rgba(23,32,51,.22)}
 dialog:modal{overscroll-behavior:contain}
 dialog::backdrop{background:rgba(23,32,51,.45);overflow:hidden;overscroll-behavior:contain}
-dialog h1{font-size:1.15rem;margin:0 0 .5rem}
+dialog h2{font-size:1.15rem;margin:0 0 .5rem}
 .visually-hidden:where(:not(:focus-within,:active)){position:absolute;clip-path:inset(50%);overflow:hidden;width:1px;height:1px;margin:-1px;padding:0;border:0;white-space:nowrap}
 @media(pointer:coarse){button,a.button,input,select{min-height:44px;padding:.45rem .75rem}}
 @media(max-width:800px){table{display:block;overflow-x:auto}}
