@@ -26,7 +26,7 @@
    [java.security.cert CertificateFactory]
    [java.time Duration Instant]
    [java.util Base64]
-   [java.util.concurrent CompletableFuture Executors ScheduledExecutorService ScheduledFuture ThreadFactory TimeUnit TimeoutException]
+   [java.util.concurrent CompletableFuture ScheduledFuture ScheduledThreadPoolExecutor ThreadFactory TimeUnit TimeoutException]
    [java.util.function BiConsumer]))
 
 (deftype Secret [value]
@@ -75,11 +75,13 @@
 
 (def ^:private timeout-scheduler
   (delay
-    (Executors/newSingleThreadScheduledExecutor
-     (reify ThreadFactory
-       (newThread [_ r]
-         (doto (Thread. r "ts-broker-oauth-timeout")
-           (.setDaemon true)))))))
+    (doto (ScheduledThreadPoolExecutor.
+           1
+           (reify ThreadFactory
+             (newThread [_ r]
+               (doto (Thread. r "ts-broker-oauth-timeout")
+                 (.setDaemon true)))))
+      (.setRemoveOnCancelPolicy true))))
 
 ;; Random values and PKCE
 
@@ -186,20 +188,54 @@
   (when in
     (try (.close in) (catch Exception _ nil))))
 
+(defn- completed-response [^CompletableFuture cf]
+  (when (and (.isDone cf) (not (.isCancelled cf)) (not (.isCompletedExceptionally cf)))
+    (try
+      (.getNow cf nil)
+      (catch Exception _ nil))))
+
+(defn- interrupted-exception? [^Throwable e]
+  (loop [^Throwable t e]
+    (cond
+      (nil? t) false
+      (instance? InterruptedException t) true
+      (identical? t (.getCause t)) false
+      :else (recur (.getCause t)))))
+
 (defn- abort! [handle]
-  (let [[_ after] (swap-vals! handle assoc :aborted? true)]
-    (when-let [^CompletableFuture cf (:cf after)]
-      (.cancel cf true))
+  (let [[_ after] (swap-vals! handle assoc :aborted? true)
+        ^CompletableFuture cf (:cf after)]
+    (when cf
+      (try (.cancel cf true) (catch Exception _ nil))
+      (when-let [^HttpResponse resp (completed-response cf)]
+        (close-quietly! (.body resp))))
     (close-quietly! (:stream after))))
+
+(defn- track-exchange! [handle ^CompletableFuture cf]
+  (.whenComplete cf (reify BiConsumer
+                      (accept [_ resp _]
+                        (when resp
+                          (let [^InputStream in (.body ^HttpResponse resp)
+                                [_ after] (swap-vals! handle assoc :stream in)]
+                            (when (:aborted? after)
+                              (close-quietly! in)))))))
+  (let [[_ after] (swap-vals! handle assoc :cf cf)]
+    (when (:aborted? after)
+      (abort! handle)))
+  cf)
 
 (defn- read-bounded-body
   [^InputStream in ^long max-bytes ^long deadline-ns handle]
   (let [out (ByteArrayOutputStream.)
         buf (byte-array 4096)]
     (loop []
+      (when (.isInterrupted (Thread/currentThread))
+        (throw (InterruptedException.)))
       (when (or (:aborted? @handle) (not (pos? (- deadline-ns (System/nanoTime)))))
         (throw (TimeoutException.)))
       (let [n (.read in buf)]
+        (when (.isInterrupted (Thread/currentThread))
+          (throw (InterruptedException.)))
         (when (or (:aborted? @handle) (not (pos? (- deadline-ns (System/nanoTime)))))
           (throw (TimeoutException.)))
         (cond
@@ -219,43 +255,45 @@
   covering connect, response headers, and reading up to `max-bytes` of the
   response body. Returns `{:status s :headers h :body str}` or nil."
   [{:keys [^HttpClient http ^Duration request-timeout]} ^HttpRequest req ^long max-bytes]
-  (let [abort (atom {:aborted? false :cf nil :stream nil})
-        timeout-ns (.toNanos request-timeout)
-        deadline-ns (+ (System/nanoTime) timeout-ns)
-        task-ref (volatile! nil)]
-    (try
-      (vreset! task-ref (.schedule ^ScheduledExecutorService @timeout-scheduler
-                                   ^Runnable #(abort! abort)
-                                   timeout-ns
-                                   TimeUnit/NANOSECONDS))
-      (let [cf (.sendAsync http req (HttpResponse$BodyHandlers/ofInputStream))]
-        (.whenComplete cf (reify BiConsumer
-                            (accept [_ resp _]
-                              (when (and resp (:aborted? @abort))
-                                (close-quietly! (.body ^HttpResponse resp))))))
-        (let [[_ after] (swap-vals! abort assoc :cf cf)]
-          (when (:aborted? after)
-            (.cancel cf true)))
-        (let [rem-ns (- deadline-ns (System/nanoTime))
-              _ (when-not (pos? rem-ns) (throw (TimeoutException.)))
-              ^HttpResponse resp (.get cf rem-ns TimeUnit/NANOSECONDS)
-              ^InputStream in (.body resp)]
-          (let [[_ after] (swap-vals! abort assoc :stream in)]
-            (when (:aborted? after)
-              (close-quietly! in)
-              (throw (TimeoutException.))))
-          (with-open [in in]
-            (let [body-bytes (read-bounded-body in max-bytes deadline-ns abort)]
-              (when (bytes? body-bytes)
-                {:status  (.statusCode resp)
-                 :headers (.headers resp)
-                 :body    (String. ^bytes body-bytes StandardCharsets/UTF_8)})))))
-      (catch Exception _
-        nil)
-      (finally
-        (when-let [^ScheduledFuture task @task-ref]
-          (.cancel task false))
-        (close-quietly! (:stream @abort))))))
+  (when-not (.isInterrupted (Thread/currentThread))
+    (let [abort (atom {:aborted? false :cf nil :stream nil})
+          timeout-ns (.toNanos request-timeout)
+          deadline-ns (+ (System/nanoTime) timeout-ns)
+          task-ref (volatile! nil)
+          completed? (volatile! false)]
+      (try
+        (vreset! task-ref (.schedule ^ScheduledThreadPoolExecutor @timeout-scheduler
+                                     ^Runnable #(abort! abort)
+                                     timeout-ns
+                                     TimeUnit/NANOSECONDS))
+        (let [cf (track-exchange! abort (.sendAsync http req (HttpResponse$BodyHandlers/ofInputStream)))]
+          (when (:aborted? @abort)
+            (throw (TimeoutException.)))
+          (let [rem-ns (- deadline-ns (System/nanoTime))
+                _ (when-not (pos? rem-ns) (throw (TimeoutException.)))
+                ^HttpResponse resp (.get cf rem-ns TimeUnit/NANOSECONDS)
+                ^InputStream in (.body resp)]
+            (let [[_ after] (swap-vals! abort assoc :stream in)]
+              (when (:aborted? after)
+                (close-quietly! in)
+                (throw (TimeoutException.))))
+            (when-let [result (with-open [in in]
+                                (let [body-bytes (read-bounded-body in max-bytes deadline-ns abort)]
+                                  (when (bytes? body-bytes)
+                                    {:status  (.statusCode resp)
+                                     :headers (.headers resp)
+                                     :body    (String. ^bytes body-bytes StandardCharsets/UTF_8)})))]
+              (vreset! completed? true)
+              result)))
+        (catch Exception e
+          (when (interrupted-exception? e)
+            (.interrupt (Thread/currentThread)))
+          nil)
+        (finally
+          (when-let [^ScheduledFuture task @task-ref]
+            (.cancel task false))
+          (when-not @completed?
+            (abort! abort)))))))
 
 (defn- request-builder [url ^Duration timeout]
   (cond-> (-> (HttpRequest/newBuilder (URI. url))
