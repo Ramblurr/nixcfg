@@ -1263,6 +1263,18 @@
   (str/join "&" (for [[k v] pairs]
                   (str (URLEncoder/encode (str k) "UTF-8") "=" (URLEncoder/encode (str v) "UTF-8")))))
 
+(def ^:private report-gate-timeout-ms 5000)
+
+(defn- await-report-gate! [gate result-p send-report!]
+  (let [signal (deref gate report-gate-timeout-ms :timeout)]
+    (if (= :release signal)
+      (try
+        (send-report!)
+        (deliver result-p :sent)
+        (catch Throwable _
+          (deliver result-p :error)))
+      (deliver result-p signal))))
+
 (deftest main-start-picker-flow-sse-resume-save-disable-and-return
   (let [dir (fs/create-temp-dir {:prefix "ts-broker-integrated-main"})
         db (str (fs/path dir "broker.db"))
@@ -1282,32 +1294,34 @@
         audits (atom [])
         round (atom 0)
         first-discover-started (CountDownLatch. 1)
-        allow-first-report (CountDownLatch. 1)
+        allow-first-report (promise)
+        first-report-result (promise)
         google (fake-google/start!)
         swamp (start-swamp-mcp!
                run-id
                (fn [{:keys [account-id setup]}]
-                 (let [n (swap! round inc)]
+                 (let [n (swap! round inc)
+                       send-report! #(send-uds-line!
+                                      setup-sock
+                                      {"v"          1
+                                       "op"         "report"
+                                       "definition" {"id" (:id viki-def) "name" (:name viki-def)}
+                                       "member"     "viki"
+                                       "accountId"  account-id
+                                       "setup"      setup
+                                       "complete"   true
+                                       "calendars"  [{"providerId" google-id-primary
+                                                      "summary"    google-id-primary
+                                                      "accessRole" "owner"}
+                                                     {"providerId" google-id-school
+                                                      "summary"    "School"
+                                                      "accessRole" "owner"}]})]
                    (when (= 1 n)
                      (.countDown first-discover-started))
                    (future
-                     (when (= 1 n)
-                       (.await allow-first-report 5 TimeUnit/SECONDS))
-                     (send-uds-line!
-                      setup-sock
-                      {"v"          1
-                       "op"         "report"
-                       "definition" {"id" (:id viki-def) "name" (:name viki-def)}
-                       "member"     "viki"
-                       "accountId"  account-id
-                       "setup"      setup
-                       "complete"   true
-                       "calendars"  [{"providerId" google-id-primary
-                                      "summary"    google-id-primary
-                                      "accessRole" "owner"}
-                                     {"providerId" google-id-school
-                                      "summary"    "School"
-                                      "accessRole" "owner"}]})))))]
+                     (if (= 1 n)
+                       (await-report-gate! allow-first-report first-report-result send-report!)
+                       (send-report!))))))]
     (try
       (spit members-file (json/generate-string {"members"     (:logins world/world)
                                                 "admins"      (:admins world/world)
@@ -1421,17 +1435,27 @@
                         initial-event (with-open [r (BufferedReader.
                                                      (InputStreamReader. ^InputStream (:body initial-resp) StandardCharsets/UTF_8))]
                                         (with-timeout 5000 #(read-sse-event r)))
-                        initial-events (when (string? initial-event) (parse-sse-events initial-event))
+                        initial-event-received? (string? initial-event)
+                        initial-events (when initial-event-received? (parse-sse-events initial-event))
+                        no-initial-signals? (empty? (sse-signals initial-events))
                         initial-loading-html (first (sse-elements initial-events))
-                        delivered-stp (second (re-find #"data-setup=\"(stp_[a-z2-7]{20,32})\"" (or initial-loading-html "")))]
+                        delivered-stp (second (re-find #"data-setup=\"(stp_[a-z2-7]{20,32})\"" (or initial-loading-html "")))
+                        delivered-stp-valid? (boolean (and delivered-stp (re-matches #"stp_[a-z2-7]{20,32}" delivered-stp)))
+                        decoded-initial-loading (or (html-unescape initial-loading-html) "")
+                        initial-resume-wired? (boolean
+                                               (and delivered-stp
+                                                    (str/includes?
+                                                     decoded-initial-loading
+                                                     (str "{payload: {setup: '" delivered-stp "'}, retryMaxCount: 0}"))))
+                        initial-resume-label? (str/includes? (or initial-loading-html "") "Resume loading")]
                     (is (= 200 (:status initial-resp)))
                     (assert-no-store-and-framed! initial-resp)
-                    (is (string? initial-event) "initial SSE delivers loading patch before Swamp reports")
-                    (is (empty? (sse-signals initial-events)))
-                    (is (re-matches #"stp_[a-z2-7]{20,32}" (str delivered-stp)))
-                    (is (str/includes? (or (html-unescape initial-loading-html) "")
-                                       (str "{payload: {setup: '" delivered-stp "'}, retryMaxCount: 0}")))
-                    (is (str/includes? (or initial-loading-html "") "Resume loading"))
+                    (is initial-event-received? "initial SSE delivers loading patch before Swamp reports")
+                    (is no-initial-signals? "initial SSE emits no terminal signals before report")
+                    (is delivered-stp-valid? "initial SSE loading panel delivers valid setup ref before report")
+                    (is initial-resume-wired?
+                        "initial loading panel wires explicit authenticated resume on the delivered setup ref without polling")
+                    (is initial-resume-label? "initial loading panel renders Resume loading action")
                     (is (.await first-discover-started 5 TimeUnit/SECONDS)
                         "async Swamp discovery call started once")
                     (when delivered-stp
@@ -1447,183 +1471,225 @@
                         (with-open [r (BufferedReader.
                                        (InputStreamReader. ^InputStream (:body resumed-resp) StandardCharsets/UTF_8))]
                           (let [resumed-loading-event (with-timeout 5000 #(read-sse-event r))
-                                resumed-loading-events (when (string? resumed-loading-event)
+                                resumed-loading-received? (string? resumed-loading-event)
+                                resumed-loading-events (when resumed-loading-received?
                                                          (parse-sse-events resumed-loading-event))
+                                no-resumed-signals? (empty? (sse-signals resumed-loading-events))
                                 resumed-loading-html (first (sse-elements resumed-loading-events))
                                 resumed-stp (second (re-find #"data-setup=\"(stp_[a-z2-7]{20,32})\""
-                                                             (or resumed-loading-html "")))]
+                                                             (or resumed-loading-html "")))
+                                decoded-resumed-loading (or (html-unescape resumed-loading-html) "")
+                                resumed-stp-matches? (boolean (and delivered-stp (= delivered-stp resumed-stp)))
+                                resumed-wiring-present? (str/includes?
+                                                         decoded-resumed-loading
+                                                         (str "{payload: {setup: '" delivered-stp "'}, retryMaxCount: 0}"))
+                                resumed-label-present? (str/includes? (or resumed-loading-html "") "Resume loading")]
                             (is (= 200 (:status resumed-resp)))
                             (assert-no-store-and-framed! resumed-resp)
-                            (is (string? resumed-loading-event)
+                            (is resumed-loading-received?
                                 "resumed open SSE delivers loading patch before Swamp report is released")
-                            (is (empty? (sse-signals resumed-loading-events)))
-                            (is (= delivered-stp resumed-stp))
-                            (is (= 1 (count @(:calls swamp))))
-                            (when (= delivered-stp resumed-stp)
-                              (.countDown allow-first-report)
-                              (let [tail-body (with-timeout 5000 #(read-remaining-sse r))
-                                    start-events (when (string? tail-body) (parse-sse-events tail-body))
-                                    start-sigs (sse-signals start-events)
-                                    form-html (last (sse-elements start-events))
-                                    hiddens (hidden-inputs form-html)
-                                    checked (checked-radios form-html)
-                                    browser-setup (get hiddens "setup")
-                                    candidates (get (first start-sigs) "candidates")
-                                    school-id (get (first (filter #(= "School" (get % "name")) candidates)) "calendarId")
-                                    primary-id (get (first (filter #(= "Unnamed calendar" (get % "name")) candidates)) "calendarId")]
-                                (is (string? tail-body))
-                                (is (= 1 (count @(:calls swamp))))
-                                (is (= 1 (count start-sigs)))
-                                (is (= "reported" (get (first start-sigs) "state")))
-                                (is (= {primary-id "off" school-id "off"} checked)
-                                    "fresh link never preselects primary or owned calendars")
-                                (is (= delivered-stp browser-setup))
-                                (is (= acct-new (get hiddens "accountId") (get hiddens "formAccountId")))
-                                (is (= "live" (get hiddens "return")))
-                                (is (str/includes? form-html expected-live))
-                                (is (str/includes? (html-unescape form-html) "payload: {}, retryMaxCount: 0"))
+                            (is no-resumed-signals?
+                                "resumed open SSE emits no terminal signals before report")
+                            (is resumed-stp-matches?
+                                "resumed loading patch carries the same browser-delivered setup ref")
+                            (is resumed-wiring-present?
+                                "resumed loading patch wires explicit authenticated resume on the delivered setup ref without polling")
+                            (is resumed-label-present?
+                                "resumed loading patch renders Resume loading action")
+                            (is (= 1 (count @(:calls swamp)))
+                                "open-session resume never redispatches Swamp before report")
+                            (when (and resumed-loading-received? resumed-stp-matches?)
+                              (deliver allow-first-report :release)
+                              (let [report-status (deref first-report-result report-gate-timeout-ms :timeout)]
+                                (is (= :sent report-status)
+                                    "held Swamp report sent after explicit release before gate timeout")
+                                (when (= :sent report-status)
+                                  (let [tail-body (with-timeout 5000 #(read-remaining-sse r))
+                                        tail-received? (string? tail-body)
+                                        start-events (when tail-received? (parse-sse-events tail-body))
+                                        start-sigs (sse-signals start-events)
+                                        form-html (last (sse-elements start-events))
+                                        hiddens (hidden-inputs form-html)
+                                        checked (checked-radios form-html)
+                                        browser-setup (get hiddens "setup")
+                                        candidates (get (first start-sigs) "candidates")
+                                        school-id (get (first (filter #(= "School" (get % "name")) candidates)) "calendarId")
+                                        primary-id (get (first (filter #(= "Unnamed calendar" (get % "name")) candidates)) "calendarId")
+                                        form-setup-matches? (boolean (and delivered-stp (= delivered-stp browser-setup)))
+                                        form-has-return-link? (str/includes? (or form-html "") expected-live)
+                                        form-refresh-empty-payload? (str/includes?
+                                                                     (or (html-unescape form-html) "")
+                                                                     "payload: {}, retryMaxCount: 0")]
+                                    (is tail-received?
+                                        "resumed SSE delivers terminal report and closes after release")
+                                    (is (= 1 (count @(:calls swamp))))
+                                    (is (= 1 (count start-sigs)))
+                                    (is (= "reported" (get (first start-sigs) "state")))
+                                    (is (= {primary-id "off" school-id "off"} checked)
+                                        "fresh link never preselects primary or owned calendars")
+                                    (is form-setup-matches?
+                                        "reported picker form carries the same browser-delivered setup ref")
+                                    (is (= acct-new (get hiddens "accountId") (get hiddens "formAccountId")))
+                                    (is (= "live" (get hiddens "return")))
+                                    (is form-has-return-link? "reported picker form preserves return link")
+                                    (is form-refresh-empty-payload?
+                                        "reported picker form refresh uses explicit empty payload")
 
-                                (testing "post-report resume uses browser-received setup ref via query and JSON body without re-running discovery"
-                                  (let [calls-before (count @(:calls swamp))
-                                        res-query (json-post base "viki@example.test"
-                                                             (str picker-path "?setup=" browser-setup "&return=live")
-                                                             {})
-                                        res-body (json-post base "viki@example.test"
-                                                            (str picker-path "?return=live")
-                                                            {:setup browser-setup})
-                                        foreign-res (json-post base "casey@example.test"
-                                                               (str "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar?setup=" browser-setup)
-                                                               {})]
-                                    (is (= [200 200 404] (mapv :status [res-query res-body foreign-res])))
-                                    (assert-no-store-and-framed! res-query)
-                                    (assert-no-store-and-framed! res-body)
-                                    (is (= start-sigs (sse-signals (parse-sse-events (:body res-query)))))
-                                    (is (= start-sigs (sse-signals (parse-sse-events (:body res-body)))))
-                                    (is (= calls-before (count @(:calls swamp)))
-                                        "explicit resume never starts a new Swamp discovery run")))
+                                    (testing "post-report resume uses browser-received setup ref via query and JSON body without re-running discovery"
+                                      (let [calls-before (count @(:calls swamp))
+                                            res-query (json-post base "viki@example.test"
+                                                                 (str picker-path "?setup=" browser-setup "&return=live")
+                                                                 {})
+                                            res-body (json-post base "viki@example.test"
+                                                                (str picker-path "?return=live")
+                                                                {:setup browser-setup})
+                                            foreign-res (json-post base "casey@example.test"
+                                                                   (str "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar?setup=" browser-setup)
+                                                                   {})]
+                                        (is (= [200 200 404] (mapv :status [res-query res-body foreign-res])))
+                                        (assert-no-store-and-framed! res-query)
+                                        (assert-no-store-and-framed! res-body)
+                                        (is (= start-sigs (sse-signals (parse-sse-events (:body res-query)))))
+                                        (is (= start-sigs (sse-signals (parse-sse-events (:body res-body)))))
+                                        (is (= calls-before (count @(:calls swamp)))
+                                            "explicit resume never starts a new Swamp discovery run")))
 
-                                (testing "saving selected calendar updates SQLite, /api/v1/connectors, and detail page"
-                                  (let [save-resp (http-req base :post picker/action-path
-                                                            :headers (assoc (datastar-headers "viki@example.test")
-                                                                            "Content-Type" "application/x-www-form-urlencoded")
-                                                            :body (form-encode-pairs [["accountId" (get hiddens "accountId")]
-                                                                                      ["formAccountId" (get hiddens "formAccountId")]
-                                                                                      ["setup" browser-setup]
-                                                                                      ["revision" (get hiddens "revision")]
-                                                                                      ["return" "live"]
-                                                                                      [(str "access[" school-id "]") "edit"]
-                                                                                      [(str "access[" primary-id "]") "off"]]))
-                                        replay-resp (http-req base :post picker/action-path
-                                                              :headers (assoc (datastar-headers "viki@example.test")
-                                                                              "Content-Type" "application/x-www-form-urlencoded")
-                                                              :body (form-encode-pairs [["accountId" (get hiddens "accountId")]
-                                                                                        ["formAccountId" (get hiddens "formAccountId")]
-                                                                                        ["setup" browser-setup]
-                                                                                        ["revision" (get hiddens "revision")]
-                                                                                        [(str "access[" school-id "]") "read"]]))
-                                        disc-resp (http-req base :get "/api/v1/connectors"
-                                                            :headers (login-headers "viki@example.test"))
-                                        disc-doc (json/parse-string (:body disc-resp) true)
-                                        disc-acct (first (filter #(= acct-new (:accountId %))
-                                                                 (get-in disc-doc [:connectors 0 :accounts])))
-                                        detail-page (render-page base "viki@example.test"
-                                                                 (str "/accounts/google/" acct-new "?return=live"))
-                                        list-page (render-page base "viki@example.test" "/accounts/google?return=live")]
-                                    (is (= 200 (:status save-resp)))
-                                    (assert-no-store-and-framed! save-resp)
-                                    (is (= "saved" (picker-outcome (:body save-resp))))
-                                    (is (str/includes? (:body save-resp) "Saved 1 calendar."))
-                                    (is (str/includes? (html-unescape (:body save-resp)) "payload: {}, retryMaxCount: 0"))
-                                    (is (str/includes? (:body save-resp) expected-live))
-                                    (is (= "stale_form" (picker-outcome (:body replay-resp))))
-                                    (is (= 200 (:status disc-resp)))
-                                    (is (= "connected" (:state disc-acct)))
-                                    (is (= 200 (:status list-page)))
-                                    (is (str/includes? (:body list-page) (str "href=\"" picker-path "?return=live\"")))
-                                    (is (str/includes? (:body list-page) "Choose calendars"))
-                                    (is (= 200 (:status detail-page)))
-                                    (is (str/includes? (:body detail-page) "School"))
-                                    (is (str/includes? (:body detail-page) (str "href=\"" picker-path "?return=live\"")))
-                                    (is (str/includes? (:body detail-page) "Choose calendars"))
-                                    (is (str/includes? (:body detail-page) "save with no calendars selected"))
-                                    (is (str/includes? (:body detail-page) expected-live))))
+                                    (testing "saving selected calendar updates SQLite, /api/v1/connectors, and detail page"
+                                      (let [save-resp (http-req base :post picker/action-path
+                                                                :headers (assoc (datastar-headers "viki@example.test")
+                                                                                "Content-Type" "application/x-www-form-urlencoded")
+                                                                :body (form-encode-pairs [["accountId" (get hiddens "accountId")]
+                                                                                          ["formAccountId" (get hiddens "formAccountId")]
+                                                                                          ["setup" browser-setup]
+                                                                                          ["revision" (get hiddens "revision")]
+                                                                                          ["return" "live"]
+                                                                                          [(str "access[" school-id "]") "edit"]
+                                                                                          [(str "access[" primary-id "]") "off"]]))
+                                            replay-resp (http-req base :post picker/action-path
+                                                                  :headers (assoc (datastar-headers "viki@example.test")
+                                                                                  "Content-Type" "application/x-www-form-urlencoded")
+                                                                  :body (form-encode-pairs [["accountId" (get hiddens "accountId")]
+                                                                                            ["formAccountId" (get hiddens "formAccountId")]
+                                                                                            ["setup" browser-setup]
+                                                                                            ["revision" (get hiddens "revision")]
+                                                                                            [(str "access[" school-id "]") "read"]]))
+                                            disc-resp (http-req base :get "/api/v1/connectors"
+                                                                :headers (login-headers "viki@example.test"))
+                                            disc-doc (json/parse-string (:body disc-resp) true)
+                                            disc-acct (first (filter #(= acct-new (:accountId %))
+                                                                     (get-in disc-doc [:connectors 0 :accounts])))
+                                            detail-page (render-page base "viki@example.test"
+                                                                     (str "/accounts/google/" acct-new "?return=live"))
+                                            list-page (render-page base "viki@example.test" "/accounts/google?return=live")
+                                            saved-count-text? (str/includes? (or (:body save-resp) "") "Saved 1 calendar.")
+                                            saved-empty-payload? (str/includes?
+                                                                  (or (html-unescape (:body save-resp)) "")
+                                                                  "payload: {}, retryMaxCount: 0")
+                                            saved-return-link? (str/includes? (or (:body save-resp) "") expected-live)]
+                                        (is (= 200 (:status save-resp)))
+                                        (assert-no-store-and-framed! save-resp)
+                                        (is (= "saved" (picker-outcome (:body save-resp))))
+                                        (is saved-count-text? "saved panel confirms saved calendar count")
+                                        (is saved-empty-payload? "saved panel refresh uses explicit empty payload")
+                                        (is saved-return-link? "saved panel preserves return link")
+                                        (is (= "stale_form" (picker-outcome (:body replay-resp))))
+                                        (is (= 200 (:status disc-resp)))
+                                        (is (= "connected" (:state disc-acct)))
+                                        (is (= 200 (:status list-page)))
+                                        (is (str/includes? (:body list-page) (str "href=\"" picker-path "?return=live\"")))
+                                        (is (str/includes? (:body list-page) "Choose calendars"))
+                                        (is (= 200 (:status detail-page)))
+                                        (is (str/includes? (:body detail-page) "School"))
+                                        (is (str/includes? (:body detail-page) (str "href=\"" picker-path "?return=live\"")))
+                                        (is (str/includes? (:body detail-page) "Choose calendars"))
+                                        (is (str/includes? (:body detail-page) "save with no calendars selected"))
+                                        (is (str/includes? (:body detail-page) expected-live))))
 
-                                (testing "saving all calendars off disables Calendar without revoking Google"
-                                  (let [refresh-sse (json-post base "viki@example.test" (str picker-path "?return=live") {})
-                                        refresh-html (last (sse-elements (parse-sse-events (:body refresh-sse))))
-                                        h2 (hidden-inputs refresh-html)
-                                        checked2 (checked-radios refresh-html)
-                                        disable-resp (http-req base :post picker/action-path
-                                                               :headers (assoc (datastar-headers "viki@example.test")
-                                                                               "Content-Type" "application/x-www-form-urlencoded")
-                                                               :body (form-encode-pairs [["accountId" (get h2 "accountId")]
-                                                                                         ["formAccountId" (get h2 "formAccountId")]
-                                                                                         ["setup" (get h2 "setup")]
-                                                                                         ["revision" (get h2 "revision")]
-                                                                                         ["return" "live"]
-                                                                                         [(str "access[" school-id "]") "off"]
-                                                                                         [(str "access[" primary-id "]") "off"]]))
-                                        disc-resp (http-req base :get "/api/v1/connectors"
-                                                            :headers (login-headers "viki@example.test"))
-                                        disc-acct (first (filter #(= acct-new (:accountId %))
-                                                                 (get-in (json/parse-string (:body disc-resp) true)
-                                                                         [:connectors 0 :accounts])))
-                                        reopen-sse (json-post base "viki@example.test" picker-path {})
-                                        reopen-checked (checked-radios (last (sse-elements (parse-sse-events (:body reopen-sse)))))]
-                                    (is (= {primary-id "off" school-id "edit"} checked2))
-                                    (is (= 200 (:status disable-resp)))
-                                    (is (= "saved" (picker-outcome (:body disable-resp))))
-                                    (is (str/includes? (:body disable-resp) "Calendar turned off"))
-                                    (is (str/includes? (:body disable-resp) expected-live))
-                                    (is (= "disabled" (:state disc-acct)))
-                                    (is (some? (store/read (:store sys) #(connections/link-credential % "viki" acct-new))))
-                                    (is (empty? (fake-google/calls google :revoke)))
-                                    (is (= {primary-id "off" school-id "off"} reopen-checked)
-                                        "re-opening picker after disable has no default selections")))
+                                    (testing "saving all calendars off disables Calendar without revoking Google"
+                                      (let [refresh-sse (json-post base "viki@example.test" (str picker-path "?return=live") {})
+                                            refresh-html (last (sse-elements (parse-sse-events (:body refresh-sse))))
+                                            h2 (hidden-inputs refresh-html)
+                                            checked2 (checked-radios refresh-html)
+                                            disable-resp (http-req base :post picker/action-path
+                                                                   :headers (assoc (datastar-headers "viki@example.test")
+                                                                                   "Content-Type" "application/x-www-form-urlencoded")
+                                                                   :body (form-encode-pairs [["accountId" (get h2 "accountId")]
+                                                                                             ["formAccountId" (get h2 "formAccountId")]
+                                                                                             ["setup" (get h2 "setup")]
+                                                                                             ["revision" (get h2 "revision")]
+                                                                                             ["return" "live"]
+                                                                                             [(str "access[" school-id "]") "off"]
+                                                                                             [(str "access[" primary-id "]") "off"]]))
+                                            disc-resp (http-req base :get "/api/v1/connectors"
+                                                                :headers (login-headers "viki@example.test"))
+                                            disc-acct (first (filter #(= acct-new (:accountId %))
+                                                                     (get-in (json/parse-string (:body disc-resp) true)
+                                                                             [:connectors 0 :accounts])))
+                                            reopen-sse (json-post base "viki@example.test" picker-path {})
+                                            reopen-checked (checked-radios (last (sse-elements (parse-sse-events (:body reopen-sse)))))]
+                                        (is (= {primary-id "off" school-id "edit"} checked2))
+                                        (is (= 200 (:status disable-resp)))
+                                        (is (= "saved" (picker-outcome (:body disable-resp))))
+                                        (is (str/includes? (:body disable-resp) "Calendar turned off"))
+                                        (is (str/includes? (:body disable-resp) expected-live))
+                                        (is (= "disabled" (:state disc-acct)))
+                                        (is (some? (store/read (:store sys) #(connections/link-credential % "viki" acct-new))))
+                                        (is (empty? (fake-google/calls google :revoke)))
+                                        (is (= {primary-id "off" school-id "off"} reopen-checked)
+                                            "re-opening picker after disable has no default selections")))
 
-                                (testing "reconnect_required link hides Choose calendars on detail and renders reconnect guidance on picker without calling Swamp"
-                                  (let [calls-before (count @(:calls swamp))
-                                        reconn-detail (render-page base "viki@example.test"
-                                                                   (str "/accounts/google/" acct-reconn "?return=live"))
-                                        reconn-get (http-req base :get (str "/accounts/google/" acct-reconn "/calendar?return=live")
-                                                             :headers (login-headers "viki@example.test"))
-                                        reconn-post (json-post base "viki@example.test"
-                                                               (str "/accounts/google/" acct-reconn "/calendar?return=live")
-                                                               {})
-                                        reconn-save (json-post base "viki@example.test" picker/action-path
-                                                               {:accountId acct-reconn :revision "r0" :selections []})]
-                                    (is (= [200 200 200 200] (mapv :status [reconn-detail reconn-get reconn-post reconn-save])))
-                                    (is (str/includes? (:body reconn-detail) "Unavailable until reconnected"))
-                                    (is (not (str/includes? (:body reconn-detail) "Choose calendars")))
-                                    (is (str/includes? (:body reconn-detail) expected-live))
-                                    (is (str/includes? (:body reconn-get) "Reconnect account"))
-                                    (is (not (str/includes? (:body reconn-get) "data-init")))
-                                    (is (str/includes? (:body reconn-get) expected-live))
-                                    (is (= [{"state" "failed" "reason" "reconnect_required"}]
-                                           (sse-signals (parse-sse-events (:body reconn-post)))))
-                                    (is (= "reconnect_required" (picker-outcome (:body reconn-save))))
-                                    (is (= calls-before (count @(:calls swamp))))))
+                                    (testing "reconnect_required link hides Choose calendars on detail and renders reconnect guidance on picker without calling Swamp"
+                                      (let [calls-before (count @(:calls swamp))
+                                            reconn-detail (render-page base "viki@example.test"
+                                                                       (str "/accounts/google/" acct-reconn "?return=live"))
+                                            reconn-get (http-req base :get (str "/accounts/google/" acct-reconn "/calendar?return=live")
+                                                                 :headers (login-headers "viki@example.test"))
+                                            reconn-post (json-post base "viki@example.test"
+                                                                   (str "/accounts/google/" acct-reconn "/calendar?return=live")
+                                                                   {})
+                                            reconn-save (json-post base "viki@example.test" picker/action-path
+                                                                   {:accountId acct-reconn :revision "r0" :selections []})]
+                                        (is (= [200 200 200 200] (mapv :status [reconn-detail reconn-get reconn-post reconn-save])))
+                                        (is (str/includes? (:body reconn-detail) "Unavailable until reconnected"))
+                                        (is (not (str/includes? (:body reconn-detail) "Choose calendars")))
+                                        (is (str/includes? (:body reconn-detail) expected-live))
+                                        (is (str/includes? (:body reconn-get) "Reconnect account"))
+                                        (is (not (str/includes? (:body reconn-get) "data-init")))
+                                        (is (str/includes? (:body reconn-get) expected-live))
+                                        (is (= [{"state" "failed" "reason" "reconnect_required"}]
+                                               (sse-signals (parse-sse-events (:body reconn-post)))))
+                                        (is (= "reconnect_required" (picker-outcome (:body reconn-save))))
+                                        (is (= calls-before (count @(:calls swamp))))))
 
-                                (testing "ordinary decide socket stays working and no secrets leak"
-                                  (let [dec-ans (send-uds-line! decide
-                                                                {:op         "decide"
-                                                                 :identity   "tag:t3-alice"
-                                                                 :node       "t3-alice"
-                                                                 :groups     ["agents"]
-                                                                 :modes      ["inject"]
-                                                                 :credential "BRK_ORDINARY"
-                                                                 :host       "api.example.com"
-                                                                 :header     "Authorization"
-                                                                 :mode       "inject"})
-                                        sentinels [swamp-token run-id client-secret google-id-primary google-id-school]
-                                        surfaces (str initial-event "\n" resumed-loading-event "\n" tail-body
-                                                      "\n" (pr-str @audits) "\n" err-log)]
-                                    (is (= "allow" (:decision dec-ans)))
-                                    (is (some #(str/includes? (str "positive:" google-id-school) %) sentinels))
-                                    (doseq [s sentinels]
-                                      (is (not (str/includes? surfaces s)) (str "unexpected leak: " s)))))))))))))
+                                    (testing "ordinary decide socket stays working and no secrets leak"
+                                      (let [dec-ans (send-uds-line! decide
+                                                                    {:op         "decide"
+                                                                     :identity   "tag:t3-alice"
+                                                                     :node       "t3-alice"
+                                                                     :groups     ["agents"]
+                                                                     :modes      ["inject"]
+                                                                     :credential "BRK_ORDINARY"
+                                                                     :host       "api.example.com"
+                                                                     :header     "Authorization"
+                                                                     :mode       "inject"})
+                                            named-sentinels [["swamp-token" swamp-token]
+                                                             ["run-id" run-id]
+                                                             ["client-secret" client-secret]
+                                                             ["google-id-primary" google-id-primary]
+                                                             ["google-id-school" google-id-school]]
+                                            surfaces (str initial-event "\n" resumed-loading-event "\n" tail-body
+                                                          "\n" (pr-str @audits) "\n" err-log)
+                                            positive-detected? (boolean
+                                                                (some (fn [[_ s]]
+                                                                        (str/includes? (str "positive:" google-id-school) s))
+                                                                      named-sentinels))]
+                                        (is (= "allow" (:decision dec-ans)))
+                                        (is positive-detected? "positive control detects sentinel string")
+                                        (doseq [[label s] named-sentinels]
+                                          (let [leaked? (str/includes? surfaces s)]
+                                            (is (false? leaked?) (str "unexpected secret leak for " label))))))))))))))))
                 (finally
-                  (.countDown allow-first-report)
+                  (deliver allow-first-report :abort)
                   ((:stop bridge))
                   (main/stop! sys)))))))
       (finally

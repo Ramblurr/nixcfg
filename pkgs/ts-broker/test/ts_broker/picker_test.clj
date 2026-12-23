@@ -497,11 +497,15 @@
                                 (map :credentialHandle (vals (:connections world/world)))
                                 (map name (keys (:connections world/world)))
                                 extra-sentinels))
-        combined (str/lower-case (str/join "\n" texts))]
-    (is (some #(str/includes? (str/lower-case (str "positive-control:" google-id-family)) %) sentinels)
+        combined (str/lower-case (str/join "\n" texts))
+        positive-detected? (boolean
+                            (some #(str/includes? (str/lower-case (str "positive-control:" google-id-family)) %)
+                                  sentinels))
+        leaked-count (count (filter #(str/includes? combined %) sentinels))]
+    (is positive-detected?
         "positive control confirms sentinel scanner catches a leaked Google calendar ID")
-    (doseq [s sentinels]
-      (is (not (str/includes? combined s)) (str "unexpected leak of sentinel: " s)))))
+    (is (zero? leaked-count)
+        "no sensitive sentinel leaked into output surfaces")))
 
 (deftest frozen-return-link-cases
   (doseq [{:keys [case origin query link]} return-link-cases]
@@ -1319,13 +1323,26 @@
         (str/replace "&quot;" "\"")
         (str/replace "&amp;" "&"))))
 
+(def ^:private report-gate-timeout-ms 5000)
+
+(defn- await-report-gate! [gate result-p send-report!]
+  (let [signal (deref gate report-gate-timeout-ms :timeout)]
+    (if (= :release signal)
+      (try
+        (send-report!)
+        (deliver result-p :sent)
+        (catch Throwable _
+          (deliver result-p :error)))
+      (deliver result-p signal))))
+
 (deftest loading-panel-delivers-setup-ref-for-explicit-authenticated-resume-without-redispatch
   (let [setup-sock-ref (atom nil)
         round (atom 0)
         disc-started-1 (CountDownLatch. 1)
-        allow-report-1 (CountDownLatch. 1)
-        allow-report-2 (CountDownLatch. 1)
-        reported-2 (CountDownLatch. 1)]
+        allow-report-1 (promise)
+        report-1-result (promise)
+        allow-report-2 (promise)
+        report-2-result (promise)]
     (with-picker-stack
       {:on-discover (fn [{:keys [account-id setup out]}]
                       (let [n (swap! round inc)]
@@ -1334,29 +1351,36 @@
                           (.countDown disc-started-1))
                         (future
                           (if (= 1 n)
-                            (do (.await allow-report-1 5 TimeUnit/SECONDS)
-                                (send-uds-line!
-                                 @setup-sock-ref
-                                 (report-frame "casey" account-id setup
-                                               [{"providerId" google-id-family "summary" "Family" "accessRole" "owner"}])))
-                            (do (.await allow-report-2 5 TimeUnit/SECONDS)
-                                (send-uds-line!
-                                 @setup-sock-ref
-                                 (report-frame "casey" account-id setup
-                                               [{"providerId" google-id-family "summary" "Family" "accessRole" "reader"}]))
-                                (.countDown reported-2))))))}
+                            (await-report-gate!
+                             allow-report-1
+                             report-1-result
+                             #(send-uds-line!
+                               @setup-sock-ref
+                               (report-frame "casey" account-id setup
+                                             [{"providerId" google-id-family "summary" "Family" "accessRole" "owner"}])))
+                            (await-report-gate!
+                             allow-report-2
+                             report-2-result
+                             #(send-uds-line!
+                               @setup-sock-ref
+                               (report-frame "casey" account-id setup
+                                             [{"providerId" google-id-family "summary" "Family" "accessRole" "reader"}])))))))}
       (fn [{:keys [base store ui-sock setup-sock swamp audits err-log]}]
         (reset! setup-sock-ref setup-sock)
         (try
           (testing "GET shell has explicit empty payload, no polling, and fetch-error fallback"
             (let [get-r (http-req base :get "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar?return=live"
                                   :headers casey-login)
-                  decoded-get (html-unescape (:body get-r))]
+                  decoded-get (or (html-unescape (:body get-r)) "")
+                  empty-payload-wired? (str/includes? decoded-get "payload: {}, retryMaxCount: 0")
+                  retry-button-present? (str/includes? decoded-get "Retry discovery")
+                  fetch-error-wired? (str/includes? decoded-get "data-on:datastar-fetch__document")
+                  no-infinite-retry? (not (str/includes? decoded-get "retryMaxCount: Infinity"))]
               (is (= 200 (:status get-r)))
-              (is (str/includes? decoded-get "payload: {}, retryMaxCount: 0"))
-              (is (str/includes? decoded-get "Retry discovery"))
-              (is (str/includes? decoded-get "data-on:datastar-fetch__document"))
-              (is (not (str/includes? decoded-get "retryMaxCount: Infinity")))))
+              (is empty-payload-wired? "GET shell wires explicit empty payload without polling")
+              (is retry-button-present? "GET shell renders Retry discovery action")
+              (is fetch-error-wired? "GET shell wires document fetch-error fallback")
+              (is no-infinite-retry? "GET shell forbids infinite retry polling")))
 
           (testing "initial SSE delivers setup ref + explicit resume button before report; resume while open does not redispatch"
             (let [{:keys [head first-event]}
@@ -1368,16 +1392,24 @@
                   events (parse-sse-events first-event)
                   els (sse-elements events)
                   loading-html (first els)
-                  delivered-stp (second (re-find #"data-setup=\"(stp_[a-z2-7]{20,32})\"" (or loading-html "")))]
-              (is (str/starts-with? (or head "") "HTTP/1.1 200 OK"))
-              (is (empty? (sse-signals events)) "no datastar-patch-signals before report")
-              (is (some? delivered-stp) "setup ref delivered directly in initial SSE loading panel before report")
+                  delivered-stp (second (re-find #"data-setup=\"(stp_[a-z2-7]{20,32})\"" (or loading-html "")))
+                  ok-head? (str/starts-with? (or head "") "HTTP/1.1 200 OK")
+                  no-initial-signals? (empty? (sse-signals events))
+                  delivered-stp-present? (some? delivered-stp)]
+              (is ok-head? "initial SSE returned HTTP 200")
+              (is no-initial-signals? "no datastar-patch-signals before report")
+              (is delivered-stp-present? "setup ref delivered directly in initial SSE loading panel before report")
               (is (.await disc-started-1 5 TimeUnit/SECONDS) "async Swamp discovery call started once")
               (when delivered-stp
-                (let [decoded-loading (html-unescape loading-html)]
-                  (is (str/includes? decoded-loading (str "{payload: {setup: '" delivered-stp "'}, retryMaxCount: 0}"))
+                (let [decoded-loading (or (html-unescape loading-html) "")
+                      initial-resume-wired? (str/includes?
+                                             decoded-loading
+                                             (str "{payload: {setup: '" delivered-stp "'}, retryMaxCount: 0}"))
+                      initial-resume-label? (str/includes? decoded-loading "Resume loading")]
+                  (is initial-resume-wired?
                       "loading panel wires explicit authenticated resume on the delivered setup ref without polling")
-                  (is (str/includes? decoded-loading "Resume loading"))
+                  (is initial-resume-label?
+                      "initial loading panel renders Resume loading action")
                   (is (= 1 (count @(:calls swamp)))))
 
                 (testing "resume enforces auth, CSRF, member, and link boundaries without redispatching Swamp"
@@ -1401,53 +1433,70 @@
                                              :as :stream)]
                   (with-open [r (BufferedReader. (InputStreamReader. ^InputStream (:body resumed-resp) StandardCharsets/UTF_8))]
                     (let [loading-event (with-timeout 5000 #(read-sse-event r))
-                          loading-events (when (string? loading-event) (parse-sse-events loading-event))
+                          loading-event-received? (string? loading-event)
+                          loading-events (when loading-event-received? (parse-sse-events loading-event))
+                          no-resumed-signals? (empty? (sse-signals loading-events))
                           resumed-loading-html (first (sse-elements loading-events))
                           resumed-stp (second (re-find #"data-setup=\"(stp_[a-z2-7]{20,32})\"" (or resumed-loading-html "")))
-                          decoded-resumed-loading (html-unescape resumed-loading-html)]
+                          decoded-resumed-loading (or (html-unescape resumed-loading-html) "")
+                          resumed-stp-matches? (boolean (and delivered-stp (= delivered-stp resumed-stp)))
+                          resumed-wiring-present? (str/includes?
+                                                   decoded-resumed-loading
+                                                   (str "{payload: {setup: '" delivered-stp "'}, retryMaxCount: 0}"))
+                          resumed-label-present? (str/includes? (or resumed-loading-html "") "Resume loading")]
                       (is (= 200 (:status resumed-resp)))
                       (assert-no-store-and-unframed! resumed-resp "resumed SSE while open")
-                      (is (string? loading-event)
+                      (is loading-event-received?
                           "resumed open SSE delivers loading patch before Swamp report is released")
-                      (is (empty? (sse-signals loading-events))
+                      (is no-resumed-signals?
                           "resumed open SSE emits no terminal signals before report")
-                      (is (= delivered-stp resumed-stp)
+                      (is resumed-stp-matches?
                           "resumed loading patch carries the same browser-delivered setup ref")
-                      (is (str/includes? (or decoded-resumed-loading "")
-                                         (str "{payload: {setup: '" delivered-stp "'}, retryMaxCount: 0}")))
-                      (is (str/includes? (or resumed-loading-html "") "Resume loading"))
+                      (is resumed-wiring-present?
+                          "resumed loading patch wires explicit authenticated resume on the delivered setup ref without polling")
+                      (is resumed-label-present?
+                          "resumed loading patch renders Resume loading action")
                       (is (= 1 (count @(:calls swamp)))
                           "open-session resume never redispatches Swamp before report")
-                      (when (= delivered-stp resumed-stp)
-                        (.countDown allow-report-1)
-                        (let [tail-body (with-timeout 5000 #(read-remaining-sse r))
-                              tail-events (when (string? tail-body) (parse-sse-events tail-body))
-                              res-sigs (sse-signals tail-events)
-                              form-html (last (sse-elements tail-events))
-                              hiddens (hidden-inputs form-html)
-                              cal-id (get-in (first res-sigs) ["candidates" 0 "calendarId"])]
-                          (is (string? tail-body)
-                              "resumed SSE delivers terminal report and closes after release")
-                          (is (= 1 (count @(:calls swamp)))
-                              "resume reuses same setup with one total Swamp dispatch")
-                          (is (= 1 (count res-sigs)))
-                          (is (= "reported" (get (first res-sigs) "state")))
-                          (is (= delivered-stp (get hiddens "setup")))
-                          (let [save-resp (http-req base :post picker/action-path
-                                                    :headers (assoc casey-datastar "Content-Type" "application/json")
-                                                    :body (json/generate-string
-                                                           {"accountId"  "acct_caseypersonalaaaaaaaaaaaaa"
-                                                            "setup"      (get hiddens "setup")
-                                                            "revision"   (get hiddens "revision")
-                                                            "selections" [{"calendarId" cal-id "access" "read"}]}))
-                                acct (store/read store #(connections/account % "casey" "acct_caseypersonalaaaaaaaaaaaaa"))]
-                            (is (= "saved" (extract-outcome (:body save-resp))))
-                            (is (str/includes? (html-unescape (:body save-resp))
-                                               "payload: {}, retryMaxCount: 0")
-                                "saved panel refresh also uses explicit empty payload")
-                            (is (= [{:calendar-id cal-id :name "Family" :access "read" :access-role "owner"}]
-                                   (:selections acct))))
-                          (assert-no-leaks! [first-event loading-event tail-body (pr-str @audits) (str err-log)] [])))))))))
+                      (when (and loading-event-received? resumed-stp-matches?)
+                        (deliver allow-report-1 :release)
+                        (let [report-1-status (deref report-1-result report-gate-timeout-ms :timeout)]
+                          (is (= :sent report-1-status)
+                              "held Swamp report sent after explicit release before gate timeout")
+                          (when (= :sent report-1-status)
+                            (let [tail-body (with-timeout 5000 #(read-remaining-sse r))
+                                  tail-received? (string? tail-body)
+                                  tail-events (when tail-received? (parse-sse-events tail-body))
+                                  res-sigs (sse-signals tail-events)
+                                  form-html (last (sse-elements tail-events))
+                                  hiddens (hidden-inputs form-html)
+                                  cal-id (get-in (first res-sigs) ["candidates" 0 "calendarId"])
+                                  form-setup-matches? (boolean (and delivered-stp (= delivered-stp (get hiddens "setup"))))]
+                              (is tail-received?
+                                  "resumed SSE delivers terminal report and closes after release")
+                              (is (= 1 (count @(:calls swamp)))
+                                  "resume reuses same setup with one total Swamp dispatch")
+                              (is (= 1 (count res-sigs)))
+                              (is (= "reported" (get (first res-sigs) "state")))
+                              (is form-setup-matches?
+                                  "reported picker form carries the same browser-delivered setup ref")
+                              (let [save-resp (http-req base :post picker/action-path
+                                                        :headers (assoc casey-datastar "Content-Type" "application/json")
+                                                        :body (json/generate-string
+                                                               {"accountId"  "acct_caseypersonalaaaaaaaaaaaaa"
+                                                                "setup"      (get hiddens "setup")
+                                                                "revision"   (get hiddens "revision")
+                                                                "selections" [{"calendarId" cal-id "access" "read"}]}))
+                                    acct (store/read store #(connections/account % "casey" "acct_caseypersonalaaaaaaaaaaaaa"))
+                                    saved-empty-payload? (str/includes?
+                                                          (or (html-unescape (:body save-resp)) "")
+                                                          "payload: {}, retryMaxCount: 0")]
+                                (is (= "saved" (extract-outcome (:body save-resp))))
+                                (is saved-empty-payload?
+                                    "saved panel refresh also uses explicit empty payload")
+                                (is (= [{:calendar-id cal-id :name "Family" :access "read" :access-role "owner"}]
+                                       (:selections acct))))
+                              (assert-no-leaks! [first-event loading-event tail-body (pr-str @audits) (str err-log)] [])))))))))))
 
           (testing "resume after Swamp already reported while disconnected returns terminal state with zero redispatch"
             (let [{:keys [first-event]}
@@ -1457,25 +1506,29 @@
                    (assoc casey-datastar "Content-Type" "application/json")
                    "{}")
                   loading-html (first (sse-elements (parse-sse-events first-event)))
-                  delivered-stp (second (re-find #"data-setup=\"(stp_[a-z2-7]{20,32})\"" (or loading-html "")))]
-              (is (some? delivered-stp))
-              (.countDown allow-report-2)
-              (is (.await reported-2 5 TimeUnit/SECONDS))
+                  delivered-stp (second (re-find #"data-setup=\"(stp_[a-z2-7]{20,32})\"" (or loading-html "")))
+                  delivered-stp-present? (some? delivered-stp)]
+              (is delivered-stp-present? "second initial SSE delivers setup ref before report")
               (when delivered-stp
-                (let [calls-before (count @(:calls swamp))
-                      resumed (http-req base :post "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
-                                        :headers (assoc casey-datastar "Content-Type" "application/json")
-                                        :body (json/generate-string {"setup" delivered-stp}))
-                      res-events (parse-sse-events (:body resumed))
-                      res-sigs (sse-signals res-events)]
-                  (is (= 200 (:status resumed)))
-                  (is (= calls-before (count @(:calls swamp))) "post-report resume never redispatches Swamp")
-                  (is (= 1 (count res-sigs)))
-                  (is (= "reported" (get (first res-sigs) "state")))
-                  (is (= "reader" (get-in (first res-sigs) ["candidates" 0 "accessRole"])))))))
+                (deliver allow-report-2 :release)
+                (let [report-2-status (deref report-2-result report-gate-timeout-ms :timeout)]
+                  (is (= :sent report-2-status)
+                      "second held Swamp report sent after explicit release before gate timeout")
+                  (when (= :sent report-2-status)
+                    (let [calls-before (count @(:calls swamp))
+                          resumed (http-req base :post "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                                            :headers (assoc casey-datastar "Content-Type" "application/json")
+                                            :body (json/generate-string {"setup" delivered-stp}))
+                          res-events (parse-sse-events (:body resumed))
+                          res-sigs (sse-signals res-events)]
+                      (is (= 200 (:status resumed)))
+                      (is (= calls-before (count @(:calls swamp))) "post-report resume never redispatches Swamp")
+                      (is (= 1 (count res-sigs)))
+                      (is (= "reported" (get (first res-sigs) "state")))
+                      (is (= "reader" (get-in (first res-sigs) ["candidates" 0 "accessRole"])))))))))
           (finally
-            (.countDown allow-report-1)
-            (.countDown allow-report-2)))))))
+            (deliver allow-report-1 :abort)
+            (deliver allow-report-2 :abort)))))))
 
 (deftest large-calendar-list-refresh-uses-explicit-empty-payload-without-candidate-roundtrip
   (let [setup-sock-ref (atom nil)
