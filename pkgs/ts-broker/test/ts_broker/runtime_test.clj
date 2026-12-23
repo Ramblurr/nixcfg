@@ -271,11 +271,16 @@
                   :secret   {:vault "vlt-1" :item "itm-1" :field "credential"}
                   :inject   {:header "Authorization"}}
                  (uds-exchange decide static-decide-request)))
-          (is (= [200 200 200 403 404 404]
+          (is (= [200 200 200 403 200 404]
                  (mapv #(:status (ui-get (:url bridge) %1 %2))
                        ["/" "/accounts/google" "/admin" "/admin" "/api/v1/connectors" "/oauth/google/callback"]
                        ["casey@example.test" "viki@example.test" "casey@example.test"
                         "viki@example.test" "casey@example.test" "casey@example.test"])))
+          (let [disc (ui-get (:url bridge) "/api/v1/connectors" "casey@example.test")]
+            (is (= "application/json" (get-in disc [:headers "content-type"])))
+            (is (= "no-store" (get-in disc [:headers "cache-control"])))
+            (is (= {:version 1 :member "casey" :connectors []}
+                   (json/parse-string (:body disc) true))))
           (finally
             ((:stop bridge))
             (is (nil? (main/stop! sys)))
@@ -693,6 +698,11 @@
                 (seed-static-credential! (:store sys))
                 (is (= "allow" (:decision (uds-exchange decide static-decide-request))))
                 (is (= 200 (:status (ui-get (:url bridge) "/" "casey@example.test"))))
+                (let [disc (ui-get (:url bridge) "/api/v1/connectors" "casey@example.test")]
+                  (is (= 200 (:status disc)))
+                  (is (= "no-store" (get-in disc [:headers "cache-control"])))
+                  (is (= {:version 1 :member "casey" :connectors []}
+                         (json/parse-string (:body disc) true))))
                 (let [log-text (str log)]
                   (is (not (str/includes? log-text evil-secret-sentinel)))
                   (is (not (str/includes? log-text evil-discovery-sentinel))))

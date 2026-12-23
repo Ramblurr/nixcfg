@@ -173,6 +173,8 @@
          (set (map #(select-keys (:headers %) ["content-security-policy" "x-frame-options"])
                    [(request :get "/" :headers login)
                     (request :get "/")
+                    (request :get "/api/v1/connectors" :headers login)
+                    (request :get "/api/v1/connectors")
                     (request :get "/nowhere" :headers login)
                     (json-post actions/delete-credential {:name "X"})
                     (stream-post "/" datastar)
@@ -404,9 +406,9 @@
                        "changed or was deleted since the form was shown"))))
 
 (def ^:private later-routes
-  "Path prefixes of route-access cases that the Google account tickets
-  implement. Until then these routes do not exist."
-  ["/accounts/google/acct_" "/accounts/action/" "/api/v1/connectors" "/oauth/"])
+  "Path prefixes of route-access cases that the remaining Google account
+  UI and OAuth tickets implement. Until then these routes do not exist."
+  ["/accounts/google/acct_" "/accounts/action/" "/oauth/"])
 
 (deftest answers-the-route-access-contract
   (doseq [{:strs [case input expect]} (json/parse-string (slurp (io/resource "ts_broker/fixtures/route-access.json")))
@@ -430,7 +432,10 @@
                    (slurp in)))]
       (is (= (get expect "status") status) case)
       (when-let [reason (get expect "reason")]
-        (is (str/includes? (str text) (str "(" reason ")")) case)))))
+        (if (= "application/json" (get headers "content-type"))
+          (do (is (= "no-store" (get headers "cache-control")) case)
+              (is (= {"version" 1 "error" reason} (json/parse-string (str text))) case))
+          (is (str/includes? (str text) (str "(" reason ")")) case))))))
 
 (deftest the-home-page-shows-accounts-and-links-administration-only-for-admins
   (let [viki (assoc datastar "Tailscale-User-Login" "viki@example.test")]

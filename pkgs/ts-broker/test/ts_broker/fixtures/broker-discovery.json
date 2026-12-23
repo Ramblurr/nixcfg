@@ -1,0 +1,26 @@
+[
+  {"case": "Casey sees only Casey's links", "kind": "accept",
+   "input": {"login": "casey@example.test", "googleConfigured": true},
+   "expect": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "Read and edit selected calendars", "state": "connected", "path": "/accounts/google",
+      "accounts": [
+        {"accountId": "acct_caseyclubaaaaaaaaaaaaaaaaa", "label": "Club", "state": "connected"},
+        {"accountId": "acct_caseypersonalaaaaaaaaaaaaa", "label": "Personal", "state": "connected"},
+        {"accountId": "acct_caseysharedaaaaaaaaaaaaaaa", "label": "Family", "state": "connected"}]}]}},
+
+  {"case": "Viki's links keep their own states; the shared subject shows only Viki's link", "kind": "accept",
+   "input": {"login": "viki@example.test", "googleConfigured": true},
+   "expect": {"version": 1, "member": "viki", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "Read and edit selected calendars", "state": "connected", "path": "/accounts/google",
+      "accounts": [
+        {"accountId": "acct_vikiclubaaaaaaaaaaaaaaaaaa", "label": "Club", "state": "connected"},
+        {"accountId": "acct_vikinewaaaaaaaaaaaaaaaaaaa", "label": "School", "state": "disabled"},
+        {"accountId": "acct_vikisharedaaaaaaaaaaaaaaaa", "label": "Family", "state": "connected"},
+        {"accountId": "acct_vikiworkaaaaaaaaaaaaaaaaaa", "label": null, "state": "reconnect_required"}]}]}},
+
+  {"case": "Google client absent: the connector is omitted, not disconnected", "kind": "reject",
+   "input": {"login": "casey@example.test", "googleConfigured": false},
+   "expect": {"version": 1, "member": "casey", "connectors": []}}
+]

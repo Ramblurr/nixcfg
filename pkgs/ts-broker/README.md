@@ -293,7 +293,19 @@ back every socket and close the store before failing.
   `ctx` map (`:enabled?`, `:google-configured?`, `:consent-enabled?`,
   `:definitions`, `:coordinator`, `:setup-registry`, `:discovery`,
   `:status`). No raw listener handles, tokens, or secrets appear in the
-  handoff, and no new browser routes are added here.
+  handoff.
+- Discovery API (`GET /api/v1/connectors`): `ts-broker.connectors` serves
+  the authenticated `connectors-discovery/1` JSON document with
+  `Cache-Control: no-store` using the verified Tailscale login's member
+  ID, `(:connectors ctx)`, and read-only `ts-broker.connections/member-accounts`.
+  It makes no provider calls and omits `google_calendar` when Google
+  OAuth is unconfigured or failed to load. Auth, method, CSRF, store,
+  handoff, size, and contract failures answer `no-store` JSON errors
+  (`403`, `404`, `405`, `503`) while HTML routes keep plain text errors.
+  Future browser account pages in `ts-broker.accounts` can call
+  `ts-broker.connectors/google-configured?`, `google-calendar`, and
+  `connector-state` against the same `ctx` handoff and store read so the
+  pages and discovery stay aligned.
 - Shutdown and drain boundary: `ts-broker.main/stop!` marks the coordinator
   stopping immediately (`coordinator/begin-stop!`), drains title refreshes,
   HTTP, `ts-broker.runtime/stop!` (discovery workers, authorization socket
@@ -352,6 +364,7 @@ version 4:
 | `ts-broker.listener` | Bounded unix socket listener for line protocols: connection slots, line limits and deadlines, peer user, an answer to a refused connection, stop and restart |
 | `ts-broker.socket` | NDJSON decide server on the unix socket |
 | `ts-broker.connector` | Read-only connector server for the household swamp server |
+| `ts-broker.connectors` | Authenticated `GET /api/v1/connectors` discovery builder, contract validator, and HTTP response handler |
 | `ts-broker.setup` | Setup sessions and the setup socket for calendar discovery reports |
 | `ts-broker.discovery` | Loopback HTTP/1.1 Swamp MCP discovery-start client and per-link session orchestration |
 | `ts-broker.authorize` | Operation-bound authorization decision core, immutable audit, and local delivery state |

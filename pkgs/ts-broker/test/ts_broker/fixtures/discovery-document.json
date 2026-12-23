@@ -1,0 +1,227 @@
+[
+  {"case": "available: Google offered, no account linked", "kind": "accept",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "Read and edit selected calendars", "state": "available", "accounts": [], "path": "/accounts/google"}]},
+   "expect": {"valid": true, "connectorErrors": {}}},
+
+  {"case": "connected: one account", "kind": "accept",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "Read and edit selected calendars", "state": "connected", "path": "/accounts/google",
+      "accounts": [{"accountId": "acct_caseypersonalaaaaaaaaaaaaa", "label": "Personal", "state": "connected"}]}]},
+   "expect": {"valid": true, "connectorErrors": {}}},
+
+  {"case": "mixed: connected, reconnect_required and disabled links stay distinct", "kind": "accept",
+   "input": {"version": 1, "member": "viki", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "Read and edit selected calendars", "state": "connected", "path": "/accounts/google",
+      "accounts": [
+        {"accountId": "acct_vikinewaaaaaaaaaaaaaaaaaaa", "label": "School", "state": "disabled"},
+        {"accountId": "acct_vikisharedaaaaaaaaaaaaaaaa", "label": "Family", "state": "connected"},
+        {"accountId": "acct_vikiworkaaaaaaaaaaaaaaaaaa", "label": null, "state": "reconnect_required"}]}]},
+   "expect": {"valid": true, "connectorErrors": {}}},
+
+  {"case": "disabled: every link has no selected calendar", "kind": "accept",
+   "input": {"version": 1, "member": "viki", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "Read and edit selected calendars", "state": "disabled", "path": "/accounts/google",
+      "accounts": [{"accountId": "acct_vikinewaaaaaaaaaaaaaaaaaaa", "label": "School", "state": "disabled"}]}]},
+   "expect": {"valid": true, "connectorErrors": {}}},
+
+  {"case": "reconnect_required: no working link, one expired", "kind": "accept",
+   "input": {"version": 1, "member": "viki", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "Read and edit selected calendars", "state": "reconnect_required", "path": "/accounts/google",
+      "accounts": [
+        {"accountId": "acct_vikinewaaaaaaaaaaaaaaaaaaa", "label": "School", "state": "disabled"},
+        {"accountId": "acct_vikiworkaaaaaaaaaaaaaaaaaa", "label": null, "state": "reconnect_required"}]}]},
+   "expect": {"valid": true, "connectorErrors": {}}},
+
+  {"case": "duplicate labels are allowed; IDs distinguish the links", "kind": "accept",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "Read and edit selected calendars", "state": "connected", "path": "/accounts/google",
+      "accounts": [
+        {"accountId": "acct_caseypersonalaaaaaaaaaaaaa", "label": "Family", "state": "connected"},
+        {"accountId": "acct_caseysharedaaaaaaaaaaaaaaa", "label": "Family", "state": "connected"}]}]},
+   "expect": {"valid": true, "connectorErrors": {}}},
+
+  {"case": "no connectors: Google not configured or omitted", "kind": "accept",
+   "input": {"version": 1, "member": "casey", "connectors": []},
+   "expect": {"valid": true, "connectorErrors": {}}},
+
+  {"case": "additive v1 fields are ignored", "kind": "accept",
+   "input": {"version": 1, "member": "casey", "generatedAt": "2026-12-22T10:00:00Z", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "Read and edit selected calendars", "state": "available", "accounts": [], "path": "/accounts/google",
+      "icon": "calendar"}]},
+   "expect": {"valid": true, "connectorErrors": {}}},
+
+  {"case": "a future connector renders without an APK change", "kind": "accept",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "example_tasks", "provider": "example", "capability": "tasks", "name": "Example Tasks",
+      "description": "Read selected task lists", "state": "available", "accounts": [], "path": "/accounts/example"}]},
+   "expect": {"valid": true, "connectorErrors": {}}},
+
+  {"case": "unknown version", "kind": "reject",
+   "input": {"version": 2, "member": "casey", "connectors": []},
+   "expect": {"valid": false, "error": "version"}},
+
+  {"case": "version as a float", "kind": "reject",
+   "input": {"version": 1.0, "member": "casey", "connectors": []},
+   "expect": {"valid": false, "error": "version"}},
+
+  {"case": "missing member", "kind": "reject",
+   "input": {"version": 1, "connectors": []},
+   "expect": {"valid": false, "error": "member"}},
+
+  {"case": "member is a login, not a member id", "kind": "reject",
+   "input": {"version": 1, "member": "casey@example.test", "connectors": []},
+   "expect": {"valid": false, "error": "member"}},
+
+  {"case": "a token anywhere rejects the document", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "Read and edit selected calendars", "state": "connected", "path": "/accounts/google",
+      "accounts": [{"accountId": "acct_caseypersonalaaaaaaaaaaaaa", "label": "Personal", "state": "connected",
+                    "access_token": "ya29.redacted"}]}]},
+   "expect": {"valid": false, "error": "forbidden_key"}},
+
+  {"case": "an email field rejects the document", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "Read and edit selected calendars", "state": "connected", "path": "/accounts/google",
+      "accounts": [{"accountId": "acct_caseypersonalaaaaaaaaaaaaa", "label": "Personal", "state": "connected",
+                    "email": "casey@example.test"}]}]},
+   "expect": {"valid": false, "error": "forbidden_key"}},
+
+  {"case": "a url field rejects the document", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "Read and edit selected calendars", "state": "available", "accounts": [], "path": "/accounts/google",
+      "url": "https://evil.example/accounts"}]},
+   "expect": {"valid": false, "error": "forbidden_key"}},
+
+  {"case": "connectors is not a list", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": {"google_calendar": {}}},
+   "expect": {"valid": false, "error": "connectors"}},
+
+  {"case": "duplicate connector key", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "available", "accounts": [], "path": "/accounts/google"},
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "available", "accounts": [], "path": "/accounts/google"}]},
+   "expect": {"valid": false, "error": "duplicate_connector"}},
+
+  {"case": "absolute URL path makes the connector unavailable", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "available", "accounts": [], "path": "https://evil.example/accounts"}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "path"}}},
+
+  {"case": "scheme-relative path", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "available", "accounts": [], "path": "//evil.example/accounts"}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "path"}}},
+
+  {"case": "dot segment in path", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "available", "accounts": [], "path": "/accounts/../admin"}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "path"}}},
+
+  {"case": "encoded slash in path", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "available", "accounts": [], "path": "/accounts%2fgoogle"}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "path"}}},
+
+  {"case": "query in path", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "available", "accounts": [], "path": "/accounts/google?return=https://evil.example"}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "path"}}},
+
+  {"case": "backslash in path", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "available", "accounts": [], "path": "/\\evil.example"}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "path"}}},
+
+  {"case": "raw Google subject as accountId", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "connected", "path": "/accounts/google",
+      "accounts": [{"accountId": "100000000000000000001", "label": "Personal", "state": "connected"}]}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "account_id"}}},
+
+  {"case": "a calendar ID in the account slot", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "connected", "path": "/accounts/google",
+      "accounts": [{"accountId": "cal_familyaaaaaaaaaaaaaaaaaaaa", "label": "Personal", "state": "connected"}]}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "account_id"}}},
+
+  {"case": "label with a bidi override", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "connected", "path": "/accounts/google",
+      "accounts": [{"accountId": "acct_caseypersonalaaaaaaaaaaaaa", "label": "Per\u202esonal", "state": "connected"}]}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "label"}}},
+
+  {"case": "empty label", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "connected", "path": "/accounts/google",
+      "accounts": [{"accountId": "acct_caseypersonalaaaaaaaaaaaaa", "label": "", "state": "connected"}]}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "label"}}},
+
+  {"case": "unknown account state", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "connected", "path": "/accounts/google",
+      "accounts": [{"accountId": "acct_caseypersonalaaaaaaaaaaaaa", "label": "Personal", "state": "pending"}]}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "account_state"}}},
+
+  {"case": "duplicate accountId", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "connected", "path": "/accounts/google",
+      "accounts": [{"accountId": "acct_caseypersonalaaaaaaaaaaaaa", "label": "A", "state": "connected"},
+                   {"accountId": "acct_caseypersonalaaaaaaaaaaaaa", "label": "B", "state": "connected"}]}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "duplicate_account"}}},
+
+  {"case": "unknown connector state from a newer broker", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "paused", "accounts": [], "path": "/accounts/google"}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "state"}}},
+
+  {"case": "connected with no accounts contradicts the accounts", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "connected", "accounts": [], "path": "/accounts/google"}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "state_mismatch"}}},
+
+  {"case": "available while an account is linked contradicts the accounts", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "available", "path": "/accounts/google",
+      "accounts": [{"accountId": "acct_caseypersonalaaaaaaaaaaaaa", "label": "Personal", "state": "connected"}]}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "state_mismatch"}}},
+
+  {"case": "landing path outside the account pages", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "available", "accounts": [], "path": "/admin"}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "path"}}},
+
+  {"case": "bare account list is not a connector landing path", "kind": "reject",
+   "input": {"version": 1, "member": "casey", "connectors": [
+     {"key": "google_calendar", "provider": "google", "capability": "calendar", "name": "Google Calendar",
+      "description": "", "state": "available", "accounts": [], "path": "/accounts"}]},
+   "expect": {"valid": true, "connectorErrors": {"google_calendar": "path"}}}
+]

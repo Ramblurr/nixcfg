@@ -19,8 +19,11 @@
   `Sec-Fetch-Site: same-origin`. Pages and actions under `/admin`, their
   streams included, answer only members with the admin role. The login is
   the request's `:actor`, its member ID `:member`, and `:admin?` tells the
-  role. A refusal names its reason in the body. Malformed URL encoding is a
-  400. No response may be framed, errors included."
+  role. `GET /api/v1/connectors` serves the authenticated
+  `connectors-discovery/1` JSON document with `Cache-Control: no-store`,
+  and errors on that path answer JSON. Other routes keep plain text
+  errors. Malformed URL encoding is a 400. No response may be framed,
+  errors included."
   (:require
    [cheshire.core :as json]
    [clojure.string :as str]
@@ -28,6 +31,7 @@
    [org.httpkit.server :as server]
    [starfederation.datastar.clojure.adapter.http-kit :as hk-gen]
    [starfederation.datastar.clojure.api :as d*]
+   [ts-broker.connectors :as connectors]
    [ts-broker.listener :as listener]
    [ts-broker.store :as store])
   (:import
@@ -205,18 +209,27 @@
 (defn- deny [status reason message]
   (text-response status (str message " (" reason ")\n")))
 
+(defn- connectors-api? [uri]
+  (= connectors/api-path uri))
+
+(defn- deny-for [uri status reason message]
+  (if (connectors-api? uri)
+    (connectors/error-response status reason)
+    (deny status reason message)))
+
 (defn- admin-route?
   "Whether `uri` is an admin page or an admin action path."
   [pages uri]
   (or (and (contains? pages uri) (or (= "/admin" uri) (str/starts-with? uri "/admin/")))
       (some? (re-matches #"/admin/action/[a-z-]{1,64}" uri))))
 
-(defn- route [{:keys [pages actions assets] :as app} {:keys [request-method uri admin?] :as request}]
+(defn- route [{:keys [ctx pages actions assets] :as app} {:keys [request-method uri member admin?] :as request}]
   (let [page (get pages uri)
         asset (some #(when (= uri (:path %)) %) (vals assets))
         get? (= :get request-method)]
     (cond
       asset (if get? (asset-response asset request) (deny 404 "not_found" "Not found"))
+      (connectors-api? uri) (if get? (connectors/response ctx member) (connectors/error-response 404 "not_found"))
       (and (admin-route? pages uri) (not admin?)) (deny 403 "admin_only" "Forbidden: administration only")
       (and page get?) (html-response request (shell-page assets (:title page)))
       page (render-stream app (assoc request :params (parse-params (:query-string request))) (:fn page))
@@ -227,23 +240,23 @@
   "Returns the Ring handler of `app`. See the namespace docstring for the
   rules every request must meet."
   [{:keys [members] :as app}]
-  (fn [{:keys [headers request-method] :as request}]
+  (fn [{:keys [headers request-method uri] :as request}]
     (let [actor (some-> (get headers "tailscale-user-login") str/trim not-empty)
           member (get-in members [:members actor])
           response (cond
                      (nil? actor)
-                     (deny 403 "no_login" "Forbidden: the Tailscale-User-Login header is missing.")
+                     (deny-for uri 403 "no_login" "Forbidden: the Tailscale-User-Login header is missing.")
 
                      (nil? member)
-                     (deny 403 "not_member" "Forbidden: this login is not a member of the household.")
+                     (deny-for uri 403 "not_member" "Forbidden: this login is not a member of the household.")
 
                      (not (#{:get :post} request-method))
-                     (deny 405 "method" "Method not allowed")
+                     (deny-for uri 405 "method" "Method not allowed")
 
                      (and (= :post request-method)
                           (not (and (= "true" (get headers "datastar-request"))
                                     (= "same-origin" (get headers "sec-fetch-site")))))
-                     (deny 403 "csrf" "Forbidden: not a same-origin Datastar request.")
+                     (deny-for uri 403 "csrf" "Forbidden: not a same-origin Datastar request.")
 
                      :else
                      (try
@@ -252,7 +265,11 @@
                                          :member member
                                          :admin? (contains? (:admins members) member)))
                        (catch Exception e
-                         (error-response e))))]
+                         (if (connectors-api? uri)
+                           (do (binding [*out* *err*]
+                                 (println "ts-broker: connectors discovery failed:" (.getSimpleName (class e))))
+                               (connectors/error-response 503 "unavailable"))
+                           (error-response e)))))]
       (update response :headers merge security-headers))))
 
 (defn- definition? [member-ids d]
