@@ -83,6 +83,38 @@
        (true? (get-in ctx [:connectors :consent-enabled?]))
        (true? (get-in ctx [:connectors :coordinator :consent?]))))
 
+(defn picker-state
+  "Returns calendar picker availability for `ctx`: `:available` when
+  Google OAuth and picker discovery dependencies are running, `:failed`
+  when Google OAuth or a picker dependency failed startup (or the handoff
+  is malformed), or `:disabled` when Google OAuth or calendar discovery
+  is not configured."
+  [ctx]
+  (case (google-state ctx)
+    :failed :failed
+    :disabled :disabled
+    :running
+    (let [{:keys [setup-registry discovery status]} (:connectors ctx)
+          setup-st (get-in status [:setup :state])
+          disc-st (get-in status [:discovery :state])
+          auth-st (get-in status [:authorize :state])]
+      (cond
+        (or (= :failed setup-st)
+            (= :failed disc-st)
+            (= :failed auth-st)
+            (and (= :running setup-st) (nil? setup-registry))
+            (and (= :running disc-st) (nil? discovery)))
+        :failed
+
+        (and (some? setup-registry)
+             (some? discovery)
+             (not= :disabled setup-st)
+             (not= :disabled disc-st))
+        :available
+
+        :else
+        :disabled))))
+
 (defn valid-origin?
   "Returns true when `origin` is a plain HTTPS origin with no port or path."
   [origin]
@@ -244,12 +276,15 @@
              :role  (if (= :error kind) "alert" "status")}
        [:p text]])))
 
-(defn- outage-banner [request detail]
-  [:div.message.error {:role "alert"}
-   [:p [:strong "Google Calendar is temporarily unavailable."]]
-   [:p detail]
-   [:p.actions
-    [:a.button {:href (account-href request (:uri request))} "Try again"]]])
+(defn- outage-banner
+  ([request detail]
+   (outage-banner request "Google Calendar is temporarily unavailable." detail))
+  ([request heading detail]
+   [:div.message.error {:role "alert"}
+    [:p [:strong heading]]
+    [:p detail]
+    [:p.actions
+     [:a.button {:href (account-href request (:uri request))} "Try again"]]]))
 
 (defn- layout
   "Shared shell content layout for member account pages."
@@ -360,7 +395,7 @@
   [ctx request]
   (accounts-overview ctx request))
 
-(defn- google-account-card [ctx request {:keys [account-id label state]}]
+(defn- google-account-card [ctx request picker-available? {:keys [account-id label state]}]
   (let [title (account-title label)
         detail-href (account-href request (str "/accounts/google/" account-id))
         picker-href (account-href request (str "/accounts/google/" account-id "/calendar"))
@@ -373,7 +408,7 @@
        [:code.muted account-id]]]
      [:div.actions
       [:a.button {:href detail-href} "Manage" [:span.visually-hidden (str " " title " (" account-id ")")]]
-      (when (not= "reconnect_required" state)
+      (when (and picker-available? (not= "reconnect_required" state))
         [:a.button {:href picker-href} "Choose calendars" [:span.visually-hidden (str " for " title " (" account-id ")")]])
       (when (and (= "reconnect_required" state) (consent-enabled? ctx))
         [:button {:type               "button"
@@ -410,6 +445,7 @@
   {:path "/accounts/google" :title "Google accounts"}
   [ctx request]
   (let [rt-state (google-state ctx)
+        picker-st (picker-state ctx)
         member (:member request)
         ret (request-return-variant request)]
     (layout ctx request "Google accounts"
@@ -422,12 +458,16 @@
                   (outage-banner request "Could not load your Google accounts right now.")
                   (let [[accounts pending] (:ok res)]
                     (list
+                     (when (= :failed picker-st)
+                       (outage-banner request
+                                      "Calendar selection is temporarily unavailable."
+                                      "Calendar discovery is not available right now. Existing calendar selections were not changed, and account management stays available."))
                      [:section
                       [:h2 "Linked accounts"]
                       (if (seq accounts)
                         [:div.account-list
                          (for [a accounts]
-                           (google-account-card ctx request a))]
+                           (google-account-card ctx request (= :available picker-st) a))]
                         [:p "No Google account is linked."])
                       (if (consent-enabled? ctx)
                         [:div.actions
@@ -510,6 +550,7 @@
   "Renders one member link at `/accounts/google/<accountId>`."
   [ctx {:keys [member account-id] :as request}]
   (let [rt-state (google-state ctx)
+        picker-st (picker-state ctx)
         ret (request-return-variant request)
         list-href (account-href request "/accounts/google")
         res (safe-read ctx #(connections/account % member account-id))]
@@ -534,7 +575,7 @@
                 [:p [:a {:href list-href} "Back to Google accounts"]]
                 (when (= :failed rt-state)
                   (outage-banner request
-                                 "Google OAuth configuration could not be loaded. Reconnecting and disconnecting are paused until it recovers."))
+                                 "Google OAuth configuration could not be loaded. Calendar selection, reconnecting, and disconnecting are paused until it recovers."))
                 [:dl.facts
                  [:dt "Status"] [:dd (state-pill derived-state)]
                  [:dt "Account ID"] [:dd [:code account-id]]
@@ -564,12 +605,26 @@
                         [:td (get access-labels effective effective)]
                         [:td (get role-labels access-role access-role)]])]]
                    [:p "No calendars are selected. Calendar access is disabled for this account."])
-                 (if reconnect-required?
+                 (cond
+                   reconnect-required?
                    [:p.muted "Calendar access and selection are unavailable until you reconnect this Google account."]
+
+                   (= :available picker-st)
                    (list
                     [:div.actions
                      [:a.button {:href picker-href} "Choose calendars"]]
-                    [:p.muted "To disable Calendar access without disconnecting this Google account, open Choose calendars and save with no calendars selected."]))]
+                    [:p.muted "To disable Calendar access without disconnecting this Google account, open Choose calendars and save with no calendars selected."])
+
+                   (= :failed rt-state)
+                   [:p.muted "Calendar selection is temporarily unavailable while Google OAuth is down."]
+
+                   (= :failed picker-st)
+                   (outage-banner request
+                                  "Calendar selection is temporarily unavailable."
+                                  "Calendar discovery is not available right now. Your existing calendar selections were not changed.")
+
+                   :else
+                   [:p.muted "Calendar selection is not available yet."])]
                 [:section
                  [:h2 "Connection"]
                  (cond

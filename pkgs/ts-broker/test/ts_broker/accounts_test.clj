@@ -11,6 +11,7 @@
    [ts-broker.connections :as connections]
    [ts-broker.contract-world :as world]
    [ts-broker.coordinator :as coordinator]
+   [ts-broker.discovery :as discovery]
    [ts-broker.domain :as domain]
    [ts-broker.fake-google :as fake-google]
    [ts-broker.http :as http]
@@ -19,6 +20,7 @@
    [ts-broker.oauth :as oauth]
    [ts-broker.pages :as pages]
    [ts-broker.picker :as picker]
+   [ts-broker.setup :as setup]
    [ts-broker.store :as store])
   (:import
    [java.io BufferedReader ByteArrayOutputStream InputStream InputStreamReader StringWriter]
@@ -80,15 +82,21 @@
       (finally
         (alter-var-root #'*err* (constantly prev))))))
 
-(defn- running-handoff [coord consent?]
-  {:enabled?           true
-   :google-configured? true
-   :consent-enabled?   (boolean consent?)
-   :definitions        (:definitions world-members)
-   :coordinator        coord
-   :setup-registry     nil
-   :discovery          nil
-   :status             {:google {:state :running :consent? (boolean consent?)}}})
+(defn- running-handoff
+  ([coord consent?] (running-handoff coord consent? nil nil))
+  ([coord consent? reg starter]
+   {:enabled?           true
+    :google-configured? true
+    :consent-enabled?   (boolean consent?)
+    :definitions        (:definitions world-members)
+    :coordinator        coord
+    :setup-registry     reg
+    :discovery          starter
+    :status             {:google    {:state :running :consent? (boolean consent?)}
+                         :connector {:state :disabled}
+                         :setup     {:state (if reg :running :disabled)}
+                         :discovery {:state (if starter :running :disabled)}
+                         :authorize {:state :disabled}}}))
 
 (defn- failed-handoff []
   {:enabled?           true
@@ -128,7 +136,16 @@
       (world/seed! db world-data))
     (let [coord (coordinator/coordinator st (fake-google/client google)
                                          (merge {:consent? consent? :clock clock} coord-opts))
-          handoff (if handoff-fn (handoff-fn coord) (running-handoff coord consent?))
+          reg (when-not handoff-fn
+                (setup/registry st (:definitions world-members) {:clock clock}))
+          token-file (when reg
+                       (let [p (str (fs/path dir "discovery-token"))]
+                         (spit p "SYNTHETIC_WITH_BROKER_DISCOVERY_TOKEN\n")
+                         p))
+          starter (when reg
+                    (discovery/starter reg {:swamp-url  "http://127.0.0.1:1"
+                                            :token-file token-file}))
+          handoff (if handoff-fn (handoff-fn coord) (running-handoff coord consent? reg starter))
           ctx (cond-> {:store      st
                        :clock      clock
                        :connectors handoff}
@@ -152,6 +169,8 @@
         (finally
           ((:stop bridge))
           (http/stop! srv)
+          (when starter (try (discovery/stop! starter) (catch Exception _ nil)))
+          (when reg (try (setup/stop! reg) (catch Exception _ nil)))
           (try (coordinator/stop! coord) (catch Exception _ nil))
           (try (store/stop! st) (catch Exception _ nil))
           (fake-google/stop! google)
@@ -984,6 +1003,14 @@
           (is (not (str/includes? (:body list-page) "No Google account is linked.")))
           (is (= 200 (:status detail)))
           (is (str/includes? (:body detail) "Google Calendar is temporarily unavailable."))
+          (is (not (str/includes? (:body detail) "Choose calendars"))
+              "failed Google startup never offers Choose calendars when picker returns 404")
+          (is (not (str/includes? (:body detail) "/calendar"))
+              "failed Google startup never links to the 404 calendar picker route")
+          (is (not (str/includes? (:body detail) "save with no calendars selected"))
+              "failed Google startup omits picker-based disable guidance")
+          (is (= 1 (count (re-seq #"<div class=\"message error\" role=\"alert\">" (:body detail))))
+              "account detail emits a single outage alert region during Google outage")
           (is (= 200 (:status admin-page)))
           (is (str/includes? (:body admin-page) "<h1>Approvals</h1>"))
           (is (str/includes? (:body connect-resp) "Google Calendar is temporarily unavailable."))
@@ -1006,21 +1033,53 @@
       (fn [{:keys [base]}]
         (let [home (render-page base "casey@example.test" "/")
               list-page (render-page base "casey@example.test" "/accounts/google")
+              detail (render-page base "casey@example.test" "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa?return=dev")
+              picker-get (http-req base :get "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                                   :headers (login-headers "casey@example.test"))
               disc (http-req base :get "/api/v1/connectors" :headers (login-headers "casey@example.test"))]
           (is (= 200 (:status home)))
           (is (str/includes? (:body home) "Google Calendar is temporarily unavailable."))
           (is (= 200 (:status list-page)))
           (is (str/includes? (:body list-page) "Google Calendar is temporarily unavailable."))
+          (is (= 200 (:status detail)))
+          (is (str/includes? (:body detail) "Google Calendar is temporarily unavailable."))
+          (is (not (str/includes? (:body detail) "Choose calendars")))
+          (is (not (str/includes? (:body detail) "save with no calendars selected")))
+          (is (str/includes? (:body detail) "href=\"/accounts/google/acct_caseypersonalaaaaaaaaaaaaa?return=dev\""))
+          (is (str/includes? (:body detail) "package=com.outskirtslabs.mycroft.dev"))
+          (is (= 503 (:status picker-get)))
           (is (= 503 (:status disc)))))))
 
-  (testing "disabled runtime cleanly distinguishes not-configured from outage"
-    (with-broker {:handoff-fn (constantly (disabled-handoff))}
+  (testing "disabled runtime cleanly distinguishes not-configured from outage and hides picker links on existing accounts"
+    (with-broker {:world-data world/world :handoff-fn (constantly (disabled-handoff))}
       (fn [{:keys [base]}]
         (let [home (render-page base "viki@example.test" "/")
-              list-page (render-page base "viki@example.test" "/accounts/google")]
+              list-page (render-page base "viki@example.test" "/accounts/google?return=live")
+              detail (render-page base "casey@example.test" "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa?return=live")
+              picker-get (http-req base :get "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                                   :headers (login-headers "casey@example.test"))]
           (is (= 200 (:status home)))
           (is (str/includes? (:body home) "Not configured"))
           (is (not (str/includes? (:body home) "temporarily unavailable")))
+          (is (= 200 (:status list-page)))
+          (is (str/includes? (:body list-page) "acct_vikisharedaaaaaaaaaaaaaaaa"))
+          (is (str/includes? (:body list-page) "href=\"/accounts/google/acct_vikisharedaaaaaaaaaaaaaaaa?return=live\""))
+          (is (not (str/includes? (:body list-page) "Choose calendars")))
+          (is (not (str/includes? (:body list-page) "/calendar")))
+          (is (str/includes? (:body list-page) "Connecting Google accounts is not available yet."))
+          (is (= 200 (:status detail)))
+          (is (str/includes? (:body detail) "id=\"label-form\""))
+          (is (str/includes? (:body detail) "Calendar selection is not available yet."))
+          (is (not (str/includes? (:body detail) "Choose calendars")))
+          (is (not (str/includes? (:body detail) "save with no calendars selected")))
+          (is (not (str/includes? (:body detail) "<div class=\"message error\" role=\"alert\">")))
+          (is (str/includes? (:body detail) "package=com.outskirtslabs.mycroft;"))
+          (is (= 404 (:status picker-get)))))))
+
+  (testing "disabled runtime with no links shows empty state without outage"
+    (with-broker {:handoff-fn (constantly (disabled-handoff))}
+      (fn [{:keys [base]}]
+        (let [list-page (render-page base "viki@example.test" "/accounts/google")]
           (is (= 200 (:status list-page)))
           (is (str/includes? (:body list-page) "No Google account is linked."))
           (is (str/includes? (:body list-page) "Connecting Google accounts is not available yet.")))))))
@@ -1468,7 +1527,8 @@
                                         disc-acct (first (filter #(= acct-new (:accountId %))
                                                                  (get-in disc-doc [:connectors 0 :accounts])))
                                         detail-page (render-page base "viki@example.test"
-                                                                 (str "/accounts/google/" acct-new "?return=live"))]
+                                                                 (str "/accounts/google/" acct-new "?return=live"))
+                                        list-page (render-page base "viki@example.test" "/accounts/google?return=live")]
                                     (is (= 200 (:status save-resp)))
                                     (assert-no-store-and-framed! save-resp)
                                     (is (= "saved" (picker-outcome (:body save-resp))))
@@ -1478,8 +1538,14 @@
                                     (is (= "stale_form" (picker-outcome (:body replay-resp))))
                                     (is (= 200 (:status disc-resp)))
                                     (is (= "connected" (:state disc-acct)))
+                                    (is (= 200 (:status list-page)))
+                                    (is (str/includes? (:body list-page) (str "href=\"" picker-path "?return=live\"")))
+                                    (is (str/includes? (:body list-page) "Choose calendars"))
                                     (is (= 200 (:status detail-page)))
                                     (is (str/includes? (:body detail-page) "School"))
+                                    (is (str/includes? (:body detail-page) (str "href=\"" picker-path "?return=live\"")))
+                                    (is (str/includes? (:body detail-page) "Choose calendars"))
+                                    (is (str/includes? (:body detail-page) "save with no calendars selected"))
                                     (is (str/includes? (:body detail-page) expected-live))))
 
                                 (testing "saving all calendars off disables Calendar without revoking Google"
@@ -1667,3 +1733,288 @@
             (main/stop! sys))))
       (finally
         (fs/delete-tree dir)))))
+
+(defn- with-main-seeded
+  "Starts `main/start!` against a seeded world DB with `opts-fn` receiving
+  `{:dir :db :decide :ui :members-file :client-file :token-file :me}` and
+  returning the `main/start!` options map. Passes `{:sys :base :google}`."
+  [opts-fn f]
+  (let [dir (fs/create-temp-dir {:prefix "ts-broker-picker-avail"})
+        db (str (fs/path dir "broker.db"))
+        decide (str (fs/path dir "decide.sock"))
+        ui (str (fs/path dir "ui.sock"))
+        members-file (str (fs/path dir "members.json"))
+        client-file (str (fs/path dir "google-client.json"))
+        token-file (str (fs/path dir "swamp-token"))
+        me (System/getProperty "user.name")
+        google (fake-google/start!)]
+    (try
+      (spit members-file (json/generate-string {"members"     (:logins world/world)
+                                                "admins"      (:admins world/world)
+                                                "definitions" (:definitions world/world)}))
+      (spit client-file (json/generate-string
+                         {"web" {"client_id"     world/client
+                                 "client_secret" "GOCSPX-PICKER-AVAIL-TEST-SECRET"
+                                 "redirect_uris" [(str fake-google/origin "/oauth/google/callback")]}}))
+      (spit token-file "SYNTHETIC_PICKER_AVAIL_SWAMP_TOKEN\n")
+      (let [st (store/start! db {:audit-out (fn [_])})]
+        (store/stop! st))
+      (world/seed! db (assoc world/world :calendars (:calendars (world/fixture "transport-world"))))
+      (seed-fake-google-world! google)
+      (with-captured-err
+        (fn [_]
+          (with-redefs [oauth/google-endpoints (:endpoints google)]
+            (let [sys (main/start! (merge {:db          db
+                                           :socket      decide
+                                           :ui-socket   ui
+                                           :members     members-file
+                                           :datastar-js ""
+                                           :audit-out   (fn [_])}
+                                          (opts-fn {:dir          dir
+                                                    :db           db
+                                                    :decide       decide
+                                                    :ui           ui
+                                                    :members-file members-file
+                                                    :client-file  client-file
+                                                    :token-file   token-file
+                                                    :me           me})))
+                  bridge (tcp-bridge ui)]
+              (try
+                (f {:sys sys :base (:url bridge) :google google})
+                (finally
+                  ((:stop bridge))
+                  (main/stop! sys)))))))
+      (finally
+        (fake-google/stop! google)
+        (fs/delete-tree dir)))))
+
+(deftest picker-availability-gates-account-pages-across-google-and-dependency-failures
+  (let [expected-live (accounts/return-link fake-google/origin "return=live")
+        expected-dev (accounts/return-link fake-google/origin "return=dev")]
+
+    (testing "failed Google OAuth startup hides Choose calendars and disable guidance even when setup and discovery run"
+      (with-main-seeded
+        (fn [{:keys [dir token-file me]}]
+          (let [bad-client (str (fs/path dir "bad-google-client.json"))]
+            (spit bad-client "{invalid-json")
+            {:google-origin        fake-google/origin
+             :google-client-file   bad-client
+             :google-consent       true
+             :setup-socket         (str (fs/path dir "setup.sock"))
+             :setup-peer-user      me
+             :swamp-url            "http://127.0.0.1:1"
+             :discovery-token-file token-file}))
+        (fn [{:keys [sys base]}]
+          (is (= {:google :failed :setup :running :discovery :running}
+                 (update-vals (select-keys (get-in sys [:http :ctx :connectors :status])
+                                           [:google :setup :discovery])
+                              :state)))
+          (is (= [404 404 404]
+                 (mapv :status [(http-req base :get "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                                          :headers (login-headers "casey@example.test"))
+                                (json-post base "casey@example.test" "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar" {})
+                                (json-post base "casey@example.test" picker/action-path
+                                           {:accountId "acct_caseypersonalaaaaaaaaaaaaa" :revision "r0" :selections []})])))
+          (let [connected (render-page base "casey@example.test"
+                                       "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa?return=live")
+                disabled (render-page base "viki@example.test"
+                                      "/accounts/google/acct_vikinewaaaaaaaaaaaaaaaaaaa?return=dev")
+                reconnect (render-page base "viki@example.test"
+                                       "/accounts/google/acct_vikiworkaaaaaaaaaaaaaaaaaa?return=live")
+                label-resp (form-post base "casey@example.test" "/accounts/action/google-label"
+                                      {:accountId "acct_caseypersonalaaaaaaaaaaaaa" :label "Renamed During Outage"})]
+            (doseq [[label page expected-ret path]
+                    [["connected" connected expected-live "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa?return=live"]
+                     ["disabled" disabled expected-dev "/accounts/google/acct_vikinewaaaaaaaaaaaaaaaaaaa?return=dev"]
+                     ["reconnect" reconnect expected-live "/accounts/google/acct_vikiworkaaaaaaaaaaaaaaaaaa?return=live"]]]
+              (testing label
+                (is (= 200 (:status page)))
+                (is (str/includes? (:body page) "Google Calendar is temporarily unavailable."))
+                (is (str/includes? (:body page) (str "href=\"" path "\"")))
+                (is (str/includes? (:body page) expected-ret))
+                (is (str/includes? (:body page) "id=\"label-form\""))
+                (is (not (str/includes? (:body page) "Choose calendars")))
+                (is (not (str/includes? (:body page) "/calendar")))
+                (is (not (str/includes? (:body page) "save with no calendars selected")))
+                (is (= 1 (count (re-seq #"<div class=\"message error\" role=\"alert\">" (:body page)))))
+                (is (str/includes? (:body page) "Reconnecting is unavailable while Google OAuth is down."))
+                (is (str/includes? (:body page) "Disconnecting is unavailable while Google OAuth is not running."))))
+            (is (str/includes? (:body connected) "Calendar selection is temporarily unavailable while Google OAuth is down."))
+            (is (str/includes? (:body disabled) "No calendars are selected. Calendar access is disabled for this account."))
+            (is (str/includes? (:body disabled) "Calendar selection is temporarily unavailable while Google OAuth is down."))
+            (is (str/includes? (:body reconnect) "Reconnect required"))
+            (is (str/includes? (:body reconnect) "Calendar access and selection are unavailable until you reconnect this Google account."))
+            (is (= 200 (:status label-resp)))
+            (is (str/includes? (:body label-resp) "Label saved."))))))
+
+    (doseq [[dep-label opts-builder expected-status]
+            [["setup socket failed"
+              (fn [{:keys [dir client-file token-file me]}]
+                (let [bad-sock (str (fs/path dir "not-a-socket"))]
+                  (spit bad-sock "regular file")
+                  {:google-origin        fake-google/origin
+                   :google-client-file   client-file
+                   :google-consent       true
+                   :setup-socket         bad-sock
+                   :setup-peer-user      me
+                   :swamp-url            "http://127.0.0.1:1"
+                   :discovery-token-file token-file}))
+              {:google :running :setup :failed :discovery :failed :authorize :disabled}]
+
+             ["discovery token failed"
+              (fn [{:keys [dir client-file me]}]
+                {:google-origin        fake-google/origin
+                 :google-client-file   client-file
+                 :google-consent       true
+                 :setup-socket         (str (fs/path dir "setup.sock"))
+                 :setup-peer-user      me
+                 :swamp-url            "http://127.0.0.1:1"
+                 :discovery-token-file (str (fs/path dir "missing-token"))})
+              {:google :running :setup :running :discovery :failed :authorize :disabled}]
+
+             ["authorize socket failed"
+              (fn [{:keys [dir client-file token-file me]}]
+                (let [bad-auth (str (fs/path dir "bad-auth-socket"))]
+                  (spit bad-auth "regular file")
+                  {:google-origin        fake-google/origin
+                   :google-client-file   client-file
+                   :google-consent       true
+                   :setup-socket         (str (fs/path dir "setup.sock"))
+                   :setup-peer-user      me
+                   :swamp-url            "http://127.0.0.1:1"
+                   :discovery-token-file token-file
+                   :authorize-socket     bad-auth
+                   :authorize-peer-user  me}))
+              {:google :running :setup :running :discovery :running :authorize :failed}]]]
+      (testing (str "picker dependency failure (" dep-label ") gates picker, shows retry alert, and keeps management and disconnect working")
+        (with-main-seeded
+          opts-builder
+          (fn [{:keys [sys base]}]
+            (is (= expected-status
+                   (update-vals (select-keys (get-in sys [:http :ctx :connectors :status])
+                                             [:google :setup :discovery :authorize])
+                                :state)))
+            (when (not= :running (:discovery expected-status))
+              (let [picker-get (http-req base :get "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar"
+                                         :headers (login-headers "casey@example.test"))
+                    picker-post (json-post base "casey@example.test"
+                                           "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa/calendar" {})]
+                (is (= [200 200] (mapv :status [picker-get picker-post])))
+                (is (not (str/includes? (:body picker-get) "data-init")))
+                (is (str/includes? (:body picker-get) "Could not reach the calendar service."))
+                (is (= [{"state" "failed" "reason" "swamp_unavailable"}]
+                       (sse-signals (parse-sse-events (:body picker-post)))))))
+            (let [casey-list (render-page base "casey@example.test" "/accounts/google?return=live")
+                  viki-list (render-page base "viki@example.test" "/accounts/google?return=live")
+                  connected (render-page base "casey@example.test"
+                                         "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa?return=dev")
+                  disabled (render-page base "viki@example.test"
+                                        "/accounts/google/acct_vikinewaaaaaaaaaaaaaaaaaaa?return=live")
+                  reconnect (render-page base "viki@example.test"
+                                         "/accounts/google/acct_vikiworkaaaaaaaaaaaaaaaaaa?return=live")
+                  label-resp (form-post base "casey@example.test" "/accounts/action/google-label"
+                                        {:accountId "acct_caseypersonalaaaaaaaaaaaaa" :label "Updated Label"})
+                  disc-resp (json-post base "casey@example.test" "/accounts/action/google-disconnect"
+                                       {:accountId "acct_caseysharedaaaaaaaaaaaaaaa"
+                                        :confirm   "acct_caseysharedaaaaaaaaaaaaaaa"
+                                        :return    "dev"})]
+              (is (= 200 (:status casey-list)))
+              (is (str/includes? (:body casey-list) "Calendar selection is temporarily unavailable."))
+              (is (str/includes? (:body casey-list) "role=\"alert\""))
+              (is (str/includes? (:body casey-list) "href=\"/accounts/google?return=live\""))
+              (is (str/includes? (:body casey-list) "href=\"/accounts/google/acct_caseypersonalaaaaaaaaaaaaa?return=live\""))
+              (is (str/includes? (:body casey-list) "Add another Google account"))
+              (is (str/includes? (:body casey-list) "Retry revocation"))
+              (is (str/includes? (:body casey-list) expected-live))
+              (is (not (str/includes? (:body casey-list) "Choose calendars")))
+              (is (not (str/includes? (:body casey-list) "/calendar")))
+
+              (is (= 200 (:status viki-list)))
+              (is (str/includes? (:body viki-list) "Reconnect"))
+              (is (not (str/includes? (:body viki-list) "Choose calendars")))
+
+              (is (= 200 (:status connected)))
+              (is (not (str/includes? (:body connected) "Google OAuth configuration could not be loaded")))
+              (is (str/includes? (:body connected) "Calendar selection is temporarily unavailable."))
+              (is (= 1 (count (re-seq #"<div class=\"message error\" role=\"alert\">" (:body connected)))))
+              (is (str/includes? (:body connected) "href=\"/accounts/google/acct_caseypersonalaaaaaaaaaaaaa?return=dev\""))
+              (is (str/includes? (:body connected) "Try again"))
+              (is (str/includes? (:body connected) "href=\"/accounts/google?return=dev\""))
+              (is (str/includes? (:body connected) expected-dev))
+              (is (not (str/includes? (:body connected) "Choose calendars")))
+              (is (not (str/includes? (:body connected) "/calendar")))
+              (is (not (str/includes? (:body connected) "save with no calendars selected")))
+              (is (str/includes? (:body connected) "id=\"label-form\""))
+              (is (str/includes? (:body connected) "Reconnect Google account"))
+              (is (str/includes? (:body connected) "Disconnect Google account"))
+              (is (str/includes? (:body connected) "id=\"disconnect-dialog\""))
+
+              (is (= 200 (:status disabled)))
+              (is (str/includes? (:body disabled) "No calendars are selected. Calendar access is disabled for this account."))
+              (is (str/includes? (:body disabled) "Calendar selection is temporarily unavailable."))
+              (is (str/includes? (:body disabled) "href=\"/accounts/google/acct_vikinewaaaaaaaaaaaaaaaaaaa?return=live\""))
+              (is (str/includes? (:body disabled) "Disconnect Google account"))
+              (is (str/includes? (:body disabled) expected-live))
+              (is (not (str/includes? (:body disabled) "Choose calendars")))
+              (is (not (str/includes? (:body disabled) "save with no calendars selected")))
+
+              (is (= 200 (:status reconnect)))
+              (is (str/includes? (:body reconnect) "Reconnect required"))
+              (is (str/includes? (:body reconnect) "Unavailable until reconnected"))
+              (is (str/includes? (:body reconnect) "Calendar access and selection are unavailable until you reconnect this Google account."))
+              (is (str/includes? (:body reconnect) "Reconnect Google account"))
+              (is (str/includes? (:body reconnect) "Disconnect Google account"))
+              (is (str/includes? (:body reconnect) expected-live))
+              (is (not (str/includes? (:body reconnect) "Choose calendars")))
+              (is (not (str/includes? (:body reconnect) "save with no calendars selected")))
+
+              (is (= 200 (:status label-resp)))
+              (is (str/includes? (:body label-resp) "Label saved."))
+              (is (= 200 (:status disc-resp)))
+              (is (= "/accounts/google?notice=kept_for_others&return=dev"
+                     (extract-redirect (:body disc-resp)))))))))
+
+    (testing "running Google OAuth without picker setup/discovery configured hides Choose calendars without error outage"
+      (with-main-seeded
+        (fn [{:keys [client-file]}]
+          {:google-origin      fake-google/origin
+           :google-client-file client-file
+           :google-consent     true})
+        (fn [{:keys [sys base]}]
+          (is (= {:google :running :setup :disabled :discovery :disabled :authorize :disabled}
+                 (update-vals (select-keys (get-in sys [:http :ctx :connectors :status])
+                                           [:google :setup :discovery :authorize])
+                              :state)))
+          (let [list-page (render-page base "casey@example.test" "/accounts/google?return=live")
+                connected (render-page base "casey@example.test"
+                                       "/accounts/google/acct_caseypersonalaaaaaaaaaaaaa?return=live")
+                disabled (render-page base "viki@example.test"
+                                      "/accounts/google/acct_vikinewaaaaaaaaaaaaaaaaaaa?return=live")
+                reconnect (render-page base "viki@example.test"
+                                       "/accounts/google/acct_vikiworkaaaaaaaaaaaaaaaaaa?return=live")]
+            (is (= 200 (:status list-page)))
+            (is (str/includes? (:body list-page) "href=\"/accounts/google/acct_caseypersonalaaaaaaaaaaaaa?return=live\""))
+            (is (not (str/includes? (:body list-page) "Choose calendars")))
+            (is (not (str/includes? (:body list-page) "<div class=\"message error\" role=\"alert\">")))
+            (is (str/includes? (:body list-page) expected-live))
+
+            (is (= 200 (:status connected)))
+            (is (str/includes? (:body connected) "Calendar selection is not available yet."))
+            (is (not (str/includes? (:body connected) "Choose calendars")))
+            (is (not (str/includes? (:body connected) "save with no calendars selected")))
+            (is (not (str/includes? (:body connected) "<div class=\"message error\" role=\"alert\">")))
+            (is (str/includes? (:body connected) "id=\"label-form\""))
+            (is (str/includes? (:body connected) "Reconnect Google account"))
+            (is (str/includes? (:body connected) "Disconnect Google account"))
+            (is (str/includes? (:body connected) expected-live))
+
+            (is (= 200 (:status disabled)))
+            (is (str/includes? (:body disabled) "No calendars are selected. Calendar access is disabled for this account."))
+            (is (str/includes? (:body disabled) "Calendar selection is not available yet."))
+            (is (not (str/includes? (:body disabled) "Choose calendars")))
+            (is (str/includes? (:body disabled) "Disconnect Google account"))
+
+            (is (= 200 (:status reconnect)))
+            (is (str/includes? (:body reconnect) "Reconnect required"))
+            (is (str/includes? (:body reconnect) "Calendar access and selection are unavailable until you reconnect this Google account."))
+            (is (str/includes? (:body reconnect) "Reconnect Google account"))))))))
