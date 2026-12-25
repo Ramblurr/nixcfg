@@ -201,5 +201,15 @@
       ],
       allowedVersions: '!/^0\\.3\\.3-s1$/',
     },
+    {
+      description: 'camoucat and camoucore declare peer playwright-core <1.63; raise this when they raise their range.',
+      matchFileNames: [
+        'pkgs/camoucat/mcp/**',
+      ],
+      matchPackageNames: [
+        'playwright-core',
+      ],
+      allowedVersions: '<1.63',
+    },
   ],
 }
