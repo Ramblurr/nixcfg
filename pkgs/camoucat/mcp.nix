@@ -15,7 +15,7 @@ buildNpmPackage {
   pname = manifest.name;
   version = manifest.dependencies.camoucat;
   src = ./mcp;
-  npmDepsHash = "sha256-hiye3lojvvXHurAj5+8+bLmj7fELWXwB0r7Png19DWk=";
+  npmDepsHash = "sha256-tuhC/b9ADeooLAfh3jKfwkrZPZo+S412qwqrXvoLuSA=";
   env.npm_config_ignore_scripts = "true";
   dontNpmBuild = true;
   nativeBuildInputs = [
