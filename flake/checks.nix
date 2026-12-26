@@ -35,6 +35,7 @@ let
     standalone-services-vm = import ../tests/standalone-services-vm.nix { inherit inputs pkgs; };
     ha-mqtt = import ../tests/ha-mqtt.nix { inherit inputs pkgs; };
     thunderbird-cli = import ../tests/thunderbird-cli.nix { inherit inputs pkgs; };
+    musescore-mcp = import ../tests/musescore-mcp.nix { inherit inputs pkgs; };
     pi = import ../tests/pi.nix { inherit inputs pkgs; };
     llm-agents = import ../tests/llm-agents.nix { inherit inputs pkgs; };
     host-inventory = import ../tests/host-inventory.nix { inherit inputs pkgs; };
