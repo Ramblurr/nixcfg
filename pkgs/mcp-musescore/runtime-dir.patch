@@ -1,0 +1,68 @@
+diff --git a/src/client/multi_client.py b/src/client/multi_client.py
+index 999e89b..1aa6914 100644
+--- a/src/client/multi_client.py
++++ b/src/client/multi_client.py
+@@ -14,6 +14,7 @@ from pathlib import Path
+ import websockets
+ from fastmcp.exceptions import ToolError
+ 
++from ..runtime import default_runtime_dir
+ from .websocket_client import MuseScoreClient
+ 
+ ROOT = Path(__file__).resolve().parents[2]
+@@ -103,8 +104,8 @@ class MultiMuseScoreClient(MuseScoreClient):
+                 return
+             if not self.autostart:
+                 raise ConnectionError("MuseScore broker is not running")
+-            runtime = ROOT / ".runtime"
+-            runtime.mkdir(exist_ok=True)
++            runtime = default_runtime_dir()
++            runtime.mkdir(parents=True, exist_ok=True)
+             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+             with (runtime / "broker.log").open("ab") as log:
+                 subprocess.Popen(
+diff --git a/src/files/creation.py b/src/files/creation.py
+index 5759bd3..ec48f43 100644
+--- a/src/files/creation.py
++++ b/src/files/creation.py
+@@ -17,8 +17,8 @@ from pathlib import Path
+ from typing import Collection
+ 
+ from ..client.protocols import LaunchClient
++from ..runtime import default_runtime_dir
+ 
+-ROOT = Path(__file__).resolve().parents[2]
+ SUPPORTED_EXTENSIONS = {".mscz", ".mscx", ".musicxml", ".mxl", ".xml"}
+ # Display name, General MIDI program (one-based), clef sign/line pairs.
+ INSTRUMENTS = {
+@@ -228,7 +228,7 @@ class ScoreLauncher:
+         self.client = client
+         self.executable = executable
+         self.runtime = (
+-            Path(runtime) if runtime is not None else ROOT / ".runtime"
++            Path(runtime) if runtime is not None else default_runtime_dir()
+         )
+         self.connect_timeout = connect_timeout
+         self.poll_interval = poll_interval
+diff --git a/src/runtime.py b/src/runtime.py
+new file mode 100644
+index 0000000..4752b73
+--- /dev/null
++++ b/src/runtime.py
+@@ -0,0 +1,16 @@
++import os
++from pathlib import Path
++
++
++def default_runtime_dir() -> Path:
++    """Return the folder for broker logs and generated scores.
++
++    Returns:
++        runtime (Path): MCP_MUSESCORE_RUNTIME_DIR if set, else
++            $XDG_STATE_HOME/mcp-musescore, else ~/.local/state/mcp-musescore.
++    """
++    configured = os.environ.get("MCP_MUSESCORE_RUNTIME_DIR")
++    if configured:
++        return Path(configured)
++    state = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
++    return Path(state) / "mcp-musescore"
