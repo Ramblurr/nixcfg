@@ -221,7 +221,7 @@ in
       ++ lib.optionals (cfg.cacheNfsShare != null) [ cacheMountPath ];
       serviceConfig = {
         RestartSec = "10s";
-        TimeoutStartSec = lib.mkForce "10m";
+        TimeoutStartSec = lib.mkForce "60m";
       };
     };
 
