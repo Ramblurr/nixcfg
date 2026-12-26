@@ -222,7 +222,10 @@ let
       in
       llms.proxy.enable
       && lib.hasPrefix "https://moot-llm." llms.proxy.url
-      && llms.codex.settings.model_provider == "cliproxy"
+      && llms.codex.settings.model_provider == "openai"
+      && llms.codex.settings.model_providers.cliproxy.env_key == "CLIPROXY_API_KEY"
+      && builtins.elem "codex-moot" packageNames
+      && providers.codex.config.binaryPath == "${hm.home.profileDirectory}/bin/codex-moot"
       && llms.codex.settings.model_providers.cliproxy.base_url == "${llms.proxy.url}/v1"
       && llms.claude.settings.env.ANTHROPIC_BASE_URL == llms.proxy.url
       && builtins.elem llms.codex.finalPackage hm.home.packages
