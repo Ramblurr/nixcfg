@@ -2034,6 +2034,8 @@ pkgs.testers.runNixOSTest {
         fixture = "/run/hindsight-test"
         member_nodes = [member_unit(m) for m in members]
         host.succeed(f"systemctl stop {' '.join(member_nodes)}")
+        for m in members:
+            guest(as_login(m["name"], "systemctl --user stop harness-plugins-sync.timer harness-plugins-sync.service"))
         openssl = "${lib.getExe pkgs.openssl}"
         host.succeed(" && ".join([
             f"install -d -m 0755 {fixture}",
@@ -2215,6 +2217,8 @@ pkgs.testers.runNixOSTest {
         guest("rm -f /run/hindsight-test-ca.pem /tmp/wright-*")
         host.succeed(f"systemctl stop {' '.join('hindsight-front-' + m['id'] for m in members)}")
         host.succeed(f"systemctl start {' '.join(member_nodes)}")
+        for m in members:
+            guest(as_login(m["name"], "systemctl --user start harness-plugins-sync.timer"))
 
     with subtest("Neverest syncs, pushes flags and sends through the member's own proxy, naming hosts it never resolves"):
         m = next(m for m in members if m["id"] == mailbox)
