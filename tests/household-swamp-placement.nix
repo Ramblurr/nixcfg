@@ -96,6 +96,60 @@ let
         modules.services.household-swamp.connectors.enable = true;
       }
     ]).config;
+  wardBrokerSwampConnectors =
+    (wardWith [
+      (place "ward")
+      {
+        modules.services.ts-broker.connectors.enable = true;
+        modules.services.household-swamp.connectors.enable = true;
+      }
+    ]).config;
+  wardEgressConnectorOnly =
+    (wardWith [
+      (place "debord")
+      {
+        modules.services.ts-egress.connector.enable = true;
+      }
+    ]).config;
+  ownerPinned =
+    cfg: user: uid: group: gid:
+    (cfg.users.users.${user}.uid or null) == uid
+    && (cfg.users.users.${user}.group or null) == group
+    && (cfg.users.groups.${group}.gid or null) == gid;
+  ownerAbsent = cfg: name: !(cfg.users.users ? ${name}) && !(cfg.users.groups ? ${name});
+  serviceOwner =
+    cfg: unit: user: group:
+    (cfg.systemd.services.${unit}.serviceConfig.User or null) == user
+    && (cfg.systemd.services.${unit}.serviceConfig.Group or null) == group;
+  baselineOwnersPinned =
+    cfg:
+    ownerPinned cfg "cliproxyapi" 999 "cliproxyapi" 999
+    && serviceOwner cfg "cliproxy-api" "cliproxyapi" "cliproxyapi"
+    && ownerPinned cfg "ts-broker" 995 "ts-broker" 993
+    && (cfg.users.groups.ts-broker-clients.gid or null) == 992
+    && serviceOwner cfg "ts-broker" "ts-broker" "ts-broker-clients";
+  swampOwnersPinned =
+    cfg:
+    ownerPinned cfg "household-swamp" 953 "household-swamp" 953
+    && serviceOwner cfg "household-swamp" "household-swamp" "household-swamp"
+    && ownerPinned cfg "household-swamp-sync" 954 "household-swamp-sync" 954
+    && serviceOwner cfg "household-swamp-sync" "household-swamp-sync" "household-swamp-sync"
+    && ownerPinned cfg "moot-swamp" 956 "moot-swamp" 956
+    && serviceOwner cfg "moot-lan-swamp" "moot-swamp" "moot-swamp";
+  socketOnlyGroups = [
+    "household-swamp-memory"
+    "ts-broker-connector"
+    "ts-broker-authorize"
+    "ts-egress-connector"
+  ];
+  socketOnlyGroupsUnpinned =
+    cfg: lib.all (g: !(cfg.users.groups ? ${g}) || cfg.users.groups.${g}.gid == null) socketOnlyGroups;
+  uniqueStaticIds =
+    attrs: field:
+    let
+      ids = lib.filter (id: id != null) (lib.mapAttrsToList (_: v: v.${field} or null) attrs);
+    in
+    lib.allUnique ids;
   failedAssertions =
     modules: map (a: a.message) (lib.filter (a: !a.assertion) (wardWith modules).config.assertions);
   swampBadNoGroups = failedAssertions [
@@ -344,7 +398,91 @@ let
     ++ lib.optional (lib.any placesItself [
       (wardWith [ ])
       (debordWith [ ])
-    ]) "a machine places the server itself instead of reading config/household-swamp.nix";
+    ]) "a machine places the server itself instead of reading config/household-swamp.nix"
+    ++
+      lib.optional (!(baselineOwnersPinned atDebord.ward))
+        "ward baseline does not preserve cliproxyapi (999:999) and ts-broker (995/993, ts-broker-clients 992)"
+    ++ lib.optional (
+      !(lib.all (ownerAbsent atDebord.ward) [
+        "household-swamp"
+        "household-swamp-sync"
+        "moot-swamp"
+        "ts-egress"
+        "household-swamp-install"
+        "moot-swamp-proxy"
+      ])
+      || !(atDebord.ward.systemd.services.ts-egress.serviceConfig.DynamicUser or false)
+    ) "ward baseline predeclares unplaced Swamp or DynamicUser owners"
+    ++ lib.optional (lib.any
+      (
+        name:
+        (atDebord.debord.users.users.${name}.uid or null) != null
+        || (atDebord.debord.users.groups.${name}.gid or null) != null
+      )
+      [
+        "household-swamp"
+        "household-swamp-sync"
+        "moot-swamp"
+      ]
+    ) "ward persistent owner pins leaked onto debord"
+    ++ lib.optional (
+      !(baselineOwnersPinned w) || !(swampOwnersPinned w)
+    ) "ward with Swamp placed does not pin baseline and placed persistent owners"
+    ++ lib.optional (
+      !(lib.all (ownerAbsent w) [
+        "ts-egress"
+        "household-swamp-install"
+        "moot-swamp-proxy"
+      ])
+      || !(w.systemd.services.ts-egress.serviceConfig.DynamicUser or false)
+      || !(w.systemd.services.household-swamp-install.serviceConfig.DynamicUser or false)
+      || !(w.systemd.services.moot-swamp-proxy.serviceConfig.DynamicUser or false)
+      || (w.systemd.services.moot-swamp-proxy.serviceConfig.Group or null) != "moot-swamp"
+    ) "ward with Swamp placed predeclares DynamicUser owners or changes moot-swamp-proxy group"
+    ++ lib.optional (
+      !(w.users.groups ? household-swamp-memory) || !(socketOnlyGroupsUnpinned w)
+    ) "ward with Swamp placed pins a socket-only group"
+    ++
+      lib.optional
+        (
+          !(ownerAbsent wardBrokerSwampConnectors "ts-egress")
+          || !(wardBrokerSwampConnectors.systemd.services.ts-egress.serviceConfig.DynamicUser or false)
+          || !(socketOnlyGroupsUnpinned wardBrokerSwampConnectors)
+        )
+        "ward predeclares ts-egress or pins socket-only groups when only broker/Swamp connectors are enabled"
+    ++
+      lib.optional
+        (
+          !(baselineOwnersPinned wardEgressConnectorOnly)
+          || !(ownerPinned wardEgressConnectorOnly "ts-egress" 957 "ts-egress" 957)
+          || !(serviceOwner wardEgressConnectorOnly "ts-egress" "ts-egress" "ts-egress")
+          || (wardEgressConnectorOnly.systemd.services.ts-egress.serviceConfig.DynamicUser or false)
+          || !(lib.all (ownerAbsent wardEgressConnectorOnly) [
+            "household-swamp"
+            "household-swamp-sync"
+            "moot-swamp"
+          ])
+          || !(socketOnlyGroupsUnpinned wardEgressConnectorOnly)
+        )
+        "ward with only ts-egress connector opt-in mispins ts-egress, predeclares Swamp, or pins socket-only groups"
+    ++
+      lib.optional
+        (
+          !(baselineOwnersPinned wardConnectors)
+          || !(swampOwnersPinned wardConnectors)
+          || !(ownerPinned wardConnectors "ts-egress" 957 "ts-egress" 957)
+          || !(serviceOwner wardConnectors "ts-egress" "ts-egress" "ts-egress")
+          || (wardConnectors.systemd.services.ts-egress.serviceConfig.DynamicUser or false)
+          || !(lib.all (ownerAbsent wardConnectors) [
+            "household-swamp-install"
+            "moot-swamp-proxy"
+          ])
+          || !(lib.all (g: wardConnectors.users.groups ? ${g}) socketOnlyGroups)
+          || !(socketOnlyGroupsUnpinned wardConnectors)
+          || !(uniqueStaticIds wardConnectors.users.users "uid")
+          || !(uniqueStaticIds wardConnectors.users.groups "gid")
+        )
+        "ward with Swamp placed and connectors enabled mispins persistent owners or pins socket-only/DynamicUser owners";
 in
 if failures == [ ] then
   pkgs.runCommand "household-swamp-placement" { } "touch $out"

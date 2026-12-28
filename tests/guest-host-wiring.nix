@@ -234,6 +234,20 @@ let
   inMootWard = lib.all (lib.hasPrefix "op://mootward/");
   wardCliproxy = wardConfig.modules.services.cliproxy-api;
   wardCliproxyRefs = opReferences wardCliproxy.settings;
+  wardSwampPlaced = wardConfig.modules.services.household-swamp.host == "ward";
+  wardEgressStatic = wardConfig.modules.services.ts-egress.connector.enable;
+  wardOwnerPinned =
+    user: uid: group: gid:
+    (wardConfig.users.users.${user}.uid or null) == uid
+    && (wardConfig.users.users.${user}.group or null) == group
+    && (wardConfig.users.groups.${group}.gid or null) == gid;
+  wardOwnerAbsent = name: !(wardConfig.users.users ? ${name}) && !(wardConfig.users.groups ? ${name});
+  wardSocketOnlyGroups = [
+    "household-swamp-memory"
+    "ts-broker-connector"
+    "ts-broker-authorize"
+    "ts-egress-connector"
+  ];
 in
 assert lib.assertMsg (lib.all placementUsesSecretAwareOutput placements)
   "Every public guest placement must target the guest-declared host and use its secret-aware output";
@@ -273,4 +287,42 @@ assert lib.assertMsg (
 assert lib.assertMsg (
   (debordMicrovmTmpfiles.${wardBackingMount} or { }) == { }
 ) "debord must suppress the nested ${wardBackingMount} tmpfiles rule";
+assert lib.assertMsg (
+  wardOwnerPinned "cliproxyapi" 999 "cliproxyapi" 999
+  && wardConfig.systemd.services.cliproxy-api.serviceConfig.User == "cliproxyapi"
+  && wardConfig.systemd.services.cliproxy-api.serviceConfig.Group == "cliproxyapi"
+  && wardOwnerPinned "ts-broker" 995 "ts-broker" 993
+  && (wardConfig.users.groups.ts-broker-clients.gid or null) == 992
+  && wardConfig.systemd.services.ts-broker.serviceConfig.User == "ts-broker"
+  && wardConfig.systemd.services.ts-broker.serviceConfig.Group == "ts-broker-clients"
+) "ward must preserve baseline persistent state owners without chown";
+assert lib.assertMsg (
+  if wardSwampPlaced then
+    wardOwnerPinned "household-swamp" 953 "household-swamp" 953
+    && wardOwnerPinned "household-swamp-sync" 954 "household-swamp-sync" 954
+    && wardOwnerPinned "moot-swamp" 956 "moot-swamp" 956
+  else
+    lib.all wardOwnerAbsent [
+      "household-swamp"
+      "household-swamp-sync"
+      "moot-swamp"
+    ]
+) "ward must pin Swamp persistent owners only when household-swamp is placed on ward";
+assert lib.assertMsg (
+  if wardEgressStatic then
+    wardOwnerPinned "ts-egress" 957 "ts-egress" 957
+    && !(wardConfig.systemd.services.ts-egress.serviceConfig.DynamicUser or false)
+  else
+    wardOwnerAbsent "ts-egress"
+    && (wardConfig.systemd.services.ts-egress.serviceConfig.DynamicUser or false)
+) "ward must pin ts-egress only under static connector opt-in and never predeclare DynamicUser";
+assert lib.assertMsg (
+  lib.all wardOwnerAbsent [
+    "household-swamp-install"
+    "moot-swamp-proxy"
+  ]
+  && lib.all (
+    g: !(wardConfig.users.groups ? ${g}) || wardConfig.users.groups.${g}.gid == null
+  ) wardSocketOnlyGroups
+) "ward must not predeclare DynamicUser owners or pin socket-only groups";
 pkgs.runCommand "check-guest-host-wiring" { } "touch $out"

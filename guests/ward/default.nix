@@ -10,6 +10,11 @@ let
   svcDns = lib.head svc.hosts4.${svc.dhcp.router};
   connectUrl = (import ../../configs/home-ops/onepassword-connect-tls.nix).tailnetUrl tailnet;
   mootConnectToken = "/run/host-secrets/moot-op-connect-token";
+  cliproxyEnabled = config.modules.services.cliproxy-api.enable;
+  brokerEnabled = config.modules.services.ts-broker.enable;
+  swampPlaced = config.modules.services.household-swamp.host == config.networking.hostName;
+  egressStatic =
+    config.modules.services.ts-egress.enable && config.modules.services.ts-egress.connector.enable;
 in
 {
   imports = [
@@ -45,7 +50,42 @@ in
   modules.users.enable = lib.mkForce false;
   modules.microvm-guest.vsockOnlySsh = true;
   security.sudo.enable = false;
-  users.allowNoPasswordLogin = true;
+  users = {
+    allowNoPasswordLogin = true;
+    users = lib.mkMerge [
+      (lib.mkIf cliproxyEnabled {
+        cliproxyapi.uid = 999;
+      })
+      (lib.mkIf brokerEnabled {
+        ts-broker.uid = 995;
+      })
+      (lib.mkIf swampPlaced {
+        household-swamp.uid = 953;
+        household-swamp-sync.uid = 954;
+        moot-swamp.uid = 956;
+      })
+      (lib.mkIf egressStatic {
+        ts-egress.uid = 957;
+      })
+    ];
+    groups = lib.mkMerge [
+      (lib.mkIf cliproxyEnabled {
+        cliproxyapi.gid = 999;
+      })
+      (lib.mkIf brokerEnabled {
+        ts-broker.gid = 993;
+        ts-broker-clients.gid = 992;
+      })
+      (lib.mkIf swampPlaced {
+        household-swamp.gid = 953;
+        household-swamp-sync.gid = 954;
+        moot-swamp.gid = 956;
+      })
+      (lib.mkIf egressStatic {
+        ts-egress.gid = 957;
+      })
+    ];
+  };
 
   modules.services.ts-egress = {
     enable = true;
