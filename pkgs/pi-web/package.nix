@@ -11,17 +11,17 @@
 }:
 
 let
-  rev = "v1.202612.4";
+  rev = "v1.202612.6";
 in
 buildNpmPackage rec {
   pname = "pi-web";
-  version = "1.202612.4";
+  version = "1.202612.6";
 
   src = fetchFromGitHub {
     owner = "jmfederico";
     repo = "pi-web";
     inherit rev;
-    hash = "sha256-BfvV36HYC/tH4rEc2QlZIJjhfuVU8B75CSPoOqBBbGk=";
+    hash = "sha256-e0Pqc3dFKD/j5EM75+/JecIUCotnw7t+7BIlpq1h98A=";
   };
 
   postPatch = ''
@@ -32,7 +32,7 @@ buildNpmPackage rec {
     sed -i '/node_modules\/\@earendil-works\/pi-coding-agent\/node_modules\/\@earendil-works\/pi-tui/,+2 s#"resolved": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-0.82.1.tgz",#"resolved": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-0.82.1.tgz",\n      "integrity": "sha512-9yN8hALfKaxZq7n54EMxqhFCWnMi6LHkraMJ/1YjHiATq75XrI6XDMVppn9EDtiK7Fks8hUe1SDXUTrIvwRWfQ==",#' package-lock.json
   '';
 
-  npmDepsHash = "sha256-9UZd0ymPeZCE7VusLLFv3ed24KvgvV+x+71NaYMA8nM=";
+  npmDepsHash = "sha256-DBNqMDHON5SKwV3e13GN3+yyp57DlQATanP1AfpGxNI=";
   npmDepsFetcherVersion = 2;
   npmFlags = [ "--legacy-peer-deps" ];
 
