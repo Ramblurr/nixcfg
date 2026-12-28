@@ -149,6 +149,7 @@ let
       phone = slot == 0;
       phoneBootstrap = slot == 0;
       backgroundPromptsSha256 = null;
+      browser = false;
     }
   ) homesteadMembers;
   viki = lib.last members;
@@ -543,101 +544,6 @@ assert lib.assertMsg (
         };
       };
     };
-    viewerPortClash = guestFailures {
-      modules.microvm-guest.mootWright.members = lib.mkForce [
-        casey
-        (viki // { viewerPort = casey.splitterPort; })
-      ];
-    };
-    viewerDupPortClash = guestFailures {
-      modules.microvm-guest.mootWright.members = lib.mkForce [
-        casey
-        (viki // { inherit (casey) viewerPort; })
-      ];
-    };
-    viewerWithoutBrowser = guestFailures {
-      modules.microvm-guest.mootWright.members = lib.mkForce [
-        (
-          casey
-          // {
-            phone = true;
-            browser = false;
-            browserViewer = true;
-          }
-        )
-        viki
-      ];
-    };
-    viewerWithoutPhone = guestFailures {
-      modules.microvm-guest.mootWright.members = lib.mkForce [
-        casey
-        (
-          viki
-          // {
-            phone = false;
-            browser = true;
-            browserViewer = true;
-          }
-        )
-      ];
-    };
-    viewerMissingOwnerLogin = guestFailures {
-      modules.microvm-guest.mootWright = {
-        members = lib.mkForce [
-          (
-            casey
-            // {
-              phone = true;
-              browser = true;
-              browserViewer = true;
-            }
-          )
-          viki
-        ];
-        browser.viewerOwnerLogins = lib.mkForce {
-          "viki@passkey" = "viki";
-        };
-      };
-    };
-    viewerDuplicateOwnerLogin = guestFailures {
-      modules.microvm-guest.mootWright = {
-        members = lib.mkForce [
-          (
-            casey
-            // {
-              phone = true;
-              browser = true;
-              browserViewer = true;
-            }
-          )
-          viki
-        ];
-        browser.viewerOwnerLogins = lib.mkForce {
-          "Ramblurr@github" = "casey";
-          "casey-alt@example.test" = "casey";
-        };
-      };
-    };
-    browserWithoutPhoneOrViewer = guestFailures {
-      modules.microvm-guest.mootWright.members = lib.mkForce [
-        (
-          casey
-          // {
-            phone = true;
-            browser = true;
-            browserViewer = false;
-          }
-        )
-        (
-          viki
-          // {
-            phone = false;
-            browser = true;
-            browserViewer = false;
-          }
-        )
-      ];
-    };
   in
   lib.any (lib.hasInfix "share ports: ${toString casey.t3Port}") failures
   && lib.any (lib.hasInfix "mootWright.phone.mycroft.serverPackage is null") failures
@@ -649,260 +555,105 @@ assert lib.assertMsg (
   && lib.any (lib.hasInfix "mootWright.browser.package is null") browserMissingPkgs
   && lib.any (lib.hasInfix "mootWright.browser.selkiesPackage is null") browserMissingPkgs
   && noBrowserWithoutPkgs == [ ]
-  && lib.any (lib.hasInfix "share ports: ${toString casey.splitterPort}") viewerPortClash
-  && lib.any (lib.hasInfix "share ports: ${toString casey.viewerPort}") viewerDupPortClash
-  && lib.any (lib.hasInfix "browserViewer requires both browser and phone") viewerWithoutBrowser
-  && lib.any (lib.hasInfix "browserViewer requires both browser and phone") viewerWithoutPhone
-  && lib.any (lib.hasInfix "browserViewer requires a unique owner login mapping") viewerMissingOwnerLogin
-  && lib.any (lib.hasInfix "browserViewer requires a unique owner login mapping") viewerDuplicateOwnerLogin
-  && browserWithoutPhoneOrViewer == [ ]
-) "phone, browser and viewer members enforce dependencies, owner mappings and port uniqueness";
-assert lib.assertMsg
-  (
-    let
-      c = homestead.config;
-      browserGuest =
-        (mkGuest "casey@example.org" {
-          modules.microvm-guest.mootWright.members = lib.mkForce [
-            (casey // { browser = true; })
-            viki
-          ];
-        }).config;
-      bothBrowserGuest =
-        (mkGuest "casey@example.org" {
-          modules.microvm-guest.mootWright.members = lib.mkForce [
-            (casey // { browser = true; })
-            (viki // { browser = true; })
-          ];
-        }).config;
-      vikiOnlyBrowserGuest =
-        (mkGuest "casey@example.org" {
-          modules.microvm-guest.mootWright.members = lib.mkForce [
-            casey
-            (viki // { browser = true; })
-          ];
-        }).config;
-      browserPkgs = browserGuest.nixpkgs.pkgs;
-      displayUnit = browserGuest.systemd.user.services."mycroft-browser-display-${casey.id}";
-      daemonUnit = browserGuest.systemd.user.services."mycroft-browser-${casey.id}";
-      caseyRuntime = "/run/user/${toString casey.uid}/mycroft-browser";
-      caseyWayland = "${caseyRuntime}/wayland";
-      caseyBrowserEnv = browserGuest.environment.etc."moot-wright/${casey.name}-browser.env".text;
-      caseyEnv = browserGuest.environment.etc."moot-wright/${casey.name}.env".text;
-      vikiEnv = browserGuest.environment.etc."moot-wright/${viki.name}.env".text;
-    in
-    lib.all (m: !m.browser) homesteadMembers
-    && !(lib.any (lib.hasPrefix "mycroft-browser") (lib.attrNames c.systemd.user.services))
-    && !(lib.any (m: c.environment.etc ? "moot-wright/${m.name}-browser.env") homesteadMembers)
-    && !(lib.hasInfix "MYCROFT_BROWSER_" c.environment.extraInit)
-    && lib.all (
-      m: !(lib.elem c.nixpkgs.pkgs.mycroft-browser c.users.users.${m.name}.packages)
-    ) homesteadMembers
-    && !(browserGuest.systemd.user.services ? "mycroft-browser-display-${viki.id}")
-    && !(browserGuest.systemd.user.services ? "mycroft-browser-${viki.id}")
-    && displayUnit.unitConfig.ConditionUser == casey.name
-    && daemonUnit.unitConfig.ConditionUser == casey.name
-    && displayUnit.environment.XDG_RUNTIME_DIR == caseyWayland
-    && daemonUnit.bindsTo == [ "mycroft-browser-display-${casey.id}.service" ]
-    && daemonUnit.after == [ "mycroft-browser-display-${casey.id}.service" ]
-    && displayUnit.wants == [ "mycroft-browser-${casey.id}.service" ]
-    &&
-      daemonUnit.restartTriggers == [
-        browserGuest.environment.etc."moot-wright/${casey.name}-browser.env".source
-      ]
-    && lib.hasInfix "--unix-socket ${caseyRuntime}/selkies.sock" displayUnit.serviceConfig.ExecStart
-    && lib.hasInfix "--wayland=true" displayUnit.serviceConfig.ExecStart
-    && lib.hasInfix "--auto-gpu=false" displayUnit.serviceConfig.ExecStart
-    && lib.hasInfix "--use-cpu=true" displayUnit.serviceConfig.ExecStart
-    && lib.hasInfix "--encoder h264enc" displayUnit.serviceConfig.ExecStart
-    && lib.hasInfix "--frame-ancestors \"'none'\"" displayUnit.serviceConfig.ExecStart
-    && !(lib.hasInfix "--port" displayUnit.serviceConfig.ExecStart)
-    && !(lib.hasInfix "--https-port" displayUnit.serviceConfig.ExecStart)
-    && !(lib.hasInfix "--public" displayUnit.serviceConfig.ExecStart)
-    && daemonUnit.serviceConfig.ExecStart == lib.getExe' browserPkgs.mycroft-browser "browser-daemon"
-    &&
-      bothBrowserGuest.systemd.user.units."mycroft-browser-display-${viki.id}.service".text
-      == vikiOnlyBrowserGuest.systemd.user.units."mycroft-browser-display-${viki.id}.service".text
-    &&
-      bothBrowserGuest.systemd.user.units."mycroft-browser-${viki.id}.service".text
-      == vikiOnlyBrowserGuest.systemd.user.units."mycroft-browser-${viki.id}.service".text
-    && browserGuest.environment.etc ? "moot-wright/${casey.name}-browser.env"
-    && !(browserGuest.environment.etc ? "moot-wright/${viki.name}-browser.env")
-    && lib.hasInfix "HTTPS_PROXY=http://${network.hostAddress}:${toString casey.proxyPort}\n" caseyBrowserEnv
-    && lib.hasInfix "XDG_RUNTIME_DIR=${caseyWayland}\n" caseyBrowserEnv
-    && lib.hasInfix "WAYLAND_DISPLAY=wayland-1\n" caseyBrowserEnv
-    && lib.hasInfix "MOZ_ENABLE_WAYLAND=1\n" caseyBrowserEnv
-    && lib.hasInfix "MYCROFT_BROWSER_STATE_DIR=/home/${casey.name}/.local/state/mycroft-browser\n" caseyBrowserEnv
-    && lib.hasInfix "MYCROFT_BROWSER_RUNTIME_DIR=${caseyRuntime}\n" caseyBrowserEnv
-    && lib.hasInfix "MYCROFT_BROWSER_WORKSPACE_DIR=/home/${casey.name}/mycroft/${casey.id}/workspace\n" caseyBrowserEnv
-    && !(lib.hasInfix "SWAMP_API_KEY" caseyBrowserEnv)
-    && !(lib.hasInfix "MYCROFT_PHONE_TOKEN_FILE" caseyBrowserEnv)
-    && !(lib.hasInfix "MISTRAL_API_KEY" caseyBrowserEnv)
-    && lib.hasInfix "MYCROFT_BROWSER_WORKSPACE_DIR=/home/${casey.name}/mycroft/${casey.id}/workspace\n" caseyEnv
-    && !(lib.hasInfix "MYCROFT_BROWSER_" vikiEnv)
-    && lib.elem browserPkgs.mycroft-browser browserGuest.users.users.${casey.name}.packages
-    && !(lib.elem browserPkgs.mycroft-browser browserGuest.users.users.${viki.name}.packages)
-    && lib.elem browserPkgs.mycroft-browser browserGuest.systemd.services."t3-${casey.name}".path
-    && !(lib.elem browserPkgs.mycroft-browser browserGuest.systemd.services."t3-${viki.name}".path)
-    &&
-      browserGuest.modules.microvm-guest.mootVm.network.ingressPorts
-      == mycroftCfg.modules.microvm-guest.mootVm.network.ingressPorts
-    &&
-      browserGuest.systemd.services."phone-splitter-${casey.id}".serviceConfig.ExecStart
-      == mycroftCfg.systemd.services."phone-splitter-${casey.id}".serviceConfig.ExecStart
-  )
-  "browser and Selkies services stay disabled by default and isolate enabled members without exposing viewer ingress";
-assert lib.assertMsg
-  (
-    let
-      c = homestead.config;
-      caseyBrowserOnly = casey // {
-        phone = true;
-        browser = true;
-        browserViewer = false;
-      };
-      caseyViewer = caseyBrowserOnly // {
-        browserViewer = true;
-      };
-      vikiBrowserOnly = viki // {
-        phone = true;
-        browser = true;
-        browserViewer = false;
-      };
-      vikiViewer = vikiBrowserOnly // {
-        browserViewer = true;
-      };
-      browserOnlyGuest =
-        (mkGuest "casey@example.org" {
-          modules.microvm-guest.mootWright.members = lib.mkForce [
-            caseyBrowserOnly
-            vikiBrowserOnly
-          ];
-        }).config;
-      caseyViewerGuest =
-        (mkGuest "casey@example.org" {
-          modules.microvm-guest.mootWright.members = lib.mkForce [
-            caseyViewer
-            vikiBrowserOnly
-          ];
-        }).config;
-      bothViewerGuest =
-        (mkGuest "casey@example.org" {
-          modules.microvm-guest.mootWright.members = lib.mkForce [
-            caseyViewer
-            vikiViewer
-          ];
-        }).config;
-      vikiViewerGuest =
-        (mkGuest "casey@example.org" {
-          modules.microvm-guest.mootWright.members = lib.mkForce [
-            caseyBrowserOnly
-            vikiViewer
-          ];
-        }).config;
-      caseyOrigin = "https://${casey.name}-browser.example.ts.net";
-      caseyUrl = "${caseyOrigin}/";
-      vikiOrigin = "https://${viki.name}-browser.example.ts.net";
-      vikiUrl = "${vikiOrigin}/";
-      caseyDisplay = caseyViewerGuest.systemd.user.services."mycroft-browser-display-${casey.id}";
-      vikiDisplay = caseyViewerGuest.systemd.user.services."mycroft-browser-display-${viki.id}";
-      caseyServer = caseyViewerGuest.systemd.services."mycroft-server-${casey.id}";
-      vikiServer = caseyViewerGuest.systemd.services."mycroft-server-${viki.id}";
-      caseyEnv = caseyViewerGuest.environment.etc."moot-wright/${casey.name}.env".text;
-      caseyBrowserEnv = caseyViewerGuest.environment.etc."moot-wright/${casey.name}-browser.env".text;
-    in
-    lib.all (m: !m.browserViewer && m.viewerPort == m.splitterPort + 100) homesteadMembers
-    && !c.modules.microvm-guest.mootViewerGate.enable
-    && c.modules.microvm-guest.mootViewerGate.enabledMembers == [ ]
-    && c.modules.microvm-guest.mootViewerGate.ingressPorts == [ ]
-    && !(lib.any (lib.hasPrefix "viewer-gate-") (lib.attrNames c.systemd.services))
-    && !(lib.any (lib.hasPrefix "viewer-gate-") (lib.attrNames c.systemd.sockets))
-    && !(c.networking.nftables.tables ? moot-viewer-gate)
-    && lib.all (
-      m: !(c.systemd.services."mycroft-server-${m.id}".environment ? MYCROFT_BROWSER_VIEWER_URL)
-    ) homesteadMembers
-    && !browserOnlyGuest.modules.microvm-guest.mootViewerGate.enable
-    && !(
-      browserOnlyGuest.systemd.user.services."mycroft-browser-display-${casey.id}".environment
-        ? SELKIES_ALLOWED_ORIGINS
-    )
-    && !(
-      browserOnlyGuest.systemd.services."mycroft-server-${casey.id}".environment
-        ? MYCROFT_BROWSER_VIEWER_URL
-    )
-    && caseyViewerGuest.modules.microvm-guest.mootViewerGate.enable
-    && caseyViewerGuest.modules.microvm-guest.mootViewerGate.ingressPorts == [ casey.viewerPort ]
-    &&
-      caseyViewerGuest.modules.microvm-guest.mootViewerGate.members.casey.ownerLogin == "Ramblurr@github"
-    &&
-      caseyViewerGuest.modules.microvm-guest.mootViewerGate.members.casey.socketPath
-      == "/run/user/${toString casey.uid}/mycroft-browser/selkies.sock"
-    && !(caseyViewerGuest.modules.microvm-guest.mootViewerGate.members ? ${viki.id})
-    &&
-      caseyViewerGuest.modules.microvm-guest.mootVm.network.ingressPorts == [
-        3780
-        casey.splitterPort
-        viki.splitterPort
-        casey.viewerPort
-      ]
-    && caseyViewerGuest.systemd.services ? "viewer-gate-${casey.id}"
-    && caseyViewerGuest.systemd.sockets ? "viewer-gate-${casey.id}"
-    && !(caseyViewerGuest.systemd.services ? "viewer-gate-${viki.id}")
-    && !(caseyViewerGuest.systemd.sockets ? "viewer-gate-${viki.id}")
-    && caseyViewerGuest.networking.nftables.tables ? moot-viewer-gate
-    && caseyDisplay.environment.SELKIES_ALLOWED_ORIGINS == caseyOrigin
-    && !(vikiDisplay.environment ? SELKIES_ALLOWED_ORIGINS)
-    && caseyServer.environment.MYCROFT_BROWSER_VIEWER_URL == caseyUrl
-    && !(vikiServer.environment ? MYCROFT_BROWSER_VIEWER_URL)
-    && !(lib.hasInfix "MYCROFT_BROWSER_VIEWER_URL" caseyEnv)
-    && !(lib.hasInfix "SELKIES_ALLOWED_ORIGINS" caseyEnv)
-    && !(lib.hasInfix "MYCROFT_BROWSER_VIEWER_URL" caseyBrowserEnv)
-    && !(lib.hasInfix "SELKIES_ALLOWED_ORIGINS" caseyBrowserEnv)
-    && !(lib.hasInfix "MYCROFT_BROWSER_VIEWER_URL" caseyViewerGuest.environment.extraInit)
-    && !(lib.hasInfix "SELKIES_ALLOWED_ORIGINS" caseyViewerGuest.environment.extraInit)
-    && !(caseyViewerGuest.systemd.services."t3-${casey.name}".environment ? MYCROFT_BROWSER_VIEWER_URL)
-    && !(caseyViewerGuest.systemd.services."t3-${casey.name}".environment ? SELKIES_ALLOWED_ORIGINS)
-    && !(
-      caseyViewerGuest.systemd.services."phone-splitter-${casey.id}".environment
-        ? MYCROFT_BROWSER_VIEWER_URL
-    )
-    && !(
-      caseyViewerGuest.systemd.user.services."mycroft-browser-${casey.id}".environment
-        ? SELKIES_ALLOWED_ORIGINS
-    )
-    &&
-      caseyViewerGuest.systemd.services."phone-splitter-${casey.id}".serviceConfig.ExecStart
-      == mycroftCfg.systemd.services."phone-splitter-${casey.id}".serviceConfig.ExecStart
-    &&
-      caseyViewerGuest.systemd.user.units."mycroft-browser-display-${casey.id}.service".text
-      != browserOnlyGuest.systemd.user.units."mycroft-browser-display-${casey.id}.service".text
-    &&
-      caseyViewerGuest.systemd.units."mycroft-server-${casey.id}.service".text
-      != browserOnlyGuest.systemd.units."mycroft-server-${casey.id}.service".text
-    && bothViewerGuest.modules.microvm-guest.mootViewerGate.members.viki.ownerLogin == "viki@passkey"
-    &&
-      bothViewerGuest.systemd.user.services."mycroft-browser-display-${viki.id}".environment.SELKIES_ALLOWED_ORIGINS
-      == vikiOrigin
-    &&
-      bothViewerGuest.systemd.services."mycroft-server-${viki.id}".environment.MYCROFT_BROWSER_VIEWER_URL
-      == vikiUrl
-    &&
-      bothViewerGuest.systemd.user.units."mycroft-browser-display-${viki.id}.service".text
-      == vikiViewerGuest.systemd.user.units."mycroft-browser-display-${viki.id}.service".text
-    &&
-      bothViewerGuest.systemd.user.units."mycroft-browser-${viki.id}.service".text
-      == vikiViewerGuest.systemd.user.units."mycroft-browser-${viki.id}.service".text
-    &&
-      bothViewerGuest.systemd.units."mycroft-server-${viki.id}.service".text
-      == vikiViewerGuest.systemd.units."mycroft-server-${viki.id}.service".text
-    &&
-      bothViewerGuest.systemd.units."viewer-gate-${viki.id}.service".text
-      == vikiViewerGuest.systemd.units."viewer-gate-${viki.id}.service".text
-    &&
-      bothViewerGuest.systemd.units."viewer-gate-${viki.id}.socket".text
-      == vikiViewerGuest.systemd.units."viewer-gate-${viki.id}.socket".text
-  )
-  "browser viewer gates stay disabled by default and wire per-member origin, URL, owner auth and ingress without cross-member unit churn";
+) "phone and browser members enforce dependencies and port uniqueness";
+assert lib.assertMsg (
+  let
+    c = homestead.config;
+    browserGuest =
+      (mkGuest "casey@example.org" {
+        modules.microvm-guest.mootWright.members = lib.mkForce [
+          (casey // { browser = true; })
+          viki
+        ];
+      }).config;
+    bothBrowserGuest =
+      (mkGuest "casey@example.org" {
+        modules.microvm-guest.mootWright.members = lib.mkForce [
+          (casey // { browser = true; })
+          (viki // { browser = true; })
+        ];
+      }).config;
+    vikiOnlyBrowserGuest =
+      (mkGuest "casey@example.org" {
+        modules.microvm-guest.mootWright.members = lib.mkForce [
+          casey
+          (viki // { browser = true; })
+        ];
+      }).config;
+    browserPkgs = browserGuest.nixpkgs.pkgs;
+    displayUnit = browserGuest.systemd.user.services."mycroft-browser-display-${casey.id}";
+    daemonUnit = browserGuest.systemd.user.services."mycroft-browser-${casey.id}";
+    caseyRuntime = "/run/user/${toString casey.uid}/mycroft-browser";
+    caseyWayland = "${caseyRuntime}/wayland";
+    caseyBrowserEnv = browserGuest.environment.etc."moot-wright/${casey.name}-browser.env".text;
+    caseyEnv = browserGuest.environment.etc."moot-wright/${casey.name}.env".text;
+    vikiEnv = browserGuest.environment.etc."moot-wright/${viki.name}.env".text;
+  in
+  lib.all (
+    m:
+    lib.all (enabled: enabled == m.browser) [
+      (c.systemd.user.services ? "mycroft-browser-display-${m.id}")
+      (c.systemd.user.services ? "mycroft-browser-${m.id}")
+      (c.environment.etc ? "moot-wright/${m.name}-browser.env")
+      (lib.elem c.nixpkgs.pkgs.mycroft-browser c.users.users.${m.name}.packages)
+      (lib.hasInfix "MYCROFT_BROWSER_" c.environment.etc."moot-wright/${m.name}.env".text)
+      (c.systemd.services."mycroft-server-${m.id}".environment ? MYCROFT_BROWSER_VIEWER_URL)
+    ]
+  ) homesteadMembers
+  && !(browserGuest.systemd.user.services ? "mycroft-browser-display-${viki.id}")
+  && !(browserGuest.systemd.user.services ? "mycroft-browser-${viki.id}")
+  && displayUnit.unitConfig.ConditionUser == casey.name
+  && daemonUnit.unitConfig.ConditionUser == casey.name
+  && displayUnit.environment.XDG_RUNTIME_DIR == caseyWayland
+  && daemonUnit.bindsTo == [ "mycroft-browser-display-${casey.id}.service" ]
+  && daemonUnit.after == [ "mycroft-browser-display-${casey.id}.service" ]
+  && displayUnit.wants == [ "mycroft-browser-${casey.id}.service" ]
+  &&
+    daemonUnit.restartTriggers == [
+      browserGuest.environment.etc."moot-wright/${casey.name}-browser.env".source
+    ]
+  && lib.hasInfix "--unix-socket ${caseyRuntime}/selkies.sock" displayUnit.serviceConfig.ExecStart
+  && lib.hasInfix "--wayland=true" displayUnit.serviceConfig.ExecStart
+  && lib.hasInfix "--auto-gpu=false" displayUnit.serviceConfig.ExecStart
+  && lib.hasInfix "--use-cpu=true" displayUnit.serviceConfig.ExecStart
+  && lib.hasInfix "--encoder h264enc" displayUnit.serviceConfig.ExecStart
+  && lib.hasInfix "--frame-ancestors \"'none'\"" displayUnit.serviceConfig.ExecStart
+  && !(lib.hasInfix "--port" displayUnit.serviceConfig.ExecStart)
+  && !(lib.hasInfix "--https-port" displayUnit.serviceConfig.ExecStart)
+  && !(lib.hasInfix "--public" displayUnit.serviceConfig.ExecStart)
+  && daemonUnit.serviceConfig.ExecStart == lib.getExe' browserPkgs.mycroft-browser "browser-daemon"
+  &&
+    bothBrowserGuest.systemd.user.units."mycroft-browser-display-${viki.id}.service".text
+    == vikiOnlyBrowserGuest.systemd.user.units."mycroft-browser-display-${viki.id}.service".text
+  &&
+    bothBrowserGuest.systemd.user.units."mycroft-browser-${viki.id}.service".text
+    == vikiOnlyBrowserGuest.systemd.user.units."mycroft-browser-${viki.id}.service".text
+  && browserGuest.environment.etc ? "moot-wright/${casey.name}-browser.env"
+  && !(browserGuest.environment.etc ? "moot-wright/${viki.name}-browser.env")
+  && lib.hasInfix "HTTPS_PROXY=http://${network.hostAddress}:${toString casey.proxyPort}\n" caseyBrowserEnv
+  && lib.hasInfix "XDG_RUNTIME_DIR=${caseyWayland}\n" caseyBrowserEnv
+  && lib.hasInfix "WAYLAND_DISPLAY=wayland-1\n" caseyBrowserEnv
+  && lib.hasInfix "MOZ_ENABLE_WAYLAND=1\n" caseyBrowserEnv
+  && lib.hasInfix "MYCROFT_BROWSER_STATE_DIR=/home/${casey.name}/.local/state/mycroft-browser\n" caseyBrowserEnv
+  && lib.hasInfix "MYCROFT_BROWSER_RUNTIME_DIR=${caseyRuntime}\n" caseyBrowserEnv
+  && lib.hasInfix "MYCROFT_BROWSER_WORKSPACE_DIR=/home/${casey.name}/mycroft/${casey.id}/workspace\n" caseyBrowserEnv
+  && !(lib.hasInfix "SWAMP_API_KEY" caseyBrowserEnv)
+  && !(lib.hasInfix "MYCROFT_PHONE_TOKEN_FILE" caseyBrowserEnv)
+  && !(lib.hasInfix "MISTRAL_API_KEY" caseyBrowserEnv)
+  && lib.hasInfix "MYCROFT_BROWSER_WORKSPACE_DIR=/home/${casey.name}/mycroft/${casey.id}/workspace\n" caseyEnv
+  && !(lib.hasInfix "MYCROFT_BROWSER_" vikiEnv)
+  && lib.elem browserPkgs.mycroft-browser browserGuest.users.users.${casey.name}.packages
+  && !(lib.elem browserPkgs.mycroft-browser browserGuest.users.users.${viki.name}.packages)
+  && lib.elem browserPkgs.mycroft-browser browserGuest.systemd.services."t3-${casey.name}".path
+  && !(lib.elem browserPkgs.mycroft-browser browserGuest.systemd.services."t3-${viki.name}".path)
+  &&
+    browserGuest.modules.microvm-guest.mootVm.network.ingressPorts
+    == mycroftCfg.modules.microvm-guest.mootVm.network.ingressPorts
+  && displayUnit.environment.SELKIES_ALLOWED_ORIGINS == "https://${casey.name}.example.ts.net"
+  &&
+    browserGuest.systemd.services."mycroft-server-${casey.id}".environment.MYCROFT_BROWSER_VIEWER_URL
+    == "https://${casey.name}.example.ts.net/browser/"
+) "browser and Selkies services run only for enabled members and open no port";
 assert lib.assertMsg (
   let
     c = homestead.config;

@@ -43,7 +43,6 @@ in
   imports = [
     ./macvtap-parents.nix
     ./moot-nodes.nix
-    ./moot-viewers.nix
     ./self-deployed.nix
   ];
 
