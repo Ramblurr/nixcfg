@@ -6,19 +6,19 @@
 
 buildNpmPackage (_finalAttrs: {
   pname = "pi-hashline-edit-pro";
-  version = "7.2.1";
+  version = "7.3.0";
 
   src = fetchFromGitHub {
     owner = "YuGiMob";
     repo = "pi-hashline-edit-pro";
-    rev = "aae35f5e7f834ce74af04dd8d432ff4cbc69a674";
-    hash = "sha256-mRp6C3HyQZjFJQ9Spm7w5hL4JmMQl1OX/cX/vnTDgPs=";
+    rev = "ee1640464c498423eabda00af45e19a29c05b975";
+    hash = "sha256-0y2xo50uPMmc2UxawIHvbI4m4RZgeIGGm2/F6yJhTno=";
   };
 
   postPatch = ''
     cp ${./package-lock.json} package-lock.json
   '';
-  npmDepsHash = "sha256-Zmf0RTZDC1HGUy/q8Gw6H0FGr0OM0xhR2SBOKv62oiE=";
+  npmDepsHash = "sha256-zd0UvqBNNQ1jJLZL7ZMOKeW/pWi1Ywd9iLxqjHBS3pQ=";
   npmDepsFetcherVersion = 2;
   npmFlags = [ "--legacy-peer-deps" ];
   npmInstallFlags = [ "--omit=dev" ];
