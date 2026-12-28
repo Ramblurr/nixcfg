@@ -41,7 +41,7 @@ let
           TRUST_PROXY = true;
           HOST = "127.0.0.1";
           PORT = instance.port;
-          ACTORS_PORT = instance.actorPort;
+          CLUSTER_PORT = instance.clusterPort;
         };
       };
     };
@@ -64,9 +64,9 @@ in
             type = lib.types.port;
             description = "Loopback port shared with the host.";
           };
-          actorPort = lib.mkOption {
+          clusterPort = lib.mkOption {
             type = lib.types.port;
-            description = "Pocket ID actor WebTransport port.";
+            description = "Loopback UDP port of the Pocket ID cluster WebTransport server.";
           };
           dataset = lib.mkOption {
             type = lib.types.str;
@@ -100,6 +100,17 @@ in
           lib.length (lib.unique (map (instance: instance.port) (lib.attrValues cfg.instances)))
           == lib.length (lib.attrValues cfg.instances);
         message = "Pocket ID instances must use distinct ports";
+      }
+      {
+        assertion =
+          let
+            ports = lib.concatMap (instance: [
+              instance.port
+              instance.clusterPort
+            ]) (lib.attrValues cfg.instances);
+          in
+          lib.length (lib.unique ports) == lib.length ports;
+        message = "Pocket ID instances share the host network, so every HTTP and cluster port must be distinct";
       }
     ];
 
