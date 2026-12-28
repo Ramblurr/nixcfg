@@ -47,12 +47,12 @@ in
     inherit (instance) mediaLocation;
     inherit secretsFile;
     accelerationDevices = [ ];
-    machine-learning.enable = false;
-    environment = {
-      IMMICH_WORKERS_INCLUDE = "api";
-      # Initial default only; the database-backed admin UI remains authoritative.
-      IMMICH_MACHINE_LEARNING_URL = lib.mkForce "http://127.0.0.1:${toString instance.machineLearning.localProxyPort}";
+    machine-learning = {
+      enable = false;
+      host = "127.0.0.1";
+      port = instance.machineLearning.localProxyPort;
     };
+    environment.IMMICH_WORKERS_INCLUDE = "api";
     redis = {
       host = apiAddress;
       port = 6379;

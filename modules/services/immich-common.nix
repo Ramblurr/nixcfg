@@ -12,7 +12,7 @@ in
 {
   assertions = [
     {
-      assertion = cfg.settings == null;
+      assertion = !cfg.ignoreDBConfig;
       message = "This Immich deployment keeps application settings editable in the admin UI.";
     }
     {
@@ -21,7 +21,6 @@ in
     }
   ];
 
-  services.immich.settings = null;
   modules.mount-retry.mountPoints = [ cfg.mediaLocation ];
   systemd.services.immich-server = {
     wantedBy = [ mediaMount ];

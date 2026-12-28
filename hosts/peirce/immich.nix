@@ -108,7 +108,7 @@ in
         && config.services.immich.enable
         && !config.services.immich.machine-learning.enable
         &&
-          config.services.immich.environment.IMMICH_MACHINE_LEARNING_URL
+          config.services.immich.environment.IMMICH_CONFIG_MACHINE_LEARNING_URLS
           == "http://127.0.0.1:${toString instance.machineLearning.rawPort}";
       message = "Peirce must run the background worker against its standalone loopback ML service.";
     }
