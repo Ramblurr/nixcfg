@@ -15,8 +15,11 @@ in
       host = stateAddress;
       port = 6379;
     };
-    environment.IMMICH_MACHINE_LEARNING_URL = lib.mkForce "http://127.0.0.1:${toString instance.machineLearning.rawPort}";
-    machine-learning.enable = false;
+    machine-learning = {
+      enable = false;
+      host = "127.0.0.1";
+      port = instance.machineLearning.rawPort;
+    };
   };
   users.users.immich.uid = instance.uid;
   users.groups.immich.gid = instance.gid;
