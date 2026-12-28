@@ -12,7 +12,7 @@ let
     ];
   };
   browsers = {
-    homestead = [ ];
+    homestead = [ "casey" ];
   };
   member =
     stead: id: slot:
