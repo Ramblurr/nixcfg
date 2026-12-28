@@ -9,6 +9,14 @@ in
   };
 
   modules.microvm-host.selfDeployedGuests = [ "ward" ];
+  systemd.tmpfiles.settings."10-microvm" = {
+    "/var/lib/microvms/ward/var".d = {
+      user = "root";
+      group = "root";
+      mode = "0700";
+    };
+    "/var/lib/microvms/ward/var/lib" = lib.mkForce { };
+  };
   modules.services.onepassword-systemd-credentials.microvmOptionalSecrets = lib.optionalAttrs (
     swamp.host == "ward"
   ) { ward = swamp.shareFiles; };

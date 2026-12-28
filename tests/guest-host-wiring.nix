@@ -197,10 +197,18 @@ let
       (guest.enable or false) && guest.sharesHostStore && configuration.config.systemd.timers ? nix-gc
     ) configurations
   );
+  debordConfig = configurations.debord.config;
   wardConfig = configurations.ward.config;
-  wardHostSecrets =
-    configurations.debord.config.modules.services.onepassword-systemd-credentials.microvmSecrets.ward;
+  wardHostSecrets = debordConfig.modules.services.onepassword-systemd-credentials.microvmSecrets.ward;
   wardMountPoint = wardConfig.modules.microvm-guest.hostSecrets.mountPoint;
+  wardStateDir = "${debordConfig.microvm.stateDir}/ward";
+  wardBackingParent = "${wardStateDir}/var";
+  wardBackingMount = "${wardBackingParent}/lib";
+  debordMicrovmTmpfiles = debordConfig.systemd.tmpfiles.settings."10-microvm";
+  wardBackingShares = builtins.filter (
+    share: lib.hasPrefix "${wardStateDir}/" share.source
+  ) wardConfig.microvm.shares;
+  wardBackingParentRule = debordMicrovmTmpfiles.${wardBackingParent}.d or null;
   wardServices = [
     "ts-egress"
     "ts-broker"
@@ -253,4 +261,16 @@ assert lib.assertMsg (lib.all
   (reference: wardHostSecrets.${baseNameOf wardCliproxy.credentials.${reference}} == reference)
   wardCliproxyRefs
 ) "Each CLIProxyAPI reference must read the host-secret debord materializes for it";
+assert lib.assertMsg (
+  wardBackingShares != [ ] && lib.all (share: share.source == wardBackingMount) wardBackingShares
+) "Every ward state-backed virtiofs share must sit under ${wardBackingMount}";
+assert lib.assertMsg (
+  wardBackingParentRule != null
+  && wardBackingParentRule.user == "root"
+  && wardBackingParentRule.group == "root"
+  && wardBackingParentRule.mode == "0700"
+) "debord must restrict ${wardBackingParent} to root:root 0700 via 10-microvm tmpfiles";
+assert lib.assertMsg (
+  (debordMicrovmTmpfiles.${wardBackingMount} or { }) == { }
+) "debord must suppress the nested ${wardBackingMount} tmpfiles rule";
 pkgs.runCommand "check-guest-host-wiring" { } "touch $out"
