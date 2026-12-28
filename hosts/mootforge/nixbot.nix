@@ -135,6 +135,11 @@ in
 
   services.nixbot = {
     enable = true;
+    packages.nix-eval-jobs = pkgs.nix-eval-jobs.overrideAttrs (old: {
+      passthru = old.passthru // {
+        nix = pkgs.nix-eval-jobs.nixComponents.nix-cli;
+      };
+    });
     packages.nixbot =
       (config.services.nixbot.packages.python.pkgs.callPackage "${self.inputs.nixbot}/packages/nixbot.nix"
         {
