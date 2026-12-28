@@ -217,7 +217,7 @@ pkgs.testers.runNixOSTest {
       # Bootstrap only: obtain the first measured encrypted boot, then replace this token.
       machine.succeed("printf test-recovery | systemd-cryptenroll --unlock-key-file=/dev/stdin --tpm2-device=auto --tpm2-pcrs= /dev/vdb")
       machine.succeed("nix-env --profile /nix/var/nix/profiles/system --set ${encrypted}")
-      machine.succeed("${encrypted}/bin/switch-to-configuration boot")
+      machine.succeed("TPM_DEPLOY_PREPARED=${encrypted} ${encrypted}/bin/switch-to-configuration boot")
       machine.succeed("bootctl install")
       machine.succeed("efibootmgr --bootorder $(efibootmgr | awk '/Linux Boot Manager/ {print substr($1,5,4); exit}')")
       machine.succeed("sync")
@@ -233,6 +233,13 @@ pkgs.testers.runNixOSTest {
       machine.succeed("umask 077; printf test-recovery > /tmp/recovery.key")
       machine.succeed("cryptsetup luksAddKey --batch-mode --key-file /tmp/recovery.key --pbkdf pbkdf2 --pbkdf-force-iterations 1000 /dev/vdb /tmp/recovery.key")
       print(machine.succeed("efibootmgr -v; bootctl status --no-pager"))
+      with subtest("direct activation requires TPM preparation for this candidate"):
+          before = snapshot()
+          for action in ("boot", "switch"):
+              for prefix in ("", "TPM_DEPLOY_PREPARED=${encrypted} "):
+                  status, output = machine.execute(f"{prefix}${settings}/bin/switch-to-configuration {action} 2>&1")
+                  assert status != 0 and "README.md#tpm-aware-deployment" in output, output
+          assert snapshot() == before
       with subtest("preferred EFI selection is refused without clearing it"):
           machine.succeed("bootctl set-preferred @current")
           preferred = "/sys/firmware/efi/efivars/LoaderEntryPreferred-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"

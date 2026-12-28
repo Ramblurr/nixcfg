@@ -26,6 +26,18 @@ in
   imports = [ ../../modules/deploy.nix ];
   nixcfg.deploy.program = "thinkpad1-tpm-deploy";
 
+  system.preSwitchChecks.tpmEnrollment = ''
+    case "$2" in
+      boot|switch)
+        if [[ "''${TPM_DEPLOY_PREPARED:-}" != "$1" ]]; then
+          echo "Refusing $2: ThinkPad1 TPM enrollment was not prepared for $1." >&2
+          echo "Use 'deploy $2 thinkpad1' from nixcfg-private. See ~/nixcfg/hosts/thinkpad1/README.md#tpm-aware-deployment." >&2
+          exit 1
+        fi
+        ;;
+    esac
+  '';
+
   assertions = [
     {
       assertion =

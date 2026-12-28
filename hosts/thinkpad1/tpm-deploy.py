@@ -1043,6 +1043,7 @@ def deploy(action, candidate):
             run(
                 candidate / "bin/switch-to-configuration",
                 action,
+                env=os.environ | {"TPM_DEPLOY_PREPARED": str(candidate)},
                 timing="boot-installation",
             ),
             end="",
