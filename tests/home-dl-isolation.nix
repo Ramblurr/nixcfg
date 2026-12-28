@@ -55,7 +55,9 @@ let
     in
     {
       inherit host;
-      ruleset = lib.last cfg.systemd.services.nftables.serviceConfig.ExecStart;
+      ruleset = lib.last (
+        lib.splitString " " (lib.last cfg.systemd.services.nftables.serviceConfig.ExecStart)
+      );
       expected = map (name: {
         service = name;
         port = upstreamPort cfg.modules.services.caddy.protectedRoutes.${name};
