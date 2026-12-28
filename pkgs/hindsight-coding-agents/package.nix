@@ -9,11 +9,11 @@
 }:
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "hindsight-coding-agents";
-  version = "0.10.1";
+  version = "0.9.1";
 
   src = fetchurl {
     url = "https://registry.npmjs.org/@vectorize-io/hindsight-coding-agents/-/hindsight-coding-agents-${finalAttrs.version}.tgz";
-    hash = "sha256-Q7SWd815eVo3wLcVyXSjlc4m0D4IaOXz4vjY5sIfRmc=";
+    hash = "sha256-aQu1yJrzUr4TyVkO1M8DC0G5L6njhDyN1VzSXa0mV7Y=";
   };
 
   installPhase = ''
