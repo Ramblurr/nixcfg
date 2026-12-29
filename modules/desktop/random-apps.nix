@@ -31,8 +31,7 @@ in
           xournalpp
           libreoffice
           appimage-run
-          # TODO: re-add audacity after https://github.com/NixOS/nixpkgs/issues/572942
-          #audacity
+          audacity
           pavucontrol
           prusa-slicer
           #eagle

@@ -47,10 +47,6 @@
   [#575861](https://github.com/NixOS/nixpkgs/pull/575861).
   Source: [`modules/desktop/programs/obs.nix:19`](modules/desktop/programs/obs.nix#L19).
   Introduced: [`64a4f1a94d64`](https://github.com/ramblurr/nixcfg/commit/64a4f1a94d6452defc793ed0ea8a69aec878ee80).
-- [ ] **Audacity:** restore the package after
-  [nixpkgs #572942](https://github.com/NixOS/nixpkgs/issues/572942) is resolved.
-  Source: [`modules/desktop/random-apps.nix:34`](modules/desktop/random-apps.nix#L34).
-  Introduced: [`0c741d65cc99`](https://github.com/ramblurr/nixcfg/commit/0c741d65cc9911393e84976c048faa85cc239cb5).
 - [ ] **Jet:** remove the official-binary override when nixpkgs Jet works with
   GraalVM 25.2.4.
   Source: [`pkgs/default.nix:23`](pkgs/default.nix#L23).
