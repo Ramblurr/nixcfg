@@ -48,7 +48,21 @@ in
 
     gpuMemoryUtilization = lib.mkOption {
       type = lib.types.numbers.between 0.01 1.0;
-      description = "Fraction of the GPU's memory vLLM may hold: weights, activations and KV cache.";
+      description = ''
+        Fraction of the GPU's memory vLLM plans for when it sizes the KV cache.
+        It does not limit what PyTorch reserves while serving; see
+        torchMemoryFraction.
+      '';
+    };
+
+    torchMemoryFraction = lib.mkOption {
+      type = lib.types.numbers.between 0.01 1.0;
+      description = ''
+        Hard cap on the memory PyTorch reserves, as a fraction of the GPU's.
+        At the cap it releases cached memory, and requests fail if that is not
+        enough. CUDA and vLLM hold about 3 GiB more outside PyTorch. The
+        extensible KV cache is off because it overrides this cap.
+      '';
     };
 
     maxModelLen = lib.mkOption {
@@ -108,6 +122,7 @@ in
         HF_HUB_OFFLINE = "1";
         VLLM_NO_USAGE_STATS = "1";
         DO_NOT_TRACK = "1";
+        PYTORCH_CUDA_ALLOC_CONF = "per_process_memory_fraction:${toString cfg.torchMemoryFraction}";
       };
       serviceConfig = {
         ExecStart = lib.escapeShellArgs (
@@ -127,6 +142,7 @@ in
             (toString cfg.gpuMemoryUtilization)
             "--max-model-len"
             (toString cfg.maxModelLen)
+            "--no-enable-extensible-kv-cache"
           ]
           ++ cfg.extraArgs
         );

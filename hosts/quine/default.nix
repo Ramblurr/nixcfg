@@ -386,6 +386,7 @@ in
         listenInterface = "svc";
         allowedIPv4Ranges = [ "${debordServiceAddress}/32" ];
         gpuMemoryUtilization = 0.13;
+        torchMemoryFraction = 0.18;
         extraArgs = [
           "--quantization"
           "fp8_per_tensor"
