@@ -44,11 +44,11 @@
     "fipp/fipp/0.6.29/fipp-0.6.29.pom": {
       "sha256": "3aa5f4ad18fbeda949e1f6bc84ddd11e09dceab47f254c0908963aa382f009c5"
     },
-    "funcool/promesa/12.3.0-856/promesa-12.3.0-856.jar": {
-      "sha256": "70da2522ab4622e7aa9f2486bca5132e47fc724b8b5046dde3910ac3e0e72558"
+    "funcool/promesa/12.4.1-864/promesa-12.4.1-864.jar": {
+      "sha256": "75d7b9c13ccd68f3397f89a5e59d3a1e31b5a17b31ecfddf72617946d9647e55"
     },
-    "funcool/promesa/12.3.0-856/promesa-12.3.0-856.pom": {
-      "sha256": "de1036fc1087c2b6bb55387304860a99111fa64e28b4cb1b3f37c105acf4f244"
+    "funcool/promesa/12.4.1-864/promesa-12.4.1-864.pom": {
+      "sha256": "801a521847101980be01618596f18be0a8d840eb0f67fe6e6a58ee1a35bf9c19"
     },
     "metosin/malli/0.20.1/malli-0.20.1.jar": {
       "sha256": "45a68c238b6c5d197629750f1a63cc5aa6d045456b0a945c8c9d5ac8067d81de"
