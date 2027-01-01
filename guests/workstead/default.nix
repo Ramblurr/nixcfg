@@ -20,6 +20,10 @@ in
   programs.git.config.credential."https://github.com".helper =
     "!${pkgs.gh}/bin/gh auth git-credential";
   modules.microvm-guest.mootWright.devTools.enable = true;
+  modules.dev.aven = {
+    enable = true;
+    user = "workstead";
+  };
   microvm.cloud-hypervisor.extraArgs = [
     "--cpus"
     "nested=on"

@@ -15,6 +15,7 @@
     ./ramblurr.nix
     ../modules/impermanence/default.nix
     ../modules/users
+    ../modules/dev/aven.nix
     ../modules/dev/llms.nix
   ];
 

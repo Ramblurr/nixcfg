@@ -1588,7 +1588,6 @@ in
             pkgs.chromedriver
             pkgs.spel
             pkgs.hindsight-cli
-            agents.aven
           ]
           ++ cfg.extraPackages;
         nix = {

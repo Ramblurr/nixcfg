@@ -442,6 +442,13 @@ in
       };
     };
     dev = {
+      aven = {
+        enable = true;
+        server = {
+          enable = true;
+          address = config.site.hosts.quine.tailscaleIPv4;
+        };
+      };
       clojure.enable = true;
       clojure.jdk = pkgs.temurin-bin-27;
       janet.enable = true;

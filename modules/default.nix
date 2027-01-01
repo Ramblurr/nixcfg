@@ -54,6 +54,7 @@
     ./desktop/wayland.nix
     ./desktop/greetd
     ./desktop/xdg.nix
+    ./dev/aven.nix
     ./dev/clojure/default.nix
     ./dev/janet/default.nix
     ./dev/fennel.nix
