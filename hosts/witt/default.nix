@@ -1,5 +1,6 @@
 {
   config,
+  inputs,
   pkgs,
   ...
 }:
@@ -45,6 +46,7 @@ in
   environment.systemPackages = [
     pkgs.konveyor
     pkgs.keybr-standalone
+    inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.aven
   ];
 
   modules = {
