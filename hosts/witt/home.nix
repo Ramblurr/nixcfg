@@ -1,11 +1,25 @@
 {
+  config,
+  lib,
   pkgs,
   ...
 }:
-
+let
+  forge = "git.${config.repo.secrets.global.domain.home}";
+  forgeCredentialHelper = pkgs.writeShellScript "git-credential-${forge}" ''
+    [ "$1" = get ] || exit 0
+    password=$(${lib.getExe config.modules.dev.llms.onepasswordConnect.package} ${lib.escapeShellArg "op://LLM/${forge}/credential"}) || exit 0
+    printf 'username=ramblurr\npassword=%s\n' "$password"
+  '';
+in
 {
   #home-manager.sharedModules = [ inputs.plasma-manager.homeManagerModules.plasma-manager ];
   myhm = _: {
+    programs.git.settings.credential."https://${forge}".helper = [
+      ""
+      "${forgeCredentialHelper}"
+    ];
+
     # Starship prompt color - something very different to distinguish it from my main workstation
     programs.starship.settings = pkgs.lib.importTOML ./gruvbox-rainbow.toml;
 
